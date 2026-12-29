@@ -1,0 +1,81 @@
+namespace sweep.mainspring
+
+// Free names in an embedded expression can change meaning when the surrounding
+// scope acquires a local. The evaluation offset belongs to the enclosing
+// stream. The selector can be in a separate heredoc body.
+@derive(Copy, Eq)
+pub enum EmbeddedKind { Bare, ExplicitCall, Captured, Compound }
+
+pub struct EmbeddedName {
+    pub kind: EmbeddedKind
+    pub name: str
+    pub at: u64
+}
+
+priv fn propagate_name(mut root: RubySyntax, mut parts: Vec<Fragment>, owners: [FragmentOwner],
+                       id: u64, name: str, kind: EmbeddedKind) {
+    let owner = owners[id]
+    while owner.parent is .Some(parent) {
+        let at = owner.at - parts[parent].span.start
+        if parts[parent].syntax.scopes.is_empty() || !parts[parent].syntax.issues.is_empty() { return }
+        let scope = parts[parent].syntax.scope_at(at)
+        parts[parent].syntax.embedded_names.push(EmbeddedName { at, name: name.clone(), kind })
+        if !reads_outer_scope(parts[parent].syntax, scope) { return }
+        if !(kind is .ExplicitCall) && local_at(parts[parent].syntax, scope, name, at).is_some() { return }
+        owner = owners[parent]
+    }
+    root.embedded_names.push(EmbeddedName { at: owner.at, name: name.clone(), kind })
+}
+
+priv fn collect_embedded_names(source: str, mut root: RubySyntax, mut parts: Vec<Fragment>,
+                               owners: [FragmentOwner]) {
+    for i in 0..parts.len() {
+        let origin = parts[i].span.start
+        if !parts[i].syntax.issues.is_empty() { continue }
+        for j in 0..parts[i].syntax.calls.len() {
+            let call = parts[i].syntax.calls[j]
+            if call.receiver.is_some() || !call.arguments.is_empty() || call.block.is_some() { continue }
+            if !reads_outer_scope(parts[i].syntax, call.scope) { continue }
+            let kind = if call.kind is .Bare { EmbeddedKind.Bare } else { EmbeddedKind.ExplicitCall }
+            if call.local is .Some(local) {
+                if !(parts[i].syntax.locals[local].kind is .Captured) { continue }
+                kind = .Captured
+            }
+            let name = source[origin + call.selector.start..origin + call.selector.end].clone()
+            propagate_name(mut root, mut parts, owners, i, name, kind)
+        }
+        // A compound write can be the first occurrence in the fragment
+        // while reading the existing value from outside it.
+        for j in 0..parts[i].syntax.assignments.len() {
+            let site = parts[i].syntax.assignments[j]
+            if site.multiple || site.operator.end - site.operator.start <= 1 { continue }
+            if !reads_outer_scope(parts[i].syntax, site.scope) { continue }
+            let name = source[origin + site.target.start..origin + site.target.end].clone()
+            let local = parts[i].syntax.visible_local(name, site.target.start) ?? continue
+            if parts[i].syntax.locals[local].declaration != site.target { continue }
+            propagate_name(mut root, mut parts, owners, i, name, .Compound)
+        }
+    }
+}
+
+test "embedded names use evaluation positions and stop at method boundaries" {
+    let s = r####"def wrap(x)
+  "#{xs.map { |y| "#{y += 1} #{x} #{binding} #{other()}" }}"
+  "#{def nested; "#{hidden}"; end}"
+end"####
+    let root = parse_ruby(s)
+    let parts = bound_fragments(s, mut root)
+    assert root.issues.is_empty() && !parts.is_empty()
+    let compound = false
+    for usage in parts[0].syntax.embedded_names {
+        if usage.name == "y" && usage.kind is .Compound { compound = true }
+        assert usage.at < parts[0].span.end - parts[0].span.start
+    }
+    assert compound
+    let reflects = false
+    for usage in root.embedded_names {
+        assert usage.name != "hidden" && usage.name != "y"
+        if usage.name == "binding" && usage.kind is .Bare { reflects = true }
+    }
+    assert reflects
+}

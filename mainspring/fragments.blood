@@ -137,48 +137,60 @@ priv fn reads_outer_scope(syntax: RubySyntax, scope: u64) -> bool {
     true
 }
 
-priv fn capture_read(mut inner: RubySyntax, index: u64, name: str, outer_id: u64) {
+priv fn capture_read(mut inner: RubySyntax, index: u64, name: str, outer_id: u64, owner: Option<u64>) {
     let span = inner.calls[index].selector
     let id = inner.locals.len()
     inner.locals.push(LocalBinding { scope: 0, name: name.clone(), kind: .Captured,
-                                     declaration: span, reads: [span], outer: .Some(outer_id) })
+                                     declaration: span, reads: [span], outer: .Some(outer_id), outer_fragment: owner })
     inner.calls[index].local = .Some(id)
 }
 
 pub fn bound_fragments(source: str, mut syntax: RubySyntax) -> Vec<Fragment> {
     let children = fragments(source, syntax)
     if children.is_empty() || syntax.scopes.is_empty() { return children }
-    // Fragments are visited depth-first. Check shadowing only in the
-    // enclosing expressions, never in an unrelated earlier interpolation.
-    let ancestors: Vec<u64> = []
+    // Follow the expressions that evaluate a fragment, not the text around
+    // it, so an unrelated earlier interpolation never shadows a name.
+    let owners = fragment_owners(syntax, children)
     for i in 0..children.len() {
         let span = children[i].span
-        while !ancestors.is_empty() {
-            let outer = children[ancestors[ancestors.len() - 1]].span
-            if outer.start <= span.start && span.end <= outer.end { break }
-            let _ = ancestors.pop() ?? break
-        }
         if !children[i].syntax.issues.is_empty() { continue }
-        let at = syntax.expression_offset(span.start)
-        let scope = syntax.scope_at(at)
         for ci in 0..children[i].syntax.calls.len() {
             let call = children[i].syntax.calls[ci]
             if !(call.kind is .Bare) || call.local.is_some() { continue }
             if !reads_outer_scope(children[i].syntax, call.scope) { continue }
             let absolute = Span { start: span.start + call.selector.start, end: span.start + call.selector.end }
             let name = source[absolute.start..absolute.end].clone()
-            let hidden = false
-            for j in ancestors {
-                let parent = children[j]
-                if parent.syntax.scopes.is_empty() { continue }
-                let relative = parent.syntax.expression_offset(span.start - parent.span.start)
-                let owner = parent.syntax.scope_at(relative)
-                if !reads_outer_scope(parent.syntax, owner) || local_at(parent.syntax, owner, name, relative).is_some() {
-                    hidden = true
+            // The nearest enclosing interpolation may declare its own
+            // parameters. Record the read in that stream's coordinates
+            // before falling back to locals in the file.
+            let resolved = false
+            let at = owners[i].at
+            let parent = owners[i].parent
+            while parent is .Some(j) {
+                let origin = children[j].span.start
+                let relative = at - origin
+                at = owners[j].at
+                parent = owners[j].parent
+                if children[j].syntax.scopes.is_empty() || !children[j].syntax.issues.is_empty() { continue }
+                let owner = children[j].syntax.scope_at(relative)
+                if local_at(children[j].syntax, owner, name, relative) is .Some(binding) {
+                    if absolute.end <= children[j].span.end {
+                        let read = Span { start: absolute.start - origin, end: absolute.end - origin }
+                        children[j].syntax.locals[binding].reads.push(read)
+                    } else {
+                        children[j].syntax.locals[binding].heredoc_reads.push(HeredocRead { at: relative, document: absolute })
+                    }
+                    capture_read(mut children[i].syntax, ci, name, binding, .Some(j))
+                    resolved = true
+                    break
+                }
+                if !reads_outer_scope(children[j].syntax, owner) {
+                    resolved = true
                     break
                 }
             }
-            if hidden { continue }
+            if resolved { continue }
+            let scope = syntax.scope_at(at)
             let binding = local_at(syntax, scope, name, at) ?? continue
             syntax.locals[binding].reads.push(absolute)
             if !syntax.version.at_least(3, 4) && syntax.locals[binding].default_value is .Some(value)
@@ -187,10 +199,10 @@ pub fn bound_fragments(source: str, mut syntax: RubySyntax) -> Vec<Fragment> {
                 let location = if syntax.version.at_least(3, 3) { local.declaration } else { absolute }
                 syntax.issues.push(circular_reference(local, location))
             }
-            capture_read(mut children[i].syntax, ci, name, binding)
+            capture_read(mut children[i].syntax, ci, name, binding, .None)
         }
-        ancestors.push(i)
     }
+    collect_embedded_names(source, mut syntax, mut children, owners)
     children
 }
 
@@ -231,4 +243,19 @@ B
         let read = binding.reads[0]
         assert source[read.start..read.end] == binding.name
     }
+}
+
+test "nested reads belong to the nearest visible interpolation binding" {
+    let s = r####"def print_values(x)
+  "#{items.map { |x| "#{"é#{x}"}" }.join} #{x}"
+end"####
+    let tree = parse_ruby(s)
+    let parts = bound_fragments(s, mut tree)
+    assert parts.len() == 4
+    assert tree.locals[0].reads.len() == 1
+    let block = parts[0].syntax.locals[0]
+    assert block.name == "x" && block.reads.len() == 1
+    assert parts[0].span.start + block.reads[0].start == parts[2].span.start
+    assert parts[2].syntax.locals[0].outer_fragment == .Some(0)
+    assert parts[3].syntax.locals[0].outer_fragment.is_none()
 }
