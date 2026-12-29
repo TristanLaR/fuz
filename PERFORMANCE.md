@@ -4,6 +4,19 @@ These are local release measurements on an Apple M2 with 8 logical CPUs, macOS a
 
 Each timing cell shows **median / p95 in milliseconds**. Lower is faster. Each scenario has one untimed warmup followed by rotating tool order. The reports include all measured samples, including outliers. An empty cache means a fresh directory for persisted results. The operating system's filesystem caches remain in use.
 
+## All core rules on one file
+
+The [single-file run](benchmarks/results/2026-12-29-core-single.json) enabled all 613 core rules with Ruby 3.4 as the target. RuboCop considered 591 rules eligible for this path and target version. Eleven rules produced 13 findings. The probe changes line numbers on each edit. Both tools matched the reference at every revision, including the last column, length and correctability of each finding.
+
+| One file, 30 rounds | Sweep | RuboCop |
+| --- | ---: | ---: |
+| Empty cache | 12.50 / 22.85 | 1,243.79 / 1,590.90 |
+| Unchanged | 9.23 / 11.17 | 997.87 / 1,327.83 |
+| Edited | 10.88 / 12.79 | 1,033.00 / 1,267.47 |
+| Cache disabled | 9.94 / 10.85 | 1,018.17 / 1,073.36 |
+
+All four Sweep medians met the 20 ms startup-through-output target. Empty-cache p95 exceeded it. This small probe measures interactive latency. A long source file can take considerably more time.
+
 ## Cache changes
 
 [Paired results](benchmarks/results/2026-12-29-cache-paired.json) compare the original Sweep release at `4901603` with the candidate. Both builds ran the same eight rules on 1,010 files for 30 rounds per scenario. Each invocation matched the [original finding digest](benchmarks/baseline.json) for 1,570 findings. The driver also checked that the two builds returned identical detailed reports for each file.
