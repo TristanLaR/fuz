@@ -25,6 +25,39 @@ ASSIGNMENTS = {
   "targets.rb" => "box.size =- count\nbox&.open =! closed\nslots[2] =+ step\n",
   "clean.rb" => "amount -= delta\nparts = *tokens\nready = !busy\ncount = +step\n"
 }.freeze
+SIGNED_COUNTS = ["-5", "+1", "0", "-0", "0x01", "-0x01", "1.0", "1r", "1i",
+                 "3-1", "0+1", "1.foo", "-1.to_i", "- 1", "+ 1", "- 2", "- -1"].each_with_index.to_h do |n, i|
+  ["count_#{i}.rb", "#{n}.times { work }\n#{n}.times { it }\n"]
+end.freeze
+INTERPOLATED_WRITES = {
+  "plain" => %q{"#{v = a}"},
+  "regexp" => %q{/#{v = a}/},
+  "words" => %q{%W[é#{v = a} b]},
+  "command" => %q{`#{v = a}`},
+  "symbol" => %q{:"a#{v = a}"},
+  "key" => %q{{ "é#{v = a}": b }},
+  "nested" => %q{"#{"#{v = a}"}"},
+  "later_read" => %q{"#{v = a} #{v}"},
+  "subsequent_line" => %q{"#{v = a}"; v},
+  "cross_write" => %q{v = a; "#{v = b}#{v}"},
+  "shadow" => %q{v = nil; "#{[a].map { |v| v ||= b }}"},
+  "compound" => %q{v = a; "#{v += b}"},
+  "branch" => %q{v = a; "#{v = b if b; v}"},
+  "predicate" => %q{"#{v = a if (v = b)}"; v},
+  "two_values" => %q{"#{v = 1, "é#{a}"}"},
+  "rescue" => %q{"#{begin; go; rescue => err; a; end}"},
+  "heredoc" => "puts <<~TEXT\n    é \#{v = a}\n  TEXT",
+  "ordered" => "show(<<~TEXT, v)\n    \#{v = a}\n  TEXT",
+  "comment" => %q{"#{v = a}" # rubocop:disable Lint/UselessAssignment}
+}.to_h { |name, body| ["#{name}.rb", "def example(a, b)\n  #{body}\nend\n"] }.freeze
+NESTED_WRITES = [
+  "x = [y = 1]", "x = 1, y = 2", "x = [@foo = 1]", "x = [foo(y = 1)]",
+  "x = [[y = 1]]", "x = [3, y = p(a)]; y", "x = [y = 1]; x", "x = [y ||= 1]",
+  "x = foo(y = 1)", "x = foo(y = 1); x", "x = foo(y = 1).bar", "x = y = 1",
+  "x = (y = 1)", "x = foo { y = 1; a }", "x = 1, 2", "x = [1], 2", "x = *a",
+  "x = *[1, 2]", "x = run(a, 2)", "x = run a, 2", %q{x = ["#{y = 2}"]},
+  %q{"#{x = [y = a]}"}, %q{"#{x = foo(y = a)}"}
+].each_with_index.to_h { |s, i| ["nested_#{i}.rb", "def example(a); #{s}; end\n"] }.freeze
 SYNTAX = {
   "valid.rb" => "def label\n  :ok\nend\n",
   "endless.rb" => "def label = :ok\n",
@@ -47,7 +80,7 @@ def run(command, dir, sources, args)
                                     "--no-parallel", *args, *sources.keys.sort, chdir: dir)
   result = { exit: status.exitstatus, signal: status.termsig, stderr: err }
   if args.include?("-a") || args.include?("-A")
-    result[:bytes] = sources.keys.to_h { |path| [path, File.binread(File.join(dir, path))] }
+    result[:bytes] = sources.keys.to_h { |path| [path, File.binread(File.join(dir, path)).force_encoding(Encoding::UTF_8)] }
   end
   report = JSON.parse(out)
   result.merge(files: report.fetch("files"), summary: report.fetch("summary"))
@@ -65,6 +98,10 @@ groups = [
   ["keyword", "Layout/BeginEndAlignment", ALIGNMENT, "EnforcedStyleAlignWith: begin"],
   ["assignment", "Lint/AmbiguousAssignment", ASSIGNMENTS, nil],
   ["severity", "Lint/AmbiguousAssignment", ASSIGNMENTS, "Severity: error"],
+  ["writes", "Lint/UselessAssignment", INTERPOLATED_WRITES, nil],
+  ["nested-writes", "Lint/UselessAssignment", NESTED_WRITES, nil],
+  ["signed-counts", "Lint/UselessTimes", SIGNED_COUNTS, nil],
+  ["legacy-counts", "Lint/UselessTimes", SIGNED_COUNTS, nil, "3.2"],
   ["modern", "Lint/Syntax", SYNTAX, nil],
   ["legacy", "Lint/Syntax", SYNTAX, nil, "2.7"],
   ["default-max", "Metrics/CollectionLiteralLength", BOUNDARY, nil],
@@ -86,7 +123,9 @@ groups.each do |name, cop, sources, setting, version|
     File.write(File.join(dir, ".rubocop.yml"), config)
     modes = case cop
             when "Layout/BeginEndAlignment" then [nil, "-a", "-A"]
-            when "Layout/FirstArrayElementIndentation", "Layout/FirstHashElementIndentation" then [nil, "-a"]
+            when "Lint/UselessTimes" then [nil, "-A"]
+            when "Layout/FirstArrayElementIndentation", "Layout/FirstHashElementIndentation",
+                 "Lint/UselessAssignment" then [nil, "-a"]
             else [nil]
             end
     modes.each do |mode|
