@@ -4,10 +4,16 @@ Fuz is a Ruby linter and formatter. It runs as one native
 Blood executable. It reads Ruby source and RuboCop project settings directly.
 No Ruby installation is needed to use the executable.
 
+For a terminal or CI job, use the command-line interface (CLI), starting
+with `sweep check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
+to check unsaved text or request changes.
+
 Sweep targets **RuboCop 1.93.0**. The native registry covers 613 core cops
 and 424 cops from nine bundled extensions. Matching a rule name is only the
 first check. See [compatibility and verification](COMPATIBILITY.md) for
-the comparisons, known differences, and runtime limits.
+the comparisons, known differences, and runtime limits. The
+[engineering review](REVIEW.md) covers the safety issues found in earlier
+builds, their regression tests and remaining design work.
 
 ## Check a file
 
@@ -103,9 +109,10 @@ matching `# rubocop:enable Lint/DuplicateHashKey`. Sweep also recognizes
 ```
 
 `--diff` and `format --check` leave files untouched. `--fix` or `-a` applies
-safe corrections. **`-A` includes unsafe corrections** that can change
-behavior. Review these in version control. `format` without a preview flag
-applies layout corrections. Some findings have no automatic fix.
+corrections classified as safe. Review the diff and run your tests before
+committing changes. **`-A` includes unsafe corrections** that can change
+behavior. `format` without a preview flag applies layout corrections.
+Some findings have no automatic fix.
 
 Sweep treats removing `self.` as unsafe when the bare name could read
 a local variable instead of calling the method. In Ruby 3.4 it also
@@ -161,11 +168,14 @@ A native document is clean when `complete` is true and `diagnostics` is
 empty. With `--only Lint/Syntax`, a recognized syntax error is itself a
 finding. An ordinary lint run on malformed code reports an incomplete check.
 
-`sweep server` starts the foreground language server over stdio.
-`sweep --lsp` selects the RuboCop-compatible protocol. `sweep --mcp`
-serves inspection, explanation and correction requests over stdio. An MCP
-correction previews the change unless the request explicitly sets
-`apply: true`.
+Editors can start `sweep server` to use the Language Server Protocol (LSP).
+`sweep --lsp` selects RuboCop-compatible behavior.
+
+An AI coding tool that supports the Model Context Protocol (MCP) can start
+`sweep --mcp` to inspect files, explain rules and preview corrections.
+A correction writes to disk only when the tool sends `apply: true`. Both
+protocols use standard input and output. Ordinary checks need no server
+or background process.
 
 ## Runtime
 
@@ -221,7 +231,13 @@ need the reference gems.
 
 ```sh
 ruby tests/cli.rb
+ruby tests/mcp_changed.rb
 ruby tests/multibyte.rb
+ruby tests/cache.rb
+ruby tests/safe_fixes.rb
+ruby benchmarks/compatibility/full_bench_test.rb
+ruby benchmarks/compatibility/cache_population_test.rb
+ruby benchmarks/compatibility/mixed_project_test.rb
 ```
 
 When adding or renaming a rule group, regenerate
@@ -241,7 +257,9 @@ RUNS=30 ./benchmarks/duplicate_hash_key/bench --sweep-bin "$PWD/sweep" --output 
 SWEEP_BIN="$PWD/sweep" RUNS=20 ./benchmarks/bench > /tmp/sweep-eight.json
 ```
 
-The [single-rule workload](benchmarks/duplicate_hash_key/README.md) times
-launch through JSON output and exit. The [original eight-rule baseline](benchmarks/README.md)
-is a separate workload. Save new results to a new file and leave
-[the baseline](benchmarks/baseline.json) unchanged.
+The [full benchmarks](benchmarks/README.md#full-rule-benchmarks) compare
+the default policy, all 613 core rules, all 1,037 rules with extensions,
+and the subset that also agrees with NitroCop. The
+[single-rule workload](benchmarks/duplicate_hash_key/README.md) measures
+startup through JSON output and exit. Save new results separately from
+[the original eight-rule baseline](benchmarks/baseline.json).
