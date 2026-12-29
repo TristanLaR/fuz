@@ -327,7 +327,7 @@ priv fn stylemethods_token_index_at_or_after(
 priv fn stylemethods_method_operator_name(name: str) -> bool {
     if name.is_empty() { return false }
     let b = name.byte(0)
-    !(std.text.is_ascii_alpha(b) || b == '_')
+    b < 128 && !(std.text.is_ascii_alpha(b) || b == '_')
 }
 
 priv fn stylemethods_inside_def_region(scan: StyleMethodsScan, sig_pos: u64) -> bool {
@@ -349,103 +349,313 @@ priv fn stylemethods_inside_interpolation(ctx: RuleContext, byte: u64) -> bool {
     false
 }
 
-priv fn stylemethods_macro_scope(ctx: RuleContext, body_id: u64) -> bool {
-    let id = body_id
-    while id < ctx.syntax.bodies.len() {
-        let body = ctx.syntax.bodies[id]
-        if body.parent is .None { break }
-        let opener = ctx.text(body.opener)
-        if opener == "def" { return false }
-        if opener == "class" || opener == "module" { return true }
-        // Rescue and ensure interrupt the macro scope of a plain begin.
-        if opener == "begin" && ctx.syntax.bodies[body.primary].next_branch is .Some(_) { return false }
-        id = body.parent ?? ctx.syntax.bodies.len()
+// RuboCop calls a receiverless send a macro when only sequences, blocks and
+// conditional branches separate it from the file or a class body. Statement
+// positions map to the expression that owns them, so a call used as an
+// argument, operand or assigned value never reaches such a scope.
+priv struct StyleMethodsMacroScope {
+    owners: Map<sweep.mainspring.Span, sweep.mainspring.Span>
+    roots: Set<sweep.mainspring.Span>
+}
+
+priv fn StyleMethodsMacroScope.contains(scope: StyleMethodsMacroScope, span: sweep.mainspring.Span) -> bool {
+    let at = span
+    loop {
+        if scope.roots.contains(at) { return true }
+        at = scope.owners.get_cloned(at) ?? return false
+    }
+    false
+}
+
+priv fn stylemethods_class_constructor(source: str, call: sweep.mainspring.CallSite) -> bool {
+    let .Some(span) = call.receiver else { return false }
+    if call.kind is .SafeSend { return false }
+    let receiver = source[span.start..span.end]
+    let name = if receiver.starts_with("::") { receiver[2..] } else { receiver }
+    match source[call.selector.start..call.selector.end] {
+        "new" => name == "Class" || name == "Module" || name == "Struct",
+        "define" => name == "Data",
+        _ => false,
+    }
+}
+
+// The whole expression whose value or effect is this body. Loops, case
+// branches, methods and rescued bodies own statements but end macro scope.
+priv fn stylemethods_body_owner(source: str, syntax: sweep.mainspring.RubySyntax, id: u64) -> Option<sweep.mainspring.Span> {
+    let body = syntax.bodies[id]
+    let first = syntax.bodies[body.primary]
+    let end = syntax.body_end(id).end
+    let opener = source[body.opener.start..body.opener.end]
+    if opener == "if" || opener == "unless" {
+        return .Some(sweep.mainspring.Span { start: body.opener.start, end })
+    }
+    if first.next_branch.is_some() { return .None }
+    if opener == "begin" { return .Some(sweep.mainspring.Span { start: body.opener.start, end }) }
+    if first.lambda { return .Some(sweep.mainspring.Span { start: syntax.scopes[body.scope].span.start, end }) }
+    if first.block_call is .Some(call) { return .Some(syntax.calls[call].expression()) }
+    .None
+}
+
+priv fn stylemethods_macro_scopes(source: str, syntax: sweep.mainspring.RubySyntax, embedded: bool) -> StyleMethodsMacroScope {
+    let owners: Map<sweep.mainspring.Span, sweep.mainspring.Span> = Map.new()
+    let roots: Set<sweep.mainspring.Span> = Set.new()
+    for id in 0..syntax.bodies.len() {
+        let body = syntax.bodies[id]
+        let opener = source[body.opener.start..body.opener.end]
+        let rescued = syntax.bodies[body.primary].next_branch.is_some()
+        let root = if body.parent.is_none() { !embedded }
+            else if opener == "class" || opener == "module" { !rescued }
+            else if body.block_call is .Some(call) { !rescued && stylemethods_class_constructor(source, syntax.calls[call]) }
+            else { false }
+        if root {
+            for item in body.statements { let _ = roots.insert(item.span) }
+        } else if body.parent.is_some() && stylemethods_body_owner(source, syntax, id) is .Some(owner) {
+            for item in body.statements { let _ = owners.insert(item.span, owner) }
+        }
+    }
+    // A postfix condition wraps its target. Loops and rescue modifiers
+    // are deliberately absent, as neither is transparent to macros.
+    for site in syntax.conditions {
+        let .Some(target) = site.modified else { continue }
+        let word = source[site.keyword.start..site.keyword.end]
+        if word != "if" && word != "unless" { continue }
+        let _ = owners.insert(target, sweep.mainspring.Span { start: target.start, end: site.predicate.end })
+    }
+    for site in syntax.ternaries {
+        let _ = owners.insert(site.positive, site.span)
+        let _ = owners.insert(site.negative, site.span)
+    }
+    for group in syntax.groupings {
+        for item in group.statements { let _ = owners.insert(item, group.span) }
+    }
+    // Everything directly below a class-like node is in macro scope,
+    // including a superclass and the arguments of Class.new.
+    for definition in syntax.definitions {
+        if definition.superclass is .Some(parent) { let _ = roots.insert(parent) }
+    }
+    for call in syntax.calls {
+        if !stylemethods_class_constructor(source, call) { continue }
+        for argument in call.arguments { let _ = roots.insert(argument) }
+    }
+    StyleMethodsMacroScope { owners, roots }
+}
+
+priv fn stylemethods_span_within(inner: sweep.mainspring.Span, outer: sweep.mainspring.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+// Argument ranges either nest or are disjoint. Ordering them by start, with
+// each one linked to its enclosing argument, finds the command around an
+// expression without visiting every call in the file.
+priv struct StyleMethodsArgument {
+    span: sweep.mainspring.Span
+    command: bool
+    parent: Option<u64> = .None
+}
+
+priv fn stylemethods_argument_order(a: StyleMethodsArgument, b: StyleMethodsArgument) -> Ordering {
+    if a.span.start != b.span.start { return a.span.start.cmp(b.span.start) }
+    b.span.end.cmp(a.span.end)
+}
+
+priv fn stylemethods_nested_arguments(syntax: sweep.mainspring.RubySyntax) -> Vec<StyleMethodsArgument> {
+    let items: Vec<StyleMethodsArgument> = []
+    for call in syntax.calls {
+        let command = !call.parenthesized && !(call.kind is .Index)
+        for span in call.arguments { items.push(StyleMethodsArgument { span, command }) }
+    }
+    items.sort_by(stylemethods_argument_order)
+    for i in 1..items.len() {
+        let above: Option<u64> = .Some(i - 1)
+        while above is .Some(id) {
+            if stylemethods_span_within(items[i].span, items[id].span) { break }
+            above = items[id].parent
+        }
+        items[i].parent = above
+    }
+    items
+}
+
+priv fn stylemethods_enclosing_argument(items: [StyleMethodsArgument], site: sweep.mainspring.Span) -> Option<u64> {
+    let low: u64 = 0
+    let high = items.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if items[middle].span.start <= site.start { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .None }
+    let found: Option<u64> = .Some(low - 1)
+    while found is .Some(id) {
+        if stylemethods_span_within(site, items[id].span) { return found }
+        found = items[id].parent
+    }
+    .None
+}
+
+// Adding parentheses to a call with a do block could change which command
+// receives the block when an unparenthesized command surrounds it. Blocks,
+// definitions and explicit delimiters isolate the inner call.
+priv fn stylemethods_do_block_in_command(source: str, syntax: sweep.mainspring.RubySyntax,
+        arguments: [StyleMethodsArgument], call: sweep.mainspring.CallSite) -> bool {
+    let .Some(block) = call.block else { return false }
+    if !source[block.start..block.end].starts_with("do") { return false }
+    let site = call.expression()
+    let .Some(nearest) = stylemethods_enclosing_argument(arguments, site) else { return false }
+    if !arguments[nearest].command { return false }
+    let argument = arguments[nearest].span
+    for group in syntax.groupings {
+        if stylemethods_span_within(site, group.span) && stylemethods_span_within(group.span, argument) { return false }
+    }
+    for literal in syntax.collections {
+        if stylemethods_span_within(site, literal.span) && stylemethods_span_within(literal.span, argument) { return false }
+    }
+    for id in 0..syntax.bodies.len() {
+        let body = syntax.bodies[id]
+        if body.opener.start < argument.start || body.opener.start >= site.start { continue }
+        if syntax.body_end(id).end < site.end { continue }
+        let transparent = match source[body.opener.start..body.opener.end] {
+            "if" | "unless" | "while" | "until" | "for" | "case" => true,
+            _ => false,
+        }
+        if !transparent { return false }
+        // The value of a jump belongs to the jump, not to the command.
+        for item in body.statements {
+            if !stylemethods_span_within(site, item.expression) { continue }
+            let word = syntax.tokens[syntax.token_at(item.expression.start)]
+            if word.kind is .Keyword && (word.text == "break" || word.text == "next" || word.text == "return") { return false }
+        }
     }
     true
 }
 
-priv fn stylemethods_process_require_parentheses_call(
-    ctx: RuleContext, mut out: Vec<Diagnostic>,
-    code: str, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
-    call: sweep.mainspring.CallSite, offset: u64, in_fragment: bool
+// `value => pattern` and `value in pattern` have no site of their own. The
+// same tokens inside an argument, literal or nested body mean something else.
+priv fn stylemethods_top_level_pattern_match(source: str, syntax: sweep.mainspring.RubySyntax, statement: sweep.mainspring.Span) -> bool {
+    let i = syntax.token_at(statement.start)
+    while i < syntax.tokens.len() && syntax.tokens[i].span.start < statement.end {
+        let token = syntax.tokens[i]
+        i += 1
+        if token.text != "=>" && !(token.kind is .Keyword && token.text == "in") { continue }
+        let nested = false
+        for call in syntax.calls {
+            for argument in call.arguments {
+                if stylemethods_span_within(token.span, argument) && stylemethods_span_within(argument, statement) { nested = true }
+            }
+        }
+        for literal in syntax.collections {
+            if stylemethods_span_within(token.span, literal.span) && stylemethods_span_within(literal.span, statement) { nested = true }
+        }
+        for group in syntax.groupings {
+            if stylemethods_span_within(token.span, group.span) && stylemethods_span_within(group.span, statement) { nested = true }
+        }
+        for id in 0..syntax.bodies.len() {
+            let opener = syntax.bodies[id].opener
+            if opener.start >= statement.start && opener.start < token.span.start &&
+                syntax.body_end(id).end >= token.span.end { nested = true }
+        }
+        if !nested { return true }
+    }
+    false
+}
+
+// `foo (bar)` already has the parentheses it needs once the space goes.
+// Expressions that are not valid as a bare argument keep their own pair.
+priv fn stylemethods_reusable_group(source: str, syntax: sweep.mainspring.RubySyntax, call: sweep.mainspring.CallSite) -> bool {
+    if call.arguments.len() != 1 || source.byte(call.arguments[0].start) != '(' { return false }
+    for group in syntax.groupings {
+        if group.span != call.arguments[0] { continue }
+        if group.statements.len() != 1 || group.modifier || group.multiple_assignment { return false }
+        let statement = group.statements[0]
+        let i = syntax.token_at(group.span.start)
+        while i < syntax.tokens.len() && syntax.tokens[i].span.start < group.span.end {
+            let token = syntax.tokens[i]
+            i += 1
+            if token.text == ";" && !stylemethods_span_within(token.span, statement) { return false }
+            if token.span.start == statement.start && token.kind is .Keyword && token.text == "not" { return false }
+        }
+        for site in syntax.logical {
+            let operator = source[site.operator.start..site.operator.end]
+            if site.span == statement && (operator == "and" || operator == "or") { return false }
+        }
+        return !stylemethods_top_level_pattern_match(source, syntax, statement)
+    }
+    false
+}
+
+priv struct StyleMethodsParenthesesPolicy {
+    allowed: Vec<str>
+    allowed_patterns: Vec<str>
+    ignore_macros: bool
+    macros: Vec<str>
+    macro_patterns: Vec<str>
+}
+
+// Fragment syntax uses offsets local to the interpolation, while findings
+// and edits always refer to the enclosing source.
+priv fn stylemethods_require_parentheses(
+    ctx: RuleContext, code: str, policy: StyleMethodsParenthesesPolicy,
+    source: str, syntax: sweep.mainspring.RubySyntax, offset: u64, embedded: bool, mut out: Vec<Diagnostic>
 ) {
-    if call.arguments.is_empty() { return }
-    if call.parenthesized { return }
-    let sig = scan.sig
-    if call.selector.start == call.selector.end { return }
-    let sel_sig = stylemethods_sig_of_byte(scan, tokens, call.selector.start)
-    if sel_sig >= sig.len() { return }
-    let sel_tok = tokens[sig[sel_sig]]
-    if !(sel_tok.kind is .Identifier) && sel_tok.text != "yield" { return }
-    let method = sel_tok.text.clone()
-    if stylemethods_method_operator_name(method) || method.ends_with("=") { return }
-    // Allowed methods and patterns.
-    let allowed = stylemethods_list_option(ctx, code, "AllowedMethods", [])
-    let patterns = stylemethods_list_option(ctx, code, "AllowedPatterns", [])
-    if stylemethods_in_list(allowed, method) || stylemethods_method_allowed(method, [], patterns) { return }
-    // Macros: receiverless calls outside method definitions and interpolation.
-    let is_macro = call.receiver is .None && !in_fragment
-        && stylemethods_macro_scope(ctx, call.body)
-    if is_macro {
-        let ignore_macros = ctx.flag(code, "IgnoreMacros", true)
-        if ignore_macros {
-            let included = stylemethods_list_option(ctx, code, "IncludedMacros", [])
-            let included_patterns = stylemethods_list_option(ctx, code, "IncludedMacroPatterns", [])
-            if !stylemethods_in_list(included, method)
-                && !stylemethods_method_allowed(method, [], included_patterns) {
-                return
-            }
+    let scopes = stylemethods_macro_scopes(source, syntax, embedded)
+    let arguments = stylemethods_nested_arguments(syntax)
+    for call in syntax.calls {
+        if call.arguments.is_empty() || call.parenthesized || call.kind is .Index { continue }
+        // A constant command's selector covers its whole path.
+        let next = syntax.token_at(call.selector.end)
+        if next == 0 { continue }
+        let name = syntax.tokens[next - 1]
+        if name.span.end != call.selector.end { continue }
+        if !(name.kind is .Identifier) && name.text != "yield" { continue }
+        let method = name.text.clone()
+        if stylemethods_method_operator_name(method) || method.ends_with("=") { continue }
+        if stylemethods_in_list(policy.allowed, method) ||
+            stylemethods_method_allowed(method, [], policy.allowed_patterns) { continue }
+        let bare = call.receiver.is_none() && name.span.start == call.selector.start
+        if bare && policy.ignore_macros && !stylemethods_in_list(policy.macros, method) &&
+            !stylemethods_method_allowed(method, [], policy.macro_patterns) &&
+            scopes.contains(call.expression()) { continue }
+        if stylemethods_do_block_in_command(source, syntax, arguments, call) { continue }
+        let gap = call.selector.end
+        let edits: Vec<(u64, u64, str)> = []
+        if stylemethods_reusable_group(source, syntax, call) {
+            edits.push((offset + gap, offset + call.arguments[0].start, ""))
+        } else {
+            // The separator can be absent, as in `puts"text"`.
+            let separated = stylemethods_is_space_byte(source.byte(gap)) || source.byte(gap) == '\\'
+            edits.push((offset + gap, offset + gap + (if separated { 1 } else { 0 }), "("))
+            edits.push((offset + call.span.end, offset + call.span.end, ")"))
         }
+        out.push(stylemethods_replace_all_edits(ctx.source, edits, offset + call.span.start, offset + call.span.end,
+            code, "Use parentheses for method calls with arguments.", true))
     }
-    if call.block is .Some(_) {
-        for enclosing in scan.regions {
-            if enclosing.open >= sel_sig || enclosing.close <= sel_sig || enclosing.open == 0 ||
-                !(enclosing.kind == .If || enclosing.kind == .Unless) { continue }
-            let j = enclosing.open
-            while j > 0 && scan.lines[j - 1] == scan.lines[enclosing.open] {
-                j -= 1
-                let word = tokens[sig[j]].text
-                if word == "(" || word == "[" || word == "{" || word == ";" { break }
-                if word == "," {
-                    let line_start = j
-                    while line_start > 0 && scan.lines[line_start - 1] == scan.lines[j] { line_start -= 1 }
-                    if !source[tokens[sig[line_start]].span.start..tokens[sig[j]].span.start].contains("(") { return }
-                    break
-                }
-            }
-        }
-    }
-    let call_start = offset + call.span.start
-    let call_end = offset + call.span.end
-    if call_end <= call_start || call_end > source.len() { return }
-    let sel_end = offset + call.selector.end
-    if sel_end >= source.len() { return }
-    let edits: Vec<(u64, u64, str)> = []
-    if sel_end >= call_end || !stylemethods_is_space_byte(source.byte(sel_end)) { return }
-    let grouped = source[sel_end..call_end]
-    if grouped.starts_with(" (") && grouped.ends_with(")") && !grouped.contains(";") &&
-        !grouped.contains(" and ") && !grouped.contains(" or ") && !grouped.contains(" rescue ") &&
-        !grouped.starts_with(" (not ") && !grouped.contains(" if ") && !grouped.contains(" while ") &&
-        !grouped.contains(" unless ") && !grouped.contains(" until ") && !grouped.contains(" in ") &&
-        !grouped.contains(" => ") && !grouped.contains(",") &&
-        sel_sig + 1 < sig.len() && scan.pair[sel_sig + 1] < sig.len() &&
-        tokens[sig[scan.pair[sel_sig + 1]]].span.end + offset == call_end {
-        edits.push((sel_end, sel_end + 1, ""))
-    } else {
-        edits.push((sel_end, sel_end + 1, "("))
-        edits.push((call_end, call_end, ")"))
-    }
-    let msg = "Use parentheses for method calls with arguments."
-    out.push(stylemethods_replace_all_edits(source, edits, call_start, call_end, code, msg, true))
 }
 
 priv fn check_stylemethods_method_call_with_args_parentheses(ctx: RuleContext, mut out: Vec<Diagnostic>) {
     let code = "Style/MethodCallWithArgsParentheses"
     if !ctx.enabled(code) { return }
     let source = ctx.source
+    let style = ctx.option(code, "EnforcedStyle", "require_parentheses")
+    if style == "require_parentheses" {
+        // The enclosing document visits every fragment, which gives calls
+        // absolute offsets and prevents a second report of the same call.
+        if ctx.flag("Sweep", "Interpolation", false) { return }
+        let policy = StyleMethodsParenthesesPolicy {
+            allowed: stylemethods_list_option(ctx, code, "AllowedMethods", []),
+            allowed_patterns: stylemethods_list_option(ctx, code, "AllowedPatterns", []),
+            ignore_macros: ctx.flag(code, "IgnoreMacros", true),
+            macros: stylemethods_list_option(ctx, code, "IncludedMacros", []),
+            macro_patterns: stylemethods_list_option(ctx, code, "IncludedMacroPatterns", []),
+        }
+        stylemethods_require_parentheses(ctx, code, policy, source, ctx.syntax, 0, false, mut out)
+        for child in ctx.fragments {
+            if !child.syntax.issues.is_empty() { continue }
+            stylemethods_require_parentheses(ctx, code, policy, source[child.span.start..child.span.end],
+                child.syntax, child.span.start, true, mut out)
+        }
+        return
+    }
     let tokens = ctx.syntax.tokens
     let scan = stylemethods_scan(source, tokens)
-    let style = ctx.option(code, "EnforcedStyle", "require_parentheses")
     // Handle the simple omit-style yield form separately.
     for pos in 0..scan.sig.len() {
         let sig = scan.sig
@@ -459,26 +669,6 @@ priv fn check_stylemethods_method_call_with_args_parentheses(ctx: RuleContext, m
             out.push(Diagnostic.fix(code, "Omit parentheses for method calls with arguments.", arg.span.start,
                 tokens[sig[pos + 3]].span.end, " ${tokens[sig[pos + 2]].text}"))
         }
-    }
-    if style == "require_parentheses" {
-        for call in ctx.syntax.calls {
-            stylemethods_process_require_parentheses_call(ctx, mut out, code, source, tokens, scan, call, 0, false)
-        }
-        // Calls inside interpolated strings.
-        for span in ctx.syntax.interpolations {
-            if span.start >= span.end || span.end > source.len() { continue }
-            if !source.is_char_boundary(span.start) || !source.is_char_boundary(span.end) { continue }
-            let fexpr = source[span.start..span.end].clone()
-            let inner = sweep.mainspring.parse_ruby(fexpr)
-            if !inner.issues.is_empty() { continue }
-            let ftokens = inner.tokens
-            let fscan = stylemethods_scan(fexpr.clone(), ftokens)
-            for call in inner.calls {
-                stylemethods_process_require_parentheses_call(ctx, mut out, code, source, ftokens, fscan,
-                    call, span.start, true)
-            }
-        }
-        return
     }
     // omit_parentheses
     let allow_multiline = ctx.flag(code, "AllowParenthesesInMultilineCall", false)
