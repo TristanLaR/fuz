@@ -590,59 +590,20 @@ priv struct LintRefEvent {
     end: u64 = 0
 }
 
-priv fn lintstrings_ref_call_name(source: str, call: sweep.mainspring.CallSite) -> str {
-    if call.kind is .Index { return "[]" }
-    source[call.selector.start..call.selector.end].clone()
-}
-
-priv fn lintstrings_ref_args_regexp(source: str, call: sweep.mainspring.CallSite,
-                                    scan: LintScan) -> (bool, LintToken) {
-    let none = LintToken { kind: .Eof, text: "", start: 0, end: 0 }
-    if call.arguments.is_empty() { return (false, none) }
-    let arg = call.arguments[0]
-    for t in scan.tokens {
-        if t.start == arg.start && t.end <= arg.end {
-            if t.kind is .Regexp { return (true, t.clone()) }
-            return (false, none)
-        }
+// A LintScan keeps one entry for every syntax token, then appends Eof.
+// Share the parser's lower bound and inspect just the first argument.
+priv fn lintstrings_ref_basic(scan: LintScan, first: u64, end: u64) -> bool {
+    let basic = false
+    for i in first..scan.tokens.len() {
+        let token = scan.tokens[i]
+        if token.start >= end { break }
+        if token.end > end || token.kind is .Whitespace | .Newline | .Comment | .Data | .Eof { continue }
+        if basic { return false }
+        basic = token.kind is .Number | .Symbol ||
+            (token.kind is .Keyword && token.text is "true" | "false" | "nil")
+        if !basic { return false }
     }
-    (false, none)
-}
-
-priv fn lintstrings_ref_call_receiver_regexp(source: str, call: sweep.mainspring.CallSite,
-                                             scan: LintScan) -> (bool, LintToken) {
-    let none = LintToken { kind: .Eof, text: "", start: 0, end: 0 }
-    let .Some(recv) = call.receiver else { return (false, none) }
-    for t in scan.tokens {
-        if t.start == recv.start && t.end == recv.end {
-            if t.kind is .Regexp { return (true, t.clone()) }
-            return (false, none)
-        }
-    }
-    (false, none)
-}
-
-priv fn lintstrings_ref_first_arg_basic_nonstr(call: sweep.mainspring.CallSite, scan: LintScan) -> bool {
-    if call.arguments.is_empty() { return false }
-    let arg = call.arguments[0]
-    let count: u64 = 0
-    let only_kind: LintLexKind = .Punct
-    let only_text = ""
-    for t in scan.tokens {
-        if t.start >= arg.start && t.end <= arg.end {
-            if !(t.kind is .Whitespace | .Newline | .Comment | .Data | .Eof) {
-                count += 1
-                only_kind = t.kind
-                only_text = t.text.clone()
-            }
-        }
-    }
-    if count != 1 { return false }
-    if only_kind is .Symbol || only_kind is .Number { return true }
-    if only_kind is .Keyword && (only_text == "true" || only_text == "false" || only_text == "nil") {
-        return true
-    }
-    false
+    basic
 }
 
 priv fn lintstrings_ref_capture_count(source: str, tok: LintToken, interps: [sweep.mainspring.Span])
@@ -667,26 +628,31 @@ priv fn lintstrings_ref_arg_method(name: str) -> bool {
     }
 }
 
-priv fn lintstrings_ref_trigger_method(name: str) -> bool {
-    if lintstrings_ref_arg_method(name) { return true }
-    name == "===" || name == "=~" || name == "match"
-}
-
 priv fn lintstrings_ref_on_match_with_lvasgn_or_send(source: str, ctx: RuleContext,
     scan: LintScan, mut events: Vec<LintRefEvent>) {
     let interps = ctx.syntax.interpolations
     for call in ctx.syntax.calls {
-        let name = lintstrings_ref_call_name(source, call)
-        if !lintstrings_ref_trigger_method(name.clone()) { continue }
-        let (arg_re, arg_tok) = lintstrings_ref_args_regexp(source, call, scan)
-        let (recv_re, recv_tok) = lintstrings_ref_call_receiver_regexp(source, call, scan)
-        let basic = lintstrings_ref_first_arg_basic_nonstr(call, scan)
-        if basic && !recv_re { continue }
+        let name: view str = if call.kind is .Index { "[]" } else { source[call.selector.start..call.selector.end] }
+        let arg_method = lintstrings_ref_arg_method(name)
+        if !arg_method && name != "===" { continue }
         let value: i64 = -1
-        if arg_re && lintstrings_ref_arg_method(name.clone()) {
-            value = lintstrings_ref_capture_count(source, arg_tok, interps)
-        } else if recv_re {
-            value = lintstrings_ref_capture_count(source, recv_tok, interps)
+        let receiver = false
+        if call.receiver is .Some(recv) {
+            let tok = scan.tokens[ctx.syntax.token_at(recv.start)]
+            if tok.start == recv.start && tok.end == recv.end && tok.kind is .Regexp {
+                receiver = true
+                value = lintstrings_ref_capture_count(source, tok, interps)
+            }
+        }
+        if !call.arguments.is_empty() {
+            let arg = call.arguments[0]
+            let first = ctx.syntax.token_at(arg.start)
+            let tok = scan.tokens[first]
+            if arg_method && tok.start == arg.start && tok.end <= arg.end && tok.kind is .Regexp {
+                value = lintstrings_ref_capture_count(source, tok, interps)
+            } else if !receiver && lintstrings_ref_basic(scan, first, arg.end) {
+                continue
+            }
         }
         events.push(LintRefEvent { pos: call.span.end, value })
     }
@@ -784,8 +750,20 @@ priv fn lintstrings_ref_events(ctx: RuleContext, scan: LintScan, base: u64, mut 
     }
 }
 
+// A match can affect a later read in any nested interpolation. Check the
+// whole source before building events, leaving strings and comments to the lexer.
+priv fn lintstrings_might_read_capture(source: str) -> bool {
+    let pos: u64 = 0
+    while pos < source.len() {
+        let offset = source[pos..].find("$") ?? return false
+        pos += offset + 1
+        if pos < source.len() && lintstrings_lex_digit(source.byte(pos)) { return true }
+    }
+    false
+}
+
 priv fn check_lintstrings_out_of_range_regexp_ref(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
-    if !ctx.source.contains("$") { return }
+    if !lintstrings_might_read_capture(ctx.source) { return }
     let events: Vec<LintRefEvent> = []
     lintstrings_ref_events(ctx, scan, 0, mut events)
     // The last successful match is visible in interpolations. Merge each
