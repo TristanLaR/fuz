@@ -209,12 +209,62 @@ priv fn measures_find_sig_at_byte(ctx: RuleContext, scan: MeasuresScan, byte: u6
     std.u64.MAX
 }
 
+// The parsed extent of a block, from the start of its call or lambda to
+// its closing token.
+@derive(Copy)
+priv struct MeasuresBlockSite {
+    call: Option<u64>
+    start: u64
+    end: u64
+}
+
+// Keyed by the position of the block's opener.
+priv fn measures_block_sites(ctx: RuleContext) -> Map<u64, MeasuresBlockSite> {
+    let sites: Map<u64, MeasuresBlockSite> = Map.new()
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        let block = call.block ?? continue
+        let _ = sites.insert(block.start, MeasuresBlockSite { call: .Some(i), start: call.span.start, end: block.end })
+    }
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if !body.lambda { continue }
+        let _ = sites.insert(body.opener.start, MeasuresBlockSite { call: .None,
+            start: ctx.syntax.scopes[body.scope].span.start, end: ctx.syntax.body_end(i).end })
+    }
+    sites
+}
+
+// The token scan can stop short of a receiver chain's start, and it takes
+// the brace of a hash directly inside a block for the end of that block.
+priv fn measures_block(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
+) -> MeasuresBlock {
+    let b = scan.blocks[bidx]
+    if !(b.kind is .DoBlock | .BraceBlock) { return b }
+    let site = sites.get_cloned(ctx.syntax.tokens[scan.sig[b.open]].span.start) ?? return b
+    b.span_start = site.start
+    if b.span_end == site.end { return b }
+    let width: u64 = if b.kind is .BraceBlock { 1 } else { 3 }
+    let close = measures_find_sig_at_byte(ctx, scan, site.end - width)
+    if close == std.u64.MAX || close <= b.open { return b }
+    b.close = close
+    b.body_end = close - 1
+    b.span_end = site.end
+    b
+}
+
 priv fn measures_block_call_info(
-    ctx: RuleContext, scan: MeasuresScan, bidx: u64
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
 ) -> (bool, str, str) {
     // returns (ok, method_name, receiver_text)
     let b = scan.blocks[bidx]
     let tokens = ctx.syntax.tokens
+    if sites.get_cloned(tokens[scan.sig[b.open]].span.start) is .Some(found) {
+        let .Some(index) = found.call else { return (false, "", "") }
+        let site = ctx.syntax.calls[index]
+        return (true, ctx.selector(site).to_owned(), ctx.receiver(site).to_owned())
+    }
     let sig = scan.sig
     let start = measures_find_sig_at_byte(ctx, scan, b.span_start)
     if start == std.u64.MAX { return (false, "", "") }
@@ -275,9 +325,9 @@ priv fn measures_block_call_info(
 }
 
 priv fn measures_block_is_class_constructor(
-    ctx: RuleContext, scan: MeasuresScan, bidx: u64
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
 ) -> bool {
-    let (ok, method, receiver) = measures_block_call_info(ctx, scan, bidx)
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, bidx)
     if !ok { return false }
     if receiver == "Data" || receiver == "::Data" {
         return method == "define"
@@ -440,7 +490,9 @@ priv fn measures_param_count(ctx: RuleContext, code: str, params: Vec<MeasuresPa
     n
 }
 
-priv fn measures_struct_initialize_args(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> bool {
+priv fn measures_struct_initialize_args(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, d: MeasuresDef
+) -> bool {
     // `def initialize` directly inside a Struct.new / Data.define block
     if d.name != "initialize" { return false }
     let b = scan.blocks[d.block_idx]
@@ -449,7 +501,7 @@ priv fn measures_struct_initialize_args(ctx: RuleContext, scan: MeasuresScan, d:
     if !(parent.kind is .DoBlock || parent.kind is .BraceBlock) { return false }
     // A sibling statement wraps the method in a begin node.
     if parent.body_start != d.header || b.close == std.u64.MAX || b.close + 1 != parent.close { return false }
-    let (ok, method, receiver) = measures_block_call_info(ctx, scan, b.parent)
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, b.parent)
     if !ok { return false }
     return (receiver == "Struct" || receiver == "::Struct") && method == "new"
         || (receiver == "Data" || receiver == "::Data") && method == "define"
@@ -460,6 +512,7 @@ priv fn measures_check_parameter_lists(ctx: RuleContext, scan: MeasuresScan, mut
     if !ctx.enabled(code) { return }
     let max = ctx.number(code, "Max", 5)
     let max_opt = ctx.number(code, "MaxOptionalParameters", 3)
+    let sites = measures_block_sites(ctx)
     let tokens = ctx.syntax.tokens
     let defs = measures_defs(ctx.source, tokens, scan)
     for d in defs {
@@ -490,7 +543,7 @@ priv fn measures_check_parameter_lists(ctx: RuleContext, scan: MeasuresScan, mut
             } else { (d.name_start, d.name_end) }
             out.push(Diagnostic.new(code, "Method has too many optional parameters. [${opt_count}/${max_opt}]", s, e))
         }
-        if measures_struct_initialize_args(ctx, scan, d) { continue }
+        if measures_struct_initialize_args(ctx, scan, sites, d) { continue }
         let count = measures_param_count(ctx, code, params)
         if count > max {
             if e > s {
@@ -504,7 +557,7 @@ priv fn measures_check_parameter_lists(ctx: RuleContext, scan: MeasuresScan, mut
         let b = scan.blocks[bi]
         if b.kind is .DoBlock || b.kind is .BraceBlock {
             // skip lambda/proc blocks
-            let (ok, mname, _) = measures_block_call_info(ctx, scan, bi)
+            let (ok, mname, _) = measures_block_call_info(ctx, scan, sites, bi)
             let skip_lambda = ok && (mname == "lambda" || mname == "proc")
             if b.kind is .BraceBlock && b.open > 0
                 && (tokens[scan.sig[b.open - 1]].text == "proc" || tokens[scan.sig[b.open - 1]].text == "lambda")
@@ -715,6 +768,54 @@ priv fn measures_body_end(tokens: [sweep.mainspring.Token], last: u64) -> u64 {
     end_byte
 }
 
+// True when the body is one expression whose own delimiter is its last token,
+// rather than the delimiter of something nested inside the expression.
+priv fn measures_closes_body(ctx: RuleContext, scan: MeasuresScan, start: u64, close_sig: u64) -> bool {
+    let close = ctx.syntax.tokens[scan.sig[close_sig]]
+    let whole = sweep.mainspring.Span { start, end: close.span.end }
+    if close.text == "end" || close.text == "}" {
+        for block in scan.blocks {
+            if block.close == close_sig && block.span_start == start { return true }
+        }
+        for call in ctx.syntax.calls {
+            if call.block.is_some() && call.expression() == whole { return true }
+        }
+    }
+    if close.text == "]" || close.text == "}" {
+        for site in ctx.syntax.collections { if site.span == whole { return true } }
+    }
+    if close.text == ")" || close.text == "]" {
+        for site in ctx.syntax.groupings { if site.span == whole { return true } }
+        for call in ctx.syntax.calls {
+            if call.span == whole && (call.parenthesized || call.kind is .Index) { return true }
+        }
+    }
+    false
+}
+
+// With a heredoc in the body, RuboCop measures up to the last descendant.
+// A sole expression is not its own descendant, so its closing token is out.
+priv fn measures_heredoc_body_end(
+    ctx: RuleContext, scan: MeasuresScan, body_start_sig: u64, body_end_sig: u64
+) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let start = tokens[sig[body_start_sig]].span.start
+    let stop = tokens[sig[body_end_sig]].span.end
+    let last_body: u64 = 0
+    for doc in ctx.syntax.heredocs {
+        if doc.opener.start >= start && doc.opener.start < stop { last_body = std.num.max(last_body, doc.body.end) }
+    }
+    if last_body == 0 || !measures_closes_body(ctx, scan, start, body_end_sig) { return .None }
+    let last = body_end_sig
+    while last > body_start_sig {
+        last -= 1
+        let text = tokens[sig[last]].text
+        if text != "," && text != ";" && text != "else" && text != "then" { break }
+    }
+    .Some(std.num.max(last_body, tokens[sig[last]].span.end))
+}
+
 priv fn measures_body_line_count(
     ctx: RuleContext, scan: MeasuresScan, body_start_sig: u64, body_end_sig: u64,
     code: str, skip_classlike: bool
@@ -728,20 +829,7 @@ priv fn measures_body_line_count(
     if body_start_sig == body_end_sig && tokens[sig[body_start_sig]].kind is .String
         && tokens[sig[body_start_sig]].text.starts_with("<<") { return 1 }
     let end_byte = measures_body_end(tokens, sig[body_end_sig])
-    // With heredocs RuboCop ends the range at the last descendant of
-    // the body. A sole block or conditional excludes its closing end.
-    if code == "Metrics/MethodLength" && tokens[sig[body_end_sig]].text == "end" {
-        for block in scan.blocks {
-            if block.close != body_end_sig || block.span_start != start_byte || !(block.kind is .DoBlock | .If | .Unless)
-                || block.body_end >= body_end_sig || block.body_end < block.body_start { continue }
-            for j in sig[body_start_sig]..sig[body_end_sig] {
-                if tokens[j].kind is .Data {
-                    end_byte = measures_body_end(tokens, sig[block.body_end])
-                    break
-                }
-            }
-        }
-    }
+    end_byte = measures_heredoc_body_end(ctx, scan, body_start_sig, body_end_sig) ?? end_byte
     let count_comments = ctx.flag(code, "CountComments", false)
     let length = measures_count_span_lines(ctx.source, scan.line_starts, start_byte, end_byte, count_comments)
     let (arr, hash, heredoc, call) = measures_fold_types(ctx, code)
@@ -803,6 +891,7 @@ priv fn measures_check_method_length(ctx: RuleContext, scan: MeasuresScan, mut o
     let tokens = ctx.syntax.tokens
     let defs = measures_defs(ctx.source, tokens, scan)
     let defs_allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
+    let sites = measures_block_sites(ctx)
     for d in defs {
         if measures_list_has(defs_allowed, d.name)
             || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
@@ -813,9 +902,9 @@ priv fn measures_check_method_length(ctx: RuleContext, scan: MeasuresScan, mut o
     }
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname, _) = measures_block_call_info(ctx, scan, bi)
+            let (ok, mname, _) = measures_block_call_info(ctx, scan, sites, bi)
             if ok && mname == "define_method" {
                 let method_name = ""
                 // first argument literal
@@ -861,11 +950,20 @@ priv fn measures_check_block_length(ctx: RuleContext, scan: MeasuresScan, mut ou
     if !ctx.enabled(code) { return }
     let max = ctx.number(code, "Max", 25)
     let allowed = measures_allowed_method_config(ctx, code, measures_default_refine())
+    let sites = measures_block_sites(ctx)
+    // A hash that opens a method body follows the method's name, which
+    // looks like a brace block to the token scan.
+    let hashes: Set<u64> = Set.new()
+    for site in ctx.syntax.collections {
+        if site.hash { let _ = hashes.insert(site.span.start) }
+    }
+    let found: Vec<Diagnostic> = []
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
-        if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname, receiver) = measures_block_call_info(ctx, scan, bi)
+        let b = measures_block(ctx, scan, sites, bi)
+        if (b.kind is .DoBlock || b.kind is .BraceBlock)
+            && !hashes.contains(ctx.syntax.tokens[scan.sig[b.open]].span.start) {
+            let (ok, mname, receiver) = measures_block_call_info(ctx, scan, sites, bi)
             if ok {
                 if measures_list_has(allowed, mname)
                     || measures_allowed_patterns_ok(ctx, code, mname.clone())
@@ -873,12 +971,32 @@ priv fn measures_check_block_length(ctx: RuleContext, scan: MeasuresScan, mut ou
                     bi += 1; continue
                 }
             }
-            if measures_block_is_class_constructor(ctx, scan, bi) { bi += 1; continue }
+            if measures_block_is_class_constructor(ctx, scan, sites, bi) { bi += 1; continue }
             let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
             let length = measures_body_line_count(ctx, scan, body_start, b.body_end, code, false)
-            measures_text_length_issue(ctx, code, "Block", max, length, b.span_start, b.span_end, mut out)
+            measures_text_length_issue(ctx, code, "Block", max, length, b.span_start, b.span_end, mut found)
         }
         bi += 1
+    }
+    // RuboCop reports one offense per position and message. The outermost
+    // call of a chain is visited first, so its range is the one it keeps.
+    for i in 0..found.len() {
+        let covered = false
+        for other in found {
+            if other.start == found[i].start && other.end > found[i].end && other.message == found[i].message { covered = true }
+        }
+        if !covered { out.push(found[i].clone()) }
+    }
+    // A block inside an interpolation has a token stream of its own.
+    for fragment in ctx.fragments {
+        let origin = fragment.span.start
+        let text = ctx.source[origin..fragment.span.end]
+        if measures_line_starts(text).len() <= max { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: text.clone(), syntax: fragment.syntax.clone(),
+            selected: ctx.selected.clone(), options: ctx.options.clone() }
+        let nested: Vec<Diagnostic> = []
+        measures_check_block_length(inner, measures_scan(inner), mut nested)
+        for d in nested { out.push(Diagnostic.new(code, d.message, origin + d.start, origin + d.end)) }
     }
 }
 
@@ -942,23 +1060,25 @@ priv fn measures_classlike_length(ctx: RuleContext, scan: MeasuresScan, bidx: u6
     length
 }
 
-priv fn measures_block_body_length(ctx: RuleContext, scan: MeasuresScan, bidx: u64, code: str) -> u64 {
-    let b = scan.blocks[bidx]
+priv fn measures_block_body_length(ctx: RuleContext, scan: MeasuresScan, b: MeasuresBlock, code: str) -> u64 {
     let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
     measures_body_line_count(ctx, scan, body_start, b.body_end, code, false)
 }
 
 priv fn measures_casgn_block_info(
-    ctx: RuleContext, scan: MeasuresScan, bidx: u64
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
 ) -> (bool, str, u64, u64) {
     // If this block is attached to a constant assignment's Class/Struct/Module.new call,
     // return (ok, lhs_name, lhs_start, lhs_end).
-    let b = scan.blocks[bidx]
-    let (ok, method, receiver) = measures_block_call_info(ctx, scan, bidx)
+    let b = measures_block(ctx, scan, sites, bidx)
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, bidx)
     if !ok || method != "new" { return (false, "", 0, 0) }
     let global = receiver == "Class" || receiver == "::Class" || receiver == "Struct"
         || receiver == "::Struct" || receiver == "Module" || receiver == "::Module"
     if !global { return (false, "", 0, 0) }
+    // `Class.new { ... }.new` assigns an instance, not the class.
+    if b.close != std.u64.MAX && b.close + 1 < scan.sig.len()
+        && measures_member_before(ctx.syntax.tokens, scan.sig, b.close + 2) { return (false, "", 0, 0) }
     let start_sig = measures_find_sig_at_byte(ctx, scan, b.span_start)
     if start_sig == std.u64.MAX || start_sig < 2 { return (false, "", 0, 0) }
     let eq = start_sig - 1
@@ -983,11 +1103,12 @@ priv fn measures_check_class_length(ctx: RuleContext, scan: MeasuresScan, mut ou
     let code = "Metrics/ClassLength"
     if !ctx.enabled(code) { return }
     let max = ctx.number(code, "Max", 100)
+    let sites = measures_block_sites(ctx)
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .Class {
             if measures_singleton_class(tokens, sig, b.open) {
                 let in_class = false
@@ -1001,7 +1122,7 @@ priv fn measures_check_class_length(ctx: RuleContext, scan: MeasuresScan, mut ou
                     }
                 }
                 if !in_class {
-                    let length = measures_block_body_length(ctx, scan, bi, code)
+                    let length = measures_block_body_length(ctx, scan, b, code)
                     measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
                 }
             } else {
@@ -1009,9 +1130,9 @@ priv fn measures_check_class_length(ctx: RuleContext, scan: MeasuresScan, mut ou
                 measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
             }
         } else if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, bi)
+            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, sites, bi)
             if ok && (receiver == "Class" || receiver == "::Class" || receiver == "Struct" || receiver == "::Struct") {
-                let length = measures_block_body_length(ctx, scan, bi, code)
+                let length = measures_block_body_length(ctx, scan, b, code)
                 measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
             }
             let _ = (lhs_start, lhs_end)
@@ -1024,16 +1145,17 @@ priv fn measures_check_module_length(ctx: RuleContext, scan: MeasuresScan, mut o
     let code = "Metrics/ModuleLength"
     if !ctx.enabled(code) { return }
     let max = ctx.number(code, "Max", 100)
+    let sites = measures_block_sites(ctx)
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .Module {
             let length = measures_classlike_length(ctx, scan, bi, code)
             measures_text_length_issue(ctx, code, "Module", max, length, b.span_start, b.span_end, mut out)
         } else if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, bi)
+            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, sites, bi)
             if ok && (receiver == "Module" || receiver == "::Module") {
-                let length = measures_block_body_length(ctx, scan, bi, code)
+                let length = measures_block_body_length(ctx, scan, b, code)
                 measures_text_length_issue(ctx, code, "Module", max, length, lhs_start, lhs_end, mut out)
             }
         }
@@ -1059,18 +1181,227 @@ priv fn measures_fragment_else_count(ctx: RuleContext, start: u64, end: u64) -> 
     count
 }
 
+// Blocks that read `it` or a numbered parameter are itblock and numblock
+// nodes. RuboCop only weighs ordinary block nodes as iteration.
+priv struct MeasuresImplicit {
+    // Selectors of the calls owning such blocks.
+    blocks: Set<u64> = Set.new()
+    // Reads in interpolations, which are parsed apart from their block.
+    reads: Set<u64> = Set.new()
+}
+
+@derive(Copy)
+priv struct MeasuresBlockScope {
+    start: u64
+    end: u64
+    selector: u64
+    explicit: bool
+}
+
+priv fn measures_block_scopes(
+    syntax: sweep.mainspring.RubySyntax, offset: u64, mut out: Vec<MeasuresBlockScope>
+) {
+    let explicit: Set<u64> = Set.new()
+    for binding in syntax.locals {
+        if binding.kind is .Parameter | .BlockLocal { let _ = explicit.insert(binding.scope) }
+    }
+    for i in 0..syntax.scopes.len() {
+        let scope = syntax.scopes[i]
+        let call = scope.block_call ?? continue
+        out.push(MeasuresBlockScope { start: offset + scope.span.start, end: offset + scope.span.end,
+            selector: offset + syntax.calls[call].selector.start, explicit: explicit.contains(i) })
+    }
+}
+
+priv fn measures_implicit_name(ctx: RuleContext, name: str) -> bool {
+    if name == "it" { return ctx.syntax.version.at_least(3, 4) }
+    name.len() == 2 && name.byte(0) == '_' && name.byte(1) >= '1' && name.byte(1) <= '9'
+        && ctx.syntax.version.at_least(2, 7)
+}
+
+priv fn measures_implicit_blocks(ctx: RuleContext) -> MeasuresImplicit {
+    let out = MeasuresImplicit {}
+    let reads: Vec<u64> = []
+    for binding in ctx.syntax.locals {
+        if !(binding.kind is .Implicit) { continue }
+        for read in binding.reads { reads.push(read.start) }
+    }
+    for fragment in ctx.fragments {
+        let origin = fragment.span.start
+        for binding in fragment.syntax.locals {
+            if !(binding.kind is .Implicit) { continue }
+            for read in binding.reads { reads.push(origin + read.start) }
+        }
+        for call in fragment.syntax.calls {
+            if !(call.kind is .Bare) || call.local.is_some() || call.block.is_some() { continue }
+            let at = origin + call.selector.start
+            if !measures_implicit_name(ctx, ctx.source[at..origin + call.selector.end]) { continue }
+            reads.push(at)
+            let _ = out.reads.insert(at)
+        }
+    }
+    if reads.is_empty() { return out }
+    let scopes: Vec<MeasuresBlockScope> = []
+    measures_block_scopes(ctx.syntax, 0, mut scopes)
+    for fragment in ctx.fragments { measures_block_scopes(fragment.syntax, fragment.span.start, mut scopes) }
+    for read in reads {
+        // The parameter belongs to the innermost block around the read.
+        let stream = ctx.syntax.expression_offset(read)
+        let owner: Option<MeasuresBlockScope> = .None
+        for scope in scopes {
+            let inside = (scope.start <= read && read < scope.end) || (scope.start <= stream && stream < scope.end)
+            if !inside { continue }
+            if owner is .Some(best) && best.end - best.start <= scope.end - scope.start { continue }
+            owner = .Some(scope)
+        }
+        if owner is .Some(scope) && !scope.explicit { let _ = out.blocks.insert(scope.selector) }
+        else { let _ = out.reads.remove(read) }
+    }
+    out
+}
+
 // Use the selector that owns the block, including calls nested in
 // command arguments and receiver chains.
-priv fn measures_iteration_count(ctx: RuleContext, start: u64, end: u64) -> u64 {
+priv fn measures_iteration_count(ctx: RuleContext, implicit: MeasuresImplicit, start: u64, end: u64) -> u64 {
     let count: u64 = 0
     for call in ctx.syntax.calls {
         let .Some(block) = call.block else { continue }
-        if block.start >= start && block.start < end
+        if block.start >= start && block.start < end && !implicit.blocks.contains(call.selector.start)
             && measures_is_iterating_method(ctx.source[call.selector.start..call.selector.end]) {
             count += 1
         }
     }
     count
+}
+
+// ---- Repeated safe navigation ----
+
+// A safe navigation on a local, or a write that makes the next one count
+// again. The offset orders events that share a point.
+priv struct MeasuresSafeEvent {
+    point: u64
+    at: u64
+    name: str
+    write: bool
+}
+
+// Where a position falls when the tree is walked. A postfix condition is
+// the first child of its node, although it follows the guarded expression.
+// Conditions are recorded innermost first, so each swap nests in the next.
+priv fn measures_walk_point(ctx: RuleContext, at: u64) -> u64 {
+    let point = ctx.syntax.expression_offset(at)
+    for site in ctx.syntax.conditions {
+        let body = site.modified ?? continue
+        if point < body.start || point >= site.predicate.end { continue }
+        if point >= site.predicate.start { point = body.start + (point - site.predicate.start) }
+        else { point += site.predicate.end - site.predicate.start }
+    }
+    point
+}
+
+priv fn measures_safe_calls(
+    ctx: RuleContext, syntax: sweep.mainspring.RubySyntax, offset: u64,
+    names: Map<u64, str>, start: u64, end: u64, mut out: Vec<(u64, str)>
+) {
+    for call in syntax.calls {
+        if !(call.kind is .SafeSend) { continue }
+        let operator = call.operator ?? continue
+        let receiver = call.receiver ?? continue
+        let at = offset + operator.start
+        if at < start || at >= end { continue }
+        let name = names.get_cloned(offset + receiver.start) ?? continue
+        // A longer receiver can start with the same local.
+        if name.len() == receiver.end - receiver.start { out.push((at, name)) }
+    }
+}
+
+priv fn measures_safe_total(syntax: sweep.mainspring.RubySyntax, offset: u64, start: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    for call in syntax.calls {
+        if call.kind is .SafeSend && offset + call.selector.start >= start && offset + call.selector.start < end { total += 1 }
+    }
+    total
+}
+
+// Operators of safe navigations on a local that was already checked. Both
+// metrics count one per local until it is assigned, but AbcSize visits an
+// assignment after its value and the complexity cops visit it before.
+priv fn measures_repeated_safe_calls(
+    ctx: RuleContext, start: u64, end: u64, value_first: bool
+) -> Set<u64> {
+    let repeated: Set<u64> = Set.new()
+    // Most methods hold no more than one safe navigation, and then there is
+    // nothing to discount.
+    let total = measures_safe_total(ctx.syntax, 0, start, end)
+    for fragment in ctx.fragments { total += measures_safe_total(fragment.syntax, fragment.span.start, start, end) }
+    if total < 2 { return repeated }
+    let names: Map<u64, str> = Map.new()
+    for binding in ctx.syntax.locals {
+        for read in binding.reads { let _ = names.insert(read.start, binding.name.clone()) }
+    }
+    for fragment in ctx.fragments {
+        for binding in fragment.syntax.locals {
+            for read in binding.reads { let _ = names.insert(fragment.span.start + read.start, binding.name.clone()) }
+        }
+    }
+    // Named captures are locals too, although only the match binds them.
+    let captures: Vec<Set<str>> = [Set.new()]
+    for op in ctx.syntax.operators {
+        if ctx.text(op.operator) != "=~" { continue }
+        let index = ctx.syntax.single_token(op.receiver) ?? continue
+        let pattern = ctx.syntax.tokens[index]
+        if pattern.kind is .String && !pattern.text.contains("#{") { measures_abc_capture_locals(pattern.text, mut captures) }
+    }
+    if captures[0].len() > 0 {
+        for call in ctx.syntax.calls {
+            let name = ctx.selector(call)
+            if call.kind is .Bare && call.local.is_none() && captures[0].contains(name) {
+                let _ = names.insert(call.selector.start, name.to_owned())
+            }
+        }
+    }
+    let calls: Vec<(u64, str)> = []
+    measures_safe_calls(ctx, ctx.syntax, 0, names, start, end, mut calls)
+    for fragment in ctx.fragments {
+        measures_safe_calls(ctx, fragment.syntax, fragment.span.start, names, start, end, mut calls)
+    }
+    if calls.len() < 2 { return repeated }
+    let events: Vec<MeasuresSafeEvent> = []
+    let checked: Set<str> = Set.new()
+    for (at, name) in calls {
+        let _ = checked.insert(name.clone())
+        events.push(MeasuresSafeEvent { point: measures_walk_point(ctx, at), at, name: name.clone(), write: false })
+    }
+    // Only a plain assignment holds its value. The target of a shorthand or
+    // multiple assignment is a separate node in front of the value.
+    let values: Map<u64, u64> = Map.new()
+    if value_first {
+        for site in ctx.syntax.assignments {
+            if !site.multiple && ctx.text(site.operator) == "=" {
+                let _ = values.insert(site.target.start, site.value.end)
+            }
+        }
+    }
+    let patterns: Set<u64> = Set.new()
+    for binding in ctx.syntax.pattern_bindings { let _ = patterns.insert(binding.start) }
+    for binding in ctx.syntax.locals {
+        if !checked.contains(binding.name) { continue }
+        for write in binding.writes {
+            if write.start < start || write.start >= end || patterns.contains(write.start) { continue }
+            let at = values.get_cloned(write.start) ?? write.start
+            let point = measures_walk_point(ctx, if at > write.start { at - 1 } else { at })
+            events.push(MeasuresSafeEvent { point, at, name: binding.name.clone(), write: true })
+        }
+    }
+    events.sort_by { a, b =>
+        if a.point != b.point { a.point.cmp(b.point) } else { a.at.cmp(b.at) }
+    }
+    let seen: Set<str> = Set.new()
+    for event in events {
+        if event.write { let _ = seen.remove(event.name) }
+        else if !seen.insert(event.name.clone()) { let _ = repeated.insert(event.at) }
+    }
+    repeated
 }
 
 priv fn measures_is_iterating_method(name: str) -> bool {
@@ -1093,22 +1424,25 @@ priv fn measures_is_iterating_method(name: str) -> bool {
     }
 }
 
-priv fn measures_is_block_pass_amp(ctx: RuleContext, scan: MeasuresScan, amp_pos: u64) -> bool {
-    let tokens = ctx.syntax.tokens
-    let sig = scan.sig
-    if amp_pos + 1 >= sig.len() { return false }
-    let next = tokens[sig[amp_pos + 1]]
-    let adjacent = next.span.start == tokens[sig[amp_pos]].span.end
-    if !adjacent { return false }
-    if next.kind is .Symbol || next.text == "nil" { return true }
-    if !(next.kind is .Identifier) { return false }
-    if amp_pos == 0 { return false }
-    let prev = tokens[sig[amp_pos - 1]]
-    if prev.text == "(" || prev.text == "," || prev.text == "[" || prev.text == "{" { return true }
-    if prev.kind is .Identifier || prev.kind is .Keyword {
-        if prev.span.end < tokens[sig[amp_pos]].span.start {
-            if amp_pos == 1 || scan.lines[amp_pos - 2] != scan.lines[amp_pos - 1] { return true }
-        }
+// An empty parameter list has the spelling of a logical operator.
+priv fn measures_empty_params(scan: MeasuresScan, pos: u64) -> bool {
+    if pos == 0 || scan.open_block[pos - 1] == std.u64.MAX { return false }
+    scan.blocks[scan.open_block[pos - 1]].kind is .DoBlock | .BraceBlock
+}
+
+// A rescue clause or a loop can write any variable, not only a local.
+priv fn measures_clause_target(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let mark = tokens[sig[pos - 1]].text
+    if mark != "for" && mark != "," && mark != "=>" { return false }
+    let opener = if mark == "=>" { "rescue" } else { "for" }
+    let i = pos
+    while i > 0 {
+        i -= 1
+        let tok = tokens[sig[i]]
+        if tok.text == opener { return measures_keyword_event(tokens, sig, i) }
+        let listed = tok.text == "," || tok.text == "*" || (mark == "=>" && (tok.text == "::" || i == pos - 1))
+        if !(tok.kind is .Identifier) && !listed { return false }
     }
     false
 }
@@ -1135,14 +1469,6 @@ priv fn measures_scope_add(mut scopes: Vec<Set<str>>, name: str) {
     if scopes.len() > 0 {
         let _ = scopes[scopes.len() - 1].insert(name.clone())
     }
-}
-
-priv fn measures_scope_remove_seen(seen: Vec<str>, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for x in seen {
-        if x != name { out.push(x.clone()) }
-    }
-    out
 }
 
 priv fn measures_rescue_count(ctx: RuleContext, scan: MeasuresScan, from: u64, to: u64) -> u64 {
@@ -1191,44 +1517,28 @@ priv fn measures_pattern_guard(ctx: RuleContext, scan: MeasuresScan, pos: u64, e
 
 priv fn measures_complexity_body(
     ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64,
-    method_block: u64, cyclic: bool, csend_initial: Vec<str>, locals_initial: Vec<str>
+    cyclic: bool, implicit: MeasuresImplicit
 ) -> u64 {
-    let csend_seen = csend_initial.clone()
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
     if body_start > body_end || body_end >= sig.len() { return 1 }
     let guards: Set<u64> = Set.new()
     let mut_score: u64 = 1
     let end_byte = measures_body_end(tokens, sig[body_end])
-    let deferred: Map<u64, str> = Map.new()
+    let repeated = measures_repeated_safe_calls(ctx, tokens[sig[body_start]].span.start, end_byte, false)
     if !cyclic { mut_score += measures_fragment_else_count(ctx, tokens[sig[body_start]].span.start, end_byte) }
     for at in scan.embedded_conditions {
-        if at >= tokens[sig[body_start]].span.start && at < end_byte { mut_score += 1 }
+        if at >= tokens[sig[body_start]].span.start && at < end_byte
+            && !repeated.contains(at) && !implicit.blocks.contains(at) { mut_score += 1 }
     }
-    let scopes: Vec<Set<str>> = []
-    let base_scope = Set.new()
-    for n in locals_initial { let _ = base_scope.insert(n.clone()) }
-    scopes.push(base_scope)
     mut_score += measures_rescue_count(ctx, scan, body_start, body_end)
-    mut_score += measures_iteration_count(ctx, tokens[sig[body_start]].span.start, end_byte)
+    mut_score += measures_iteration_count(ctx, implicit, tokens[sig[body_start]].span.start, end_byte)
     let i = body_start
     while i <= body_end {
-        // entering a block scope
-        if i < scan.open_block.len() && scan.open_block[i] != std.u64.MAX {
-            let bidx = scan.open_block[i]
-            let b = scan.blocks[bidx]
-            if b.kind is .DoBlock || b.kind is .BraceBlock {
-                let copy = if scopes.len() > 0 { scopes[scopes.len() - 1].clone() } else { Set.new() }
-                scopes.push(copy)
-                let ps = measures_block_params(ctx.source, tokens, scan, bidx)
-                for p in ps { if p.named { let _ = scopes[scopes.len() - 1].insert(p.name.clone()) } }
-            }
-        }
         let tok = tokens[sig[i]]
         let t = tok.text
         let member = measures_member_before(tokens, sig, i)
         let label = measures_label_before_colon(tokens, sig, i)
-        let in_header = measures_in_param_header(scan, i)
         let kind = tok.kind
         if kind is .Keyword && !member && !label {
             if t == "if" || t == "unless" || t == "elsif" || t == "while" || t == "until" || t == "for" {
@@ -1375,52 +1685,16 @@ priv fn measures_complexity_body(
             } else if t == "&&" || t == "||" || t == "and" || t == "or" {
                 mut_score += 1
             }
-        } else if (t == "&&" || t == "||") && !in_header {
+        } else if (t == "&&" || t == "||") && !measures_empty_params(scan, i) {
             mut_score += 1
         } else if t == "?" && !member && !label {
             mut_score += 1
         } else if t == "&&=" || t == "||=" {
             mut_score += 1
         } else if t == "&." {
-            // repeated csend discount
-            let mut_disc = false
-            if i > 0 {
-                let recv = tokens[sig[i - 1]]
-                if recv.kind is .Identifier && !recv.text.is_empty() {
-                    let b0 = recv.text.byte(0)
-                    if measures_is_ascii_lower(b0) && !measures_member_before(tokens, sig, i - 1)
-                        && measures_scope_contains(scopes.clone(), recv.text.clone()) {
-                        if measures_list_has(csend_seen, recv.text.clone()) { mut_disc = true }
-                        else {
-                            csend_seen.push(recv.text.clone())
-                        }
-                    }
-                }
-            }
-            if !mut_disc { mut_score += 1 }
+            if !repeated.contains(tok.span.start) { mut_score += 1 }
         } else if t == "&" && !member && !label {
             if scan.iterating_passes.contains(tok.span.start) { mut_score += 1 }
-        } else if kind is .Identifier && !member && !label && !in_header {
-            let b0 = tok.text.byte(0)
-            if measures_is_ascii_lower(b0) && measures_local_assignment_target(tokens, sig, i) {
-                if scan.modifier_writes.get_cloned(tok.span.start) is .Some(end) {
-                    let _ = deferred.insert(end, tok.text.clone())
-                } else { csend_seen = measures_scope_remove_seen(csend_seen, tok.text.clone()) }
-                measures_scope_add(mut scopes, tok.text.clone())
-            }
-        }
-        // leaving scope at block close
-        let bi2: u64 = 0
-        while bi2 < scan.blocks.len() {
-            let b = scan.blocks[bi2]
-            if b.close == i && scopes.len() > 1
-                && (b.kind is .DoBlock || b.kind is .BraceBlock) {
-                scopes.truncate(scopes.len() - 1)
-            }
-            bi2 += 1
-        }
-        if deferred.get_cloned(tok.span.end) is .Some(local) {
-            csend_seen = measures_scope_remove_seen(csend_seen, local)
         }
         i += 1
     }
@@ -1428,23 +1702,26 @@ priv fn measures_complexity_body(
 }
 
 priv fn measures_method_name_for_block(
-    ctx: RuleContext, scan: MeasuresScan, bidx: u64
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
 ) -> (bool, str) {
-    let (ok, mname, _) = measures_block_call_info(ctx, scan, bidx)
-    if !ok || mname != "define_method" { return (false, "") }
+    // Only a call without a receiver, naming the method with a literal,
+    // defines a method for the complexity cops.
+    let (ok, mname, receiver) = measures_block_call_info(ctx, scan, sites, bidx)
+    if !ok || mname != "define_method" || !receiver.is_empty() { return (false, "") }
     let tokens = ctx.syntax.tokens
     let b = scan.blocks[bidx]
     let open = b.open
     if open == 0 { return (false, "") }
     let prev = open - 1
     if tokens[scan.sig[prev]].kind is .Symbol || tokens[scan.sig[prev]].kind is .String {
+        if tokens[scan.sig[prev]].dynamic { return (false, "") }
         return (true, tokens[scan.sig[prev]].value.clone())
     }
     if tokens[scan.sig[prev]].text == ")" {
         let op = measures_matching_open(tokens, scan.sig, prev, ")")
         if op + 1 < prev {
             let arg = tokens[scan.sig[op + 1]]
-            if arg.kind is .Symbol || arg.kind is .String { return (true, arg.value.clone()) }
+            if (arg.kind is .Symbol || arg.kind is .String) && !arg.dynamic { return (true, arg.value.clone()) }
         }
     }
     (false, "")
@@ -1453,7 +1730,7 @@ priv fn measures_method_name_for_block(
 // Bare parameter lists can continue after a comma and a line comment.
 // Use the parsed parameter span to keep those defaults outside the body.
 priv fn measures_metric_start(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> u64 {
-    let start = d.body_start_sig
+    let start = measures_method_body_start(ctx, scan, d)
     if d.param_open != std.u64.MAX || start == 0 || start >= scan.sig.len()
         || ctx.syntax.tokens[scan.sig[start - 1]].text != "," { return start }
     for site in ctx.syntax.definitions {
@@ -1481,24 +1758,6 @@ priv fn measures_block_param_names(ctx: RuleContext, scan: MeasuresScan, bidx: u
     out
 }
 
-priv fn measures_method_complexity_issue(
-    ctx: RuleContext, scan: MeasuresScan, code: str, label: str, max: u64,
-    method_name: str, span_start: u64, span_end: u64, body_start: u64, body_end: u64,
-    method_block: u64, cyclic: bool, mut out: Vec<Diagnostic>
-) {
-    let tokens = ctx.syntax.tokens
-    if body_start > body_end || body_end >= scan.sig.len() { return }
-    if tokens[scan.sig[body_start]].text == "end" { return }
-    let locals: Vec<str> = []
-    let initial_csend: Vec<str> = []
-    let score = measures_complexity_body(ctx, scan, body_start, body_end, method_block,
-                                         cyclic, initial_csend, locals)
-    if score > max {
-        out.push(Diagnostic.new(code, "${label} complexity for `${method_name}` is too high. [${score}/${max}]",
-                                span_start, span_end))
-    }
-}
-
 priv fn measures_check_cyclomatic(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
     let code = "Metrics/CyclomaticComplexity"
     if !ctx.enabled(code) { return }
@@ -1506,16 +1765,16 @@ priv fn measures_check_cyclomatic(ctx: RuleContext, scan: MeasuresScan, mut out:
     let tokens = ctx.syntax.tokens
     let defs = measures_defs(ctx.source, tokens, scan)
     let allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
+    let sites = measures_block_sites(ctx)
+    let implicit = measures_implicit_blocks(ctx)
     for d in defs {
         if measures_list_has(allowed, d.name)
             || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
+        let start = measures_metric_start(ctx, scan, d)
         let b = scan.blocks[d.block_idx]
-        let locals = measures_def_param_names(d)
-        let mut_score = measures_complexity_body(
-            ctx, scan, measures_metric_start(ctx, scan, d), d.body_end_sig, d.block_idx, true,
-            measures_empty_strs(), locals)
-        if d.body_start_sig <= d.body_end_sig && d.body_end_sig < scan.sig.len()
-            && tokens[scan.sig[d.body_start_sig]].text != "end" && mut_score > max {
+        let mut_score = measures_complexity_body(ctx, scan, start, d.body_end_sig, true, implicit)
+        if start <= d.body_end_sig && d.body_end_sig < scan.sig.len()
+            && tokens[scan.sig[start]].text != "end" && mut_score > max {
             out.push(Diagnostic.new(code,
                 "Cyclomatic complexity for `${d.name}` is too high. [${mut_score}/${max}]",
                 b.span_start, b.span_end))
@@ -1523,16 +1782,14 @@ priv fn measures_check_cyclomatic(ctx: RuleContext, scan: MeasuresScan, mut out:
     }
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname) = measures_method_name_for_block(ctx, scan, bi)
+            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
             if ok {
                 if measures_list_has(allowed, mname)
                     || measures_allowed_patterns_ok(ctx, code, mname.clone()) { bi += 1; continue }
-                let locals = measures_block_param_names(ctx, scan, bi)
                 let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
-                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, bi, true,
-                    measures_empty_strs(), locals)
+                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, true, implicit)
                 if body_start <= b.body_end && b.body_end < scan.sig.len()
                     && tokens[scan.sig[body_start]].text != "end" && score > max {
                     out.push(Diagnostic.new(code,
@@ -1552,16 +1809,16 @@ priv fn measures_check_perceived(ctx: RuleContext, scan: MeasuresScan, mut out: 
     let tokens = ctx.syntax.tokens
     let defs = measures_defs(ctx.source, tokens, scan)
     let allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
+    let sites = measures_block_sites(ctx)
+    let implicit = measures_implicit_blocks(ctx)
     for d in defs {
         if measures_list_has(allowed, d.name)
             || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
+        let start = measures_metric_start(ctx, scan, d)
         let b = scan.blocks[d.block_idx]
-        let locals = measures_def_param_names(d)
-        let score = measures_complexity_body(
-            ctx, scan, measures_metric_start(ctx, scan, d), d.body_end_sig, d.block_idx, false,
-            measures_empty_strs(), locals)
-        if d.body_start_sig <= d.body_end_sig && d.body_end_sig < scan.sig.len()
-            && tokens[scan.sig[d.body_start_sig]].text != "end" && score > max {
+        let score = measures_complexity_body(ctx, scan, start, d.body_end_sig, false, implicit)
+        if start <= d.body_end_sig && d.body_end_sig < scan.sig.len()
+            && tokens[scan.sig[start]].text != "end" && score > max {
             out.push(Diagnostic.new(code,
                 "Perceived complexity for `${d.name}` is too high. [${score}/${max}]",
                 b.span_start, b.span_end))
@@ -1569,16 +1826,14 @@ priv fn measures_check_perceived(ctx: RuleContext, scan: MeasuresScan, mut out: 
     }
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname) = measures_method_name_for_block(ctx, scan, bi)
+            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
             if ok {
                 if measures_list_has(allowed, mname)
                     || measures_allowed_patterns_ok(ctx, code, mname.clone()) { bi += 1; continue }
-                let locals = measures_block_param_names(ctx, scan, bi)
                 let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
-                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, bi, false,
-                    measures_empty_strs(), locals)
+                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, false, implicit)
                 if body_start <= b.body_end && b.body_end < scan.sig.len()
                     && tokens[scan.sig[body_start]].text != "end" && score > max {
                     out.push(Diagnostic.new(code,
@@ -1648,6 +1903,10 @@ priv fn measures_abc_discount_scan(
     if body_start > body_end || body_end >= sig.len() { return discounted }
     let paths: Vec<str> = []
     let token_path = Map.new<u64, str>()
+    let omitted: Set<u64> = Set.new()
+    for call in ctx.syntax.calls {
+        if call.kind is .Bare && call.local.is_none() { let _ = omitted.insert(call.selector.start) }
+    }
     let i = body_start
     while i <= body_end {
         let tok = tokens[sig[i]]
@@ -1656,6 +1915,9 @@ priv fn measures_abc_discount_scan(
         let member = measures_member_before(tokens, sig, i)
         let label = measures_label_before_colon(tokens, sig, i)
         let in_header = measures_in_param_header(scan, i)
+        if label && omitted.contains(tok.span.start) {
+            if paths.contains(t) { let _ = discounted.insert(i) } else { paths.push(t.clone()) }
+        }
         if member || label || in_header {
             i += 1
             continue
@@ -1761,9 +2023,57 @@ priv fn measures_abc_capture_locals(pattern: str, mut scopes: Vec<Set<str>>) {
     }
 }
 
+// Ends of the variables, attributes and index calls written by multiple
+// assignments. Commas inside an index or argument list separate values.
+priv fn measures_destinations(ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    for site in ctx.syntax.assignments {
+        if !site.multiple || site.target.start < start || site.target.start >= end { continue }
+        let i = measures_find_sig_at_byte(ctx, scan, site.target.start)
+        while i < sig.len() && tokens[sig[i]].span.start < site.target.end {
+            let tok = tokens[sig[i]]
+            let call = i > 0 && tok.text == "(" && tokens[sig[i - 1]].span.end == tok.span.start
+                && measures_is_expr_end_token(tokens[sig[i - 1]])
+            if tok.text == "[" || call { i = measures_matching_close(tokens, sig, i, tok.text) }
+            let next = if i + 1 < sig.len() { tokens[sig[i + 1]].text } else { "" }
+            if next == "," || next == ")" || next == "=" { let _ = out.insert(tokens[sig[i]].span.end) }
+            i += 1
+        }
+    }
+    out
+}
+
+// Operators of shorthand assignments whose value is a plain method call.
+// A block, a literal or a logical expression is a different kind of node.
+priv fn measures_dispatched_shorthands(ctx: RuleContext) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let shorthands: Map<sweep.mainspring.Span, u64> = Map.new()
+    for site in ctx.syntax.assignments {
+        if ctx.text(site.operator) != "=" { let _ = shorthands.insert(site.value, site.operator.start) }
+    }
+    if shorthands.len() == 0 { return out }
+    for call in ctx.syntax.calls {
+        if call.local.is_some() || call.block.is_some() { continue }
+        if shorthands.get_cloned(call.span) is .Some(at) { let _ = out.insert(at) }
+    }
+    for span in ctx.syntax.defined_expressions {
+        if shorthands.get_cloned(span) is .Some(at) { let _ = out.insert(at) }
+    }
+    for op in ctx.syntax.operators {
+        let at = shorthands.get_cloned(op.span) ?? continue
+        // The sign of a numeric literal is not dispatched.
+        let sign = op.argument is .None && (ctx.text(op.operator) == "-" || ctx.text(op.operator) == "+")
+        if sign && ctx.source.byte(op.receiver.start) >= '0' && ctx.source.byte(op.receiver.start) <= '9' { continue }
+        let _ = out.insert(at)
+    }
+    out
+}
+
 priv fn measures_abc_scan(
     ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64,
-    locals_initial: Vec<str>, count_repeated: bool
+    locals_initial: Vec<str>, count_repeated: bool, implicit: MeasuresImplicit
 ) -> (u64, u64, u64) {
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
@@ -1775,12 +2085,14 @@ priv fn measures_abc_scan(
     let base = Set.new()
     for n in locals_initial { let _ = base.insert(n.clone()) }
     scopes.push(base)
-    let csend_seen: Vec<str> = []
     let end_byte = measures_body_end(tokens, sig[body_end])
-    let deferred: Map<u64, str> = Map.new()
+    let repeated = measures_repeated_safe_calls(ctx, tokens[sig[body_start]].span.start, end_byte, true)
+    let destinations = measures_destinations(ctx, scan, tokens[sig[body_start]].span.start, end_byte)
+    let dispatched = measures_dispatched_shorthands(ctx)
     c += measures_fragment_else_count(ctx, tokens[sig[body_start]].span.start, end_byte)
     for at in scan.embedded_conditions {
-        if at >= tokens[sig[body_start]].span.start && at < end_byte { c += 1 }
+        if at >= tokens[sig[body_start]].span.start && at < end_byte
+            && !repeated.contains(at) && !implicit.blocks.contains(at) { c += 1 }
     }
     for at in scan.embedded_comparisons {
         if at >= tokens[sig[body_start]].span.start && at < end_byte { c += 1 }
@@ -1791,6 +2103,8 @@ priv fn measures_abc_scan(
     // Interpolations are parsed separately. Their top-level assignments
     // introduce locals in the surrounding Ruby scope in source order.
     let embedded_reads: Set<u64> = Set.new()
+    // Super is recorded as a call but is not a send node.
+    let supers: Set<u64> = Set.new()
     let declarations: Vec<(u64, str)> = []
     let embedded_locals: Vec<(u64, u64, str)> = []
     for fragment in ctx.fragments {
@@ -1812,6 +2126,10 @@ priv fn measures_abc_scan(
     }
     for fragment in ctx.fragments {
         if fragment.span.start < tokens[sig[body_start]].span.start || fragment.span.start >= end_byte { continue }
+        for call in fragment.syntax.calls {
+            let at = fragment.span.start + call.selector.start
+            if ctx.source[at..fragment.span.start + call.selector.end] == "super" { let _ = supers.insert(at) }
+        }
         // Each fragment is parsed independently, so a bare read can refer
         // to a local introduced by a preceding interpolation.
         for call in fragment.syntax.calls {
@@ -1834,27 +2152,39 @@ priv fn measures_abc_scan(
             let _ = patterns.insert(binding.start)
         }
     }
+    // Block and lambda parameters, including destructured ones. Those of a
+    // nested method are among the embedded parameters above.
+    let params: Set<u64> = Set.new()
+    for binding in ctx.syntax.locals {
+        if !(binding.kind is .Parameter | .BlockLocal) { continue }
+        let at = binding.declaration.start
+        if at < tokens[sig[body_start]].span.start || at >= end_byte { continue }
+        let _ = params.insert(at)
+        if !binding.name.starts_with("_") && !(ctx.syntax.scopes[binding.scope].kind is .Method) { a += 1 }
+    }
     let operators: Set<u64> = Set.new()
     for op in ctx.syntax.operators {
         if op.operator.start >= tokens[sig[body_start]].span.start && op.operator.start < end_byte {
             let _ = operators.insert(op.operator.start)
         }
     }
-    let ternaries: Set<u64> = Set.new()
-    for site in ctx.syntax.ternaries { let _ = ternaries.insert(site.span.start) }
     let selectors: Set<u64> = Set.new()
+    let invoked: Set<u64> = Set.new()
     for call in ctx.syntax.calls {
+        // Arguments make a call even when a local has the same name.
+        if call.parenthesized || !call.arguments.is_empty() { let _ = invoked.insert(call.selector.start) }
         if call.local is .None && call.selector.start >= tokens[sig[body_start]].span.start && call.selector.start < end_byte {
             let _ = selectors.insert(call.selector.start)
         }
     }
     for at in scan.embedded_sends {
-        if at >= tokens[sig[body_start]].span.start && at < end_byte && !embedded_reads.contains(at) { b += 1 }
+        if at >= tokens[sig[body_start]].span.start && at < end_byte && !embedded_reads.contains(at)
+            && !implicit.reads.contains(at) && !supers.contains(at) { b += 1 }
     }
     let discounted: Set<u64> = if count_repeated { Set.new() }
         else { measures_abc_discount_scan(ctx, scan, body_start, body_end) }
     c += measures_rescue_count(ctx, scan, body_start, body_end)
-    c += measures_iteration_count(ctx, tokens[sig[body_start]].span.start, end_byte)
+    c += measures_iteration_count(ctx, implicit, tokens[sig[body_start]].span.start, end_byte)
     let guard = std.u64.MAX
     let i = body_start
     while i <= body_end {
@@ -1870,23 +2200,7 @@ priv fn measures_abc_scan(
                 let copy = if scopes.len() > 0 { scopes[scopes.len() - 1].clone() } else { Set.new() }
                 scopes.push(copy)
                 let ps = measures_block_params(ctx.source, tokens, scan, bidx)
-                for p in ps {
-                    if p.named {
-                        let _ = scopes[scopes.len() - 1].insert(p.name.clone())
-                        if !p.name.starts_with("_") { a += 1 }
-                    }
-                }
-                // Destructured parameters are nested inside a tuple and are
-                // absent from the flat parameter list.
-                let depth: u64 = 0
-                for j in i + 1..bb.body_start {
-                    let part = tokens[sig[j]]
-                    if part.text == "(" { depth += 1 }
-                    else if part.text == ")" && depth > 0 { depth -= 1 }
-                    else if depth > 0 && part.kind is .Identifier && !part.text.starts_with("_") {
-                        a += 1
-                    }
-                }
+                for p in ps { if p.named { let _ = scopes[scopes.len() - 1].insert(p.name.clone()) } }
             }
         }
         let tok = tokens[sig[i]]
@@ -1894,15 +2208,10 @@ priv fn measures_abc_scan(
         let kind = tok.kind
         let member = measures_member_before(tokens, sig, i)
         let label = measures_label_before_colon(tokens, sig, i)
-        let in_header = measures_in_param_header(scan, i)
         let next_text = if i + 1 < sig.len() { tokens[sig[i + 1]].text } else { "" }
         let next_adj = i + 1 < sig.len() && tokens[sig[i + 1]].span.start == tok.span.end
         // RuboCop counts non-setter send children of shorthand assignments.
-        if t != "=" && measures_assignment_operator(t) && i < body_end
-            && scan.sends.contains(tokens[sig[i + 1]].span.start)
-            && !ternaries.contains(tokens[sig[i + 1]].span.start)
-            && !((next_text == "-" || next_text == "+") && i + 2 <= body_end
-                && tokens[sig[i + 2]].kind is .Number) { a += 1 }
+        if dispatched.contains(tok.span.start) { a += 1 }
         // keywords
         if kind is .Keyword && !member && !label {
             if t == "if" || t == "unless" || t == "elsif" || t == "while" || t == "until" || t == "for" {
@@ -1933,30 +2242,16 @@ priv fn measures_abc_scan(
             c += 1
         } else if t == "&&=" || t == "||=" {
             c += 1
-        } else if (t == "&&" || t == "||") && !member && !label && !in_header {
+        } else if (t == "&&" || t == "||") && !member && !label && !measures_empty_params(scan, i) {
             c += 1
         } else if t == "&." {
             if i < body_end && measures_pm_is_comparison(next_text) {
                 // A comparison is counted at its operator, even with safe navigation.
             } else if !discounted.contains(i) {
                 b += 1
-                let mut_recv = false
-                if i > 0 {
-                    let recv = tokens[sig[i - 1]]
-                    if recv.kind is .Identifier && !recv.text.is_empty() {
-                        let b0 = recv.text.byte(0)
-                        if measures_is_ascii_lower(b0) && !measures_member_before(tokens, sig, i - 1)
-                            && measures_scope_contains(scopes.clone(), recv.text.clone()) {
-                            if measures_list_has(csend_seen.clone(), recv.text.clone()) {
-                                mut_recv = true
-                            } else {
-                                csend_seen.push(recv.text.clone())
-                            }
-                        }
-                    }
-                }
-                if !mut_recv { c += 1 }
+                if !repeated.contains(tok.span.start) { c += 1 }
             }
+            if i + 1 < sig.len() && measures_local_assignment_target(tokens, sig, i + 1) { a += 1 }
         } else if t == "." || t == "&." || t == "::" {
             // member send handled at the separator
             if i + 1 < sig.len() {
@@ -1964,37 +2259,21 @@ priv fn measures_abc_scan(
                 let is_const = t == "::" && m.kind is .Identifier && !m.text.is_empty()
                     && m.text.byte(0) >= 'A' && m.text.byte(0) <= 'Z'
                 let invocation = selectors.contains(m.span.start)
-                    || (is_const && i + 2 <= body_end && scan.lines[i + 1] == scan.lines[i + 2]
-                        && tokens[sig[i + 2]].kind is .Identifier && tokens[sig[i + 2]].span.start > m.span.end)
-                    || (i + 2 < sig.len()
-                    && tokens[sig[i + 2]].text == "(" && tokens[sig[i + 2]].span.start == m.span.end)
                 if !(i >= 2 && tokens[sig[i - 2]].text == "def") && (!is_const || invocation) && (m.kind is .Identifier || m.kind is .Keyword || m.text == "(" || (invocation && m.text == "*")) {
                     if !discounted.contains(i) { b += 1 }
                     // setter assignment `obj.foo = x`
-                    let target = i + 1
-                    while target + 2 <= body_end && tokens[sig[target + 1]].text == ","
-                        && tokens[sig[target + 2]].kind is .Identifier { target += 2 }
-                    if target < body_end && measures_assignment_operator(tokens[sig[target + 1]].text) {
-                        a += 1
-                    }
+                    if measures_local_assignment_target(tokens, sig, i + 1) || destinations.contains(m.span.end) { a += 1 }
                 }
             }
-        } else if t == "[" && i > 0 && tokens[sig[i - 1]].span.end == tok.span.start
-            && measures_is_expr_end_token(tokens[sig[i - 1]]) {
+        } else if t == "[" && i > 0 && measures_is_expr_end_token(tokens[sig[i - 1]])
+            && (tokens[sig[i - 1]].span.end == tok.span.start || selectors.contains(tok.span.start)) {
             // Constant[pattern] deconstructs without an index send.
             let prev = tokens[sig[i - 1]]
             let constant = prev.kind is .Identifier && prev.text.byte(0) >= 'A' && prev.text.byte(0) <= 'Z'
             if !constant || selectors.contains(tok.span.start) { b += 1 }
             let close = measures_matching_close(tokens, sig, i, "[")
-            let target = close
-            while target + 2 <= body_end && tokens[sig[target + 1]].text == ","
-                && tokens[sig[target + 2]].kind is .Identifier {
-                target += 2
-                if target < body_end && tokens[sig[target + 1]].text == "[" {
-                    target = measures_matching_close(tokens, sig, target + 1, "[")
-                }
-            }
-            if target < body_end && measures_assignment_operator(tokens[sig[target + 1]].text) { a += 1 }
+            if measures_local_assignment_target(tokens, sig, close)
+                || destinations.contains(tokens[sig[close]].span.end) { a += 1 }
         } else if t == "=" || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%="
             || t == "|=" || t == "&=" || t == "^=" || t == "**=" || t == ">>=" || t == "<<=" {
             // assignment counted at lhs identifier
@@ -2003,9 +2282,9 @@ priv fn measures_abc_scan(
             b += 1
         } else if t == "~" {
             b += 1
-        } else if t == "&" && !member && !label && !in_header {
+        } else if t == "&" && !member && !label {
             if scan.iterating_passes.contains(tok.span.start) { c += 1 }
-            else if !measures_is_block_pass_amp(ctx, scan, i) { b += 1 }
+            else if operators.contains(tok.span.start) { b += 1 }
         } else if measures_pm_is_comparison(t) {
             c += 1
         } else if t == "+" || t == "-" || t == "*" || t == "/" || t == "%" || t == "**" || t == "=~"
@@ -2041,7 +2320,10 @@ priv fn measures_abc_scan(
                 if !prev_expr || measures_has_newline_between(tokens, sig[i - 1], sig[i]) { skip_op = true }
             }
             if !skip_op && !member { b += 1 }
-        } else if kind is .Identifier && !member && !label && !in_header && !tok.text.is_empty() {
+        } else if kind is .Identifier && label && selectors.contains(tok.span.start) {
+            // An omitted hash value calls the method named by its key.
+            if !discounted.contains(i) { b += 1 }
+        } else if kind is .Identifier && !member && !label && !tok.text.is_empty() {
             let name = tok.text.clone()
             let b0 = name.byte(0)
             let alias_name = (i > 0 && tokens[sig[i - 1]].text == "alias" && measures_keyword_event(tokens, sig, i - 1))
@@ -2051,26 +2333,18 @@ priv fn measures_abc_scan(
             if !prev_def && !alias_name {
                 if patterns.contains(tok.span.start) {
                     measures_scope_add(mut scopes, name.clone())
-                } else if scan.lambda_params.contains(tok.span.start) {
-                    if !name.starts_with("_") { a += 1 }
+                } else if params.contains(tok.span.start) {
+                    // Counted with the parameters above.
                 } else if b0 == '@' || b0 == '$' {
-                    // A parallel assignment can have several instance variable targets.
-                    let target = i
-                    while target + 2 <= body_end && tokens[sig[target + 1]].text == ","
-                        && tokens[sig[target + 2]].kind is .Identifier {
-                        target += 2
-                    }
-                    if measures_local_assignment_target(tokens, sig, target) { a += 1 }
+                    if measures_local_assignment_target(tokens, sig, i) || destinations.contains(tok.span.end)
+                        || measures_clause_target(tokens, sig, i) { a += 1 }
                 } else if b0 >= 'A' && b0 <= 'Z' {
-                    if next_text == "(" && next_adj { b += 1 }
-                    if measures_local_assignment_target(tokens, sig, i) { a += 1 }
+                    if selectors.contains(tok.span.start) { b += 1 }
+                    if measures_local_assignment_target(tokens, sig, i) || destinations.contains(tok.span.end) { a += 1 }
                 } else if scan.writes.contains(tok.span.start) || measures_local_assignment_target(tokens, sig, i) {
                     if !name.starts_with("_") { a += 1 }
-                    if scan.modifier_writes.get_cloned(tok.span.start) is .Some(end) {
-                        let _ = deferred.insert(end, name.clone())
-                    } else { csend_seen = measures_scope_remove_seen(csend_seen, name.clone()) }
                     measures_scope_add(mut scopes, name.clone())
-                } else if (scan.command_calls.contains(tok.span.start)
+                } else if (invoked.contains(tok.span.start)
                     || (i < body_end && scan.lines[i] == scan.lines[i + 1] && !next_adj
                         && tokens[sig[i + 1]].kind is .Identifier)) && !discounted.contains(i) {
                     b += 1
@@ -2097,9 +2371,6 @@ priv fn measures_abc_scan(
                 scopes.truncate(scopes.len() - 1)
             }
             bi2 += 1
-        }
-        if deferred.get_cloned(tok.span.end) is .Some(local) {
-            csend_seen = measures_scope_remove_seen(csend_seen, local)
         }
         i += 1
     }
@@ -2164,13 +2435,16 @@ priv fn measures_check_abc_size(ctx: RuleContext, scan: MeasuresScan, mut out: V
     let tokens = ctx.syntax.tokens
     let defs = measures_defs(ctx.source, tokens, scan)
     let allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
+    let sites = measures_block_sites(ctx)
+    let implicit = measures_implicit_blocks(ctx)
     for d in defs {
         if measures_list_has(allowed, d.name)
             || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
-        if d.body_start_sig > d.body_end_sig || d.body_end_sig >= scan.sig.len() { continue }
-        if tokens[scan.sig[d.body_start_sig]].text == "end" { continue }
+        let start = measures_metric_start(ctx, scan, d)
+        if start > d.body_end_sig || d.body_end_sig >= scan.sig.len() { continue }
+        if tokens[scan.sig[start]].text == "end" { continue }
         let locals = measures_def_param_names(d)
-        let (a, b, c) = measures_abc_scan(ctx, scan, measures_metric_start(ctx, scan, d), d.body_end_sig, locals, count_repeated)
+        let (a, b, c) = measures_abc_scan(ctx, scan, start, d.body_end_sig, locals, count_repeated, implicit)
         let complexity = measures_round2(std.f64.sqrt((a * a + b * b + c * c).to_f64()))
         if complexity > max {
             let blk = scan.blocks[d.block_idx]
@@ -2180,9 +2454,9 @@ priv fn measures_check_abc_size(ctx: RuleContext, scan: MeasuresScan, mut out: V
     }
     let bi: u64 = 0
     while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
+        let b = measures_block(ctx, scan, sites, bi)
         if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname) = measures_method_name_for_block(ctx, scan, bi)
+            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
             if ok {
                 if measures_list_has(allowed, mname)
                     || measures_allowed_patterns_ok(ctx, code, mname.clone()) { bi += 1; continue }
@@ -2190,7 +2464,7 @@ priv fn measures_check_abc_size(ctx: RuleContext, scan: MeasuresScan, mut out: V
                 if body_start > b.body_end || b.body_end >= scan.sig.len() { bi += 1; continue }
                 if tokens[scan.sig[body_start]].text == "end" { bi += 1; continue }
                 let locals = measures_block_param_names(ctx, scan, bi)
-                let (a, bcount, c) = measures_abc_scan(ctx, scan, body_start, b.body_end, locals, count_repeated)
+                let (a, bcount, c) = measures_abc_scan(ctx, scan, body_start, b.body_end, locals, count_repeated, implicit)
                 let complexity = measures_round2(std.f64.sqrt((a * a + bcount * bcount + c * c).to_f64()))
                 if complexity > max {
                     out.push(Diagnostic.new(code, measures_abc_message(mname.clone(), a, bcount, c, max),
