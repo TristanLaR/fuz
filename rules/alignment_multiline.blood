@@ -11,8 +11,10 @@ priv fn alignment_binary_cross_text(text: str) -> bool {
     }
 }
 
-priv fn alignment_boundary_keyword(text: str) -> bool {
-    match text {
+priv fn alignment_boundary_keyword(ctx: RuleContext, model: alignment_Model, si: u64) -> bool {
+    // A selector such as `obj.class` can spell a keyword.
+    if !(model.sig[si].kind is .Keyword) { return false }
+    match ctx.source[model.sig[si].start..model.sig[si].end] {
         "if" | "unless" | "while" | "until" | "for" | "case" | "when" | "in"
         | "else" | "elsif" | "do" | "then" | "begin" | "rescue" | "ensure"
         | "return" | "break" | "next" | "redo" | "retry" | "yield" | "class"
@@ -145,60 +147,47 @@ priv fn alignment_expr_start_all(ctx: RuleContext, model: alignment_Model,
     s
 }
 
-// Scan backwards for an assignment operator whose right-hand-side begins at or
-// before from_sig within the same statement at this container level.
+// Whether an unparenthesized call's arguments contain an offset. Its commas
+// separate arguments rather than the elements of an implicit array.
+priv fn alignment_command_contains(ctx: RuleContext, from: u64, at: u64) -> bool {
+    for call in ctx.syntax.calls {
+        if call.parenthesized || call.arguments.is_empty() || call.kind is .Index { continue }
+        if from <= call.span.start && call.arguments[0].start <= at && at < call.span.end { return true }
+    }
+    false
+}
+
+// The innermost assignment whose value contains an expression, as operator
+// and value tokens. Conditionals, loops, arrays, begin blocks and block
+// bodies between them make the expression independent of the assignment.
 priv fn alignment_find_assignment_back(ctx: RuleContext, model: alignment_Model,
                                         container: u64, from_sig: u64) -> Option<(u64, u64)> {
-    let j = from_sig
-    let guard: u64 = 0
-    while guard < 256 {
-        guard += 1
-        if j == 0 { break }
-        let p = j
-        let prev: u64 = alignment_none()
-        let crossed_newline: u64 = alignment_none()
-        while p > 0 {
-            p -= 1
-            if model.sig[p].kind is .Newline {
-                if crossed_newline == alignment_none() { crossed_newline = p }
-                continue
-            }
-            let child_close = alignment_block_closing_at(model, p)
-            if child_close != alignment_none() && model.blocks[child_close].parent == container {
-                prev = model.blocks[child_close].open_sig
-            } else {
-                prev = p
-            }
-            break
-        }
-        if prev == alignment_none() { break }
-        if crossed_newline != alignment_none() {
-            if !alignment_newline_continues_at(ctx, model.sig, crossed_newline) { break }
-        }
-        let pt = alignment_text(ctx, model, prev)
-        if alignment_assignment_op(pt) {
-            let rhs = alignment_next_code(model, prev + 1)
-            if rhs < model.sig.len() { return .Some((prev, rhs)) }
-            return .None
-        }
-        if pt == ";" || pt == "(" || pt == "[" || pt == "{" || pt == "," || pt == "=>"
-            || pt == "?" || pt == ":" || alignment_boundary_keyword(pt) {
-            break
-        }
-        let open_block = alignment_block_opening_at(model, prev)
-        if open_block != alignment_none() && model.blocks[open_block].parent == container {
-            let okind = model.blocks[open_block].kind
-            if okind is .Paren | .Bracket | .HashBrace | .BraceBlock {
-                break
-            }
-        }
-        j = prev
-        // If prev was a child block open, continue before the block's open.
-        if open_block != alignment_none() {
-            j = open_block
-        }
+    let at = model.sig[from_sig].start
+    let found: Option<sweep.mainspring.AssignmentSite> = .None
+    for site in ctx.syntax.assignments {
+        if at < site.value.start || at >= site.value.end { continue }
+        if found is .Some(inner) && inner.value.start >= site.value.start { continue }
+        found = .Some(site)
     }
-    .None
+    let .Some(site) = found else { return .None }
+    let op = alignment_sig_at(model, site.operator.start)
+    let rhs = alignment_sig_at(model, site.value.start)
+    let b = container
+    while b != 0 && model.blocks[b].open_sig >= rhs {
+        match model.blocks[b].kind {
+            .Paren | .HashBrace | .Case => {},
+            .Bracket => { if alignment_bracket_is_array(ctx, model, b) { return .None } },
+            _ => { return .None },
+        }
+        b = model.blocks[b].parent
+    }
+    for ternary in ctx.syntax.ternaries {
+        if site.value.start <= ternary.span.start && ternary.span.start <= at && at < ternary.span.end { return .None }
+    }
+    let end = alignment_sig_at(model, site.value.end)
+    if alignment_split_items(ctx, model, b, rhs, end).len() > 1
+        && !alignment_command_contains(ctx, site.value.start, at) { return .None }
+    .Some((op, rhs))
 }
 
 priv fn alignment_inside_parens(model: alignment_Model, sig_index: u64) -> bool {
@@ -259,7 +248,7 @@ priv fn alignment_scan_modifier_kw(ctx: RuleContext, model: alignment_Model,
             }
         }
         if text == ";" || text == "do" || text == "then" || text == "begin" { break }
-        if alignment_boundary_keyword(text) && text != "return" && text != "break"
+        if alignment_boundary_keyword(ctx, model, p) && text != "return" && text != "break"
             && text != "next" && text != "yield" {
             break
         }
@@ -353,28 +342,33 @@ priv fn alignment_kw_message_tail(ctx: RuleContext, model: alignment_Model, kw_s
     "a $kind in $article `$keyword` statement"
 }
 
-// Command-call argument context (for aligned operation indentation).
+// Command-call argument context (for aligned operation indentation). An index
+// takes arguments too. A block or definition starts a separate expression, and
+// safe navigation, super and yield are distinct from a method send.
 priv fn alignment_in_command_args(ctx: RuleContext, model: alignment_Model,
-                                   expr_start_sig: u64) -> bool {
-    let prev = alignment_prev_code(model, expr_start_sig)
-    if prev == alignment_none() { return false }
-    if model.sig[prev].kind is .Identifier {
-        return model.sig[prev].line == model.sig[expr_start_sig].line
-    }
-    if !alignment_is(ctx, model, prev, ",") { return false }
-    let pos = prev
-    // A preceding argument can itself start on a continuation line.
-    while pos > 0 {
-        if model.sig[pos - 1].kind is .Newline {
-            let comma = alignment_prev_code(model, pos)
-            if comma == alignment_none() || !alignment_is(ctx, model, comma, ",") { break }
-            pos = comma
-            continue
+                                   container: u64, expr_start_sig: u64) -> bool {
+    let at = model.sig[expr_start_sig].start
+    let from: u64 = 0
+    let b = container
+    while b != 0 {
+        if model.blocks[b].kind is .DoBlock | .BraceBlock | .Def | .Class | .Module | .SClass {
+            from = model.sig[model.blocks[b].open_sig].start
+            break
         }
-        pos -= 1
-        if alignment_is(ctx, model, pos, "[") || alignment_is(ctx, model, pos, "{") { return false }
+        b = model.blocks[b].parent
     }
-    model.sig[pos].kind is .Identifier
+    for call in ctx.syntax.calls {
+        if call.span.start < from || call.span.start > at || call.span.end <= at
+            || call.parenthesized || call.kind is .SafeSend { continue }
+        if call.receiver.is_none() {
+            let selector = alignment_sig_at(model, call.selector.start)
+            if alignment_is(ctx, model, selector, "super") || alignment_is(ctx, model, selector, "yield") { continue }
+        }
+        for arg in call.arguments {
+            if arg.start <= at && at < arg.end { return true }
+        }
+    }
+    false
 }
 
 // ---------- MultilineOperationIndentation ----------
@@ -382,7 +376,7 @@ priv fn alignment_in_command_args(ctx: RuleContext, model: alignment_Model,
 // Binary sends can receive an operation directly or inside an array.
 priv fn alignment_operation_argument(ctx: RuleContext, model: alignment_Model,
                                       container: u64, lhs: u64) -> bool {
-    if alignment_in_command_args(ctx, model, lhs) { return true }
+    if alignment_in_command_args(ctx, model, container, lhs) { return true }
     let start = lhs
     let parent = container
     loop {
@@ -405,7 +399,8 @@ priv fn alignment_rhs_operand_end(ctx: RuleContext, model: alignment_Model,
     let last = rhs_start
     let op = alignment_prev_code(model, rhs_start)
     let precedence = if op == alignment_none() { 0 } else { alignment_op_precedence(alignment_text(ctx, model, op)) }
-    while i < n {
+    let limit = std.num.min(model.blocks[container].close_sig, n)
+    while i < limit {
         if model.sig[i].kind is .Newline {
             if alignment_newline_continues_at(ctx, model.sig, i) { i += 1; continue }
             break
@@ -448,7 +443,7 @@ priv fn alignment_rhs_operand_end(ctx: RuleContext, model: alignment_Model,
         }
         if i > rhs_start && alignment_binary_cross_text(text) && alignment_op_precedence(text) <= precedence { break }
         if alignment_assignment_op(text) && precedence != 1 { break }
-        if alignment_boundary_keyword(text) { break }
+        if alignment_boundary_keyword(ctx, model, i) { break }
         let child = alignment_block_opening_at(model, i)
         if child != alignment_none() && model.blocks[child].parent == container {
             let close = model.blocks[child].close_sig
@@ -564,7 +559,20 @@ priv fn check_alignment_multiline_operation(ctx: RuleContext, model: alignment_M
 priv fn alignment_find_enclosing_pair(ctx: RuleContext, model: alignment_Model,
                                        target_sig: u64) -> Option<(alignment_Pair, u64)> {
     let b = alignment_block_containing(model, target_sig)
-    if b == 0 || !(model.blocks[b].kind is .HashBrace | .Paren) { return .None }
+    if b == 0 || !(model.blocks[b].kind is .HashBrace | .Paren) {
+        // Pairs of a command call have no delimiter of their own.
+        let at = model.sig[target_sig].start
+        let from = model.sig[model.blocks[b].open_sig].start
+        for key in ctx.syntax.keys {
+            let .Some(value) = key.expression else { continue }
+            if key.span.start < from || at < value.start || at >= value.end { continue }
+            let start = alignment_sig_at(model, key.span.start)
+            let p = alignment_empty_pair(start, alignment_sig_at(model, value.end))
+            p.val_start = alignment_sig_at(model, value.start)
+            return .Some((p, b))
+        }
+        return .None
+    }
     let block = model.blocks[b]
     for item in alignment_split_items(ctx, model, b, block.open_sig + 1, block.close_sig) {
         if item.start_sig > target_sig || target_sig >= item.end_sig { continue }
@@ -573,6 +581,24 @@ priv fn alignment_find_enclosing_pair(ctx: RuleContext, model: alignment_Model,
         }
     }
     .None
+}
+
+// Whether a pair's hash is an argument of a call whose selector starts on a
+// different line than its receiver. Chains in such a hash keep their layout.
+priv fn alignment_pair_in_broken_chain(ctx: RuleContext, model: alignment_Model,
+                                       pair: alignment_Pair, block: u64) -> bool {
+    let braced = block != 0 && model.blocks[block].kind is .HashBrace
+    let at = model.sig[if braced { model.blocks[block].open_sig } else { pair.start_sig }].start
+    for call in ctx.syntax.calls {
+        let .Some(receiver) = call.receiver else { continue }
+        if !(call.kind is .Send | .SafeSend) || call.span.start > at || at >= call.span.end { continue }
+        for arg in call.arguments {
+            if arg.start == at {
+                return alignment_line_of(model.starts, receiver.start) != alignment_line_of(model.starts, call.selector.start)
+            }
+        }
+    }
+    false
 }
 
 priv fn alignment_first_dot_in_chain(ctx: RuleContext, model: alignment_Model,
@@ -602,6 +628,22 @@ priv fn alignment_prev_is_binary_receiver(ctx: RuleContext, model: alignment_Mod
     if pt == "|" && alignment_is_block_param_close_at(ctx, model.sig, p) { return false }
     if pt == "&&" || pt == "||" || pt == "and" || pt == "or" { return false }
     alignment_binary_cross_text(pt)
+}
+
+// Start of the operator argument that contains a chain. An index is an
+// operator method too, and only its first argument is an operand.
+priv fn alignment_operator_argument(ctx: RuleContext, model: alignment_Model,
+                                    container: u64, chain_start: u64) -> u64 {
+    if alignment_prev_is_binary_receiver(ctx, model, chain_start) { return chain_start }
+    if container == 0 || !(model.blocks[container].kind is .Bracket)
+        || alignment_bracket_is_array(ctx, model, container) { return alignment_none() }
+    let first = alignment_next_code(model, model.blocks[container].open_sig + 1)
+    let i = first
+    while i < chain_start {
+        if alignment_is(ctx, model, i, ",") { return alignment_none() }
+        i = alignment_item_step(ctx, model, container, i, chain_start)
+    }
+    first
 }
 
 priv fn alignment_chain_start_expr(ctx: RuleContext, model: alignment_Model,
@@ -664,7 +706,7 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
                     }
                     outer_assignment = alignment_find_assignment_back(ctx, model, model.blocks[parent].parent, call).is_some()
                 }
-            }
+            } else if alignment_pair_in_broken_chain(ctx, model, found.0, found.1) { continue }
         }
         let rhs_col = model.sig[rhs_start_sig].col
         let rhs_source = ctx.source[rhs_start_byte..rhs_end_byte].clone()
@@ -679,6 +721,8 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
         let single_line_block = has_block && model.blocks[attached].close_sig < n
             && model.sig[model.blocks[attached].close_sig].line == model.sig[selector].line
         let previous_dot = first_dot
+        // First call on the same line as the previous dot.
+        let line_dot = first_dot
         let cursor = chain_start
         while cursor < i {
             let child = alignment_block_opening_at(model, cursor)
@@ -694,7 +738,10 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
                 }
                 cursor = block.close_sig + 1
             } else {
-                if alignment_is(ctx, model, cursor, ".") || alignment_is(ctx, model, cursor, "&.") { previous_dot = cursor }
+                if alignment_is(ctx, model, cursor, ".") || alignment_is(ctx, model, cursor, "&.") {
+                    previous_dot = cursor
+                    if model.sig[cursor].line != model.sig[line_dot].line { line_dot = cursor }
+                }
                 cursor += 1
             }
         }
@@ -720,7 +767,7 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
             alignment_begins_line(ctx.source, model.starts, model.sig[rhs].start)
                 && model.sig[rhs].line > model.sig[op].line
         } else { false }
-        let operation_receiver = alignment_prev_is_binary_receiver(ctx, model, chain_start)
+        let operand = alignment_operator_argument(ctx, model, container, chain_start)
         let kw_special = kw.exists && model.sig[rhs_start_sig].line <= model.sig[kw.cond_end_sig - 1].line;
         let lhs_line_indent = alignment_line_indent_width(ctx.source, model.starts, chain_tok.line);
         if !leading_dot && before_chain != alignment_none() && model.sig[before_chain].kind is .Identifier
@@ -739,7 +786,8 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
         let base_source: str = ""
         if style == "aligned" {
             // semantic base
-            if leading_dot && before_chain != alignment_none() && model.sig[before_chain].kind is .Identifier {
+            if leading_dot && before_chain != alignment_none() && model.sig[before_chain].kind is .Identifier
+                && model.sig[before_chain].line == chain_tok.line {
                 let command_dot = alignment_prev_code(model, before_chain)
                 if command_dot != alignment_none() && alignment_is(ctx, model, command_dot, ".")
                     && model.sig[command_dot].col == rhs_col { continue }
@@ -747,10 +795,14 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
             if leading_dot && previous_dot < i && model.sig[previous_dot].line + 1 == model.sig[i].line
                 && model.sig[previous_dot].col == rhs_col && model.sig[previous_dot].line > chain_tok.line
                 && (has_block || block_receiver) && !pair.is_some() { continue }
-            if leading_dot && first_dot < i && (pair.is_some() || !alignment_is(ctx, model, method, "("))
-                && (after_block || (on_close && array) || (hash && pair.is_some())
-                    || (block_receiver && first_dot_tok.line == model.sig[receiver_end].line)
-                    || (first_dot_tok.line == chain_tok.line && (!grouped || block_receiver || single_line_block))) {
+            // A call on a hash value aligns with the first call after the hash.
+            if pair.is_some() && hash && first_dot == i { continue }
+            let first_call_base = if pair.is_some() { after_block || hash || first_dot_tok.line == chain_tok.line }
+                else { !alignment_is(ctx, model, method, "(")
+                    && (after_block || (on_close && array)
+                        || (block_receiver && first_dot_tok.line == model.sig[receiver_end].line)
+                        || (first_dot_tok.line == chain_tok.line && (!grouped || block_receiver || single_line_block))) }
+            if leading_dot && first_dot < i && first_call_base {
                 has_base = true
                 base_col = first_dot_tok.col
                 base_line = first_dot_tok.line
@@ -758,10 +810,12 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
             }
             // A block on either side of a continuation makes the preceding
             // leading selector the alignment base, even during correction.
+            // After a single-line block, that is the first call on its line.
+            let base_dot = if block_receiver { line_dot } else { previous_dot }
             if leading_dot && (has_block || block_receiver) && pair.is_none() && previous_dot < i
-                && alignment_begins_line(ctx.source, model.starts, model.sig[previous_dot].start) {
-                let prev = model.sig[previous_dot]
-                let name = alignment_next_code(model, previous_dot + 1)
+                && (block_receiver || alignment_begins_line(ctx.source, model.starts, model.sig[base_dot].start)) {
+                let prev = model.sig[base_dot]
+                let name = alignment_next_code(model, base_dot + 1)
                 if name < i && model.sig[name].line == prev.line && !alignment_is(ctx, model, name, "(") {
                     has_base = true
                     base_col = prev.col
@@ -777,7 +831,7 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
                     base_col = c.col
                     base_line = c.line
                     base_source = ctx.source[c.start..lend].clone()
-                } else if assign is .Some(a) {
+                } else if pair.is_none() && assign is .Some(a) {
                     let (op, rhs) = a
                     let rt = model.sig[rhs]
                     let lend = alignment_line_end_in(ctx.source, model.starts, rt.line)
@@ -786,12 +840,13 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
                     base_line = rt.line
                     base_source = ctx.source[rt.start..lend].clone()
                     let _ = op
-                } else if operation_receiver {
-                    let lend = alignment_line_end_in(ctx.source, model.starts, chain_tok.line)
+                } else if operand != alignment_none() {
+                    let first = model.sig[operand]
+                    let lend = alignment_line_end_in(ctx.source, model.starts, first.line)
                     has_base = true
-                    base_col = chain_tok.col
-                    base_line = chain_tok.line
-                    base_source = ctx.source[chain_tok.start..lend].clone()
+                    base_col = first.col
+                    base_line = first.line
+                    base_source = ctx.source[first.start..lend].clone()
                 }
             }
             if pair is .Some(pp) {
