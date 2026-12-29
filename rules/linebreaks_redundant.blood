@@ -152,9 +152,14 @@ priv fn linebreaks_redundant_safe(tokens: [sweep.mainspring.Token], model: LBMod
         if token.kind is .Keyword {
             if linebreaks_redundant_forbidden_keyword(token.text) { return false }
         }
-        if token.kind is .Data { return false }
+        if token.kind is .Data || token.text == "?" { return false }
         if token.kind is .String || token.kind is .Symbol {
             let t = token.text
+            if t.starts_with("%w") || t.starts_with("%W") || t.starts_with("%i") || t.starts_with("%I") {
+                i += 1
+                continue
+            }
+            if token.dynamic && t.starts_with("\"") && t.contains("\\n") { return false }
             let k: u64 = 0
             while k < t.len() {
                 if t.byte(k) == '\n' || t.byte(k) == '\r' { return false }
@@ -197,7 +202,7 @@ priv fn linebreaks_redundant_has_send(tokens: [sweep.mainspring.Token], model: L
                                       start: u64, end: u64) -> bool {
     if start > end { return false }
     let first = tokens[start]
-    let ident_like = first.kind is .Identifier
+    let ident_like = first.kind is .Identifier || first.text == "::"
         || first.text == "self" || first.text == "nil" || first.text == "true"
         || first.text == "false" || first.text == "super"
     if ident_like {
@@ -276,7 +281,7 @@ priv fn linebreaks_redundant_candidate(tokens: [sweep.mainspring.Token], model: 
         if nxt <= end_tok { nxt } else { st.start_tok }
     } else { st.start_tok }
     let first_line = linebreaks_token_line(model.lines, tokens, start_tok)
-    let last_line = linebreaks_token_line(model.lines, tokens, end_tok)
+    let last_line = linebreaks_line_of_offset(model.lines, tokens[end_tok].span.end.saturating_sub(1))
     if first_line == last_line { return invalid }
     let is_assignment = linebreaks_redundant_has_top_assignment(tokens, model, start_tok, end_tok)
     if !is_assignment {
@@ -293,10 +298,12 @@ priv fn linebreaks_redundant_keyword_operator_invalid(tokens: [sweep.mainspring.
                                                       model: LBModel, start: u64, end: u64,
                                                       source: str) -> bool {
     let i = start
+    let assigned = false
     while i <= end && i < tokens.len() {
         let token = tokens[i]
         if linebreaks_kind_trivia(token.kind) { i += 1; continue }
-        if token.text == "and" || token.text == "or" || token.text == "&&" || token.text == "||" {
+        if linebreaks_assignment_op(token.text) { assigned = true }
+        if token.text == "and" || token.text == "or" || (!assigned && (token.text == "&&" || token.text == "||")) {
             let line_idx = linebreaks_token_line(model.lines, tokens, i)
             let text = linebreaks_line_text(source, model.lines, line_idx)
             if !text.ends_with("\\") { return true }
@@ -350,7 +357,7 @@ priv fn linebreaks_redundant_max_line(tokens: [sweep.mainspring.Token], model: L
                                       first_tok: u64, last_tok: u64,
                                       max_len: u64, source: str) -> bool {
     let first_line = linebreaks_token_line(model.lines, tokens, first_tok)
-    let last_line = linebreaks_token_line(model.lines, tokens, last_tok)
+    let last_line = linebreaks_line_of_offset(model.lines, tokens[last_tok].span.end.saturating_sub(1))
     let joined = ""
     let l = first_line
     while l <= last_line && l < model.lines.len() {
@@ -391,15 +398,54 @@ priv fn linebreaks_redundant_linebreaks(ctx: RuleContext, source: str, model: LB
         if !array_item && (call.parenthesized || next >= tokens.len() || tokens[next].text != "do") { continue }
         extra.push(LBStatement { start_tok: first, end_tok: last, first_line: 0, last_line: 0, kind: 0 })
     }
+    // Grouping parentheses and keyword values delimit independent expressions.
+    for i in 0..tokens.len() {
+        if tokens[i].text == "(" {
+            let close = model.pairs.open_to_close.lookup(i) ?? continue
+            let prev = linebreaks_prev_code(tokens, i) ?? continue
+            if tokens[prev].span.end == tokens[i].span.start && tokens[prev].kind is .Identifier | .Keyword {
+                let first = linebreaks_block_start_tok(tokens, model, i)
+                let before = linebreaks_prev_code(tokens, first) ?? continue
+                let boundary = tokens[before].text
+                let condition = (boundary == "if" || boundary == "unless")
+                    && linebreaks_has_newline_between(tokens, i, close)
+                if !condition && boundary != ":" && boundary != "begin" && !linebreaks_assignment_op(boundary) { continue }
+                let next = linebreaks_next_code(tokens, close + 1)
+                if next < tokens.len() && (tokens[next].text == "do" || tokens[next].text == "{"
+                    || tokens[next].text == "." || tokens[next].text == "&.") { continue }
+                extra.push(LBStatement { start_tok: first, end_tok: close, first_line: 0, last_line: 0, kind: 0 })
+                continue
+            }
+            let begin = linebreaks_next_code(tokens, i + 1)
+            let end = linebreaks_prev_code(tokens, close) ?? continue
+            if begin < end {
+                extra.push(LBStatement { start_tok: begin, end_tok: end, first_line: 0, last_line: 0, kind: 0 })
+            }
+        }
+    }
     scopes.push(extra)
     let msg = "Redundant line break detected."
-    let last_emitted_end: u64 = 0
-    let have_emitted = false
+    let emitted: Vec<LBRange> = []
     for scope in scopes {
         for st in scope {
-            let cand = linebreaks_redundant_candidate(tokens, model, st)
+            // The statement splitter ends at compound assignment operators.
+            // Check the whole assignment before considering its RHS separately.
+            let statement = st
+            if tokens[st.end_tok].text != "=" && linebreaks_assignment_op(tokens[st.end_tok].text) {
+                let begin = linebreaks_next_code(tokens, st.end_tok + 1)
+                if begin >= tokens.len() || linebreaks_redundant_forbidden_keyword(tokens[begin].text) { continue }
+                let end = linebreaks_expression_end_tok(tokens, model, begin, tokens.len())
+                let next = linebreaks_next_code(tokens, end + 1)
+                if next < tokens.len() && tokens[next].text == "do" { continue }
+                statement = LBStatement { start_tok: st.start_tok, end_tok: end, first_line: 0, last_line: 0, kind: 0 }
+            }
+            let cand = linebreaks_redundant_candidate(tokens, model, statement)
             if !cand.valid { continue }
-            if have_emitted && cand.start < last_emitted_end { continue }
+            let covered = false
+            for prior in emitted {
+                if cand.start < prior.end && prior.start < cand.end { covered = true; break }
+            }
+            if covered { continue }
             if linebreaks_redundant_keyword_operator_invalid(tokens, model, cand.first_tok,
                                                              cand.last_tok, source) { continue }
             if linebreaks_redundant_chained_index(tokens, model, cand.first_tok,
@@ -428,13 +474,29 @@ priv fn linebreaks_redundant_linebreaks(ctx: RuleContext, source: str, model: LB
                 let open_line = linebreaks_token_line(model.lines, tokens, block.open_idx)
                 let close_line = linebreaks_token_line(model.lines, tokens, block.end_idx)
                 if open_line != close_line { has_multiline_block = true }
-                if block.end_idx == cand.last_tok && open_line == close_line {
+                // A binary expression can end in a block belonging to its right operand.
+                if block.end_idx == cand.last_tok && open_line == close_line
+                    && linebreaks_receiver_start(tokens, model, block.open_idx) == cand.first_tok {
                     has_top_single_line_block = true
                 }
                 if open_line == close_line && single_chain_enabled {
-                    let next = linebreaks_next_any(tokens, block.end_idx + 1)
+                    let next = linebreaks_next_code(tokens, block.end_idx + 1)
                     if next < tokens.len() && (tokens[next].text == "." || tokens[next].text == "&.") {
                         has_chain_block = true
+                    }
+                    // RuboCop also checks the parent call's dot when the block
+                    // is an argument, rather than the receiver, of that call.
+                    for list in lists {
+                        if list.kind != .CallArgs || list.open_idx >= block.open_idx
+                            || list.close_idx <= block.end_idx { continue }
+                        let dot = linebreaks_prev_code(tokens, list.owner_idx) ?? continue
+                        if tokens[dot].text != "." && tokens[dot].text != "&." { continue }
+                        for arg in linebreaks_list_elements(tokens, model, list) {
+                            if arg.last_tok == block.end_idx
+                                && arg.first_tok == linebreaks_receiver_start(tokens, model, block.open_idx) {
+                                has_chain_block = true
+                            }
+                        }
                     }
                 }
                 if inspect_blocks {
@@ -450,7 +512,7 @@ priv fn linebreaks_redundant_linebreaks(ctx: RuleContext, source: str, model: LB
                     }
                 }
             }
-            if has_top_single_line_block { continue }
+            if has_top_single_line_block && !linebreaks_redundant_has_top_assignment(tokens, model, cand.first_tok, cand.last_tok) { continue }
             if has_chain_block { continue }
             if !inspect_blocks && has_multiline_block { continue }
             if inspect_blocks && block_statements_bad { continue }
@@ -468,8 +530,7 @@ priv fn linebreaks_redundant_linebreaks(ctx: RuleContext, source: str, model: LB
             if is_assignment && source.ends_with("%\n\n") { continue }
             out.push(Diagnostic.edit(code, msg, cand.start, cand.end,
                                      cand.start, cand.end, corrected))
-            last_emitted_end = cand.end
-            have_emitted = true
+            emitted.push(cand)
         }
     }
 }
