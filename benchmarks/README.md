@@ -43,6 +43,23 @@ The [validator](compatibility/full_diagnostics.rb) checks the file list, counts,
 
 Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Project setup, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and Sweep launches directly.
 
+### Measuring a change to reporting
+
+Use `--compare-sweep` with `all`, `plugins`, `mixed` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Sweep JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.
+
+For the release before the position lookup changes, run the following in the repository root.
+
+```sh
+positions=$(mktemp -d)
+git archive d15282f | tar -x -C "$positions"
+export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
+(cd "$positions" && blood load . && blood build --release -o sweep)
+BASE_SWEEP_BIN="$positions/sweep" SWEEP_BIN="$PWD/sweep" RUNS=24 \
+  ./benchmarks/compatibility/full_bench all --compare-sweep > /tmp/sweep-reporting.json
+```
+
+### Comparing cache changes
+
 The [paired cache comparison](compatibility/cache_compare.rb) requires the exact original eight-rule finding digest and compares complete per-file reports between builds. It checks all modes before recording times and includes file counts and bytes for every sample. Use a previous release or rebuild the source from commit `4901603`.
 
 ```sh

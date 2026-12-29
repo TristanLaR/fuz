@@ -93,6 +93,17 @@ require "tmpdir"
 require_relative "measurement"
 
 class MeasurementTest < Minitest::Test
+  def test_full_sweep_comparison_includes_bytes_ignored_by_the_rubocop_schema
+    outputs = {}
+    Measurement.check_output!(outputs, 0, "pré")
+    Measurement.check_output!(outputs, 0, "pré")
+    assert_equal 4, outputs.fetch(0)[:bytes]
+    Measurement.check_output!(outputs, 1, "prè")
+    assert_raises(RuntimeError) { Measurement.check_output!(outputs, 0, "prè") }
+    assert_raises(RuntimeError) { Measurement.check_output!(outputs, 1, "pré") }
+    assert_equal [0, 1], outputs.keys
+  end
+
   def test_every_order_runs_once_in_a_six_round_comparison
     names = %i[rubocop sweep nitrocop]
     assert_equal names.permutation.to_a, (1..6).map { |round| Measurement.order(names, round) }

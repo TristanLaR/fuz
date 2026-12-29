@@ -14,7 +14,7 @@ class FullBench
   CASES = %w[empty_cache unchanged edit_one disabled_cache].freeze
   MODES = %w[all plugins mixed default shared matched].freeze
 
-  def initialize(root, mode, single: false)
+  def initialize(root, mode, single: false, compare_sweep: false)
     @root = root
     @cache_files = {}
     @writes = {}
@@ -50,6 +50,13 @@ class FullBench
     @core = RuboCop::Cop::Registry.global.names.uniq.sort
     raise "Expected 613 core cops" unless @core.size == 613
     @three_way = %w[shared matched].include?(mode)
+    if compare_sweep
+      raise "Select a RuboCop workload for --compare-sweep" if @three_way
+
+      @base = File.realpath(ENV.fetch("BASE_SWEEP_BIN"))
+      @commands[:sweep_before] = [@base, "check"]
+      @outputs = {}
+    end
     return unless @three_way
 
     @native = nitrocop_executable
@@ -117,11 +124,15 @@ class FullBench
     @commands.fetch(tool) + Array(@except) + cache + %w[--format json]
   end
 
-  def inspect_once(tool, env, cached, files = @paths)
+  def inspect_once(tool, env, cached, files = @paths, revision: 0)
     args = scan_command(tool, cached) + (files == @paths ? ["."] : files)
     GC.start
     ms, raw, status = measure(env, @dir, args)
-    [ms, FullDiagnostics.validate(tool, raw, status, files)]
+    rows = FullDiagnostics.validate(tool, raw, status, files)
+    if @base && tool != :rubocop
+      Measurement.check_output!(@outputs, revision, raw)
+    end
+    [ms, rows]
   end
 
   def preflight
@@ -167,8 +178,8 @@ class FullBench
     env
   end
 
-  def check(tool, env, kind, expected)
-    ms, actual = inspect_once(tool, env, kind != "disabled_cache")
+  def check(tool, env, kind, expected, revision: 0)
+    ms, actual = inspect_once(tool, env, kind != "disabled_cache", revision: revision)
     unless FullDiagnostics.project(tool, expected).tally == actual.tally
       details = FullDiagnostics.compare(expected, actual, tool)
       raise "#{kind} / #{tool}: diagnostics changed: #{details.inspect[0, 700]}"
@@ -209,8 +220,8 @@ class FullBench
   # Prove we are timing a real cache hit and genuine one-file invalidation.
   # Debug mode is serial and prefixes messages. Keep it out of the samples
   # and use a separate disposable cache, with the same diagnostic checks.
-  def verify_cache
-    env = cache_environment("validation", :sweep, "trace")
+  def verify_cache(tool)
+    env = cache_environment("validation", tool, "trace")
     edit_probe(@dir, 0)
     expected = @gold
     traces = {}
@@ -219,9 +230,9 @@ class FullBench
         edit_probe(@dir, 1)
         expected = @stable + @probes.first
       end
-      args = @commands.fetch(:sweep) + Array(@except) + %w[--cache true --debug --format json .]
+      args = @commands.fetch(tool) + Array(@except) + %w[--cache true --debug --format json .]
       out, err, status = Open3.capture3(env, *args, chdir: @dir)
-      rows = FullDiagnostics.validate(:sweep, out, status.exitstatus, @paths)
+      rows = FullDiagnostics.validate(tool, out, status.exitstatus, @paths)
       raise "Incorrect diagnostics tracing #{kind}" unless rows.tally == expected.tally
       misses = { "cold" => @paths, "unchanged" => [], "edit_one" => ["probe.rb"] }.fetch(kind)
       hits = @paths - misses
@@ -263,8 +274,12 @@ class FullBench
   def result_paths(tool, cache)
     # NitroCop also caches Bundler resolution. Those lockfiles are set up
     # before timing and are independent of its per-project result index.
-    mask = { rubocop: "*/rubocop_cache/*/*/*", sweep: "sweep/v1/results-*.json",
-             nitrocop: "nitrocop/*.index" }.fetch(tool)
+    mask = case tool
+           when :rubocop then "*/rubocop_cache/*/*/*"
+           when :sweep, :sweep_before then "sweep/v1/results-*.json"
+           when :nitrocop then "nitrocop/*.index"
+           else raise "Unexpected tool #{tool}"
+           end
     Dir.glob(File.join(cache, mask))
   end
 
@@ -281,7 +296,7 @@ class FullBench
     expected = kind == "edit_one" ? 1 : 0
     raise "#{kind}: #{tool} changed #{writes} result files, expected #{expected}" unless writes == expected
     raise "Expected a new RuboCop result path" if tool == :rubocop && count != before.size + expected
-    raise "Sweep pack count changed on edit" if tool == :sweep && count != before.size
+    raise "Sweep pack count changed on edit" if %i[sweep sweep_before].include?(tool) && count != before.size
 
     (@writes[kind][tool] ||= []) << writes if round.positive?
   end
@@ -312,7 +327,8 @@ class FullBench
         before = if envs.key?(tool) && tool != :nitrocop
                    Measurement.fingerprints(result_paths(tool, cache))
                  end
-        ms = check(tool, env, kind, expected)
+        revision = kind == "edit_one" ? round + 1 : 0
+        ms = check(tool, env, kind, expected, revision: revision)
         samples[tool] << ms if round.positive?
         validate_storage(tool, kind, cache, round, before)
         FileUtils.remove_entry(cache) unless envs.key?(tool)
@@ -331,6 +347,7 @@ class FullBench
                target_ruby: "3.4",
                versions: gems.to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
                sweep_sha256: Digest::SHA256.file(SWEEP).hexdigest,
+               **(@base ? { base_sweep_sha256: Digest::SHA256.file(@base).hexdigest } : {}),
                lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest,
                runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
                measurement_sha256: Digest::SHA256.file(File.join(__dir__, "measurement.rb")).hexdigest,
@@ -356,7 +373,8 @@ class FullBench
         { revision: revision, probe_findings: rows.size, diagnostic_sha256: digest(rows) }
       end
       report[:rubocop_parallel_validation] = verify_rubocop_parallelism
-      report[:sweep_cache_validation] = verify_cache
+      report[:sweep_cache_validation] = verify_cache(:sweep)
+      report[:base_sweep_cache_validation] = verify_cache(:sweep_before) if @base
       report[:nitrocop_cache_validation] = verify_nitrocop_cache if @three_way
       report[:runs] = REPS
       report[:warmups] = 1
@@ -370,6 +388,11 @@ class FullBench
       report[:result_cache_writes] = @writes.reject { |_, writes| writes.empty? }
       report[:load_averages] = @loads
     end
+    if @base
+      raise "Base Sweep binary changed" unless report[:base_sweep_sha256] == Digest::SHA256.file(@base).hexdigest
+
+      report[:sweep_outputs] = @outputs
+    end
     raise "Sweep binary changed" unless report[:sweep_sha256] == Digest::SHA256.file(SWEEP).hexdigest
     report.merge(finished_utc: Time.now.utc.iso8601)
   end
@@ -378,12 +401,14 @@ end
 if $PROGRAM_NAME == __FILE__
   verify = ARGV.delete("--verify")
   single = ARGV.delete("--single")
+  compare_sweep = ARGV.delete("--compare-sweep")
+  abort "Set BASE_SWEEP_BIN for --compare-sweep" if compare_sweep && !ENV["BASE_SWEEP_BIN"]
   mode = ARGV.shift
-  abort "Usage: full_bench.rb #{FullBench::MODES.join('|')} [--verify] [--single]" unless
+  abort "Usage: full_bench.rb #{FullBench::MODES.join('|')} [--verify] [--single] [--compare-sweep]" unless
     FullBench::MODES.include?(mode) && ARGV.empty? && defined?(SWEEP)
   Bundler.with_unbundled_env do
     Dir.mktmpdir("sweep-benchmark-") do |root|
-      report = FullBench.new(File.realpath(root), mode, single: single).run(verify)
+      report = FullBench.new(File.realpath(root), mode, single: single, compare_sweep: compare_sweep).run(verify)
       puts JSON.pretty_generate(report)
       exit 1 unless report.dig(:scope, :match)
     end
