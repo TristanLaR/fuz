@@ -5,6 +5,8 @@ namespace sweep
 // (where relevant) and content. Corrections always analyze live text.
 priv struct CachePlan {
     root: str = ""
+    bypass: str = ""
+    pack_prefix: str = ""
     limit: u64 = 0
     policy: str = ""
     selected: Set<str> = Set.new()
@@ -99,11 +101,22 @@ priv fn cache_directory(opts: CheckOptions, p: Project, create: bool) -> Option<
 // A check can explicitly include the cache itself as a source. Even if one
 // job avoids writing its own input, another job can reuse that same slot.
 // Disable the affected root before starting either serial or parallel jobs.
-priv fn cache_protect_inputs(mut roots: Set<str>, targets: [Target]) {
+priv fn cache_directory_id(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return ""
+    "${stat.dev}:${stat.inode}:${stat.inode_hi}"
+}
+
+priv fn cache_protect_inputs(mut roots: Set<str>, targets: [Target], links: Set<str>) needs { std.sys.Fs } {
     for target in targets {
-        if !target.absolute.ends_with(".json") { continue }
-        let name = std.path.file_name(target.absolute) ?? continue
-        if cache_file_name(name) { let _ = roots.insert(parent_directory(target.absolute)) }
+        let linked = !links.is_empty() && links.contains(target.absolute)
+        if !linked && target.absolute.ends_with(".rb") { continue }
+        let path = if linked { std.sys.Fs.resolve(target.file) ?? continue } else { target.absolute.clone() }
+        let name = std.path.file_name(path) ?? continue
+        if cache_file_name(std.text.lower(name)) {
+            // A symlinked parent or a case-insensitive volume can expose
+            // the same cache directory under different input paths.
+            let _ = roots.insert(cache_directory_id(parent_directory(path)))
+        }
     }
 }
 
@@ -111,13 +124,15 @@ priv fn cache_plans(ws: Workspace, opts: CheckOptions) -> Map<str, CachePlan> ne
     let plans: Map<str, CachePlan> = Map.new()
     let protected: Set<str> = Set.new()
     if opts.cache {
-        cache_protect_inputs(mut protected, ws.targets)
-        cache_protect_inputs(mut protected, ws.omitted)
+        cache_protect_inputs(mut protected, ws.targets, ws.file_links)
+        cache_protect_inputs(mut protected, ws.omitted, ws.file_links)
     }
     for key in ws.projects.keys_view() {
         let .Some(project) = ws.projects.get_view(key) else { continue }
         let plan = cache_plan(project, opts)
-        if protected.contains(plan.root) { plan = CachePlan {} }
+        if !protected.is_empty() && !plan.root.is_empty() && protected.contains(cache_directory_id(plan.root)) {
+            plan = CachePlan { bypass: "cache directory contains a source file" }
+        }
         plans.insert(key.clone(), move plan)
     }
     move plans
@@ -129,13 +144,18 @@ priv fn cache_plan(project: Project, opts: CheckOptions) -> CachePlan needs { st
     if !opts.cache_explicit && setting(project.options, "AllCops.UseCache", "true") != "true" { return CachePlan {} }
     let limit = std.num.parse_u64(setting(project.options, "AllCops.MaxFilesInCache", "20000")) ?? return CachePlan {}
     if limit == 0 { return CachePlan {} }
-    let root = cache_directory(opts, project, true) ?? return CachePlan {}
+    let root = cache_directory(opts, project, true) ?? return CachePlan {
+        bypass: "cache directory unavailable or contains a disallowed symlink"
+    }
     let selected = project.codes.clone()
     selected.sort()
     let fields: Vec<str> = [project.base.clone(), project.pattern_base.clone(), project.config.clone(),
                              std.json.encode(selected), std.json.encode(project.options),
                              "${opts.ignore_directives}", "${opts.rubocop}", "${opts.disable_uncorrectable}"]
-    let plan = CachePlan { root, limit, policy: cache_digest(std.json.encode(fields)) }
+    // A stable per-project prefix keeps unrelated projects out of the
+    // read path. Settings, engine identity and source still key each entry.
+    let pack_prefix = std.path.join(root, "results-pack-${cache_digest(project.base)}")
+    let plan = CachePlan { root, limit, pack_prefix, policy: cache_digest(std.json.encode(fields)) }
     for code in selected { let _ = plan.selected.insert(code.clone()) }
     for code in project.filtered { let _ = plan.filtered.insert(code.clone()) }
     move plan

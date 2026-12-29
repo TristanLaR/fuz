@@ -46,9 +46,18 @@ outside the diagnostic range.
 `check` uses concise human output by default. Passing `rubocop` or omitting
 the subcommand selects RuboCop-style options and reports. A project scan
 discovers configuration for each path, applies file filters, and can check
-files concurrently. Use `--no-cache` to bypass the result cache and
-`--no-parallel` to run serially. For a one-off CI check with no persisted
-cache, `--no-cache` can save the cost of writing results. See the
+files concurrently. Use `--no-parallel` to run serially.
+
+Sweep caches completed checks by file contents, path, effective settings,
+executable identity and relevant permissions. It reads the source on every
+check, so an edit with the same size and modification time still invalidates
+the result. A normal project shares up to 64 cache files. An unchanged scan
+rewrites none, and an edit updates only the affected cache file. Small
+`MaxFilesInCache` limits below 256 use individual slots.
+
+Use `--debug` to see hits and misses, `--no-cache` for a one-off check, or
+`sweep clean` to remove recognized cache entries. Stdin, corrections and
+project-index checks bypass this cache. See the
 [release measurements](COMPATIBILITY.md#release-timings).
 
 `--changed` reads the local Git repository and includes untracked source

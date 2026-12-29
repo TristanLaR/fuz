@@ -1,0 +1,59 @@
+namespace sweep
+
+// An insertion can take a shared cache over its limit. Read only the count
+// prefix of unrelated packs. Eviction must still verify a whole pack and
+// check its identity before removing it.
+priv struct CacheUsage {
+    path: str
+    stat: std.sys.Stat
+    count: u64
+}
+
+priv fn cache_count_hint(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer { let _ = std.sys.Fs.close(move fd) ?? () }
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) || st.len > CACHE_PACK_LIMIT { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 48, mut bytes) ?? return .None
+    let prefix = bytes.to_str() ?? return .None
+    if !prefix.starts_with("[\n") { return .None }
+    let end = prefix.find(",\n") ?? return .None
+    if end < 3 || !prefix[end + 2..].starts_with("{\"version\":\"sweep-pack-v2\"") { return .None }
+    let count = std.num.parse_u64(prefix[2..end]) ?? return .None
+    if count == 0 || count > CACHE_PACK_LIMIT / 192 { return .None }
+    .Some(count)
+}
+
+priv fn cache_trim_packs(root: str, limit: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) ?? return
+    let usage: Vec<CacheUsage> = []
+    let total: u64 = 0
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.starts_with("results-pack-") ||
+            !cache_file_name(entry.name) { continue }
+        let path = std.path.join(root, entry.name)
+        let stat = std.sys.Fs.lstat(path) ?? continue
+        if !(stat.kind is .File) { continue }
+        let count = cache_count_hint(path) ?? continue
+        total += count
+        usage.push(CacheUsage { path, stat, count })
+    }
+    if total <= limit { return }
+    usage.sort_by { (a: CacheUsage, b: CacheUsage) -> Ordering =>
+        if a.stat.modified.ns == b.stat.modified.ns { a.path.cmp(b.path) }
+        else { a.stat.modified.ns.cmp(b.stat.modified.ns) }
+    }
+    for item in usage {
+        if total <= limit { break }
+        let records = cache_load_pack(item.path, true) ?? {
+            total -= item.count
+            continue
+        }
+        if records.len() != item.count || !cache_unchanged(ResultSlot {
+            path: item.path.clone(), previous: .Some(item.stat)
+        }) { continue }
+        let _ = std.sys.Fs.remove(item.path) ?? continue
+        total -= item.count
+    }
+}

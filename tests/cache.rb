@@ -65,8 +65,12 @@ class SweepCacheTest < Minitest::Test
     expected = baseline
     refute File.exist?(@root)
     trace(expected, "miss", "--no-parallel")
-    trace(expected, "hit", "--parallel")
+    # --debug deliberately serializes work. Verify parallel hits
+    # independently by checking that no cache entry was replaced.
+    trace(expected, "hit")
+    before = entries.to_h { |path| [path, File.stat(path).ino] }
     assert_equal expected, scan("--parallel")
+    assert_equal before, entries.to_h { |path| [path, File.stat(path).ino] }
     assert_equal expected, scan("--parallel", "--no-cache")
     assert_equal expected, scan("--no-parallel")
   end
@@ -125,6 +129,9 @@ class SweepCacheTest < Minitest::Test
     Dir.mkdir(outside)
     File.symlink(outside, @root)
     assert_equal baseline, scan
+    debug = scan("--debug")
+    assert_equal scan("--debug", "--no-cache").first(2), debug.first(2)
+    assert_equal "Cache bypassed: cache directory unavailable or contains a disallowed symlink\n", debug.last
     assert_empty Dir.children(outside)
   end
 
@@ -154,6 +161,8 @@ class SweepCacheTest < Minitest::Test
     before = entries.to_h { |path| [path, File.stat(path).ino] }
     assert_operator before.size, :<=, 64
     assert_operator before.size, :<, @files.size
+    assert_equal expected, scan("--parallel")
+    assert_equal before, entries.to_h { |path| [path, File.stat(path).ino] }
     assert_equal expected, scan("--no-parallel")
     trace(expected, "hit")
     assert_equal before, entries.to_h { |path| [path, File.stat(path).ino] }
@@ -167,7 +176,51 @@ class SweepCacheTest < Minitest::Test
     assert_equal "Cache miss: #{name}\n", log
     assert_equal 1, entries.count { |path| before.fetch(path) != File.stat(path).ino }
     trace(baseline, "hit")
+
+    before = entries.to_h { |path| [path, File.stat(path).ino] }
+    File.write(@files.first, SOURCE)
+    assert_equal expected, scan("--parallel")
+    assert_equal 1, entries.count { |path| before.fetch(path) != File.stat(path).ino }
     assert_includes invoke("clean", "--cache-root", @root)[1], "Removed #{@files.size} cached results."
+  end
+
+  def test_projects_share_a_limit_without_rewriting_each_others_packs
+    File.write(@config, CONFIG.sub("AllCops:\n", "AllCops:\n  MaxFilesInCache: 256\n"))
+    228.times do |i|
+      path = File.join(@lib, "near_limit_#{i}.rb")
+      File.write(path, SOURCE)
+      @files << path
+    end
+    expected = baseline
+    assert_equal expected, scan("--parallel")
+    trace(expected, "hit")
+    original = entries.to_h { |path| [path, File.stat(path).ino] }
+    assert_equal 240, original.keys.sum { |path| JSON.parse(File.binread(path)).first }
+
+    other = File.join(@dir, "other")
+    Dir.mkdir(other)
+    FileUtils.cp(@config, other)
+    12.times { |i| File.write(File.join(other, "another_#{i}.rb"), SOURCE) }
+    cmd = ["check", "--cache-root", @root, "--format=json", "other"]
+    assert_equal 1, invoke(*cmd).first
+    assert_operator entries.size, :>, original.size
+    assert_equal original, original.keys.to_h { |path| [path, File.stat(path).ino] }
+    trace(expected, "hit")
+
+    # The limit is shared. Evict old packs, keep this project hot, and
+    # leave unrecognized files alone, even under a valid-looking name.
+    foreign = File.join(File.dirname(entries.first), "results-pack-#{'f' * 64}-4-0.json")
+    File.binwrite(foreign, "keep")
+    50.times { |i| File.write(File.join(other, "new_#{i}.rb"), SOURCE) }
+    assert_equal 1, invoke(*cmd).first
+    assert_equal "keep", File.binread(foreign)
+    stored = (entries - [foreign]).sum { |path| JSON.parse(File.binread(path)).first }
+    assert_operator stored, :<=, 256
+    assert_operator stored, :>=, 62
+    log = invoke(*cmd, "--debug").last
+    assert_equal 62, log.lines.grep(/Cache hit/).size
+    assert_includes invoke("clean", "--cache-root", @root)[1], "Removed #{stored} cached results."
+    assert_equal [foreign], entries
   end
 
   def test_malformed_packs_backups_and_multiple_collisions_survive
@@ -234,10 +287,16 @@ class SweepCacheTest < Minitest::Test
       path = File.join(root, input)
       before = File.binread(path)
       File.write(@files.first, SOURCE.sub("a: 2", "b: 2"))
-      result = invoke(*command, path)
-      assert_equal 0, result.first, result.inspect
-      assert_equal 2, JSON.parse(result[1]).dig("summary", "inspected_file_count")
-      assert_equal before, File.binread(path)
+      file_link = File.join(@dir, "alias-#{limit}-#{flag}.rb")
+      parent_link = File.join(@dir, "dir-#{limit}-#{flag}")
+      File.symlink(path, file_link)
+      File.symlink(File.dirname(path), parent_link)
+      [path, file_link, File.join(parent_link, File.basename(path))].each do |source|
+        result = invoke(*command, source)
+        assert_equal 0, result.first, result.inspect
+        assert_equal 2, JSON.parse(result[1]).dig("summary", "inspected_file_count")
+        assert_equal before, File.binread(path), "cache must not modify #{source}"
+      end
     end
   end
 
