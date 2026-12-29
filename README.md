@@ -236,6 +236,7 @@ ruby tests/multibyte.rb
 ruby tests/cache.rb
 ruby tests/safe_fixes.rb
 ruby benchmarks/compatibility/full_bench_test.rb
+ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/cache_population_test.rb
 ruby benchmarks/compatibility/mixed_project_test.rb
 ```
@@ -246,7 +247,10 @@ When adding or renaming a rule group, regenerate
 
 ## Benchmarks
 
-See [release performance](PERFORMANCE.md) for timings and workload details.
+On the 1,010-file benchmark with 613 core rules enabled, a warm check took
+94 ms and an edit took 95 ms on an Apple M2. These are medians from 24 runs,
+including process startup and JSON output. See [release performance](PERFORMANCE.md)
+for p95s, the single-file check and the comparison with RuboCop.
 
 Use Ruby 3.4 or later and Bundler for the reference commands. The launchers
 keep locked dependencies under `benchmarks/vendor/`. Compare positions,

@@ -139,14 +139,4 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 
 ## Release timings
 
-See [current performance measurements](PERFORMANCE.md) for the paired cache comparison and release benchmarks against RuboCop. The [earlier single-rule](benchmarks/results/2026-12-29-single.json) and [eight-rule](benchmarks/results/2026-12-29-eight.json) samples are preserved for reference.
-
-A [Sweep-only follow-up](benchmarks/results/2026-12-29-cache.json) alternated 30 fresh-cache runs with 30 runs using `--no-cache`. Every run matched the baseline finding digest. A fresh cache populated 1,010 records and took 240.80 / 336.32 ms. With caching disabled, latency was 80.69 / 160.92 ms. The longest fresh-cache repeat was 337.85 ms. This isolates the cost of populating a cache for a single check. The cause of the earlier multi-second runs remains unknown.
-
-```sh
-(
-  export HERE="$PWD/benchmarks/duplicate_hash_key"
-  . "$HERE/_env.sh"
-  SWEEP_BIN="$PWD/sweep" RUNS=30 bundle exec ruby benchmarks/compatibility/cache_probe.rb
-)
-```
+The [release measurements](PERFORMANCE.md) compare startup through JSON output and exit. The benchmark validates full diagnostic details before timing each workload. The [cache tests](PERFORMANCE.md#what-changed-in-the-cache) compare cache population, reuse and an edit to one file, then check the effect of adding 10,000 files from unrelated projects. [Earlier results](PERFORMANCE.md#earlier-measurements) are retained separately.
