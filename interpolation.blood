@@ -8,6 +8,7 @@ priv fn in_expression(code: str) -> bool {
     if code.starts_with("Layout/") {
         return code.starts_with("Layout/Space") || code == "Layout/ExtraSpacing" ||
                code == "Layout/ClosingParenthesisIndentation" ||
+               code == "Layout/FirstHashElementIndentation" ||
                code == "Layout/FirstMethodArgumentLineBreak" ||
                (code.starts_with("Layout/Multiline") && code.ends_with("BraceLayout"))
     }
@@ -143,6 +144,66 @@ priv fn fragment_in_non_dot_send(ctx: RuleContext, span: sweep.mainspring.Span) 
     false
 }
 
+// Each interpolation has its own token stream. Join runs of operators by
+// physical character column so literal prefixes and multibyte text count.
+// Uniform padding still violates ExtraSpacing even when the operators align.
+priv struct FragmentAlignment {
+    operators: Set<u64> = Set.new()
+    gaps: Set<u64> = Set.new()
+}
+
+priv fn fragment_alignment(ctx: RuleContext) -> FragmentAlignment {
+    let result = FragmentAlignment {}
+    let lines = spacing_lines(ctx.source, ctx.source.len())
+    let previous: Map<str, u64> = Map.new()
+    let runs: Vec<Vec<u64>> = []
+    let varied: Set<u64> = Set.new()
+    for child in ctx.fragments {
+        if !child.in_string || ctx.source[child.span.start..child.span.end].contains("\n") { continue }
+        for token in child.syntax.tokens {
+            if !(token.kind is .Punct) || !alignment_is_operator_text(token.text) { continue }
+            let at = child.span.start + token.span.start
+            let left = spacing_spaces_left_bound(ctx, at)
+            if left == at || left == child.span.start { continue }
+            let col = spacing_char_col(ctx.source, lines, at)
+            let key = "$col:${token.text}"
+            let run = runs.len()
+            if previous.get_cloned(key) is .Some(index) {
+                let last = runs[index][runs[index].len() - 1]
+                if spacing_line_index(lines, last) + 1 == spacing_line_index(lines, at) {
+                    run = index
+                    if last - spacing_spaces_left_bound(ctx, last) != at - left {
+                        let _ = varied.insert(run)
+                    }
+                }
+            }
+            if run == runs.len() { runs.push([]) }
+            runs[run].push(at)
+            previous.insert(key, run)
+        }
+    }
+    for i in 0..runs.len() {
+        if runs[i].len() < 2 { continue }
+        for at in runs[i] {
+            let _ = result.operators.insert(at)
+            if varied.contains(i) { let _ = result.gaps.insert(at) }
+        }
+    }
+    result
+}
+
+priv fn fragment_aligned(ctx: RuleContext, d: Diagnostic, mut alignment: Option<FragmentAlignment>) -> bool {
+    if ctx.fragments.len() < 2 || (d.code != "Layout/ExtraSpacing" && d.code != "Layout/SpaceAroundOperators")
+        || !ctx.flag(d.code, "AllowForAlignment", true) { return false }
+    if alignment.is_none() { alignment = .Some(fragment_alignment(ctx)) }
+    let .Some(profile) = alignment else { return false }
+    if d.code == "Layout/ExtraSpacing" { return profile.gaps.contains(d.end + 1) }
+    // A missing space or excess padding after the operator is independent.
+    let .Some(edit) = d.edit else { return false }
+    profile.operators.contains(d.start) && edit.start + 1 < d.start && edit.replacement.starts_with(" ") &&
+        d.end < ctx.source.len() && edit.end == d.end + 1 && ctx.source.byte(d.end) == ' '
+}
+
 priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives: bool,
                         mut raw: Vec<Diagnostic>) {
     if ctx.syntax.interpolations.is_empty() { return }
@@ -153,6 +214,7 @@ priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives:
         let _ = selected.insert(code.clone())
         if registry.groups.get_view(code) is .Some(group) { let _ = groups.insert(group.to_owned()) }
     }
+    let alignment: Option<FragmentAlignment> = .None
     for child in ctx.fragments {
         let span = child.span
         if selected.is_empty() { continue }
@@ -164,7 +226,9 @@ priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives:
         if inner.enabled("Style/SafeNavigation") && fragment_in_non_dot_send(ctx, span) {
             inner.options.insert("Sweep.InNonDotSend", ["true"])
         }
-        if inner.enabled("Layout/ClosingParenthesisIndentation") { fragment_position(ctx, span.start, mut inner) }
+        if inner.enabled("Layout/ClosingParenthesisIndentation") || inner.enabled("Layout/FirstHashElementIndentation") {
+            fragment_position(ctx, span.start, mut inner)
+        }
         let ds: Vec<Diagnostic> = []
         if inner.enabled(DUPLICATE_HASH_KEY) { check_duplicate_keys(inner, mut ds) }
         run_groups(inner, groups, mut ds)
@@ -185,6 +249,7 @@ priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives:
                 }
             }
             shift_diagnostic(mut d, span.start)
+            if fragment_aligned(ctx, d, mut alignment) { continue }
             fragment_closing_comment(ctx, span, mut d)
             raw.push(d)
         }
