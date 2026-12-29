@@ -1,0 +1,237 @@
+namespace sweep.mainspring
+
+// Any primary can own an attribute or index target: foo(1).bar, a block's
+// result, a literal or a lambda. These receivers are evaluated, so the
+// ordinary operand parser reads them and only their last send is a write.
+@derive(Copy)
+priv struct TargetAhead {
+    // The first token after the target, or the start of a keyword body.
+    next: u64
+    // Tokens alone cannot pair a do or begin with its end. The caller
+    // has to parse the target to find where it stops.
+    body: bool = false
+}
+
+priv fn group_end(tokens: [Token], from: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in from..tokens.len() {
+        let text = tokens[i].text
+        if text is "(" | "[" | "{" { depth += 1 }
+        if text is ")" | "]" | "}" {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+// Look ahead over a target whose receiver is a call, block or literal,
+// without binding names or recording calls.
+priv fn receiver_target(tokens: [Token], from: u64) -> Option<TargetAhead> {
+    let at = next_significant(tokens, from)
+    let first = tokens[at]
+    let last = at
+    let writable = false
+    // A method name can take arguments, and a call without a block can
+    // take one. An argument list is adjacent to its method name.
+    let callable = false
+    let block = false
+    if first.kind is .String {
+        let next = next_significant(tokens, at + 1)
+        while tokens[next].kind is .String {
+            last = next
+            next = next_significant(tokens, next + 1)
+        }
+    } else if first.kind is .Identifier {
+        callable = bare_name(first)
+        block = callable
+    } else if first.text is "(" | "[" | "{" {
+        last = group_end(tokens, at) ?? return .None
+    } else if first.text == "::" {
+        last = next_significant(tokens, at + 1)
+        if !constant_name(tokens[last]) { return .None }
+    } else if first.text == "->" {
+        let open = next_significant(tokens, at + 1)
+        if tokens[open].text == "(" {
+            open = next_significant(tokens, (group_end(tokens, open) ?? return .None) + 1)
+        }
+        if tokens[open].text != "{" { return .Some(TargetAhead { next: at, body: true }) }
+        last = group_end(tokens, open) ?? return .None
+    } else if first.kind is .Keyword {
+        match first.text {
+            "self" | "nil" | "true" | "false" | "__FILE__" | "__LINE__" | "__ENCODING__" => (),
+            "defined?" | "not" => callable = true,
+            "yield" | "super" => {
+                callable = true
+                block = first.text == "super"
+            },
+            "begin" | "if" | "unless" | "case" | "while" | "until" | "for" | "def" | "class" | "module" =>
+                return .Some(TargetAhead { next: at, body: true }),
+            _ => return .None,
+        }
+    } else if !(first.kind is .Symbol | .Number) { return .None }
+    loop {
+        at = next_significant(tokens, last + 1)
+        if tokens[at].kind is .Newline {
+            let dot = next_line_token(tokens, at)
+            if !(tokens[dot].text is "." | "&.") { break }
+            at = dot
+        }
+        let token = tokens[at]
+        let adjacent = token.span.start == tokens[last].span.end
+        if token.text is "." | "&." | "::" {
+            last = next_line_token(tokens, at + 1)
+            let member = tokens[last]
+            if member.text == "(" {
+                last = group_end(tokens, last) ?? return .None
+                writable = false
+                callable = false
+            } else if member.kind is .Identifier | .Keyword {
+                writable = !member.text.ends_with("?") && !member.text.ends_with("!")
+                callable = true
+            } else if member.text == "[" && tokens[last + 1].text == "]" {
+                last += 1
+                writable = false
+                callable = true
+            } else if is_operator_method(member.text) {
+                writable = false
+                callable = true
+            } else { return .None }
+            block = true
+        } else if token.text == "(" && callable && adjacent {
+            last = group_end(tokens, at) ?? return .None
+            writable = false
+            callable = false
+        } else if token.text == "[" && (adjacent || !callable) {
+            last = group_end(tokens, at) ?? return .None
+            writable = true
+            callable = false
+        } else if token.text == "{" && block {
+            last = group_end(tokens, at) ?? return .None
+            writable = false
+            callable = false
+            block = false
+        } else if token.text == "do" && block {
+            return .Some(TargetAhead { next: at, body: true })
+        } else { break }
+    }
+    if writable { .Some(TargetAhead { next: at }) } else { .None }
+}
+
+// Names, indexes and plain member chains keep the direct path. Only a
+// target that continues past them needs its receiver parsed.
+priv fn evaluated_target(tokens: [Token], from: u64) -> Option<TargetAhead> {
+    if lookahead_target(tokens, from) is .Some(target) {
+        let next = tokens[target.0]
+        let chained = next.kind is .Newline && tokens[next_line_token(tokens, target.0)].text is "." | "&."
+        if !chained && !(next.text is "(" | "{" | "do") { return .None }
+    }
+    receiver_target(tokens, from)
+}
+
+// The end of any single target, whichever path will parse it.
+priv fn target_ahead(tokens: [Token], from: u64) -> Option<TargetAhead> {
+    let at = next_significant(tokens, from)
+    let operand = if tokens[at].text == "*" { next_significant(tokens, at + 1) } else { at }
+    if evaluated_target(tokens, operand) is .Some(target) { return .Some(target) }
+    let simple = lookahead_target(tokens, at) ?? return .None
+    .Some(TargetAhead { next: simple.0 })
+}
+
+// While resolving a local the lexer replays a statement that stops at the
+// name in question. A bracket still open there hides the rest of the list.
+priv fn target_cut_short(tokens: [Token], from: u64) -> bool {
+    let depth: u64 = 0
+    for i in from..tokens.len() {
+        let token = tokens[i]
+        if token.kind is .Eof { break }
+        if token.text is "(" | "[" | "{" { depth += 1 }
+        if token.text is ")" | "]" | "}" {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if separator(token) && depth == 0 && !(tokens[next_line_token(tokens, i)].text is "." | "&.") { return false }
+    }
+    depth > 0
+}
+
+// From the comma after one target, check that the list reaches its '='.
+priv fn target_list_assigned(tokens: [Token], comma: u64, replay: bool) -> bool {
+    let at = comma
+    while tokens[at].text == "," {
+        at = next_line_token(tokens, at + 1)
+        if tokens[at].text == "=" { break }
+        let target = target_ahead(tokens, at) ?? return replay && target_cut_short(tokens, at)
+        if target.body { return true }
+        at = target.next
+    }
+    tokens[at].text == "=" || (replay && target_cut_short(tokens, at))
+}
+
+// Turn a parsed operand into a write. Its receiver and argument calls stay
+// recorded. The final send is the target itself, not a method read.
+priv fn finish_receiver_target(tokens: [Token], mut st: ParseState, first: u64, before: u64,
+                               value: Expr, multiple_target: bool) fails { ParseIssue } {
+    let span = Span { start: tokens[first].span.start, end: st.last_end }
+    if !assignable(value) { fail malformed(span, "unexpected write target") }
+    if value is .Constant {
+        if st.definition is .Method { fail malformed(span, "dynamic constant assignment") }
+        return
+    }
+    let index = st.calls.len()
+    while index > before {
+        index -= 1
+        if st.calls[index].span != span { continue }
+        let kind = st.calls[index].kind
+        if kind is .Index {
+            if st.version.at_least(3, 4) {
+                validate_index_write(tokens, st.calls[index].arguments, mut st.related_issues)
+            }
+        } else if tokens[token_lower_bound(tokens, st.calls[index].selector.start)].text == "[" {
+            fail malformed(span, "unexpected write target")
+        }
+        if kind is .SafeSend && (multiple_target || tokens[st.pos].text == ",") {
+            let modern = st.version.at_least(3, 3)
+            let mark = if modern { span } else { st.calls[index].operator ?? span }
+            let issue = malformed(mark, "&. inside multiple assignment destination")
+            if !modern { fail issue }
+            st.related_issues.push(issue)
+        }
+        forget_call(mut st, index)
+        return
+    }
+}
+
+// Blocks inside an index's arguments refer to later calls by position.
+priv fn forget_call(mut st: ParseState, index: u64) {
+    let _ = st.calls.remove(index) ?? return
+    for i in 0..st.scopes.len() {
+        if st.scopes[i].block_call is .Some(call) && call > index { st.scopes[i].block_call = .Some(call - 1) }
+    }
+    for i in 0..st.bodies.len() {
+        if st.bodies[i].block_call is .Some(call) && call > index { st.bodies[i].block_call = .Some(call - 1) }
+    }
+}
+
+// The block of a command call such as `foo 1 do end` ends a statement.
+// Its result can be sent a message, but it is not a primary.
+priv fn command_receiver(st: ParseState, start: u64, before: u64) -> bool {
+    for i in before..st.calls.len() {
+        let call = st.calls[i]
+        if call.span.start == start && call.kind is .Send | .SafeSend && !call.parenthesized &&
+            !call.arguments.is_empty() { return true }
+    }
+    false
+}
+
+// A statement can turn out to be a target list only at its first comma.
+// Checking there avoids scanning ahead over every call and block.
+priv fn finish_target_list(tokens: [Token], mut st: ParseState, first: u64, before: u64,
+                           value: Expr) -> bool fails { ParseIssue } {
+    if tokens[st.pos].text != "," || !assignable(value) { return false }
+    if !target_list_assigned(tokens, st.pos, st.replay) { return false }
+    if command_receiver(st, tokens[first].span.start, before) { return false }
+    finish_receiver_target(tokens, mut st, first, before, value, true)?
+    parse_remaining_targets(tokens, mut st, tokens[first].span)?
+    true
+}

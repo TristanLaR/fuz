@@ -1,0 +1,134 @@
+namespace sweep.mainspring
+
+priv fn receiver_text(source: str, span: Span) -> str { source[span.start..span.end].clone() }
+
+priv fn receiver_calls(source: str) -> str {
+    let names = ""
+    for call in parse_ruby(source).calls {
+        if call.local.is_none() { names = "$names ${receiver_text(source, call.selector)}" }
+    }
+    names
+}
+
+priv fn receiver_issue(source: str, start: u64, end: u64, message: str) -> bool {
+    for issue in parse_ruby(source).issues {
+        if issue.span.start == start && issue.span.end == end && issue.message == message { return true }
+    }
+    false
+}
+
+test "calls, blocks and literals can own a target anywhere in the list" {
+    for target in ["foo(1).bar", "foo { 1 }.bar", "foo do |a, b| a; b end.bar", "foo(1)[0]", "foo { |a| a; 1 }[0]",
+                   "foo.bar(1) { 2 }.baz(3).qux", "Foo::Bar.new(1).x", "foo(1)::Bar", "foo(1)\n  .bar", "foo.(1).bar",
+                   "foo.[](1).bar", "foo({a: 1}).bar", "foo(a: 1).bar", "foo(1)&.bar.baz", "super(1).x", "yield(1).x",
+                   "[1].x", "'s'.x", "nil.x", "-> { 1 }.x", "->(a) do 1 end.x", "begin; 1; end.x"] {
+        for source in ["$target, y = 1, 2", "y, $target = 1, 2", "*$target, y = list", "($target, z), y = list"] {
+            let tree = parse_ruby(source)
+            assert tree.issues.is_empty()
+            assert tree.assignments.len() == 1 && tree.assignments[0].multiple
+            let end = source.len() - " = list".len()
+            assert receiver_text(source, tree.assignments[0].target) == source[..end]
+        }
+    }
+    for source in ["for foo(1).bar in list; end", "for foo { 1 }.bar, y in list; end",
+                   "begin; rescue => foo(1).bar; end", "(foo { a; b }.bar, c), d = list"] {
+        assert parse_ruby(source).issues.is_empty()
+    }
+}
+
+test "receiver calls stay recorded and names bind at their own spans" {
+    let source = "foo(1).bar, y_1 = 1, 2; y_1 /3"
+    let tree = parse_ruby(source)
+    assert tree.issues.is_empty() && tree.locals.len() == 1
+    let binding = tree.locals[0]
+    assert binding.name == "y_1" && binding.declaration.start == 12 && binding.declaration.end == 15
+    assert binding.writes.len() == 1 && binding.reads.len() == 1
+    assert receiver_calls("foo(1).bar, y = 1, 2") == " foo"
+    assert receiver_calls("y, foo(1).bar = 1, 2") == " foo"
+    assert receiver_calls("foo.bar(1).baz, y = 1, 2") == " foo bar"
+    assert receiver_calls("y, foo(1)[key(2)].z = 1, 2") == " foo [key(2)] key"
+    // Only the block is scoped. Its writes do not leak into the list.
+    let nested = parse_ruby("y, foo(1) { |a| b = a }.bar = 1, 2")
+    assert nested.issues.is_empty() && nested.locals.len() == 3
+    assert nested.locals[0].scope == 0 && nested.locals[1].scope != 0 && nested.locals[2].scope != 0
+}
+
+test "a block in a written index keeps its owning call" {
+    let source = "foo(1)[bar { 1 }, baz { 2 }], y = 1, 2"
+    let tree = parse_ruby(source)
+    assert tree.issues.is_empty() && receiver_calls(source) == " foo bar baz"
+    let owners = ""
+    for scope in tree.scopes {
+        if scope.block_call is .Some(call) { owners = "$owners ${receiver_text(source, tree.calls[call].selector)}" }
+    }
+    assert owners == " bar baz"
+    let bodies = ""
+    for body in tree.bodies {
+        if body.block_call is .Some(call) { bodies = "$bodies ${receiver_text(source, tree.calls[call].selector)}" }
+    }
+    assert bodies == " bar baz"
+}
+
+test "commas in arguments, hashes and values do not start a target list" {
+    for source in ["puts foo(1).bar, y = 1, 2", "puts(foo(1).bar, y = 1, 2)", "foo (1).bar, y = 1, 2",
+                   "foo [0], y = 1, 2", "x = foo(1).bar, y = 1, 2", "[foo(1).bar, y = 1, 2]"] {
+        let tree = parse_ruby(source)
+        assert tree.issues.is_empty()
+        for site in tree.assignments { assert !site.multiple }
+    }
+    assert parse_ruby("puts foo(1).bar, y: 1").issues.is_empty()
+    // A bound name is indexed even with a space. An unbound one is a command.
+    let local = parse_ruby("a = []; a [0], y = 1, 2")
+    assert local.issues.is_empty() && local.assignments[1].multiple
+    assert !parse_ruby("foo {a: 1}.bar, y = 1, 2").issues.is_empty()
+}
+
+test "a local in a receiver's arguments is divided, not a regexp argument" {
+    for target in ["foo(a /2).bar", "foo { a /2 }.bar", "b[a /2]", "foo(a %2, a /3).bar"] {
+        let tree = parse_ruby("a = 1; y, $target = 1, 2")
+        assert tree.issues.is_empty() && tree.locals[0].reads.len() >= 1
+        assert !parse_ruby("y, $target = 1, 2").issues.is_empty()
+    }
+    let tree = parse_ruby("a = 1\ny, z\nfoo(a /2)\n")
+    assert tree.issues.len() == 1 && tree.issues[0].message == "unexpected write target"
+}
+
+test "calls and predicates are not writable targets" {
+    for source in ["foo(1), y = 1, 2", "y, foo(1) = 1, 2", "foo { 1 }, y = 1, 2", "y, foo { 1 } = 1, 2",
+                   "foo(1).bar?, y = 1, 2", "y, foo(1).bar! = 1, 2", "foo(1).bar(2), y = 1, 2", "foo(1).+, y = 1, 2",
+                   "y, foo(1).[] = 1, 2", "(foo(1).bar), y = 1, 2", "y, (foo(1)) = 1, 2", "!foo(1).bar, y = 1, 2",
+                   "a and foo(1).bar, y = 1, 2", "a ? b : foo(1).c, y = 1, 2", "foo(1).bar += 1, 2",
+                   "foo 1 do end.bar, y = 1, 2", "a.foo 1 do end[0], y = 1, 2", "for foo(1) in list; end"] {
+        assert !parse_ruby(source).issues.is_empty()
+    }
+    assert receiver_issue("y, foo do 1 end = 1", 3, 15, "unexpected write target")
+    assert receiver_issue("foo(1).bar, [z] = 1", 12, 15, "unexpected write target")
+}
+
+test "an unfinished list with a call receiver marks the whole list" {
+    for list in ["foo(1).bar, y", "y, foo(1).bar", "y, foo { 1 }.bar", "y, foo do 1 end.bar"] {
+        let tree = parse_ruby(list)
+        assert tree.issues.len() == 1 && tree.issues[0].message == "unexpected write target"
+        assert tree.issues[0].span.start == 0 && tree.issues[0].span.end == list.len()
+    }
+    assert receiver_issue("foo(1).bar,", 0, 10, "unexpected write target")
+    assert receiver_issue("foo(1).bar, y =", 14, 15, "expected an expression after `=`")
+    for source in ["y, foo(1).", "y, foo( = 1", "foo(1., y = 1", "y, foo do |a| a.bar = 1", "y, begin", "y, ->",
+                   "foo {.bar, y = 1", "y, foo(1)[ = 1"] {
+        assert !parse_ruby(source).issues.is_empty()
+    }
+}
+
+test "written receivers keep the constant, safe navigation and index checks" {
+    assert receiver_issue("def m; foo(1)::Bar, y = 1, 2; end", 7, 18, "dynamic constant assignment")
+    for source in ["foo(1)&.bar, y = 1, 2", "y, foo(1)&.bar = 1, 2"] {
+        let start: u64 = if source.starts_with("y") { 3 } else { 0 }
+        assert receiver_issue(source, start, start + 11, "&. inside multiple assignment destination")
+        let legacy = parse_versioned(source, RubyVersion { major: 3, minor: 2 })
+        assert receiver_text(source, legacy.issues[0].span) == "&."
+    }
+    for source in ["foo(1)[k: 1], y = 1, 2", "y, foo(1)[&b] = 1, 2"] {
+        assert parse_ruby(source).issues.len() == 1
+        assert parse_versioned(source, RubyVersion { major: 3, minor: 3 }).issues.is_empty()
+    }
+}
