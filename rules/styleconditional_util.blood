@@ -52,11 +52,12 @@ priv struct SicModel {
     sig: Vec<u64>
     raw_to_sig: Vec<u64>
     lines: Vec<u64>
-    tok_lines: Vec<u64>
     line_starts: Vec<u64>
     blocks: Vec<SicBlock>
     open_block: Vec<u64>
     ternaries: Vec<SicTernary>
+    // Positions of trailing if, unless, while and until, in source order.
+    modifiers: Vec<u64>
 }
 
 priv struct SicSegment {
@@ -118,30 +119,6 @@ priv fn sic_line_text(ctx: RuleContext, model: SicModel, line: u64) -> view str 
     if end < start { return ctx.source[0..0] }
     if end > start && ctx.source.byte(end - 1) == '\r' { return ctx.source[start..end - 1] }
     ctx.source[start..end]
-}
-
-priv fn sic_tok_lines(tokens: [sweep.mainspring.Token]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let line: u64 = 1
-    for token in tokens {
-        out.push(line)
-        let at: u64 = 0
-        while at < token.text.len() {
-            if token.text.byte(at) == '\n' { line += 1 }
-            at += 1
-        }
-    }
-    out
-}
-
-priv fn sic_sig_of(tokens: [sweep.mainspring.Token]) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < tokens.len() {
-        if !sic_is_trivia(tokens[i].kind) { out.push(i) }
-        i += 1
-    }
-    out
 }
 
 priv fn sic_text(ctx: RuleContext, sig: [u64], pos: u64) -> view str {
@@ -636,6 +613,8 @@ priv fn sic_scan_blocks(ctx: RuleContext, model: SicModel) -> (Vec<SicBlock>, Ve
         let tok = ctx.syntax.tokens[sig[i]]
         let text = tok.text
         let kind = tok.kind
+        // No other token can open, divide or close a block.
+        if !(kind is .Keyword) && text != "end" && text != "{" && text != "}" { i += 1; continue }
         let is_member = sic_member_before(ctx, sig, i)
         let is_label = sic_label_before_colon(ctx, sig, i)
         if !is_member && !is_label && (text == "end" || text == "}") {
@@ -728,39 +707,39 @@ priv fn sic_scan_blocks(ctx: RuleContext, model: SicModel) -> (Vec<SicBlock>, Ve
 }
 
 priv fn sic_build_model(ctx: RuleContext) -> SicModel {
-    let tokens = ctx.syntax.tokens
-    let sig = sic_sig_of(tokens)
-    let tok_lines = sic_tok_lines(tokens)
-    let lines: Vec<u64> = []
-    for idx in sig { lines.push(tok_lines[idx]) }
+    let line_starts = sic_line_starts(ctx.source)
+    let sig: Vec<u64> = []
     let raw_to_sig: Vec<u64> = []
+    let lines: Vec<u64> = []
+    let line: u64 = 1
     let i: u64 = 0
-    while i < tokens.len() {
-        raw_to_sig.push(SIC_NONE)
+    // Tokens cover the source in order, so one cursor can follow the lines.
+    for token in ctx.syntax.tokens {
+        if sic_is_trivia(token.kind) {
+            raw_to_sig.push(SIC_NONE)
+        } else {
+            while line < line_starts.len() && line_starts[line] <= token.span.start { line += 1 }
+            raw_to_sig.push(sig.len())
+            sig.push(i)
+            lines.push(line)
+        }
         i += 1
     }
-    let k: u64 = 0
-    while k < sig.len() {
-        raw_to_sig[sig[k]] = k
-        k += 1
-    }
-    let draft = SicModel {
-        sig, raw_to_sig, lines, tok_lines,
-        line_starts: sic_line_starts(ctx.source),
-        blocks: [], open_block: [], ternaries: [],
-    }
-    let scanned = sic_scan_blocks(ctx, draft)
     let model = SicModel {
-        sig: draft.sig, raw_to_sig: draft.raw_to_sig, lines: draft.lines,
-        tok_lines: draft.tok_lines, line_starts: draft.line_starts,
-        blocks: scanned.0, open_block: scanned.1, ternaries: [],
+        sig, raw_to_sig, lines, line_starts,
+        blocks: [], open_block: [], ternaries: [], modifiers: [],
     }
+    let scanned = sic_scan_blocks(ctx, model)
+    model.blocks = scanned.0
+    model.open_block = scanned.1
+    let modifiers: Vec<u64> = []
+    for pos in 0..model.sig.len() {
+        if sic_is_modifier_keyword(ctx, model, pos) { modifiers.push(pos) }
+    }
+    model.modifiers = modifiers
     let ternaries = sic_find_ternaries(ctx, model)
-    SicModel {
-        sig: model.sig, raw_to_sig: model.raw_to_sig, lines: model.lines,
-        tok_lines: model.tok_lines, line_starts: model.line_starts,
-        blocks: model.blocks, open_block: model.open_block, ternaries,
-    }
+    model.ternaries = ternaries
+    model
 }
 
 priv fn sic_edits_sorted(edits: Vec<SicEdit>) -> Vec<SicEdit> {
@@ -911,25 +890,30 @@ priv fn sic_block_span(ctx: RuleContext, model: SicModel, block_idx: u64) -> (u6
     (b.span_start, b.span_end)
 }
 
-priv fn sic_direct_statements(ctx: RuleContext, start: u64, end: u64) -> Vec<sweep.mainspring.Span> {
-    let inside: Vec<sweep.mainspring.Span> = []
-    for s in ctx.syntax.statements {
-        if s.start >= start && s.end <= end { inside.push(s) }
+// Statements are ordered by start, with each parent before its children.
+priv fn sic_first_statement(ctx: RuleContext, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ctx.syntax.statements.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ctx.syntax.statements[mid].start < offset { lo = mid + 1 } else { hi = mid }
     }
+    lo
+}
+
+// Outermost statements lying entirely inside the range.
+priv fn sic_direct_statements(ctx: RuleContext, start: u64, end: u64) -> Vec<sweep.mainspring.Span> {
     let out: Vec<sweep.mainspring.Span> = []
-    let i: u64 = 0
-    while i < inside.len() {
-        let contained = false
-        let j: u64 = 0
-        while j < inside.len() {
-            if i != j && inside[j].start <= inside[i].start && inside[i].end <= inside[j].end
-                && (inside[j].start < inside[i].start || inside[i].end < inside[j].end) {
-                contained = true
-            }
-            j += 1
-        }
-        if !contained { out.push(inside[i]) }
+    // The first statement reaching furthest right contains any later one
+    // that ends no further. Two entries with the same span are both kept.
+    let widest = sweep.mainspring.Span { start: 0, end: 0 }
+    let i = sic_first_statement(ctx, start)
+    while i < ctx.syntax.statements.len() && ctx.syntax.statements[i].start < end {
+        let s = ctx.syntax.statements[i]
         i += 1
+        if s.end > end { continue }
+        if s.end > widest.end || s == widest { out.push(s) }
+        if s.end > widest.end { widest = s }
     }
     out
 }
@@ -1158,18 +1142,35 @@ priv fn sic_find_closing_keyword(ctx: RuleContext, model: SicModel, open_pos: u6
     SIC_NONE
 }
 
+// Blocks are ordered by opener. Anything enclosing this position is the last
+// block opened before it or one of that block's parents.
 priv fn sic_enclosing_block(model: SicModel, pos: u64) -> u64 {
-    let found: u64 = SIC_NONE
-    let i: u64 = 0
-    while i < model.blocks.len() {
-        let b_open = model.blocks[i].open
-        let b_close = model.blocks[i].close
-        if b_close != SIC_NONE && b_open < pos && pos < b_close {
-            if found == SIC_NONE || b_open > model.blocks[found].open { found = i }
-        }
-        i += 1
+    let lo: u64 = 0
+    let hi = model.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if model.blocks[mid].open < pos { lo = mid + 1 } else { hi = mid }
+    }
+    let found = if lo > 0 { lo - 1 } else { SIC_NONE }
+    while found != SIC_NONE {
+        let close = model.blocks[found].close
+        if close != SIC_NONE && pos < close { break }
+        found = model.blocks[found].parent
     }
     found
+}
+
+// The if or unless block occupying exactly this span.
+priv fn sic_conditional_block_at(ctx: RuleContext, model: SicModel, span: sweep.mainspring.Span) -> u64 {
+    let lo: u64 = 0
+    let hi = model.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sic_start_byte(ctx, model, model.blocks[mid].open) < span.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < model.blocks.len() && (model.blocks[lo].kind is .If | .Unless)
+        && model.blocks[lo].span_start == span.start && model.blocks[lo].span_end == span.end { return lo }
+    SIC_NONE
 }
 
 priv fn sic_block_is_def_like(ctx: RuleContext, model: SicModel, block_idx: u64) -> bool {
