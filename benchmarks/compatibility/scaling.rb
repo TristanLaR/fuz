@@ -2,9 +2,10 @@
 
 # Measure the method visibility walk without hiding slow files in a
 # many-file average. A matching report is a prerequisite at each size.
-ENV["RUNS"] ||= "5"
+ENV["RUNS"] ||= "24"
 require_relative "../run"
 require_relative "full_diagnostics"
+require_relative "measurement"
 
 module MethodScaling
   module_function
@@ -53,9 +54,8 @@ module MethodScaling
     expected = gold.tally
     commands.except(:rubocop).each { |tool, command| sample(env, dir, tool, command, expected) }
     samples = commands.keys.to_h { |tool| [tool, []] }
-    orders = commands.keys.permutation.to_a
-    REPS.times do |round|
-      orders[round % orders.size].each do |tool|
+    1.upto(REPS) do |round|
+      Measurement.order(commands.keys, round).each do |tool|
         samples.fetch(tool) << sample(env, dir, tool, commands.fetch(tool), expected).first
       end
     end
@@ -91,9 +91,15 @@ if $PROGRAM_NAME == __FILE__
     started_utc: Time.now.utc.iso8601, rule: MethodScaling::RULE, cache: false, runs: REPS, warmups: 1,
     ruby: RUBY_DESCRIPTION, rubocop: Gem.loaded_specs.fetch("rubocop").version.to_s, target_ruby: "3.4",
     binaries: identity.call, runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
+    measurement_sha256: Digest::SHA256.file(File.join(__dir__, "measurement.rb")).hexdigest,
+    corpus_runner_sha256: Digest::SHA256.file(File.expand_path("../run.rb", __dir__)).hexdigest,
+    validation_sha256: Digest::SHA256.file(File.join(__dir__, "full_diagnostics.rb")).hexdigest,
+    lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest,
+    load_averages: { before: Measurement.load_averages },
     machine: Etc.uname.slice(:sysname, :release, :machine), logical_cpus: Etc.nprocessors
   }
   report[:shapes] = Bundler.with_unbundled_env { MethodScaling.run(binaries) }
+  report[:load_averages][:after] = Measurement.load_averages
   abort "Binaries changed" unless identity.call == report[:binaries]
   puts JSON.pretty_generate(report.merge(finished_utc: Time.now.utc.iso8601))
 end
