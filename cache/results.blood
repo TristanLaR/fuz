@@ -7,6 +7,8 @@ priv struct CachePlan {
     root: str = ""
     limit: u64 = 0
     policy: str = ""
+    selected: Set<str> = Set.new()
+    filtered: Set<str> = Set.new()
 }
 
 priv struct ResultSlot {
@@ -94,6 +96,33 @@ priv fn cache_directory(opts: CheckOptions, p: Project, create: bool) -> Option<
     .Some(dir)
 }
 
+// A check can explicitly include the cache itself as a source. Even if one
+// job avoids writing its own input, another job can reuse that same slot.
+// Disable the affected root before starting either serial or parallel jobs.
+priv fn cache_protect_inputs(mut roots: Set<str>, targets: [Target]) {
+    for target in targets {
+        if !target.absolute.ends_with(".json") { continue }
+        let name = std.path.file_name(target.absolute) ?? continue
+        if cache_file_name(name) { let _ = roots.insert(parent_directory(target.absolute)) }
+    }
+}
+
+priv fn cache_plans(ws: Workspace, opts: CheckOptions) -> Map<str, CachePlan> needs { std.sys.Fs } {
+    let plans: Map<str, CachePlan> = Map.new()
+    let protected: Set<str> = Set.new()
+    if opts.cache {
+        cache_protect_inputs(mut protected, ws.targets)
+        cache_protect_inputs(mut protected, ws.omitted)
+    }
+    for key in ws.projects.keys_view() {
+        let .Some(project) = ws.projects.get_view(key) else { continue }
+        let plan = cache_plan(project, opts)
+        if protected.contains(plan.root) { plan = CachePlan {} }
+        plans.insert(key.clone(), move plan)
+    }
+    move plans
+}
+
 priv fn cache_plan(project: Project, opts: CheckOptions) -> CachePlan needs { std.sys.Fs } {
     if !opts.cache || opts.engine_identity.is_empty() || opts.stdin || !(opts.fixes is .None) ||
         !(opts.command is .Check) || needs_project_index(project) { return CachePlan {} }
@@ -103,16 +132,38 @@ priv fn cache_plan(project: Project, opts: CheckOptions) -> CachePlan needs { st
     let root = cache_directory(opts, project, true) ?? return CachePlan {}
     let selected = project.codes.clone()
     selected.sort()
-    let fields: Vec<str> = [project.base.clone(), project.config.clone(), std.json.encode(selected),
-                             std.json.encode(project.options), "${opts.ignore_directives}", "${opts.rubocop}"]
-    CachePlan { root, limit, policy: cache_digest(std.json.encode(fields)) }
+    let fields: Vec<str> = [project.base.clone(), project.pattern_base.clone(), project.config.clone(),
+                             std.json.encode(selected), std.json.encode(project.options),
+                             "${opts.ignore_directives}", "${opts.rubocop}", "${opts.disable_uncorrectable}"]
+    let plan = CachePlan { root, limit, policy: cache_digest(std.json.encode(fields)) }
+    for code in selected { let _ = plan.selected.insert(code.clone()) }
+    for code in project.filtered { let _ = plan.filtered.insert(code.clone()) }
+    move plan
+}
+
+// Warm hits need only check the rules for which the entry has findings.
+// Building hundreds of enabled-cop and group entries per file is miss-only.
+priv fn cache_applies(plan: CachePlan, project: Project, registry: Registry, path: str, code: str) -> bool {
+    if !plan.selected.contains(code) { return false }
+    if !plan.filtered.contains(code) { return true }
+    let .Some(info) = registry.cops.get_view(code) else { return false }
+    applies_to(project, info, path, pattern_relative_path(project, path))
+}
+
+priv fn cache_selected(plan: CachePlan, project: Project, registry: Registry, path: str,
+                       diagnostics: [Diagnostic]) -> bool {
+    for d in diagnostics {
+        if !cache_applies(plan, project, registry, path, d.code) { return false }
+    }
+    true
 }
 
 priv fn decode_record(path: str) -> Option<CacheRecord> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) ?? return .None
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CACHE_PACK_LIMIT) ?? return .None
     let text = bytes.to_str() ?? return .None
     let record = std.json.decode<CacheRecord>(text) ?? return .None
-    if record.version != "sweep-v1" || record.key.len() != 64 || record.route.len() != 64 { return .None }
+    if record.version != "sweep-v1" || record.key.len() != 64 || record.route.len() != 64 ||
+        std.json.encode(record) != text { return .None }
     .Some(record)
 }
 
@@ -120,28 +171,38 @@ priv fn cache_checksum(route: str, key: str, diagnostics: Vec<Diagnostic>) -> st
     cache_digest("$route:$key:${std.json.encode(diagnostics)}")
 }
 
-priv fn cached_diagnostics(move record: CacheRecord, policy: FilePolicy, source: str) -> Option<Vec<Diagnostic>> {
-    if cache_checksum(record.route, record.key, record.diagnostics) != record.checksum { return .None }
-    for d in record.diagnostics {
-        if !policy.selected.contains(d.code) || d.corrected || d.edition != 0 || severity_rank(d.severity) == 0 ||
+priv fn cached_diagnostics(move diagnostics: Vec<Diagnostic>, source: str) -> Option<Vec<Diagnostic>> {
+    for d in diagnostics {
+        if d.corrected || d.edition != 0 || severity_rank(d.severity) == 0 ||
             !valid_offsets(source, d.start, d.end) { return .None }
         if d.edit is .Some(e) {
             if !valid_offsets(source, e.start, e.end) { return .None }
         }
     }
-    .Some(record.diagnostics)
+    .Some(move diagnostics)
 }
 
 // A small, bounded linear probe keeps colliding files in the cache without
 // creating new entries on every edit. Unrecognized files and links are never
 // replacement candidates, even when their names happen to match a slot.
-priv fn cache_read(plan: CachePlan, target: Target, policy: FilePolicy, engine: str,
-                   source: str, mut slot: ResultSlot) -> Option<Vec<Diagnostic>> needs { std.sys.Fs } {
+priv fn cache_read(plan: CachePlan, target: Target, mode: str, engine: str,
+                   source: str, job: CacheJob, shards: [CacheShard], mut slot: ResultSlot)
+    -> Option<Vec<Diagnostic>> needs { std.sys.Fs } {
     if plan.limit == 0 { return .None }
+    if job.shard is .Some(id) {
+        let shard = shards[id]
+        if shard.slot.path.is_empty() || shard.slot.path == target.absolute { return .None }
+        slot.route = job.route.clone()
+        slot.key = cache_digest("$engine:${slot.route}:$mode:${cache_digest(source)}")
+        let index = shard.by_route.get(slot.route) ?? return .None
+        let item = shard.items[index]
+        if item.address.key != slot.key { return .None }
+        let diagnostics = std.json.decode<Vec<Diagnostic>>(item.body) ?? return .None
+        return cached_diagnostics(move diagnostics, source)
+    }
     let fields: Vec<str> = [plan.policy.clone(), target.file.clone(), target.absolute.clone()]
     let name = std.crypto.sha256(std.bytes.of_str(std.json.encode(fields)))
     slot.route = std.enc.hex_32(name)
-    let mode = setting(policy.options, "Sweep.FileMode", "")
     slot.key = cache_digest("$engine:${slot.route}:$mode:${cache_digest(source)}")
     let index: u64 = 0
     for i in 0..8 { index = (index << 8) | name[i].to_u64() }
@@ -167,8 +228,10 @@ priv fn cache_read(plan: CachePlan, target: Target, policy: FilePolicy, engine: 
         if record.route == slot.route {
             slot.path = path
             slot.previous = .Some(stat)
-            if record.key != slot.key { return .None }
-            return cached_diagnostics(move record, policy, source)
+            if record.key != slot.key || cache_checksum(record.route, record.key, record.diagnostics) != record.checksum {
+                return .None
+            }
+            return cached_diagnostics(move record.diagnostics, source)
         }
         if slot.path.is_empty() && cache_checksum(record.route, record.key, record.diagnostics) == record.checksum {
             slot.path = path
@@ -187,13 +250,25 @@ priv fn cache_unchanged(slot: ResultSlot) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn cache_store(slot: ResultSlot, result: CheckedFile) needs { std.sys.Fs } {
-    if slot.path.is_empty() || is_incomplete(result) || result.updated.is_some() || !result.corrected.is_empty() { return }
+priv fn cache_store(slot: ResultSlot, result: CheckedFile, packed: bool)
+    -> Option<CacheItem> needs { std.sys.Fs } {
+    if slot.key.is_empty() || is_incomplete(result) || result.updated.is_some() || !result.corrected.is_empty() { return .None }
+    if packed {
+        let body = std.json.encode(result.diagnostics)
+        if body.len() + 512 > CACHE_PACK_LIMIT { return .None }
+        let checksum = cache_item_sum(slot.route, slot.key, body)
+        let address = CacheAddress { route: slot.route.clone(), key: slot.key.clone(), checksum }
+        return .Some(CacheItem { address, body, fresh: true })
+    }
     let checksum = cache_checksum(slot.route, slot.key, result.diagnostics)
     let record = CacheRecord { version: "sweep-v1", route: slot.route.clone(), key: slot.key.clone(), checksum,
                                diagnostics: result.diagnostics.clone() }
-    let text = std.json.encode(record)
-    if text.len() > 4194304 { return }
+    if !slot.path.is_empty() { cache_commit(slot, std.json.encode(record)) }
+    .None
+}
+
+priv fn cache_commit(slot: ResultSlot, text: str) needs { std.sys.Fs } {
+    if text.len() > CACHE_PACK_LIMIT { return }
     let staged = std.sys.AtomicFile.create(slot.path, 0o600) ?? return
     let _ = staged.write_all(text) ?? {
         std.sys.AtomicFile.abort(move staged)
@@ -216,8 +291,8 @@ priv fn cache_clean(opts: CheckOptions) -> Outcome needs { std.sys.Fs } {
         if !settings.issues.is_empty() { return error_outcome(.Human, config, "ConfigurationError", settings.issues[0].message) }
         project.base = parent_directory(config)
         for item in settings.entries {
-            if item.section == "AllCops" && item.key == "CacheRootDirectory" {
-                project.options.insert("AllCops.CacheRootDirectory", item.values.clone())
+            if item.section == "AllCops" && (item.key == "CacheRootDirectory" || item.key == "AllowSymlinksInCacheRootDirectory") {
+                project.options.insert("AllCops.${item.key}", item.values.clone())
             }
         }
     }
@@ -225,12 +300,22 @@ priv fn cache_clean(opts: CheckOptions) -> Outcome needs { std.sys.Fs } {
     if cache_directory(opts, project, false) is .Some(dir) {
         let entries = std.sys.Fs.list(dir) ?? return error_outcome(.Human, dir, "IOError", "cannot list cache files")
         for item in entries {
-            if !(item.kind is .File) || !item.name.starts_with("results-") || !item.name.ends_with(".json") { continue }
+            if !(item.kind is .File) || !cache_file_name(item.name) { continue }
             let path = std.path.join(dir, item.name)
-            let record = decode_record(path) ?? continue
-            if cache_checksum(record.route, record.key, record.diagnostics) != record.checksum { continue }
+            let previous = std.sys.Fs.lstat(path) ?? continue
+            if !(previous.kind is .File) { continue }
+            let count: u64 = 1
+            if item.name.starts_with("results-pack-") {
+                let pack = cache_load_pack(path, true) ?? continue
+                count = pack.len()
+            } else {
+                let record = decode_record(path) ?? continue
+                if cache_checksum(record.route, record.key, record.diagnostics) != record.checksum { continue }
+            }
+            // A concurrent replacement no longer belongs to the snapshot we checked.
+            if !cache_unchanged(ResultSlot { path: path.clone(), previous: .Some(previous) }) { continue }
             let _ = std.sys.Fs.remove(path) ?? return error_outcome(.Human, path, "IOError", "cannot remove cache file")
-            cleared += 1
+            cleared += count
         }
     }
     Outcome { exit_code: 0, stdout: "Removed $cleared cached results.\n" }

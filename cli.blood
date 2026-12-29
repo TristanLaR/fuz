@@ -12,7 +12,8 @@ priv fn validate_rules(rules: Vec<str>) -> Option<str> {
     validate_selectors(build_registry(), rules, false)
 }
 
-priv fn inspect_target(target: Target, project: Project, registry: Registry, opts: CheckOptions, plan: CachePlan)
+priv fn inspect_target(target: Target, project: Project, registry: Registry, opts: CheckOptions,
+                       plan: CachePlan, job: CacheJob, shards: [CacheShard], mut pending: Option<CacheItem>)
     -> CheckedFile needs { std.sys.Fs, std.sys.Stdio } {
     let raw = try { read_source_bytes(target.file, opts.stdin)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -27,6 +28,20 @@ priv fn inspect_target(target: Target, project: Project, registry: Registry, opt
             return failed_file(target.file, code, message)
         },
     }
+    let slot = ResultSlot {}
+    let mode = ""
+    if plan.limit > 0 {
+        if cache_applies(plan, project, registry, target.absolute, "Lint/ScriptPermission") {
+            let stat = std.sys.Fs.lstat(target.file) ?? return failed_file(target.file, "IOError", "cannot stat file")
+            mode = std.text.show(stat.mode & 0o777)
+        }
+        if cache_read(plan, target, mode, opts.engine_identity, source, job, shards, mut slot) is .Some(diagnostics) &&
+            cache_selected(plan, project, registry, target.absolute, diagnostics) {
+            if opts.debug { let _ = std.sys.Stdio.write_err_bytes("Cache hit: ${target.file}\n") ?? () }
+            return CheckedFile { file: target.file.clone(), source: move source, diagnostics }
+        }
+        if opts.debug { let _ = std.sys.Stdio.write_err_bytes("Cache miss: ${target.file}\n") ?? () }
+    }
     let policy = policy_for(project, target.absolute, registry, opts)
     if opts.stdin {
         let overlay = inspect_overlay(target.file, target.absolute, move source, registry, project, policy, opts.fixes)
@@ -34,18 +49,14 @@ priv fn inspect_target(target: Target, project: Project, registry: Registry, opt
         return prepare_write(move overlay, move raw, directive, true)
     }
     if policy.selected.contains("Lint/ScriptPermission") {
-        let stat = std.sys.Fs.lstat(target.file) ?? return failed_file(target.file, "IOError", "cannot stat file")
-        let mode = stat.mode & 0o777
-        policy.options.insert("Sweep.FileMode", ["$mode"])
+        if mode.is_empty() {
+            let stat = std.sys.Fs.lstat(target.file) ?? return failed_file(target.file, "IOError", "cannot stat file")
+            mode = std.text.show(stat.mode & 0o777)
+        }
+        policy.options.insert("Sweep.FileMode", [mode])
     }
-    let slot = ResultSlot {}
-    if cache_read(plan, target, policy, opts.engine_identity, source, mut slot) is .Some(diagnostics) {
-        if opts.debug { let _ = std.sys.Stdio.write_err_bytes("Cache hit: ${target.file}\n") ?? () }
-        return CheckedFile { file: target.file.clone(), source: move source, diagnostics }
-    }
-    if opts.debug && plan.limit > 0 { let _ = std.sys.Stdio.write_err_bytes("Cache miss: ${target.file}\n") ?? () }
     let result = inspect_source(target.file, move source, registry, policy, opts.fixes)
-    cache_store(slot, result)
+    pending = cache_store(slot, result, job.shard.is_some())
     if policy.options.contains("Sweep.FileMode") && (opts.fixes is .Safe | .Unsafe) && !is_incomplete(result) {
         project_script_mode(mut result, policy, opts.fixes)
     }
@@ -55,16 +66,24 @@ priv fn inspect_target(target: Target, project: Project, registry: Registry, opt
 // Workers share only the resolved policy, cache plans and immutable index.
 // Their results retain target order. All source writes and report limits are
 // applied on the caller after every inspection has finished.
-priv fn inspect_files(ws: Workspace, registry: Registry, opts: CheckOptions, plans: Map<str, CachePlan>)
-    -> Vec<CheckedFile> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(ws.targets, 1) { (target: Target) -> CheckedFile =>
+priv struct Inspection {
+    file: CheckedFile
+    pending: Option<CacheItem> = .None
+}
+
+priv fn inspect_files(ws: Workspace, registry: Registry, opts: CheckOptions, plans: Map<str, CachePlan>,
+                      batch: CacheBatch) -> Vec<Inspection> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(batch.jobs, 1) { (job: CacheJob) -> Inspection =>
+        let target = ws.targets[job.index]
         let .Some(project) = ws.projects.get_view(target.config) else {
-            return failed_file(target.file, "InternalError", "cannot resolve file configuration")
+            return Inspection { file: failed_file(target.file, "InternalError", "cannot resolve file configuration") }
         }
         let .Some(plan) = plans.get_view(target.config) else {
-            return failed_file(target.file, "InternalError", "cannot resolve cache policy")
+            return Inspection { file: failed_file(target.file, "InternalError", "cannot resolve cache policy") }
         }
-        inspect_target(target, project, registry, opts, plan)
+        let pending: Option<CacheItem> = .None
+        let file = inspect_target(target, project, registry, opts, plan, job, batch.shards, mut pending)
+        Inspection { file, pending }
     }
 }
 
@@ -110,13 +129,16 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
     let invalid = false
     let pending = false
     let ruby = opts.target_ruby.clone()
-    let plans: Map<str, CachePlan> = Map.new()
-    for key in ws.projects.keys_view() {
-        let .Some(project) = ws.projects.get_view(key) else { continue }
-        plans.insert(key.clone(), cache_plan(project, opts))
-    }
+    let plans = cache_plans(ws, opts)
     let concurrent = opts.parallel && ws.targets.len() > 1 && !opts.stdin && !opts.fail_fast && !opts.debug
-    if concurrent { files = inspect_files(ws, registry, opts, plans) }
+    let batch = cache_batch(ws.targets, plans, concurrent)
+    if concurrent {
+        let inspections = inspect_files(ws, registry, opts, plans, batch)
+        for entry in move inspections {
+            if entry.pending is .Some(record) { cache_merge(mut batch, files.len(), move record) }
+            files.push(move entry.file)
+        }
+    }
     for index in 0..ws.targets.len() {
         let target = ws.targets[index]
         if ws.missing_argument is .Some(stop) && target.argument >= stop { break }
@@ -127,7 +149,9 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
             let .Some(plan) = plans.get_view(target.config) else {
                 return error_outcome(opts.format, target.file, "InternalError", "cannot resolve cache policy")
             }
-            files.push(inspect_target(target, project, registry, opts, plan))
+            let update: Option<CacheItem> = .None
+            files.push(inspect_target(target, project, registry, opts, plan, batch.jobs[index], batch.shards, mut update))
+            if update is .Some(record) { cache_merge(mut batch, index, move record) }
         }
         if ruby.is_empty() { ruby = setting(project.options, "AllCops.TargetRubyVersion", "2.7") }
         pending = pending || files[index].updated.is_some()
@@ -148,6 +172,7 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
         annotate_findings(mut files[index].corrected, project, opts)
         if status != 0 && opts.fail_fast { break }
     }
+    cache_flush(batch, concurrent)
     if ws.missing_argument.is_some() {
         return missing_report(opts, files, ws.targets.len() + 1, absolute_path(ws.cwd, ws.errors[0].file), ruby)
     }

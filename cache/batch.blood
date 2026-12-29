@@ -1,0 +1,119 @@
+namespace sweep
+
+// Route paths to a stable set of packs. A single-file check can reuse the
+// same entries as a full scan. Workers share an immutable snapshot, and the
+// caller merges new records in target order before committing each pack once.
+priv struct CacheJob {
+    index: u64 = 0
+    shard: Option<u64> = .None
+    route: str = ""
+}
+
+priv struct CacheGroup {
+    path: str
+    capacity: u64
+}
+
+priv struct CacheShard {
+    slot: ResultSlot = ResultSlot {}
+    capacity: u64 = 0
+    items: Vec<CacheItem> = []
+    by_route: Map<str, u64> = Map.new()
+    dirty: bool = false
+}
+
+priv struct CacheBatch {
+    jobs: Vec<CacheJob> = []
+    shards: Vec<CacheShard> = []
+}
+
+priv fn cache_load_shard(group: CacheGroup) -> CacheShard needs { std.sys.Fs } {
+    // Leave unknown contents and symlinks alone. Probe another name to recover
+    // from a truncated pack without treating arbitrary files as cache data.
+    for attempt in 0..CACHE_PACK_PROBES {
+        let path = "${group.path}-$attempt.json"
+        let stat = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    return CacheShard { slot: ResultSlot { path }, capacity: group.capacity }
+                }
+                continue
+            },
+        }
+        if !(stat.kind is .File) { continue }
+        let items = cache_load_pack(path, false) ?? continue
+        if items.len() > group.capacity { items.truncate(group.capacity) }
+        let by_route: Map<str, u64> = Map.new()
+        for i in 0..items.len() { by_route.insert(items[i].address.route.clone(), i) }
+        return CacheShard { slot: ResultSlot { path, previous: .Some(stat) }, capacity: group.capacity, items, by_route }
+    }
+    CacheShard {}
+}
+
+priv fn cache_batch(targets: [Target], plans: Map<str, CachePlan>, concurrent: bool) -> CacheBatch
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    let batch = CacheBatch {}
+    let ids: Map<str, u64> = Map.new()
+    let groups: Vec<CacheGroup> = []
+    for i in 0..targets.len() {
+        let target = targets[i]
+        let job = CacheJob { index: i }
+        if plans.get_view(target.config) is .Some(plan) && plan.limit >= 256 {
+            let fields: Vec<str> = [plan.policy.clone(), target.file.clone(), target.absolute.clone()]
+            let name = std.crypto.sha256(std.bytes.of_str(std.json.encode(fields)))
+            let count = std.num.min(CACHE_PACK_SHARDS, plan.limit / 16)
+            let part = name[0].to_u64() % count
+            let path = std.path.join(plan.root, "results-pack-$part")
+            let capacity = plan.limit / count + (if part < plan.limit % count { 1u64 } else { 0u64 })
+            let id = ids.get(path) ?? {
+                let n = groups.len()
+                ids.insert(path.clone(), n)
+                groups.push(CacheGroup { path, capacity })
+                n
+            }
+            groups[id].capacity = std.num.min(groups[id].capacity, capacity)
+            job.shard = .Some(id)
+            job.route = std.enc.hex_32(name)
+        }
+        batch.jobs.push(move job)
+    }
+    if concurrent && groups.len() > 1 {
+        batch.shards = std.tasks.par_map_dynamic(groups, 1) { (group: CacheGroup) -> CacheShard =>
+            cache_load_shard(group)
+        }
+    } else {
+        for group in groups { batch.shards.push(cache_load_shard(group)) }
+    }
+    move batch
+}
+
+priv fn cache_merge(mut batch: CacheBatch, index: u64, move item: CacheItem) {
+    let id = batch.jobs[index].shard ?? return
+    if batch.shards[id].by_route.lookup(item.address.route) is .Some(i) {
+        batch.shards[id].items[i] = move item
+    } else {
+        let i = batch.shards[id].items.len()
+        batch.shards[id].by_route.insert(item.address.route.clone(), i)
+        batch.shards[id].items.push(move item)
+    }
+    batch.shards[id].dirty = true
+}
+
+priv fn cache_flush_shard(shard: CacheShard) needs { std.sys.Fs } {
+    if !shard.dirty || shard.slot.path.is_empty() { return }
+    let text = cache_pack_text(shard.items, shard.capacity)
+    if !text.is_empty() { cache_commit(shard.slot, text) }
+}
+
+priv fn cache_flush(batch: CacheBatch, concurrent: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let dirty: u64 = 0
+    for shard in batch.shards { if shard.dirty { dirty += 1 } }
+    if concurrent && dirty > 1 {
+        let _ = std.tasks.par_map_dynamic(batch.shards, 1) { (shard: CacheShard) -> bool =>
+            cache_flush_shard(shard)
+            true
+        }
+    } else {
+        for shard in batch.shards { cache_flush_shard(shard) }
+    }
+}
