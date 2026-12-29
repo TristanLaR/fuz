@@ -1,0 +1,805 @@
+namespace sweep
+
+priv fn flow_unsafe_edit(code: str, msg: str, ds: u64, de: u64,
+                         es: u64, ee: u64, repl: str) -> Diagnostic {
+    let d = Diagnostic.new(code, msg, ds, de)
+    d.edit = .Some(Edit { start: es, end: ee, replacement: repl.clone(), safe: false })
+    d
+}
+
+priv fn flow_is_enumerable_method(name: str) -> bool {
+    match name {
+        "all?" | "any?" | "chain" | "chunk" | "chunk_while" | "collect"
+        | "collect_concat" | "count" | "cycle" | "detect" | "drop" | "drop_while"
+        | "each" | "each_cons" | "each_entry" | "each_slice" | "each_with_index"
+        | "each_with_object" | "entries" | "filter" | "find" | "find_all"
+        | "find_index" | "first" | "flat_map" | "grep" | "grep_v" | "group_by"
+        | "include?" | "inject" | "lazy" | "map" | "max" | "max_by" | "member?"
+        | "min" | "min_by" | "minmax" | "minmax_by" | "none?" | "one?"
+        | "partition" | "reduce" | "reject" | "reverse_each" | "select"
+        | "slice_after" | "slice_before" | "slice_when" | "sort" | "sort_by"
+        | "sum" | "take" | "take_while" | "to_a" | "to_h" | "uniq" | "zip" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_is_enumerator_method(name: str) -> bool {
+    match name {
+        "collect" | "collect_concat" | "detect" | "downto" | "each" | "find"
+        | "find_all" | "find_index" | "inject" | "loop" | "map!" | "map"
+        | "reduce" | "reject" | "reject!" | "reverse_each" | "select"
+        | "select!" | "times" | "upto" => true,
+        _ => name.starts_with("each_"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lint/LiteralAsCondition
+// ---------------------------------------------------------------------------
+
+priv fn flow_lac_msg(m: FModel, lit: u64) -> str {
+    "Literal `${flow_node_text(m, lit)}` appeared as a condition."
+}
+
+priv fn flow_lac_add(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    out.push(Diagnostic.new("Lint/LiteralAsCondition", flow_lac_msg(m, id),
+        m.nodes[id].b0, m.nodes[id].b1))
+}
+
+priv fn flow_lac_truthy(m: FModel, id: u64) -> bool {
+    if flow_kind(m, id) == .RangeLit { return false }
+    if flow_is_regexp_literal(m, id) { return false }
+    flow_is_truthy_literal(m, id)
+}
+
+priv fn flow_lac_ignored(m: FModel, id: u64, ignored: Vec<u64>) -> bool {
+    let p = flow_parent(m, id)
+    while p != FLOW_NONE {
+        if ignored.contains(p) { return true }
+        p = flow_parent(m, p)
+    }
+    false
+}
+
+priv fn flow_lac_is_prefix_bang(m: FModel, id: u64) -> bool {
+    if flow_kind(m, id) != .Call { return false }
+    if (m.nodes[id].flags & FLOW_F_UNARY) == 0 { return false }
+    let tok = m.nodes[id].t0
+    if tok == FLOW_NONE || tok >= m.toks.len() { return false }
+    m.toks[tok].text == "!"
+}
+
+priv fn flow_lac_handle(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    if id == FLOW_NONE { return }
+    if flow_is_literal(m, id) {
+        let p = flow_parent(m, id)
+        if p != FLOW_NONE && flow_kind(m, p) == .And { return }
+        flow_lac_add(m, id, mut out)
+        return
+    }
+    let k = flow_kind(m, id)
+    if k is .Call | .And | .Or | .Begin {
+        flow_lac_check_node(m, id, mut out)
+    }
+}
+
+priv fn flow_lac_check_node(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    if id == FLOW_NONE { return }
+    let k = flow_kind(m, id)
+    if flow_lac_is_prefix_bang(m, id) {
+        let recv = m.nodes[id].recv
+        if recv != FLOW_NONE { flow_lac_handle(m, recv, mut out) }
+        return
+    }
+    if k == .And || k == .Or {
+        for kid in m.nodes[id].kids {
+            if kid != FLOW_NONE { flow_lac_handle(m, kid, mut out) }
+        }
+        return
+    }
+    if k == .Begin && m.nodes[id].kids.len() == 1 {
+        flow_lac_handle(m, m.nodes[id].kids[0], mut out)
+    }
+}
+
+priv fn flow_lac_check_for_literal(m: FModel, call: u64, mut out: Vec<Diagnostic>) {
+    let cond = m.nodes[call].recv
+    if cond == FLOW_NONE { return }
+    if flow_is_literal(m, cond) {
+        flow_lac_add(m, cond, mut out)
+    } else {
+        flow_lac_check_node(m, cond, mut out)
+    }
+}
+
+priv fn flow_lac_void_rhs(m: FModel, id: u64) -> bool {
+    let cur = id
+    while cur != FLOW_NONE && flow_kind(m, cur) == .Begin {
+        let n = m.nodes[cur].kids.len()
+        if n == 0 { return false }
+        cur = m.nodes[cur].kids[n - 1]
+    }
+    cur != FLOW_NONE && (flow_kind(m, cur) is .Return | .Break | .Next)
+}
+
+priv fn flow_lac_ignored_ancestors(m: FModel, id: u64) -> bool {
+    flow_parent(m, id) != FLOW_NONE
+}
+
+priv fn flow_value_used(m: FModel, id: u64) -> bool {
+    let p = flow_parent(m, id)
+    if p == FLOW_NONE { return false }
+    let k = flow_kind(m, p)
+    if k is .ArrayLit | .Defined | .HashLit | .Pair | .RangeLit | .StringLit
+        | .SymbolLit | .When {
+        return flow_value_used(m, p)
+    }
+    if k is .Begin | .Kwbegin {
+        let n = m.nodes[p].kids.len()
+        if n == 0 { return false }
+        if m.nodes[p].kids[n - 1] != id { return false }
+        return flow_value_used(m, p)
+    }
+    if k is .For {
+        let n = m.nodes[p].kids.len()
+        let idx = n
+        let i: u64 = 0
+        while i < n {
+            if m.nodes[p].kids[i] == id { idx = i; break }
+            i += 1
+        }
+        if idx == 1 { return flow_value_used(m, p) }
+        return true
+    }
+    if k is .Case | .If | .CaseMatch {
+        let n = m.nodes[p].kids.len()
+        if n > 0 && m.nodes[p].kids[0] == id { return true }
+        return flow_value_used(m, p)
+    }
+    if k is .While | .Until | .WhilePost | .UntilPost {
+        let n = m.nodes[p].kids.len()
+        if n > 0 && m.nodes[p].kids[0] == id { return true }
+        return false
+    }
+    true
+}
+
+priv fn flow_removable(m: FModel, id: u64) -> bool {
+    if flow_value_used(m, id) { return false }
+    let p = flow_parent(m, id)
+    if p == FLOW_NONE { return true }
+    let pk = flow_kind(m, p)
+    if pk is .Begin | .Kwbegin | .When { return true }
+    if pk is .If {
+        if (m.nodes[p].flags & (FLOW_F_TERNARY | FLOW_F_MODIFIER)) != 0 { return false }
+        return m.nodes[p].t2 != FLOW_NONE
+    }
+    if pk is .While | .Until {
+        return m.nodes[p].t2 != FLOW_NONE
+    }
+    false
+}
+
+priv fn flow_lac_only_space(m: FModel, a: u64, b: u64) -> bool {
+    if a > b || b > m.src.len() { return false }
+    let i = a
+    while i < b {
+        let c = m.src.byte(i)
+        if !(c == ' ' || c == '\t' || c == '\n' || c == '\r') { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn flow_lac_commented_source(m: FModel, id: u64, edit_end: u64) -> str {
+    if id == FLOW_NONE { return "" }
+    let start = m.nodes[id].b0
+    let stop = m.nodes[id].b1
+    let i = m.comments.len()
+    while i > 0 {
+        i -= 1
+        let span = m.comments[i]
+        // A trailing comment outside the edit already survives in the source.
+        if span.start >= stop && span.end <= edit_end
+            && flow_line_of(m, stop) == flow_line_of(m, span.start)
+            && flow_lac_only_space(m, stop, span.start) {
+            stop = span.end
+        }
+        if span.end > start { continue }
+        if flow_lac_only_space(m, span.end, start) { start = span.start }
+    }
+    if start >= stop { return flow_node_text(m, id) }
+    flow_slice(m, start, stop)
+}
+
+priv fn flow_lac_sub_first(src: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return src.clone() }
+    let at = src.find(needle) ?? src.len()
+    if at >= src.len() { return src.clone() }
+    let out = src[..at].clone()
+    out.push(replacement)
+    let after = at + needle.len()
+    if after < src.len() { out.push(src[after..].clone()) }
+    out
+}
+
+priv fn flow_lac_on_bool(m: FModel, id: u64, mut ignored: Vec<u64>,
+                         mut out: Vec<Diagnostic>) {
+    let lhs = flow_kid(m, id, 0)
+    let rhs = flow_kid(m, id, 1)
+    if lhs == FLOW_NONE || rhs == FLOW_NONE { return }
+    let k = flow_kind(m, id)
+    let hit = if k == .And { flow_lac_truthy(m, lhs) } else { flow_is_falsey_literal(m, lhs) }
+    if !hit { return }
+    let msg = flow_lac_msg(m, lhs)
+    let ds = m.nodes[lhs].b0
+    let de = m.nodes[lhs].b1
+    let d = Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de)
+    if !flow_lac_void_rhs(m, rhs) && !flow_lac_ignored(m, id, ignored) {
+        let repl = flow_node_text(m, rhs)
+        let fixed = Diagnostic.edit("Lint/LiteralAsCondition",
+            flow_lac_msg(m, lhs), ds, de, m.nodes[id].b0, m.nodes[id].b1, repl)
+        ignored.push(id)
+        out.push(fixed)
+        return
+    }
+    out.push(d)
+}
+
+priv fn flow_lac_on_if(m: FModel, id: u64, mut ignored: Vec<u64>,
+                       mut out: Vec<Diagnostic>) {
+    let cond = flow_kid(m, id, 0)
+    if cond == FLOW_NONE { return }
+    if !flow_is_falsey_literal(m, cond) && !flow_lac_truthy(m, cond) { return }
+    let keyword = if m.nodes[id].t0 != FLOW_NONE { flow_text(m, m.nodes[id].t0) } else { "" }
+    let is_unless = keyword == "unless"
+    let is_elsif = keyword == "elsif"
+    let is_ternary = (m.nodes[id].flags & FLOW_F_TERNARY) != 0
+    let result = if is_unless { flow_is_falsey_literal(m, cond) }
+        else { flow_lac_truthy(m, cond) }
+    let if_branch = flow_kid(m, id, 1)
+    let else_branch = flow_kid(m, id, 2)
+    let surviving = if result { if_branch } else { else_branch }
+    let has_else = m.nodes[id].t1 != FLOW_NONE && flow_text(m, m.nodes[id].t1) != ":"
+    if surviving == FLOW_NONE && (is_elsif || has_else) { return }
+    let msg = flow_lac_msg(m, cond)
+    let ds = m.nodes[cond].b0
+    let de = m.nodes[cond].b1
+    if flow_lac_ignored(m, id, ignored) {
+        out.push(Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de))
+        return
+    }
+    let elsif_conditional = else_branch != FLOW_NONE && flow_kind(m, else_branch) == .If
+        && (m.nodes[else_branch].t0 != FLOW_NONE
+            && flow_text(m, m.nodes[else_branch].t0) == "elsif")
+    let new_node = if is_elsif && result {
+        "else\n  ${flow_lac_commented_source(m, if_branch, m.nodes[id].b1)}"
+    } else if is_elsif && !result {
+        "else\n  ${flow_node_text(m, else_branch)}"
+    } else if if_branch != FLOW_NONE && result {
+        flow_node_text(m, if_branch)
+    } else if elsif_conditional {
+        let esrc = flow_node_text(m, else_branch)
+        "${flow_lac_sub_first(esrc, "elsif", "if")}\nend"
+    } else if has_else || is_ternary {
+        flow_node_text(m, else_branch)
+    } else if flow_removable(m, id) {
+        ""
+    } else {
+        "nil"
+    }
+    out.push(Diagnostic.edit("Lint/LiteralAsCondition", msg, ds, de,
+        m.nodes[id].b0, m.nodes[id].b1, new_node))
+    ignored.push(id)
+}
+
+priv fn flow_lac_orphans_control(m: FModel, loop_id: u64) -> bool {
+    let body = flow_kid(m, loop_id, 1)
+    if body == FLOW_NONE { return false }
+    let all = flow_collect_tree(m, body)
+    for id in all {
+        let k = flow_kind(m, id)
+        if !(k is .Next | .Break | .Redo) { continue }
+        let cur = flow_parent(m, id)
+        let inner = false
+        while cur != FLOW_NONE && cur != loop_id {
+            let ck = flow_kind(m, cur)
+            if ck is .Block | .While | .Until | .WhilePost | .UntilPost | .For {
+                inner = true
+                break
+            }
+            cur = flow_parent(m, cur)
+        }
+        if !inner { return true }
+    }
+    false
+}
+
+priv fn flow_lac_loop_body_text(m: FModel, loop_id: u64) -> str {
+    let body = flow_kid(m, loop_id, 1)
+    if body == FLOW_NONE { return "" }
+    let bk = flow_kind(m, body)
+    if bk != .Begin && bk != .Kwbegin { return flow_node_text(m, body) }
+    let out = ""
+    let n = m.nodes[body].kids.len()
+    let i: u64 = 0
+    while i < n {
+        let kid = m.nodes[body].kids[i]
+        if kid != FLOW_NONE {
+            if !out.is_empty() { out.push("\n") }
+            out.push(flow_node_text(m, kid))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn flow_lac_on_while(m: FModel, id: u64, is_until: bool, is_post: bool,
+                          mut ignored: Vec<u64>, mut out: Vec<Diagnostic>) {
+    let cond = flow_kid(m, id, 0)
+    if cond == FLOW_NONE { return }
+    let src = flow_node_text(m, cond)
+    if !is_until && src == "true" { return }
+    if is_until && src == "false" { return }
+    let truthy = flow_lac_truthy(m, cond)
+    let falsey = flow_is_falsey_literal(m, cond)
+    if !truthy && !falsey { return }
+    let msg = flow_lac_msg(m, cond)
+    let ds = m.nodes[cond].b0
+    let de = m.nodes[cond].b1
+    let base = Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de)
+    if flow_lac_ignored(m, id, ignored) { out.push(base); return }
+    if is_post {
+        let d = base
+        let edit = false
+        if !is_until && truthy {
+            let full = flow_node_text(m, id)
+            let repl = flow_lac_sub_first(full, src, "true")
+            d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+                m.nodes[id].b0, m.nodes[id].b1, repl)
+            edit = true
+        } else if !is_until && falsey {
+            if !flow_lac_orphans_control(m, id) {
+                let repl = flow_lac_loop_body_text(m, id)
+                d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+                    m.nodes[id].b0, m.nodes[id].b1, repl)
+                edit = true
+            }
+        } else if is_until && falsey {
+            let full = flow_node_text(m, id)
+            let repl = flow_lac_sub_first(full, src, "false")
+            d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+                m.nodes[id].b0, m.nodes[id].b1, repl)
+            edit = true
+        } else {
+            if !flow_lac_orphans_control(m, id) {
+                let repl = flow_lac_loop_body_text(m, id)
+                d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+                    m.nodes[id].b0, m.nodes[id].b1, repl)
+                edit = true
+            }
+        }
+        if edit { ignored.push(id) }
+        out.push(d)
+        return
+    }
+    if !is_until && truthy {
+        if flow_lac_ignored(m, cond, ignored) { out.push(base); return }
+        out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+            ds, de, "true"))
+        ignored.push(cond)
+        return
+    }
+    if is_until && falsey {
+        if flow_lac_ignored(m, cond, ignored) { out.push(base); return }
+        out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+            ds, de, "false"))
+        ignored.push(cond)
+        return
+    }
+    let repl = if flow_removable(m, id) { "" } else { "nil" }
+    out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+        m.nodes[id].b0, m.nodes[id].b1, repl))
+    ignored.push(id)
+}
+
+priv fn flow_lac_check_case(m: FModel, cond: u64, mut out: Vec<Diagnostic>) {
+    if cond == FLOW_NONE { return }
+    if flow_kind(m, cond) == .ArrayLit && !flow_primitive_array(m, cond) { return }
+    if flow_is_dstr_literal(m, cond) { return }
+    flow_lac_handle(m, cond, mut out)
+}
+
+priv fn flow_lac_on_case(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    let cond = flow_kid(m, id, 0)
+    if cond != FLOW_NONE {
+        if !flow_is_falsey_literal(m, cond) && !flow_is_truthy_literal(m, cond) { return }
+        flow_lac_check_case(m, cond, mut out)
+        return
+    }
+    let n = m.nodes[id].kids.len()
+    let i: u64 = 1
+    while i < n {
+        let br = m.nodes[id].kids[i]
+        if br != FLOW_NONE && flow_kind(m, br) == .When {
+            let all_lit = true
+            let nc = m.nodes[br].kids.len()
+            if nc == 0 { all_lit = false }
+            for c in m.nodes[br].kids {
+                if c == FLOW_NONE || !flow_is_literal(m, c) { all_lit = false; break }
+            }
+            if all_lit {
+                let first = m.nodes[br].kids[0]
+                let last = m.nodes[br].kids[nc - 1]
+                let ds = m.nodes[first].b0
+                let de = m.nodes[last].b1
+                let src = flow_slice(m, ds, de)
+                let msg = "Literal `$src` appeared as a condition."
+                out.push(Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de))
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn flow_pattern_has_match_var(m: FModel, in_node: u64) -> bool {
+    let toks = flow_pattern_tokens(m, in_node)
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let tok_idx = toks[i]
+        let tok = m.toks[tok_idx]
+        if tok.kind is .Identifier {
+            let text = tok.text.clone()
+            if !text.is_empty() {
+                let first = text.byte(0)
+                if text == "_" || (first >= 'a' && first <= 'z') {
+                    // Pinned variables and symbol labels are not pattern bindings.
+                    let pinned = i > 0 && flow_is(m, toks[i - 1], "^")
+                    let label = i + 1 < n && flow_is(m, toks[i + 1], ":")
+                        && tok.end == m.toks[toks[i + 1]].start
+                    if !pinned && !label { return true }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn flow_lac_on_case_match(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    let cond = flow_kid(m, id, 0)
+    let n = m.nodes[id].kids.len()
+    if cond == FLOW_NONE {
+        let i: u64 = 1
+        while i < n {
+            let br = m.nodes[id].kids[i]
+            if br != FLOW_NONE && flow_kind(m, br) == .InPattern {
+                let cond_tok = flow_kid(m, br, 0)
+                let _ = cond_tok
+                let has_guard = m.nodes[br].t3 != FLOW_NONE
+                let a = m.nodes[br].t1
+                let b = m.nodes[br].t2
+                if !has_guard && a != FLOW_NONE && b != FLOW_NONE && a < b && b <= m.toks.len() {
+                    let pat_start = m.toks[a].start
+                    let pat_end = m.toks[b - 1].end
+                    let plain_literal = flow_lac_pattern_literal(m, a, b)
+                    if plain_literal {
+                        let src = flow_slice(m, m.nodes[br].b0, m.nodes[br].b1)
+                        let msg = "Literal `$src` appeared as a condition."
+                        out.push(Diagnostic.new("Lint/LiteralAsCondition", msg,
+                            m.nodes[br].b0, m.nodes[br].b1))
+                    }
+                    let _ = (pat_start, pat_end)
+                }
+            }
+            i += 1
+        }
+        return
+    }
+    let i: u64 = 1
+    while i < n {
+        let br = m.nodes[id].kids[i]
+        if br != FLOW_NONE && flow_kind(m, br) == .InPattern {
+            if flow_pattern_has_match_var(m, br) { return }
+        }
+        i += 1
+    }
+    if !flow_is_falsey_literal(m, cond) && !flow_is_truthy_literal(m, cond) { return }
+    flow_lac_check_case(m, cond, mut out)
+}
+
+priv fn flow_lac_pattern_literal(m: FModel, a: u64, b: u64) -> bool {
+    if a >= b { return false }
+    if b - a == 1 {
+        let tok = m.toks[a]
+        if tok.kind is .Number | .String | .Symbol { return true }
+        if tok.kind is .Keyword && (tok.text == "true" || tok.text == "false" || tok.text == "nil") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flow_check_literal_as_condition(m: FModel, ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let all = flow_collect_tree(m, m.root)
+    let ignored: Vec<u64> = []
+    for id in all {
+        let k = flow_kind(m, id)
+        if k == .And || k == .Or {
+            flow_lac_on_bool(m, id, mut ignored, mut out)
+        } else if k == .If {
+            flow_lac_on_if(m, id, mut ignored, mut out)
+        } else if k == .While {
+            flow_lac_on_while(m, id, false, false, mut ignored, mut out)
+        } else if k == .Until {
+            flow_lac_on_while(m, id, true, false, mut ignored, mut out)
+        } else if k == .WhilePost {
+            flow_lac_on_while(m, id, false, true, mut ignored, mut out)
+        } else if k == .UntilPost {
+            flow_lac_on_while(m, id, true, true, mut ignored, mut out)
+        } else if k == .Case {
+            flow_lac_on_case(m, id, mut out)
+        } else if k == .CaseMatch {
+            flow_lac_on_case_match(m, id, mut out)
+        } else if k == .Call {
+            if m.nodes[id].recv != FLOW_NONE && flow_call_method_name(m, id) == "!" {
+                flow_lac_check_for_literal(m, id, mut out)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lint/LiteralAssignmentInCondition
+// ---------------------------------------------------------------------------
+
+priv fn flow_litassign_all_literals(m: FModel, id: u64) -> bool {
+    if id == FLOW_NONE { return false }
+    let k = flow_kind(m, id)
+    if k == .StringLit && (flow_is_dstr_literal(m, id) || flow_is_xstr_literal(m, id)) {
+        return false
+    }
+    if k == .StringLit || k == .NumberLit || k == .SymbolLit || k == .TrueLit
+        || k == .FalseLit || k == .NilLit || k == .RangeLit { return true }
+    if k == .ArrayLit {
+        for kid in m.nodes[id].kids {
+            if kid == FLOW_NONE || !flow_litassign_all_literals(m, kid) { return false }
+        }
+        return true
+    }
+    if k == .HashLit {
+        for pair in m.nodes[id].kids {
+            if pair == FLOW_NONE { return false }
+            let pk = flow_kind(m, pair)
+            if pk == .Pair {
+                if !flow_litassign_all_literals(m, flow_kid(m, pair, 0))
+                    || !flow_litassign_all_literals(m, flow_kid(m, pair, 1)) { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn flow_litassign_rhs(m: FModel, id: u64) -> u64 {
+    if flow_kind(m, id) == .Assign && (m.nodes[id].flags & FLOW_F_SETTER) == 0 {
+        return flow_kid(m, id, 1)
+    }
+    if flow_kind(m, id) == .Masgn { return flow_kid(m, id, 1) }
+    FLOW_NONE
+}
+
+priv fn flow_litassign_yield(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    let k = flow_kind(m, id)
+    let is_equals = (k == .Assign && (m.nodes[id].flags & FLOW_F_SETTER) == 0) || k == .Masgn
+    if !is_equals { return }
+    let op = m.nodes[id].t1
+    if op == FLOW_NONE { return }
+    let rhs = flow_litassign_rhs(m, id)
+    if rhs == FLOW_NONE { return }
+    if !flow_litassign_all_literals(m, rhs) { return }
+    if flow_kind(m, rhs) == .ArrayLit && flow_kids_len(m, rhs) > 0
+        && flow_kind(m, flow_kid(m, rhs, 0)) == .Splat { return }
+    let ds = m.toks[op].start
+    let de = m.nodes[rhs].b1
+    let lit = flow_node_text(m, rhs)
+    let msg = "Don't use literal assignment `= $lit` in conditional, should be `==` or non-literal operand."
+    out.push(Diagnostic.new("Lint/LiteralAssignmentInCondition", msg, ds, de))
+}
+
+priv fn flow_litassign_traverse(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    if id == FLOW_NONE { return }
+    let k = flow_kind(m, id)
+    flow_litassign_yield(m, id, mut out)
+    // scope_body?: skip the body of a block or method definition.
+    if k == .Block {
+        let send = m.nodes[id].recv
+        if send != FLOW_NONE { flow_litassign_traverse(m, send, mut out) }
+        return
+    }
+    if k == .Def {
+        let recv = m.nodes[id].recv
+        if recv != FLOW_NONE { flow_litassign_traverse(m, recv, mut out) }
+        return
+    }
+    let recv = m.nodes[id].recv
+    if recv != FLOW_NONE { flow_litassign_traverse(m, recv, mut out) }
+    for kid in m.nodes[id].kids {
+        if kid != FLOW_NONE { flow_litassign_traverse(m, kid, mut out) }
+    }
+    let body = m.nodes[id].body
+    if body != FLOW_NONE && body != id { flow_litassign_traverse(m, body, mut out) }
+}
+
+priv fn flow_check_literal_assignment_in_condition(m: FModel, ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let all = flow_collect_tree(m, m.root)
+    for id in all {
+        let k = flow_kind(m, id)
+        if k is .If | .While | .Until {
+            let cond = flow_kid(m, id, 0)
+            if cond != FLOW_NONE { flow_litassign_traverse(m, cond, mut out) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ReturnNil
+// ---------------------------------------------------------------------------
+
+priv fn flow_rnil_is_return_nil(m: FModel, id: u64) -> bool {
+    if flow_kind(m, id) != .Return { return false }
+    if m.nodes[id].kids.len() != 1 { return false }
+    flow_kind(m, flow_kid(m, id, 0)) == .NilLit
+}
+
+priv fn flow_rnil_is_return_bare(m: FModel, id: u64) -> bool {
+    flow_kind(m, id) == .Return && m.nodes[id].kids.is_empty()
+}
+
+priv fn flow_rnil_skip_for_iterator(m: FModel, id: u64) -> bool {
+    let cur = flow_parent(m, id)
+    while cur != FLOW_NONE {
+        let k = flow_kind(m, cur)
+        if k == .Def { break }
+        if k == .Block {
+            if flow_block_is_lambda(m, cur) { break }
+            let send = m.nodes[cur].recv
+            if send == FLOW_NONE { cur = flow_parent(m, cur); continue }
+            let method = flow_call_method_name(m, send)
+            if method == "define_method" || method == "define_singleton_method" { break }
+            let has_args = (m.nodes[cur].flags & FLOW_F_EXPLICIT_ARGS) != 0
+            if has_args && m.nodes[send].recv != FLOW_NONE {
+                return true
+            }
+        }
+        cur = flow_parent(m, cur)
+    }
+    false
+}
+
+priv fn flow_rnil_top_level(m: FModel, id: u64) -> bool {
+    let cur = flow_parent(m, id)
+    while cur != FLOW_NONE {
+        let k = flow_kind(m, cur)
+        if k == .Block || k == .Def { return false }
+        cur = flow_parent(m, cur)
+    }
+    true
+}
+
+priv fn flow_rnil_requires_parens(m: FModel, id: u64) -> bool {
+    let p = flow_parent(m, id)
+    if p == FLOW_NONE { return false }
+    let k = flow_kind(m, p)
+    if k == .And || k == .Or {
+        let tok = m.nodes[p].t0
+        if tok != FLOW_NONE {
+            let op = flow_text(m, tok)
+            if op == "&&" || op == "||" { return true }
+        }
+    }
+    if k == .If && (m.nodes[p].flags & FLOW_F_TERNARY) != 0 { return true }
+    false
+}
+
+priv fn flow_rnil_parent_tokens(m: FModel, id: u64) -> bool {
+    flow_rnil_requires_parens(m, id)
+}
+
+priv fn flow_check_return_nil(m: FModel, ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let style = ctx.option("Style/ReturnNil", "EnforcedStyle", "return")
+    let all = flow_collect_tree(m, m.root)
+    for id in all {
+        if flow_kind(m, id) != .Return { continue }
+        if flow_rnil_skip_for_iterator(m, id) { continue }
+        if style == "return_nil" {
+            if !flow_rnil_is_return_bare(m, id) { continue }
+            if flow_rnil_top_level(m, id) { continue }
+            let repl = if flow_rnil_parent_tokens(m, id) { "(return nil)" } else { "return nil" }
+            out.push(Diagnostic.fix("Style/ReturnNil", "Use `return nil` instead of `return`.",
+                m.nodes[id].b0, m.nodes[id].b1, repl))
+        } else {
+            if !flow_rnil_is_return_nil(m, id) { continue }
+            out.push(Diagnostic.fix("Style/ReturnNil", "Use `return` instead of `return nil`.",
+                m.nodes[id].b0, m.nodes[id].b1, "return"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ReturnNilInPredicateMethodDefinition
+// ---------------------------------------------------------------------------
+
+priv fn flow_pred_allowed(m: FModel, ctx: RuleContext, name: str) -> bool {
+    let methods = ctx.values("Style/ReturnNilInPredicateMethodDefinition", "AllowedMethods")
+    if flow_list_contains_text(methods, name) { return true }
+    let patterns = ctx.values("Style/ReturnNilInPredicateMethodDefinition", "AllowedPatterns")
+    for pattern in patterns {
+        if flow_regex_match(pattern, name, false) { return true }
+    }
+    false
+}
+
+priv fn flow_pred_handle_return(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    let k = flow_kind(m, id)
+    if k != .Return { return }
+    let kids = m.nodes[id].kids.len()
+    let matches = kids == 0 || (kids == 1 && flow_kind(m, flow_kid(m, id, 0)) == .NilLit)
+    if !matches { return }
+    let repl = if flow_rnil_requires_parens(m, id) { "(return false)" } else { "return false" }
+    out.push(Diagnostic.unsafe_fix("Style/ReturnNilInPredicateMethodDefinition",
+        "Return `false` instead of `nil` in predicate methods.",
+        m.nodes[id].b0, m.nodes[id].b1, repl))
+}
+
+priv fn flow_pred_handle_nil(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    if id == FLOW_NONE || flow_kind(m, id) != .NilLit { return }
+    out.push(Diagnostic.unsafe_fix("Style/ReturnNilInPredicateMethodDefinition",
+        "Return `false` instead of `nil` in predicate methods.",
+        m.nodes[id].b0, m.nodes[id].b1, "false"))
+}
+
+priv fn flow_pred_last_of_type(m: FModel, id: u64, kind: FK) -> u64 {
+    if id == FLOW_NONE { return FLOW_NONE }
+    if flow_kind(m, id) == kind { return id }
+    if flow_kind(m, id) != .Begin { return FLOW_NONE }
+    let n = m.nodes[id].kids.len()
+    if n == 0 { return FLOW_NONE }
+    let last = m.nodes[id].kids[n - 1]
+    if last != FLOW_NONE && flow_kind(m, last) == kind { last } else { FLOW_NONE }
+}
+
+priv fn flow_pred_implicit(m: FModel, id: u64, mut out: Vec<Diagnostic>) {
+    if id == FLOW_NONE { return }
+    let if_node = flow_pred_last_of_type(m, id, .If)
+    if if_node != FLOW_NONE {
+        flow_pred_implicit(m, flow_kid(m, if_node, 1), mut out)
+        flow_pred_implicit(m, flow_kid(m, if_node, 2), mut out)
+    }
+    let nil_node = flow_pred_last_of_type(m, id, .NilLit)
+    if nil_node != FLOW_NONE { flow_pred_handle_nil(m, nil_node, mut out) }
+}
+
+priv fn flow_check_return_nil_predicate(m: FModel, ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let all = flow_collect_tree(m, m.root)
+    for id in all {
+        if flow_kind(m, id) != .Def { continue }
+        let name = flow_def_name(m, id)
+        if !name.ends_with("?") { continue }
+        if flow_pred_allowed(m, ctx, name) { continue }
+        let body = m.nodes[id].body
+        if body == FLOW_NONE { continue }
+        let tree = flow_collect_tree(m, body)
+        let i: u64 = 0
+        while i < tree.len() {
+            if i > 0 && flow_kind(m, tree[i]) == .Return {
+                flow_pred_handle_return(m, tree[i], mut out)
+            }
+            i += 1
+        }
+        flow_pred_implicit(m, body, mut out)
+    }
+}

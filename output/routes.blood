@@ -1,0 +1,179 @@
+namespace sweep
+
+priv fn report_targets(opts: CheckOptions) -> Vec<ReportTarget> {
+    let targets = opts.reports.clone()
+    targets.push(ReportTarget { format: opts.format, output: opts.output.clone() })
+    targets
+}
+
+priv fn overlaps_input(targets: [Target], path: str, exists: bool) -> bool needs { std.sys.Fs } {
+    for target in targets {
+        if target.absolute == path || (exists && (std.sys.Fs.resolve(target.file) ?? "") == path) {
+            return true
+        }
+    }
+    false
+}
+
+// Resolve directory links before the scan so a report cannot overwrite a
+// source or configuration via another spelling of its path. Never follow
+// the final link when deciding whether a report may replace an existing file.
+priv fn check_output_path(opts: CheckOptions, ws: Workspace) -> Option<str> needs { std.sys.Fs } {
+    if opts.output.is_empty() && opts.reports.is_empty() { return .None }
+    let seen: Map<str, str> = Map.new()
+    for report in report_targets(opts) {
+        let raw = report.output
+        if raw.is_empty() || raw == "-" { continue }
+        let path = std.sys.Fs.resolve(raw) ?? return .Some("cannot resolve report path: $raw")
+        let dir = std.sys.Fs.lstat(parent_directory(path)) ?? return .Some("cannot access report directory: $raw")
+        if !(dir.kind is .Dir) { return .Some("not a report directory: $raw") }
+        if seen.get_view(path) is .Some(first) {
+            // RuboCop allows several formatters to name the same output.
+            // Only allow this for an identical spelling on a read-only run.
+            // Never let an alias or correction bypass path protection.
+            if !opts.rubocop || !(opts.fixes is .None) || first != raw {
+                return .Some("duplicate report path: $path")
+            }
+        } else { seen.insert(path.clone(), raw.clone()) }
+        for part in path.split("/") {
+            if std.text.eq_ignore_ascii_case(part, ".git") {
+                return .Some("report path would modify Git metadata: $path")
+            }
+        }
+        let filename = std.path.file_name(path) ?? ""
+        if filename == ".rubocop.yml" || filename == ".rubocop_todo.yml" ||
+            (!opts.config.is_empty() && (std.sys.Fs.resolve(opts.config) ?? "") == path) {
+            return .Some("report path would replace a configuration file: $path")
+        }
+        let exists = try {
+            let stat = std.sys.Fs.lstat(raw)?
+            if !(stat.kind is .File) { return .Some("report path is not a regular file: $raw") }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { return .Some("cannot access report path: $raw") }
+                false
+            },
+        }
+        if overlaps_input(ws.targets, path, exists) || overlaps_input(ws.omitted, path, exists) {
+            return .Some("report path would replace a source file: $path")
+        }
+        for key in ws.projects.keys_view() {
+            let .Some(project) = ws.projects.get_view(key) else { continue }
+            if key == path || project.files.contains(path) {
+                return .Some("report path would replace a configuration file: $path")
+            }
+            if exists {
+                for file in project.files[..] {
+                    if (std.sys.Fs.resolve(file.clone()) ?? "") == path {
+                        return .Some("report path would replace a configuration file: $path")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn route_output(opts: CheckOptions, move result: Outcome) -> Outcome needs { std.sys.Fs } {
+    if !opts.output.is_empty() && opts.output != "-" {
+        try {
+            std.sys.Fs.write_atomic(opts.output, result.stdout)?
+            result.stdout = ""
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                return error_outcome(opts.format, opts.output, "IOError", "cannot write report: ${std.sys.IoKind.message(kind)}")
+            },
+        }
+    } else if opts.to_stderr {
+        result.stderr.push(result.stdout)
+        result.stdout = ""
+    }
+    result
+}
+
+priv fn console_formatters(opts: CheckOptions, targets: [ReportTarget]) -> Vec<Format> {
+    let formats: Vec<Format> = []
+    if !opts.rubocop { return formats }
+    for target in targets {
+        if (target.output.is_empty() || target.output == "-") && file_formatter(target.format) {
+            formats.push(target.format)
+        }
+    }
+    formats
+}
+
+priv fn render_reports(opts: CheckOptions, ws: Workspace, files: Vec<CheckedFile>, status: u8, ruby: str)
+    -> Outcome needs { std.sys.Fs } {
+    let combined = Outcome { exit_code: status }
+    let current = opts.clone()
+    let correcting_stdin = opts.stdin && !(opts.fixes is .None) && !opts.diff && !opts.dry_run &&
+                           files.len() == 1 && status != 2
+    let targets = report_targets(opts)
+    let formats = console_formatters(opts, targets)
+    let totals = FormatTotals {}
+    if !formats.is_empty() {
+        let events = format_file_events(opts, formats, files, ws.cwd, ws.targets.len(), mut totals)
+        if opts.to_stderr { combined.stderr.push(events) }
+        else { combined.stdout.push(events) }
+    }
+    // The final formatter owns each explicit destination. Opening the
+    // same file twice can leave a suffix of an earlier, longer report.
+    let last: Map<str, u64> = Map.new()
+    if targets.len() > 1 {
+        for i in 0..targets.len() {
+            let path = targets[i].output
+            if !path.is_empty() && path != "-" { last.insert(path.clone(), i) }
+        }
+    }
+    for index in 0..targets.len() {
+        let target = targets[index]
+        if (last.get_cloned(target.output) ?? index) != index { continue }
+        current.format = target.format
+        current.output = target.output.clone()
+        // A corrected source stream belongs to stdout once, independent of
+        // the number of reports requested or their destinations.
+        if correcting_stdin && current.format is .Human {
+            if !opts.fix_only {
+                combined.stderr.push(render_human(files[0].file, final_source(files[0]), files[0].diagnostics))
+            }
+            continue
+        }
+        let console = current.output.is_empty() || current.output == "-"
+        let report = if console && !formats.is_empty() && file_formatter(current.format) {
+            Outcome { exit_code: status, stdout: format_finish(current, files, ws.cwd, totals) }
+        } else if current.format is .AutoGenConf {
+            Outcome { exit_code: status, stdout: todo_yaml(files, opts, ws.cwd, ws.cwd) }
+        } else if current.format is .Junit | .Sarif {
+            Outcome { exit_code: status, stdout: format_ci_report(current, ws, files) }
+        } else if (!current.diff || current.rubocop) && (current.format is .Simple | .Quiet | .Progress | .Clang | .Files | .Emacs | .Github) {
+            Outcome { exit_code: status, stdout: format_text_report(current, files, ws.cwd) }
+        } else if (!current.diff || current.rubocop) && (current.format is .Worst | .Tap) {
+            Outcome { exit_code: status, stdout: format_table_report(current, files, ws.cwd) }
+        } else {
+            render_results(current, files, ws.document, ws.targets.len(), status, ruby)
+        }
+        let result = route_output(current, move report)
+        combined.exit_code = std.num.max(combined.exit_code, result.exit_code)
+        combined.stdout.push(result.stdout)
+        combined.stderr.push(result.stderr)
+    }
+    // RuboCop prints one patch stream after all formatters have finished.
+    // The last formatter determines whether the console must stay machine-readable.
+    if opts.rubocop && opts.diff && !machine_report(opts.format) {
+        let patch = rubocop_patch(files)
+        if opts.to_stderr { combined.stderr.push(patch) }
+        else { combined.stdout.push(patch) }
+    }
+    if correcting_stdin && combined.exit_code != 2 && !machine_report(opts.format) {
+        if opts.rubocop {
+            if opts.to_stderr { combined.stderr.push("====================\n") }
+            else { combined.stdout.push("====================\n") }
+        }
+        if opts.rubocop || opts.to_stderr || opts.format is .Human {
+            if files[0].encoded is .Some(bytes) { combined.source_bytes = bytes.replacement.clone() }
+            else { combined.stdout.push(final_source(files[0])) }
+        }
+    }
+    combined
+}

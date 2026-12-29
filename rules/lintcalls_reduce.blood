@@ -1,0 +1,413 @@
+namespace sweep
+
+priv fn lintcalls_reduce_last_statement(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    start_sig: u64, end_sig: u64
+) -> (u64, u64) {
+    if start_sig >= end_sig { return (start_sig, start_sig) }
+    let body_depth = scan.depth[start_sig]
+    let stmts_start: Vec<u64> = []
+    let stmts_end: Vec<u64> = []
+    let seg_start = start_sig
+    let i = start_sig
+    while i < end_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        let top = scan.depth[i] == body_depth && scan.open_of[i] == LINT_CALLS_NONE
+        if top && text == ";" {
+            if i > seg_start {
+                stmts_start.push(seg_start)
+                stmts_end.push(i)
+            }
+            seg_start = i + 1
+            i += 1
+            continue
+        }
+        if top && i > seg_start && scan.lines[i] != scan.lines[i - 1] {
+            let prev = tokens[scan.sig[i - 1]]
+            let cont = prev.text == "." || prev.text == "&." || prev.text == "::"
+                || prev.text == "," || prev.text == "=" || prev.text == "?"
+                || prev.text == ":" || prev.text == "=>" || prev.text == "&&"
+                || prev.text == "||" || prev.text == "and" || prev.text == "or"
+                || prev.text == "+" || prev.text == "-" || prev.text == "*" || prev.text == "/"
+                || prev.text == "%" || prev.text == "**"
+            let cur_cont = text == "." || text == "&."
+            if !cont && !cur_cont {
+                stmts_start.push(seg_start)
+                stmts_end.push(i)
+                seg_start = i
+            }
+        }
+        i += 1
+    }
+    if seg_start < end_sig {
+        stmts_start.push(seg_start)
+        stmts_end.push(end_sig)
+    }
+    if stmts_start.len() == 0 { return (start_sig, start_sig) }
+    let last = stmts_start.len() - 1
+    (stmts_start[last], stmts_end[last])
+}
+
+priv fn lintcalls_reduce_arg_end(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    start_sig: u64, limit_sig: u64
+) -> u64 {
+    let base_depth = scan.depth[start_sig]
+    let i = start_sig
+    while i < limit_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if i > start_sig {
+            if scan.depth[i] == base_depth {
+                if text == "," || text == ";" || text == ")" || text == "]" || text == "}"
+                    || text == "?" || text == ":" || text == "=>"
+                    || (tok.kind is .Keyword && (text == "if" || text == "unless" || text == "while"
+                        || text == "until" || text == "rescue" || text == "then" || text == "else"
+                        || text == "elsif" || text == "when" || text == "end" || text == "do")) {
+                    break
+                }
+            }
+            if scan.lines[i] != scan.lines[i - 1] {
+                break
+            }
+        }
+        if text == "(" || text == "[" || text == "{" {
+            let c = lintcalls_close(scan, i)
+            if c != LINT_CALLS_NONE && c >= i && c < limit_sig {
+                i = c + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lintcalls_nearest_block_close(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> u64 {
+    let cur = pos
+    while cur < scan.parent_open.len() {
+        let parent = scan.parent_open[cur]
+        if parent == LINT_CALLS_NONE { break; }
+        let pt = tokens[scan.sig[parent]]
+        let is_do = pt.kind is .Keyword && pt.text == "do"
+        let is_brace = pt.text == "{" && lintcalls_brace_is_block(tokens, scan.sig, parent)
+        if is_do || is_brace { return parent }
+        if parent >= cur { break; }
+        cur = parent
+    }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_token_is_lvar(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    pos: u64, name: str, end_sig: u64
+) -> bool {
+    let tok = tokens[scan.sig[pos]]
+    if !(tok.kind is .Identifier) || tok.text != name { return false }
+    if lintcalls_member_before(tokens, scan.sig, pos) { return false }
+    if pos > 0 && tokens[scan.sig[pos - 1]].text == ":" { return false }
+    if lintcalls_label_before_colon(tokens, scan.sig, pos) {
+        // Value omission is a usage; a normal label is not.
+        let omission = false
+        if pos + 2 >= end_sig { omission = true }
+        else {
+            let nxt = tokens[scan.sig[pos + 2]].text
+            if nxt == "," || nxt == "}" || nxt == ")" || nxt == "]" { omission = true }
+        }
+        if !omission { return false; }
+    }
+    if pos + 1 < end_sig && tokens[scan.sig[pos + 1]].text == "("
+        && tokens[scan.sig[pos + 1]].span.start == tok.span.end {
+        return false
+    }
+    true
+}
+
+priv fn lintcalls_reduce_interpolation(
+    ctx: RuleContext, span: sweep.mainspring.Span, name: str
+) -> bool {
+    let content = span
+    for site in ctx.syntax.heredocs {
+        if site.opener == span { content = site.body; break }
+    }
+    let found = false
+    for expr in ctx.syntax.interpolations {
+        if expr.start < content.start || expr.end > content.end { continue }
+        if ctx.source[expr.start..expr.end].trim() != name { return false }
+        found = true
+    }
+    found
+}
+
+priv fn lintcalls_reduce_returns_accum(
+    ctx: RuleContext, scan: LintcallsScan, span: sweep.mainspring.Span, name: str
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let start = lintcalls_sig_at(tokens, scan, span.start)
+    let end = lintcalls_sig_at_or_after(tokens, scan, span.end)
+    if start == LINT_CALLS_NONE || start >= end { return false }
+    if start + 1 == end && tokens[scan.sig[start]].kind is .String {
+        return lintcalls_reduce_interpolation(ctx, span, name)
+    }
+    if !lintcalls_token_is_lvar(tokens, scan, start, name, end) { return false }
+    if start + 1 == end { return true }
+    let op = tokens[scan.sig[start + 1]].text
+    // Compound assignment returns a computed value, not the local itself.
+    op == "=" || op == "<<"
+}
+
+priv fn lintcalls_reduce_return_index(
+    ctx: RuleContext, scan: LintcallsScan, span: sweep.mainspring.Span,
+    accum: str, elem: str
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let start = lintcalls_sig_at(tokens, scan, span.start)
+    let end = lintcalls_sig_at_or_after(tokens, scan, span.end)
+    if start == LINT_CALLS_NONE || start + 1 >= end { return false }
+    if !lintcalls_token_is_lvar(tokens, scan, start, accum, end) { return false }
+    let open_sig = start + 1
+    if tokens[scan.sig[open_sig]].text != "[" { return false }
+    let close = lintcalls_close(scan, open_sig)
+    if close == LINT_CALLS_NONE || close >= end { return false }
+    if close + 1 < end {
+        let after = tokens[scan.sig[close + 1]]
+        if after.text == "=" {
+            // `acc[index] = value`
+            return true
+        }
+        return false
+    }
+    // Plain `acc[index]` return value.
+    let args = lintcalls_split_args(tokens, scan, open_sig, close)
+    for a in args {
+        // Only a direct element index is exempt. A transformed key such as
+        // acc[key.to_sym] returns an element of the accumulator.
+        if a.0 >= a.1 || tokens[scan.sig[a.0]].text != elem { continue }
+        if a.0 + 1 == a.1 { return false }
+        let op = tokens[scan.sig[a.0 + 1]].text
+        if op == "<<" || lintcalls_assignment_operator(op) { return false }
+    }
+    true
+}
+
+priv fn lintcalls_reduce_element_modified(
+    ctx: RuleContext, scan: LintcallsScan, body_span: sweep.mainspring.Span,
+    elem: str
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let start = lintcalls_sig_at(tokens, scan, body_span.start)
+    let end = lintcalls_sig_at_or_after(tokens, scan, body_span.end)
+    if start == LINT_CALLS_NONE { return false }
+    // Direct assignment or shorthand assignment to the element.
+    let i = start
+    while i < end && i < scan.sig.len() {
+        if tokens[scan.sig[i]].kind is .Identifier && tokens[scan.sig[i]].text == elem
+            && !lintcalls_member_before(tokens, scan.sig, i)
+            && !lintcalls_label_before_colon(tokens, scan.sig, i) {
+            if i + 1 < end {
+                let next = tokens[scan.sig[i + 1]]
+                let next_text = next.text
+                match next_text {
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|="
+                    | "&=" | "^=" | "<<=" | ">>=" => return true,
+                    _ => {}
+                }
+                // Element used as the receiver of a binary operator send with a
+                // variable-like argument: `el << acc`.
+                if lintcalls_binary_precedence(next_text) > 0 && i + 2 < end {
+                    let arg = tokens[scan.sig[i + 2]]
+                    if arg.kind is .Identifier && !arg.text.is_empty()
+                        && !std.text.is_ascii_upper(arg.text.byte(0)) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Method calls on the element or with the element as an argument.
+    for call in ctx.syntax.calls {
+        if call.span.end <= body_span.start || call.span.start >= body_span.end { continue }
+        let name = ctx.selector(call)
+        if name == "[]" || name == "[]=" { continue; }
+        let recv_opt = call.receiver
+        if recv_opt is .Some(recv) {
+            if !call.arguments.is_empty() {
+                // Receiver is exactly a token spelling the element.
+                let rs = lintcalls_sig_at(tokens, scan, recv.start)
+                if rs != LINT_CALLS_NONE && lintcalls_token_is_lvar(tokens, scan, rs, elem, end) {
+                    let rtok = tokens[scan.sig[rs]]
+                    if rtok.span.start == recv.start && rtok.span.end == recv.end {
+                        return true
+                    }
+                }
+            }
+        }
+        if call.arguments.len() < 2 { continue }
+        for a in call.arguments {
+            let asig = lintcalls_sig_at(tokens, scan, a.start)
+            if asig != LINT_CALLS_NONE {
+                let atok = tokens[scan.sig[asig]]
+                if atok.span.start == a.start && atok.span.end == a.end
+                    && lintcalls_token_is_lvar(tokens, scan, asig, elem, end) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn lintcalls_reduce_acceptable_return(
+    ctx: RuleContext, scan: LintcallsScan, span: sweep.mainspring.Span,
+    elem: str
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let start = lintcalls_sig_at(tokens, scan, span.start)
+    let end = lintcalls_sig_at_or_after(tokens, scan, span.end)
+    if start == LINT_CALLS_NONE { return true }
+    if start + 1 == end && tokens[scan.sig[start]].kind is .String {
+        return !lintcalls_reduce_interpolation(ctx, span, elem)
+    }
+    // A zero-argument send is captured as a value by RuboCop's node search.
+    for call in ctx.syntax.calls {
+        if call.span.start >= span.start && call.span.end <= span.end
+            && call.receiver is .Some && call.arguments.is_empty()
+            && call.block is .None && call.kind is .Send {
+            return true
+        }
+    }
+    let vars: Vec<str> = []
+    let i = start
+    while i < end && i < scan.sig.len() {
+        if lintcalls_token_is_lvar(tokens, scan, i, tokens[scan.sig[i]].text.clone(), end) {
+            let tok = tokens[scan.sig[i]]
+            if tok.kind is .Identifier && !tok.text.is_empty()
+                && !std.text.is_ascii_upper(tok.text.byte(0)) {
+                let seen = false
+                for v in vars { if v == tok.text { seen = true; break; } }
+                if !seen { vars.push(tok.text.clone()) }
+            }
+        }
+        i += 1
+    }
+    if vars.is_empty() { return true }
+    for v in vars {
+        if v != elem { return true; }
+    }
+    false
+}
+
+priv fn lintcalls_check_unmodified_reduce(
+    ctx: RuleContext, scan: LintcallsScan, mut out: Vec<Diagnostic>
+) {
+    let code = "Lint/UnmodifiedReduceAccumulator"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend | .Bare) { continue }
+        let method_name = ctx.selector(call)
+        if method_name != "reduce" && method_name != "inject" { continue }
+        let .Some(block_span) = call.block else { continue }
+        let open_sig = lintcalls_sig_at(tokens, scan, block_span.start)
+        if open_sig == LINT_CALLS_NONE { continue }
+        let .Some(block) = lintcalls_block_at(tokens, scan, open_sig) else { continue }
+        // Two block arguments are required.
+        let accum = ""
+        let elem = ""
+        if block.has_bars {
+            if lintcalls_block_has_shadow(tokens, scan, block) { continue }
+            if block.params.len() < 2 { continue }
+            if !block.params[0].simple { continue }
+            accum = block.params[0].name.clone()
+            let second = block.params[1]
+            if second.simple {
+                elem = second.name.clone()
+            } else if tokens[scan.sig[second.start]].text == "("
+                && second.start + 1 < second.end && tokens[scan.sig[second.start + 1]].kind is .Identifier {
+                elem = tokens[scan.sig[second.start + 1]].text.clone()
+            } else { continue }
+        } else {
+            let highest = lintcalls_block_number_arg_count(block, tokens, scan)
+            if highest < 2 { continue }
+            accum = "_1"
+            elem = "_2"
+        }
+        let (body_start, body_end) = lintcalls_trim_block_body(tokens, scan, block)
+        if body_start >= body_end { continue }
+        let body_span = sweep.mainspring.Span {
+            start: tokens[scan.sig[body_start]].span.start,
+            end: tokens[scan.sig[body_end - 1]].span.end,
+        }
+        // Return values: last top-level statement, plus next/break arguments
+        // not belonging to an inner block.
+        let returns: Vec<sweep.mainspring.Span> = []
+        let (last_s, last_e) = lintcalls_reduce_last_statement(tokens, scan, body_start, body_end)
+        if last_s < last_e {
+            returns.push(sweep.mainspring.Span {
+                start: tokens[scan.sig[last_s]].span.start,
+                end: tokens[scan.sig[last_e - 1]].span.end,
+            })
+        }
+        let i = body_start
+        while i < body_end {
+            let tok = tokens[scan.sig[i]]
+            if tok.kind is .Keyword && (tok.text == "next" || tok.text == "break")
+                && lintcalls_keyword_at(tokens, scan.sig, i) {
+                let parent_block = lintcalls_nearest_block_close(tokens, scan, i)
+                if parent_block == block.open {
+                    let arg_start = i + 1
+                    if arg_start < body_end {
+                        let at = tokens[scan.sig[arg_start]]
+                        let same_line = scan.lines[arg_start] == scan.lines[i]
+                        let boundary = at.text == ";" || at.text == ")" || at.text == "}"
+                            || at.text == "]" || at.text == "?"
+                            || (at.kind is .Keyword && (at.text == "if" || at.text == "unless"
+                                || at.text == "while" || at.text == "until" || at.text == "rescue"
+                                || at.text == "then" || at.text == "else" || at.text == "elsif"
+                                || at.text == "when" || at.text == "end" || at.text == "do"))
+                        if same_line && !boundary {
+                            let arg_end = lintcalls_reduce_arg_end(tokens, scan, arg_start, body_end)
+                            if arg_end > arg_start {
+                                returns.push(sweep.mainspring.Span {
+                                    start: at.span.start,
+                                    end: tokens[scan.sig[arg_end - 1]].span.end,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        // returned_accumulator_index?
+        let index_offense: Option<sweep.mainspring.Span> = .None
+        for val in returns {
+            if index_offense is .None && lintcalls_reduce_return_index(ctx, scan, val, accum, elem) {
+                index_offense = .Some(val)
+            }
+        }
+        if index_offense is .Some(val) {
+            let msg = "Do not return an element of the accumulator in `$method_name`."
+            out.push(Diagnostic.new(code, msg, val.start, val.end))
+            continue
+        }
+        let modified = lintcalls_reduce_element_modified(ctx, scan, body_span, elem)
+        let uses_accum = false
+        for val in returns {
+            if lintcalls_reduce_returns_accum(ctx, scan, val, accum) {
+                uses_accum = true
+                break
+            }
+        }
+        if modified || uses_accum { continue }
+        for val in returns {
+            if lintcalls_reduce_acceptable_return(ctx, scan, val, elem) { continue; }
+            let msg = "Ensure the accumulator `$accum` will be modified by `$method_name`."
+            out.push(Diagnostic.new(code, msg, val.start, val.end))
+        }
+    }
+}

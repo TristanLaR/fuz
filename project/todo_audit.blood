@@ -1,0 +1,125 @@
+namespace sweep
+
+priv struct TodoExclusion {
+    code: str
+    path: str
+    matches: Vec<str> = []
+}
+
+priv fn todo_pattern(path: str) -> bool {
+    path.contains("*") || path.contains("?") || path.contains("[") || path.contains("{")
+}
+
+priv fn todo_audit_error(mut result: Outcome, message: str) {
+    result.exit_code = 2
+    result.stderr.push("sweep: $message\n")
+}
+
+// Snapshot the list of files before removing any exclusions. Each source
+// is checked once even when multiple cops and overlapping globs name it.
+priv fn audit_todo(opts: CheckOptions, cwd: str, registry: Registry, mut result: Outcome) needs { std.sys.Fs } {
+    let todo = std.path.join(cwd, ".rubocop_todo.yml")
+    let stat = try { std.sys.Fs.lstat(todo)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { result.stderr.push("No `.rubocop_todo.yml` found; nothing to audit.\n") }
+            else { todo_audit_error(mut result, "cannot access $todo") }
+            return
+        },
+    }
+    if !(stat.kind is .File) { todo_audit_error(mut result, "not a regular TODO file: $todo"); return }
+    let entries = sweep.config.load(todo)
+    if !entries.issues.is_empty() { todo_audit_error(mut result, entries.issues[0].message); return }
+    let exclusions: Vec<TodoExclusion> = []
+    let options = opts.clone()
+    options.rules = []
+    options.except = []
+    options.fixes = .None
+    options.display_suppressed = false
+    options.ignore_directives = false
+    options.lint_only = false
+    options.safe_only = false
+    options.fail_fast = false
+    options.only_guide = false
+    let base = load_project(sweep.discovery.nearest_config(cwd) ?? "", cwd, registry, options)
+    for entry in entries.entries {
+        if entry.file != todo || entry.key != "Exclude" || !entry.list || !registry.groups.contains(entry.section) ||
+            !plugin_enabled(base, registry, entry.section, opts) { continue }
+        if !options.rules.contains(entry.section) { options.rules.push(entry.section.clone()) }
+        for path in entry.values {
+            if path.is_empty() { continue }
+            exclusions.push(TodoExclusion { code: entry.section.clone(), path: path.clone() })
+        }
+    }
+    if exclusions.is_empty() { return }
+    let ws = Workspace { cwd: cwd.clone(), projects: Map.new(), directories: Map.new() }
+    let seen: Set<str> = Set.new()
+    let roots: Map<str, Vec<str>> = Map.new()
+    for i in 0..exclusions.len() {
+        let pattern = absolute_path(cwd, exclusions[i].path)
+        let glob = todo_pattern(exclusions[i].path)
+        let root = if glob { absolute_path(cwd, glob_base(exclusions[i].path)) } else { pattern.clone() }
+        if !roots.contains(root) {
+            let info = try { std.sys.Fs.lstat(root)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .NotFound { continue }
+                    todo_audit_error(mut result, "cannot inspect $root")
+                    return
+                },
+            }
+            if info.kind is .File { roots.insert(root.clone(), [root.clone()]) }
+            else if info.kind is .Dir && glob {
+                let found = sweep.discovery.walk([root.clone()])
+                if !found.errors.is_empty() { todo_audit_error(mut result, found.errors[0]); return }
+                roots.insert(root.clone(), found.files)
+            } else { continue }
+        }
+        let .Some(paths) = roots.get_view(root) else { continue }
+        for path in paths[..] {
+            if path != pattern && (!glob || !sweep.discovery.glob_matches(pattern, path)) { continue }
+            let file = path.clone()
+            register_target(file, !glob, 0, options, registry, mut ws, mut seen)
+            if seen.contains(file) { exclusions[i].matches.push(file) }
+        }
+    }
+    if !ws.errors.is_empty() { todo_audit_error(mut result, ws.errors[0].diagnostics[0].message); return }
+    let active: Map<str, Set<str>> = Map.new()
+    for key in ws.projects.keys_view() {
+        let project = ws.projects.get_cloned(key) ?? continue
+        for entry in exclusions {
+            let filter = "${entry.code}.Exclude"
+            let .Some(paths) = project.options.remove(filter) else { continue }
+            let remaining: Vec<str> = []
+            let audited = absolute_path(cwd, entry.path)
+            for path in move paths { if path != audited { remaining.push(path) } }
+            project.options.insert(filter, move remaining)
+        }
+        for target in ws.targets {
+            if target.config != key { continue }
+            let policy = policy_for(project, target.absolute, registry, options)
+            let text = read_ruby_document(target.file) ?? {
+                todo_audit_error(mut result, "cannot read ${target.file}")
+                return
+            }
+            let checked = inspect_overlay(target.file, target.absolute, move text, registry, project, policy, .None)
+            let codes: Set<str> = Set.new()
+            for d in checked.diagnostics {
+                if is_error_diagnostic(d) { todo_audit_error(mut result, "cannot audit ${target.file}: ${d.message}"); return }
+                let _ = codes.insert(d.code.clone())
+            }
+            active.insert(target.absolute.clone(), move codes)
+        }
+    }
+    let unused: Vec<str> = []
+    for entry in exclusions {
+        let needed = for file in entry.matches {
+            let .Some(codes) = active.get_view(file) else { continue }
+            if codes.contains(entry.code) { break true }
+        } else { false }
+        if !needed { unused.push("  ${entry.code}: ${entry.path}\n") }
+    }
+    if unused.is_empty() { return }
+    let noun = if unused.len() == 1 { "entry" } else { "entries" }
+    result.stderr.push("\n${unused.len()} unused todo $noun found in `.rubocop_todo.yml`:\n")
+    for row in unused { result.stderr.push(row) }
+    result.exit_code = 1
+}

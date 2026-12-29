@@ -1,0 +1,167 @@
+# frozen_string_literal: true
+
+class SweepCliTest
+  def read_output(path)
+    File.binread(File.join(@dir, path)).force_encoding("UTF-8")
+  end
+
+  def test_simultaneous_report_formats_and_aliases
+    project_config
+    formats = %w[a c e fi fu g h j ju m o pa p q sa s t w]
+    reports = formats.flat_map { |format| ["-f#{format}", "-oreport.#{format}"] }
+    out, err = invoke(1, "rubocop", *reports, "-fj", "edit.rb")
+    assert_empty err
+    assert_equal JSON.parse(out), JSON.parse(read_output("report.j"))
+    assert_equal COP, JSON.parse(out).dig("files", 0, "offenses", 0, "cop_name")
+    assert_equal COP, JSON.parse(read_output("report.sa")).dig("runs", 0, "results", 0, "ruleId")
+    assert_equal ["edit.rb"], YAML.safe_load(read_output("report.a")).dig(COP, "Exclude")
+    assert_equal "#{File.realpath(File.join(@dir, 'edit.rb'))}\n", read_output("report.fi")
+    assert_equal "testsuites", REXML::Document.new(read_output("report.ju")).root.name
+    assert_includes read_output("report.o"), "1  #{COP}"
+    assert_includes read_output("report.w"), "1  edit.rb"
+    assert_includes read_output("report.t"), "not ok 1 - edit.rb"
+    assert_includes read_output("report.h"), "<!doctype html>"
+    assert_includes read_output("report.m"), "### edit.rb"
+    assert_includes read_output("report.fu"), "Progress: |"
+    assert_includes read_output("report.pa"), "Eating 1 file"
+    %w[c e g p q s].each { |key| assert_includes read_output("report.#{key}"), COP }
+    assert_equal SAMPLE, read_output("edit.rb")
+    refute File.exist?(File.join(@dir, ".rubocop_todo.yml"))
+  end
+
+  def test_preflight_protects_every_report_path_before_applying_a_correction
+    project_config
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    File.symlink("lib", File.join(@dir, "linked"))
+    write("lib/a.rb", "n = 2  \n")
+    write("one.txt", "existing report\n")
+    File.symlink("one.txt", File.join(@dir, "untrusted"))
+    config = read_output(".rubocop.yml")
+    args = %w[--only Layout/TrailingWhitespace -a -fj -o one.txt -ft -o]
+    %w[one.txt ./one.txt .rubocop.yml lib/a.rb linked/a.rb lib missing/report untrusted].each do |path|
+      invoke(2, *args, path, "lib/a.rb")
+      assert_equal "n = 2  \n", read_output("lib/a.rb")
+      assert_equal "existing report\n", read_output("one.txt")
+      assert_equal config, read_output(".rubocop.yml")
+    end
+    invoke(1, "-o", "default.txt", "-fj", "-o", "one.txt", "edit.rb")
+    refute File.exist?(File.join(@dir, "default.txt"))
+    assert_equal 1, JSON.parse(read_output("one.txt")).dig("summary", "offense_count")
+    invoke(1, "-fp", "-o", "default.txt", "-fj", "-o", "one.txt", "edit.rb")
+    assert_includes read_output("default.txt"), "Inspecting 1 file"
+  end
+
+  def test_repeated_output_path_cannot_keep_part_of_a_longer_report
+    project_config
+    expected = invoke(1, "rubocop", "-fe", "edit.rb").first
+    invoke(1, "rubocop", "-f", "json", "-o", "combined.txt", "-fe", "-o", "combined.txt", "edit.rb")
+    assert_equal expected, read_output("combined.txt")
+  end
+
+  def test_combined_console_reports_follow_file_order_and_share_annotation_settings
+    project_config
+    write("other.rb", SAMPLE)
+    text, = invoke(1, "rubocop", "-fs", "-f", "files", "edit.rb", "other.rb")
+    first = File.realpath(File.join(@dir, "edit.rb"))
+    second = File.realpath(File.join(@dir, "other.rb"))
+    assert_match(/== edit.rb ==.*#{Regexp.escape(first)}\n== other.rb ==.*#{Regexp.escape(second)}\n\n2 files inspected/m, text)
+    json, = invoke(1, "rubocop", "-fs", "-o", "simple", "-f", "json", "edit.rb")
+    refute_includes read_output("simple"), COP
+    refute JSON.parse(json).dig("files", 0, "offenses", 0, "message").start_with?("#{COP}: ")
+    plain, = invoke(1, "rubocop", "-f", "json", "-o", "report", "-fs", "edit.rb")
+    assert_includes plain, COP
+    assert JSON.parse(read_output("report")).dig("files", 0, "offenses", 0, "message").start_with?("#{COP}: ")
+  end
+
+  def test_suppressed_findings_include_justification_and_never_apply
+    project_config
+    write("edit.rb", "# rubocop:disable Layout/TrailingWhitespace -- generated file\nx = 1  \n")
+    common = ["--cache-root", "cache", "--only", "Layout/TrailingWhitespace", "-fj"]
+    plain = JSON.parse(invoke(0, *common, "edit.rb").first)
+    assert_empty plain.dig("files", 0, "offenses")
+    2.times do
+      doc = JSON.parse(invoke(0, *common, "--display-suppressed", "edit.rb").first)
+      row = doc.dig("files", 0, "offenses", 0)
+      assert_equal true, row["suppressed"]
+      assert_equal "generated file", row["justification"]
+      assert_equal false, row["correctable"]
+      refute row.key?("correction")
+    end
+    out = invoke(0, "-a", "-fs", "--only", "Layout/TrailingWhitespace", "--display-suppressed", "edit.rb").first
+    assert_includes out, "[Suppressed] Layout/TrailingWhitespace"
+    assert_includes read_output("edit.rb"), "1  \n"
+    assert_empty JSON.parse(invoke(0, *common, "edit.rb").first).dig("files", 0, "offenses")
+    doc = JSON.parse(invoke(1, *common, "--ignore-disable-comments", "edit.rb").first)
+    refute doc.dig("files", 0, "offenses", 0).key?("suppressed")
+    write("edit.rb", "#{SAMPLE.chomp} # rubocop:todo #{COP}\n")
+    row = JSON.parse(invoke(0, "-fj", "--only", COP, "--display-suppressed", "edit.rb").first).dig("files", 0, "offenses", 0)
+    assert row.key?("justification")
+    assert_nil row["justification"]
+  end
+
+  def test_display_filters_and_run_wide_limits
+    project_config
+    write("clean.rb", "x = 1\n")
+    write("extra.rb", SAMPLE + SAMPLE)
+    args = ["--only", COP, "-fj", "edit.rb", "extra.rb"]
+    out, err = invoke(1, *args, "--max-offenses-per-cop", "1")
+    assert_includes err, "2 more offenses"
+    assert_includes err, COP
+    doc = JSON.parse(out)
+    assert_equal 1, doc.dig("summary", "offense_count")
+    assert_equal "edit.rb", doc.dig("files", 0, "path")
+    assert_empty doc.dig("files", 1, "offenses")
+    assert_equal 3, JSON.parse(invoke(1, *args).first).dig("summary", "offense_count")
+    %w[0 -1 01 x].each { |bad| invoke(2, *args, "--max-offenses-per-cop=#{bad}") }
+    %w[--display-only-correctable --display-only-safe-correctable].each do |flag|
+      assert_equal 0, JSON.parse(invoke(0, *args, flag).first).dig("summary", "offense_count")
+      invoke(2, *args, flag, "-a")
+    end
+    filtered = invoke(0, *args, "--fail-level=error", "--display-only-fail-level-offenses").first
+    assert_equal 0, JSON.parse(filtered).dig("summary", "offense_count")
+    invoke(1, *args, "--fail-level=autocorrect")
+    invoke(2, *args, "--display-only-failed")
+    xml = invoke(1, "-fju", "--display-only-failed", "--only", COP, "edit.rb", "clean.rb").first
+    assert_equal 1, REXML::XPath.match(REXML::Document.new(xml), "//testcase").size
+    assert_includes xml, "edit"
+    refute_includes xml, "clean"
+    write("edit.rb", "x = {\n")
+    assert_equal false, JSON.parse(invoke(2, *args, "--display-only-correctable").first).fetch("complete")
+  end
+
+  def test_multiple_stdin_reports_print_corrected_source_once
+    project_config
+    args = ["--only", "Layout/TrailingWhitespace", "-a", "--stdin", "buffer.rb"]
+    source = "x = 1  \n"
+    out, err = invoke(0, *args, "-fs", "-o", "report", "-fq", "--stderr", input: source)
+    assert_equal "x = 1\n", out
+    assert_includes err, "====================\n"
+    assert_includes read_output("report"), "[Corrected] Layout/TrailingWhitespace"
+    assert_equal 1, invoke(0, *args, "-fs", input: source).first.scan("====================\n").size
+    doc = JSON.parse(invoke(0, *args, "-fj", input: source).first)
+    assert_equal true, doc.dig("files", 0, "offenses", 0, "corrected")
+    assert_equal "x = 1\n", invoke(0, "check", *args, input: source).first
+    refute File.exist?(File.join(@dir, "buffer.rb"))
+  end
+
+  def test_explanations_and_enabled_cops_are_configuration_aware
+    project_config
+    assert_equal "#{COP}\nLint/Syntax\n", invoke(0, "--list-enabled-cops-for", "lib/future.rb").first
+    assert_equal "https://docs.rubocop.org/rubocop\n\n", invoke(0, "--show-docs-url").first
+    url = "https://docs.rubocop.org/rubocop/cops_lint.html#lintduplicatehashkey"
+    assert_equal "#{url}\n\n", invoke(0, "--show-docs-url", COP).first
+    description = invoke(0, "--explain=#{COP}").first
+    assert_includes description, "Autocorrect: not supported"
+    assert_includes description, "Enabled:     true"
+    assert_includes description, "Example"
+    assert_includes description, url
+    out, err = invoke(2, "--explain", "#{COP},Lint/DuplicatHashKey")
+    assert_includes err, "Unrecognized cop"
+    assert_includes out, "Properties"
+    write(".rubocop.yml", "#{COP}:\n  Enabled: false\n")
+    assert_includes invoke(0, "--explain", COP).first, "Enabled:     false"
+    invoke(0, "--show-cops", COP, "-o", "rules.yml")
+    assert_equal false, YAML.safe_load(read_output("rules.yml")).dig(COP, "Enabled")
+    invoke(2, "--show-cops", COP, "-o", ".rubocop.yml")
+  end
+end

@@ -1,0 +1,870 @@
+namespace sweep
+
+priv fn sio_diag(code: str, msg: str, start: u64, end: u64) -> Diagnostic {
+    Diagnostic.new(code, msg, start, end)
+}
+
+priv fn sio_diag_fix(code: str, msg: str, start: u64, end: u64,
+                     edit_start: u64, edit_end: u64, replacement: str, safe: bool) -> Diagnostic {
+    let d = Diagnostic.edit(code, msg, start, end, edit_start, edit_end, replacement)
+    if !safe {
+        d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false })
+    }
+    d
+}
+
+priv fn sio_arg_is_file_keyword(ctx: RuleContext, call: sweep.mainspring.CallSite, idx: u64) -> bool {
+    if idx >= call.arguments.len() { return false }
+    let span = call.arguments[idx]
+    ctx.source[span.start..span.end].trim() == "__FILE__"
+}
+
+priv fn sio_last_arg_block(ctx: RuleContext, call: sweep.mainspring.CallSite) -> bool {
+    if call.arguments.is_empty() { return false }
+    let last = call.arguments[call.arguments.len() - 1]
+    let text = ctx.source[last.start..last.end].trim()
+    text.starts_with("&") || text.starts_with("...")
+}
+
+priv fn sio_call_arg_tokens(ctx: RuleContext, m: SioModel, call: sweep.mainspring.CallSite, idx: u64) -> (u64, u64) {
+    if idx >= call.arguments.len() { return (0, 0) }
+    let span = call.arguments[idx]
+    sio_sig_range(ctx, m, span.start, span.end)
+}
+
+priv fn sio_assigned_local_before(ctx: RuleContext, m: SioModel, call: sweep.mainspring.CallSite) -> bool {
+    let pos = sio_sig_pos_at_or_after(ctx, m, call.span.start)
+    if pos < 2 { return false }
+    let eq = sio_text(ctx, m, pos - 1)
+    if eq != "=" { return false }
+    let lhs = ctx.syntax.tokens[m.sig[pos - 2]]
+    if lhs.kind != .Identifier { return false }
+    let t = lhs.text
+    if t.is_empty() { return false }
+    let b = t.byte(0)
+    b == '_' || (b >= 'a' && b <= 'z')
+}
+
+
+priv fn sio_is_root_call(ctx: RuleContext, call: sweep.mainspring.CallSite) -> bool {
+    if ctx.syntax.bodies.is_empty() { return false }
+    let top = ctx.syntax.bodies[0]
+    if top.statements.len() != 1 { return false }
+    let st = top.statements[0]
+    st.span.start == call.span.start && st.span.end == call.span.end
+}
+
+// ---------------------------------------------------------------------------
+// Style/AutoResourceCleanup
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_auto_resource_cleanup(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/AutoResourceCleanup"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if sio_call_method(ctx, call) != "open" { continue }
+        if !sio_receiver_is(ctx, call, "File") && !sio_receiver_is(ctx, call, "Tempfile") { continue }
+        if call.block is .Some(_) { continue }
+        if sio_last_arg_block(ctx, call) { continue }
+        if !(sio_assigned_local_before(ctx, m, call) || sio_is_root_call(ctx, call)) { continue }
+        let current = ctx.source[call.span.start..call.selector.end]
+        let msg = "Use the block version of `$current`."
+        out.push(sio_diag(code, msg, call.span.start, call.span.end))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/DateTime
+// ---------------------------------------------------------------------------
+
+priv fn sio_is_date_constant(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let text = ctx.source[span.start..span.end].trim()
+    let body = if text.starts_with("::") { text[2..].clone() } else { text.clone() }
+    let parts = sio_split_constant(body)
+    parts.len() == 2 && parts[0] == "Date"
+}
+
+priv fn sio_split_constant(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if i + 1 < text.len() && text.byte(i) == ':' && text.byte(i + 1) == ':' {
+            out.push(text[start..i].clone())
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if start <= text.len() { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+priv fn sio_receiver_const_name_start(ctx: RuleContext, call: sweep.mainspring.CallSite) -> u64 {
+    let .Some(recv) = call.receiver else { return 0 }
+    let text = ctx.source[recv.start..recv.end].trim()
+    if text.starts_with("::") { recv.start + 2 } else { recv.start }
+}
+
+priv fn sio_check_date_time(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/DateTime"
+    if !ctx.enabled(code) { return }
+    let allow_coercion = ctx.flag(code, "AllowCoercion", false)
+    for call in ctx.syntax.calls {
+        let kind_ok = call.kind is .Send | .SafeSend
+        if !kind_ok { continue }
+        let is_dt = sio_receiver_is(ctx, call, "DateTime")
+        let is_to_dt = call.receiver.is_some() && sio_call_method(ctx, call) == "to_datetime"
+        if !(is_dt || (is_to_dt && !allow_coercion)) { continue }
+        if is_dt && call.arguments.len() == 2 && sio_is_date_constant(ctx, call.arguments[1]) { continue }
+        let msg = if is_to_dt { "Do not use `#to_datetime`." } else { "Prefer `Time` over `DateTime`." }
+        if is_to_dt {
+            out.push(sio_diag(code, msg, call.span.start, call.span.end))
+        } else {
+            let .Some(recv) = call.receiver else { continue }
+            let name_start = sio_receiver_const_name_start(ctx, call)
+            out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                  name_start, recv.end, "Time", false))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/Dir
+// ---------------------------------------------------------------------------
+
+priv fn sio_call_is_const_method(ctx: RuleContext, call: sweep.mainspring.CallSite,
+                                 const_name: str, method_name: str) -> bool {
+    call.kind is .Send && sio_receiver_is(ctx, call, const_name) && sio_call_method(ctx, call) == method_name
+}
+
+priv fn sio_check_dir(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/Dir"
+    if !ctx.enabled(code) { return }
+    let msg = "Use `__dir__` to get an absolute path to the current file's directory."
+    for call in ctx.syntax.calls {
+        if call.arguments.len() != 1 { continue }
+        let matched = false
+        if sio_call_is_const_method(ctx, call, "File", "expand_path") {
+            let arg = call.arguments[0]
+            if sio_find_call_exact(ctx, arg) is .Some(inner) {
+                if sio_call_is_const_method(ctx, inner, "File", "dirname") && inner.arguments.len() == 1 && sio_arg_is_file_keyword(ctx, inner, 0) {
+                    matched = true
+                }
+            }
+        } else if sio_call_is_const_method(ctx, call, "File", "dirname") {
+            let arg = call.arguments[0]
+            if sio_find_call_exact(ctx, arg) is .Some(inner) {
+                if sio_call_is_const_method(ctx, inner, "File", "realpath") && inner.arguments.len() == 1 && sio_arg_is_file_keyword(ctx, inner, 0) {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                  call.span.start, call.span.end, "__dir__", true))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/DirEmpty
+// ---------------------------------------------------------------------------
+
+priv fn sio_find_receiver_call(ctx: RuleContext, inner: sweep.mainspring.Span,
+                               method_name: str) -> Option<sweep.mainspring.CallSite> {
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if sio_span_eq(recv, inner) && sio_call_method(ctx, call) == method_name {
+            return .Some(call.clone())
+        }
+    }
+    .None
+}
+
+priv fn sio_compare_int_after(ctx: RuleContext, m: SioModel, end: u64,
+                              want: i64) -> Option<(str, u64, u64)> {
+    let pos = sio_sig_pos_at_or_after(ctx, m, end)
+    if pos + 1 >= m.sig.len() { return .None }
+    let op = sio_text(ctx, m, pos)
+    if op != "==" && op != "!=" && op != ">" && op != ">=" { return .None }
+    let tok = ctx.syntax.tokens[m.sig[pos + 1]]
+    let .Some(v) = sio_int_of(tok) else { return .None }
+    if v != want { return .None }
+    .Some((op.to_owned(), tok.span.start, tok.span.end))
+}
+
+priv fn sio_dir_empty_replacement(ctx: RuleContext, call: sweep.mainspring.CallSite,
+                                  bang: str, arg_idx: u64) -> str {
+    let .Some(recv) = call.receiver else { return "" }
+    let klass = ctx.source[recv.start..recv.end].trim()
+    let arg_span = call.arguments[arg_idx]
+    let arg = ctx.source[arg_span.start..arg_span.end]
+    "$bang$klass.empty?($arg)"
+}
+
+priv fn sio_check_dir_empty(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/DirEmpty"
+    if !ctx.enabled(code) { return }
+    for inner in ctx.syntax.calls {
+        if !(inner.kind is .Send) { continue }
+        if inner.arguments.len() != 1 { continue }
+        let which = ""
+        if sio_receiver_is(ctx, inner, "Dir") {
+            let name = sio_call_method(ctx, inner)
+            if name == "entries" || name == "children" || name == "each_child" {
+                which = name.to_owned()
+            }
+        }
+        if which.is_empty() { continue }
+        if which == "entries" {
+            if sio_find_receiver_call(ctx, inner.span, "size") is .Some(outer) {
+                if !outer.arguments.is_empty() { continue }
+                if sio_compare_int_after(ctx, m, outer.span.end, 2) is .Some(cmp) {
+                    let (op, num_start, num_end) = cmp
+                    if op == ">=" { continue }
+                    let bang = if op == "==" { "" } else { "!" }
+                    let replacement = sio_dir_empty_replacement(ctx, inner, bang, 0)
+                    let msg = "Use `$replacement` instead."
+                    out.push(sio_diag_fix(code, msg, inner.span.start, num_end,
+                                          inner.span.start, num_end, replacement, true))
+                }
+            }
+        } else if which == "children" {
+            if sio_find_receiver_call(ctx, inner.span, "size") is .Some(outer) {
+                if outer.arguments.is_empty() {
+                    if sio_compare_int_after(ctx, m, outer.span.end, 0) is .Some(cmp) {
+                        let (op, _num_start, num_end) = cmp
+                        if op == ">=" { continue }
+                        let bang = if op == "==" { "" } else { "!" }
+                        let replacement = sio_dir_empty_replacement(ctx, inner, bang, 0)
+                        let msg = "Use `$replacement` instead."
+                        out.push(sio_diag_fix(code, msg, inner.span.start, num_end,
+                                              inner.span.start, num_end, replacement, true))
+                        continue
+                    }
+                }
+            }
+            if sio_find_receiver_call(ctx, inner.span, "empty?") is .Some(outer) {
+                if !outer.arguments.is_empty() || outer.block.is_some() { continue }
+                let replacement = sio_dir_empty_replacement(ctx, inner, "", 0)
+                let msg = "Use `$replacement` instead."
+                out.push(sio_diag_fix(code, msg, outer.span.start, outer.span.end,
+                                      outer.span.start, outer.span.end, replacement, true))
+            }
+        } else {
+            if sio_find_receiver_call(ctx, inner.span, "none?") is .Some(outer) {
+                if !outer.arguments.is_empty() || outer.block.is_some() { continue }
+                let replacement = sio_dir_empty_replacement(ctx, inner, "", 0)
+                let msg = "Use `$replacement` instead."
+                out.push(sio_diag_fix(code, msg, outer.span.start, outer.span.end,
+                                      outer.span.start, outer.span.end, replacement, true))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/EnvHome
+// ---------------------------------------------------------------------------
+
+priv fn sio_arg_is_home(ctx: RuleContext, call: sweep.mainspring.CallSite, idx: u64) -> bool {
+    if idx >= call.arguments.len() { return false }
+    let span = call.arguments[idx]
+    let text = ctx.source[span.start..span.end].trim()
+    text == "'HOME'" || text == "\"HOME\""
+}
+
+priv fn sio_check_env_home(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/EnvHome"
+    if !ctx.enabled(code) { return }
+    let msg = "Use `Dir.home` instead."
+    for call in ctx.syntax.calls {
+        if call.assignment.is_some() { continue }
+        let is_index = call.kind is .Index && sio_receiver_is(ctx, call, "ENV")
+        let is_fetch = call.kind is .Send && sio_receiver_is(ctx, call, "ENV") && sio_call_method(ctx, call) == "fetch"
+        if !(is_index || is_fetch) { continue }
+        if call.block is .Some(_) { continue }
+        if call.arguments.is_empty() { continue }
+        if !sio_arg_is_home(ctx, call, 0) { continue }
+        if is_fetch && call.arguments.len() == 2 {
+            let second = ctx.source[call.arguments[1].start..call.arguments[1].end].trim()
+            if second != "nil" { continue }
+        }
+        out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                              call.span.start, call.span.end, "Dir.home", false))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/FileEmpty
+// ---------------------------------------------------------------------------
+
+priv fn sio_call_receiver_file_class(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    if sio_receiver_is(ctx, call, "File") { return "File" }
+    if sio_receiver_is(ctx, call, "FileTest") { return "FileTest" }
+    ""
+}
+
+priv fn sio_receiver_text(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    let .Some(recv) = call.receiver else { return "" }
+    ctx.source[recv.start..recv.end].trim().clone()
+}
+
+priv fn sio_check_file_empty(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/FileEmpty"
+    if !ctx.enabled(code) { return }
+    for inner in ctx.syntax.calls {
+        if !(inner.kind is .Send) { continue }
+        let file_class = sio_call_receiver_file_class(ctx, inner)
+        if file_class.is_empty() { continue }
+        let name = sio_call_method(ctx, inner)
+        let target_class = sio_receiver_text(ctx, inner)
+        if name == "zero?" && inner.arguments.len() == 1 {
+            let arg = ctx.source[inner.arguments[0].start..inner.arguments[0].end]
+            let replacement = "$target_class.empty?($arg)"
+            let msg = "Use `$target_class.empty?($arg)` instead."
+            out.push(sio_diag_fix(code, msg, inner.span.start, inner.span.end,
+                                  inner.span.start, inner.span.end, replacement, false))
+            continue
+        }
+        if name == "size" && inner.arguments.len() == 1 {
+            let arg_span = inner.arguments[0]
+            let arg = ctx.source[arg_span.start..arg_span.end]
+            // File.size(arg).zero?
+            if sio_find_receiver_call(ctx, inner.span, "zero?") is .Some(zero) {
+                if zero.arguments.is_empty() {
+                    let replacement = "$target_class.empty?($arg)"
+                    let msg = "Use `$target_class.empty?($arg)` instead."
+                    out.push(sio_diag_fix(code, msg, zero.span.start, zero.span.end,
+                                          zero.span.start, zero.span.end, replacement, false))
+                    continue
+                }
+            }
+            // !File.size(arg) == 0 / File.size(arg) == 0 / >= 0 / .! variants
+            let negated = sio_unary_not_before(ctx, m, inner.span)
+            let negated_method = sio_bang_method_after(ctx, m, inner.span)
+            let compare_end = negated_method ?? inner.span.end
+            if sio_compare_int_after(ctx, m, compare_end, 0) is .Some(cmp) {
+                let (op, _ns, num_end) = cmp
+                if op == "==" || op == ">=" {
+                    let inner_neg = negated != SIO_NONE || negated_method.is_some()
+                    let bang = if (op == "==" && inner_neg) || (op == ">=" && !inner_neg) { "!" } else { "" }
+                    let replacement = "$bang$target_class.empty?($arg)"
+                    let msg = "Use `$target_class.empty?($arg)` instead."
+                    let node_start = if negated != SIO_NONE { negated } else { inner.span.start }
+                    out.push(sio_diag_fix(code, msg, node_start, num_end,
+                                          node_start, num_end, replacement, false))
+                    continue
+                }
+            }
+        }
+        if (name == "read" || name == "binread") && inner.arguments.len() == 1 {
+            let arg_span = inner.arguments[0]
+            let arg = ctx.source[arg_span.start..arg_span.end]
+            if sio_find_receiver_call(ctx, inner.span, "empty?") is .Some(outer) {
+                if outer.arguments.is_empty() {
+                    let replacement = "$target_class.empty?($arg)"
+                    let msg = "Use `$target_class.empty?($arg)` instead."
+                    out.push(sio_diag_fix(code, msg, outer.span.start, outer.span.end,
+                                          outer.span.start, outer.span.end, replacement, false))
+                    continue
+                }
+            }
+            let negated_method = sio_bang_method_after(ctx, m, inner.span)
+            let compare_end = negated_method ?? inner.span.end
+            let pos = sio_sig_pos_at_or_after(ctx, m, compare_end)
+            if pos + 1 < m.sig.len() {
+                let op = sio_text(ctx, m, pos)
+                if op == "==" || op == "!=" {
+                    let rhs = ctx.syntax.tokens[m.sig[pos + 1]]
+                    if rhs.kind is .String && ctx.source[rhs.span.start..rhs.span.end].trim() == "''" {
+                        let inner_neg = negated_method.is_some()
+                        let bang = if (op == "==" && inner_neg) || (op == "!=" && !inner_neg) { "!" } else { "" }
+                        let replacement = "$bang$target_class.empty?($arg)"
+                        let msg = "Use `$target_class.empty?($arg)` instead."
+                        out.push(sio_diag_fix(code, msg, inner.span.start, rhs.span.end,
+                                              inner.span.start, rhs.span.end, replacement, false))
+                        continue
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sio_unary_not_before(ctx: RuleContext, m: SioModel, span: sweep.mainspring.Span) -> u64 {
+    let pos = sio_sig_pos_at_or_after(ctx, m, span.start)
+    if pos == 0 { return SIO_NONE }
+    if sio_text(ctx, m, pos - 1) == "!" { return sio_start_byte(ctx, m, pos - 1) }
+    SIO_NONE
+}
+
+priv fn sio_not_span_start(ctx: RuleContext, m: SioModel, span: sweep.mainspring.Span) -> u64 {
+    let p = sio_unary_not_before(ctx, m, span)
+    if p != SIO_NONE { p } else { span.start }
+}
+
+priv fn sio_bang_method_after(ctx: RuleContext, m: SioModel, span: sweep.mainspring.Span) -> Option<u64> {
+    let pos = sio_sig_pos_at_or_after(ctx, m, span.end)
+    if pos + 2 >= m.sig.len() { return .None }
+    if sio_start_byte(ctx, m, pos) != span.end { return .None }
+    if sio_text(ctx, m, pos) != "." || sio_text(ctx, m, pos + 1) != "!" { return .None }
+    .Some(sio_end_byte(ctx, m, pos + 1))
+}
+
+// ---------------------------------------------------------------------------
+// Style/FileOpen
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_file_open(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/FileOpen"
+    if !ctx.enabled(code) { return }
+    let msg = "`File.open` without a block may leak a file descriptor; use the block form."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if !sio_call_is_const_method(ctx, call, "File", "open") { continue }
+        if call.block is .Some(_) { continue }
+        if sio_last_arg_block(ctx, call) { continue }
+        // Offensive when assigned (lvasgn) or receiver of a chained call.
+        let offensive = sio_assigned_local_before(ctx, m, call)
+        if !ctx.syntax.bodies.is_empty() {
+            for st in ctx.syntax.bodies[0].statements {
+                if sio_span_eq(st.expression, call.span) { offensive = true; break }
+            }
+        }
+        if !offensive {
+            for outer in ctx.syntax.calls {
+                if outer.span.start == call.span.start && outer.span.end > call.span.end {
+                    let .Some(recv) = outer.receiver else { continue }
+                    if sio_span_eq(recv, call.span) { offensive = true; break }
+                }
+            }
+        }
+        if offensive {
+            out.push(sio_diag(code, msg, call.span.start, call.span.end))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/FileTouch
+// ---------------------------------------------------------------------------
+
+priv fn sio_block_is_empty(ctx: RuleContext, m: SioModel, block: sweep.mainspring.Span) -> bool {
+    let (from, to) = sio_sig_range(ctx, m, block.start, block.end)
+    if from >= to { return true }
+    let opener = sio_text(ctx, m, from)
+    if opener != "{" && opener != "do" { return false }
+    let i = from + 1
+    // Skip optional block parameters.
+    if i + 1 < to && sio_text(ctx, m, i) == "|" {
+        let j = i + 1
+        while j < to && sio_text(ctx, m, j) != "|" { j += 1 }
+        if j < to { i = j + 1 }
+    } else if i < to && sio_text(ctx, m, i) == "||" {
+        i += 1
+    }
+    while i < to && sio_text(ctx, m, i) == ";" { i += 1 }
+    let closer = if opener == "{" { "}" } else { "end" }
+    i >= to || (i + 1 == to && sio_text(ctx, m, i) == closer)
+}
+
+priv fn sio_check_file_touch(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/FileTouch"
+    if !ctx.enabled(code) { return }
+    let modes: Vec<str> = ["a", "a+", "ab", "a+b", "at", "a+t"]
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if !sio_call_is_const_method(ctx, call, "File", "open") { continue }
+        if call.arguments.len() != 2 { continue }
+        let mode_span = call.arguments[1]
+        let mode_pos = sio_sig_pos_at_or_after(ctx, m, mode_span.start)
+        let mode_tok = ctx.syntax.tokens[m.sig[mode_pos]]
+        let mode_ok = mode_tok.kind is .String && !mode_tok.dynamic && sio_span_eq(mode_tok.span, mode_span) && sio_exact_mode(mode_tok.value, modes)
+        if !mode_ok { continue }
+        let .Some(block) = call.block else { continue }
+        if !sio_block_is_empty(ctx, m, block) { continue }
+        let arg = ctx.source[call.arguments[0].start..call.arguments[0].end]
+        let msg = "Use `FileUtils.touch($arg)` instead of `File.open` in append mode with empty block."
+        let start = call.span.start
+        let end = block.end
+        out.push(sio_diag_fix(code, msg, start, end, start, end,
+                              "FileUtils.touch($arg)".clone(), false))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/GlobalStdStream
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_global_std_stream(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/GlobalStdStream"
+    if !ctx.enabled(code) { return }
+    let i: u64 = 0
+    while i < m.sig.len() {
+        let tok = ctx.syntax.tokens[m.sig[i]]
+        if tok.kind is .Identifier && (tok.text == "STDIN" || tok.text == "STDOUT" || tok.text == "STDERR") {
+            let dot_member = i > 0 && (sio_text(ctx, m, i - 1) == "." || sio_text(ctx, m, i - 1) == "&.")
+            let rooted = false
+            let namespaced = false
+            if i > 0 && sio_text(ctx, m, i - 1) == "::" {
+                if i >= 2 {
+                    let before = ctx.syntax.tokens[m.sig[i - 2]]
+                    let colon_start = sio_start_byte(ctx, m, i - 1)
+                    let adjacent = before.span.end == colon_start
+                    if adjacent && (before.kind is .Identifier || before.text == ")" || before.text == "]" || before.text == "}") { namespaced = true } else { rooted = true }
+                } else { rooted = true }
+            }
+            let skip = dot_member || namespaced || sio_label_before_colon(ctx, m, i) || (i > 0 && (sio_text(ctx, m, i - 1) == "def" || sio_text(ctx, m, i - 1) == "class" || sio_text(ctx, m, i - 1) == "module")) || (i + 1 < m.sig.len() && sio_text(ctx, m, i + 1) == "(" && sio_start_byte(ctx, m, i + 1) == tok.span.end)
+            if !skip {
+                // $stdout = STDOUT and friends are deliberate assignments.
+                let assigned = false
+                if i >= 2 {
+                    let eq = ctx.syntax.tokens[m.sig[i - 1]]
+                    let lhs = ctx.syntax.tokens[m.sig[i - 2]]
+                    if eq.kind is .Punct && eq.text == "=" && eq.span.end <= tok.span.start && lhs.kind is .Identifier && lhs.text.starts_with("$") {
+                        let lower = std.text.ascii_lower_str(tok.text).clone()
+                        let gname = "$$${lower}"
+                        if lhs.text == gname { assigned = true }
+                    }
+                }
+                if !assigned {
+                    let lower = std.text.ascii_lower_str(tok.text).clone()
+                    let gname = "$$${lower}"
+                    let msg = "Use `$gname` instead of `${tok.text}`."
+                    let span_start = if rooted { sio_start_byte(ctx, m, i - 1) } else { tok.span.start }
+                    out.push(sio_diag_fix(code, msg, span_start, tok.span.end,
+                                          span_start, tok.span.end, gname, false))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ImplicitRuntimeError
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_implicit_runtime_error(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ImplicitRuntimeError"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || call.receiver.is_some() { continue }
+        let name = sio_call_method(ctx, call)
+        if name != "raise" && name != "fail" { continue }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let pos = sio_sig_pos_at_or_after(ctx, m, arg.start)
+        if pos >= m.sig.len() || sio_start_byte(ctx, m, pos) != arg.start { continue }
+        let tok = ctx.syntax.tokens[m.sig[pos]]
+        if !sio_token_is_string_node(ctx, tok) { continue }
+        // A string argument must be the whole argument expression.
+        if sio_end_byte(ctx, m, pos) != arg.end {
+            // Adjacent strings are concatenated into one str node by Ruby.
+            let p = pos + 1
+            let ok = true
+            while p < m.sig.len() && sio_start_byte(ctx, m, p) < arg.end {
+                let t = ctx.syntax.tokens[m.sig[p]]
+                if !sio_token_is_string_node(ctx, t) { ok = false; break }
+                p += 1
+            }
+            if !ok { continue }
+        }
+        let msg = "Use `$name` with an explicit exception class and message, rather than just a message."
+        out.push(sio_diag(code, msg, call.span.start, call.span.end))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/StderrPuts
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_stderr_puts(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/StderrPuts"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if call.arguments.len() != 1 || sio_call_method(ctx, call) != "puts" { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let rtext = ctx.source[recv.start..recv.end].trim()
+        let ok = rtext == "$$stderr" || rtext == "STDERR" || rtext == "::STDERR"
+        if !ok { continue }
+        let bad = "$rtext.puts"
+        let msg = "Use `warn` instead of `$bad` to allow such output to be disabled."
+        let end = call.selector.end
+        out.push(sio_diag_fix(code, msg, call.span.start, end,
+                              call.span.start, end, "warn", true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/TimeNow
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_time_now(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/TimeNow"
+    if !ctx.enabled(code) { return }
+    let msg = "Prefer `Time.now` over `Time.new` to retrieve the current time."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) { continue }
+        if !sio_receiver_is(ctx, call, "Time") || sio_call_method(ctx, call) != "new" { continue }
+        if !call.arguments.is_empty() { continue }
+        if call.block is .Some(_) { continue }
+        out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                              call.selector.start, call.span.end, "now", true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/NestedFileDirname
+// ---------------------------------------------------------------------------
+
+priv fn sio_nested_dirname_level(ctx: RuleContext, call: sweep.mainspring.CallSite,
+                                 m: SioModel) -> (str, u64) {
+    let _ = m
+    let level: u64 = 1
+    let path = ""
+    let current = call.clone()
+    while current.arguments.len() == 1 {
+        let arg = current.arguments[0]
+        if sio_find_call_exact(ctx, arg) is .Some(inner) {
+            if sio_call_is_const_method(ctx, inner, "File", "dirname") {
+                level += 1
+                current = inner
+                continue
+            }
+        }
+        path = ctx.source[arg.start..arg.end].clone()
+        break
+    }
+    (path, level)
+}
+
+priv fn sio_check_nested_file_dirname(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/NestedFileDirname"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if !sio_call_is_const_method(ctx, call, "File", "dirname") { continue }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let .Some(inner) = sio_find_call_exact(ctx, arg) else { continue }
+        if !sio_call_is_const_method(ctx, inner, "File", "dirname") { continue }
+        // Only the outermost nested call reports.
+        let parent_nested = false
+        for other in ctx.syntax.calls {
+            if other.span.start == call.span.start && other.span.end == call.span.end { continue }
+            if sio_call_method(ctx, other) == "dirname" && other.arguments.len() == 1 && sio_span_eq(other.arguments[0], call.span) {
+                if sio_find_call_exact(ctx, other.arguments[0]) is .Some(p) {
+                    let _ = p
+                }
+                parent_nested = true
+                break
+            }
+        }
+        // Check by raw span containment: an enclosing File.dirname call has our
+        // call as its argument.
+        if !parent_nested {
+            for other in ctx.syntax.calls {
+                if sio_call_is_const_method(ctx, other, "File", "dirname") && other.arguments.len() == 1 {
+                    let oa = other.arguments[0]
+                    if oa.start == call.span.start && oa.end == call.span.end && !(other.span.start == call.span.start && other.span.end == call.span.end) {
+                        parent_nested = true
+                        break
+                    }
+                }
+            }
+        }
+        if parent_nested { continue }
+        let (path, level) = sio_nested_dirname_level(ctx, call, m)
+        if level < 2 { continue }
+        let msg = "Use `dirname($path, $level)` instead."
+        let start = call.selector.start
+        let end = call.span.end
+        out.push(sio_diag_fix(code, msg, start, end, start, end,
+                              "dirname($path, $level)".clone(), true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/YAMLFileRead
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_yaml_file_read(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/YAMLFileRead"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if !sio_receiver_is(ctx, call, "YAML") { continue }
+        let method = sio_call_method(ctx, call)
+        if method != "load" && method != "safe_load" && method != "parse" { continue }
+        if call.arguments.is_empty() { continue }
+        let first = call.arguments[0]
+        let .Some(inner) = sio_find_call_exact(ctx, first) else { continue }
+        if !sio_call_is_const_method(ctx, inner, "File", "read") || inner.arguments.len() != 1 { continue }
+        let file_path = ctx.source[inner.arguments[0].start..inner.arguments[0].end]
+        let rest = ""
+        if call.arguments.len() > 1 {
+            let i: u64 = 1
+            while i < call.arguments.len() {
+                let span = call.arguments[i]
+                rest.push(", ")
+                rest.push(ctx.source[span.start..span.end])
+                i += 1
+            }
+        }
+        let prefer = "${method}_file($file_path$rest)"
+        let msg = "Use `$prefer` instead."
+        let start = call.selector.start
+        let end = call.span.end
+        out.push(sio_diag_fix(code, msg, start, end, start, end, prefer, true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/UnpackFirst
+// ---------------------------------------------------------------------------
+
+priv fn sio_check_unpack_first(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let _ = m
+    let code = "Style/UnpackFirst"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend | .Index) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let name = sio_call_method(ctx, call)
+        let first_kind = ""
+        if (call.kind is .Send | .SafeSend) && call.arguments.is_empty() && name == "first" {
+            first_kind = "first"
+        } else if (call.kind is .Send | .SafeSend) && name == "slice" && call.arguments.len() == 1 && sio_arg_is_zero(ctx, m, call.arguments[0]) {
+            first_kind = "slice"
+        } else if (call.kind is .Send | .SafeSend) && name == "at" && call.arguments.len() == 1 && sio_arg_is_zero(ctx, m, call.arguments[0]) {
+            first_kind = "at"
+        } else if name == "[]" && call.arguments.len() == 1 && sio_arg_is_zero(ctx, m, call.arguments[0]) {
+            first_kind = "[]"
+        }
+        if first_kind.is_empty() { continue }
+        let .Some(inner) = sio_find_call_exact(ctx, recv) else { continue }
+        if !(inner.kind is .Send | .SafeSend) || sio_call_method(ctx, inner) != "unpack" { continue }
+        if inner.arguments.len() != 1 { continue }
+        let fmt_span = inner.arguments[0]
+        let format = ctx.source[fmt_span.start..fmt_span.end]
+        let start = inner.selector.start
+        let end = call.span.end
+        let current = ctx.source[start..end].clone()
+        let msg = "Use `unpack1($format)` instead of `$current`."
+        // Replace unpack selector with unpack1 and remove the trailing access.
+        let combined = "unpack1"
+        // Preserve the argument list and drop everything after unpack(...).
+        combined.push(ctx.source[inner.selector.end..inner.span.end])
+        let d = sio_diag_fix(code, msg, start, end, start, end, combined, true)
+        // Leave the format argument available for concurrent corrections.
+        d.parts.push(Edit { start, end: inner.selector.end, replacement: "unpack1" })
+        d.parts.push(Edit { start: inner.span.end, end, replacement: "" })
+        out.push(d)
+    }
+}
+
+priv fn sio_arg_is_zero(ctx: RuleContext, m: SioModel, span: sweep.mainspring.Span) -> bool {
+    let pos = sio_sig_pos_at_or_after(ctx, m, span.start)
+    if pos >= m.sig.len() || sio_start_byte(ctx, m, pos) != span.start { return false }
+    if sio_end_byte(ctx, m, pos) != span.end { return false }
+    let tok = ctx.syntax.tokens[m.sig[pos]]
+    let .Some(v) = sio_int_of(tok) else { return false }
+    v == 0
+}
+
+// ---------------------------------------------------------------------------
+// Style/PerlBackrefs
+// ---------------------------------------------------------------------------
+
+priv fn sio_perl_replacement(ctx: RuleContext, token_text: str) -> str {
+    if token_text.starts_with("$") && token_text.len() > 1 {
+        let body = token_text[1..]
+        // Numeric backreferences.
+        let all_digits = true
+        let i: u64 = 0
+        while i < body.len() {
+            let b = body.byte(i)
+            if b < '0' || b > '9' { all_digits = false; break }
+            i += 1
+        }
+        if all_digits && body.len() > 0 && body.byte(0) != '0' {
+            return "Regexp.last_match($body)"
+        }
+        if body == "&" || body == "MATCH" { return "Regexp.last_match(0)" }
+        if body == "`" || body == "PREMATCH" { return "Regexp.last_match.pre_match" }
+        if body == "'" || body == "POSTMATCH" { return "Regexp.last_match.post_match" }
+    }
+    ""
+}
+
+priv fn sio_in_class_body(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    for d in ctx.syntax.definitions {
+        if d.kind is .Class | .Module {
+            if span.start >= d.span.start && span.end <= d.span.end { return true }
+        }
+    }
+    false
+}
+
+priv fn sio_perl_expr(ctx: RuleContext, span: sweep.mainspring.Span, base: str) -> str {
+    let prefix = if sio_in_class_body(ctx, span) { "::" } else { "" }
+    "$prefix$base"
+}
+
+priv fn sio_check_perl_backrefs(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/PerlBackrefs"
+    if !ctx.enabled(code) { return }
+    // The fragment runner lacks the enclosing class/module scope. Inspect
+    // embedded tokens here, where both lexical scope and shorthand are known.
+    if ctx.flag("Sweep", "Interpolation", false) { return }
+    for child in ctx.fragments {
+        for tok in child.syntax.tokens {
+            if !(tok.kind is .Identifier) || !tok.text.starts_with("$") { continue }
+            let repl = sio_perl_replacement(ctx, tok.text)
+            if repl.is_empty() { continue }
+            let start = child.span.start + tok.span.start
+            let end = child.span.start + tok.span.end
+            let expr = sio_perl_expr(ctx, child.span, repl)
+            let shorthand = start == child.span.start && start > 0 && ctx.source.byte(start - 1) == '#'
+            let replacement = if shorthand { "{$expr}" } else { expr.clone() }
+            let msg = "Prefer `$expr` over `${tok.text}`."
+            out.push(sio_diag_fix(code, msg, start, end, start, end, replacement, true))
+        }
+    }
+    let i: u64 = 0
+    while i < m.sig.len() {
+        let tok = ctx.syntax.tokens[m.sig[i]]
+        if tok.kind is .Identifier && tok.text.starts_with("$") && tok.text.len() > 1 {
+            let skip = sio_member_before(ctx, m, i) || sio_label_before_colon(ctx, m, i)
+            let stmt = ctx.syntax.statement_containing(tok.span)
+            if stmt is .Some(st) {
+                let p = sio_sig_pos_at_or_after(ctx, m, st.start)
+                if p < m.sig.len() && sio_text(ctx, m, p) == "alias" { skip = true }
+            }
+            // Inside an interpolated string the outer token hides this gvar.
+            if !skip {
+                let repl = sio_perl_replacement(ctx, tok.text)
+                if !repl.is_empty() {
+                    let expr = sio_perl_expr(ctx, tok.span, repl)
+                    let msg = "Prefer `$expr` over `${tok.text}`."
+                    out.push(sio_diag_fix(code, msg, tok.span.start, tok.span.end,
+                                          tok.span.start, tok.span.end, expr, true))
+                }
+            }
+        }
+        i += 1
+    }
+}

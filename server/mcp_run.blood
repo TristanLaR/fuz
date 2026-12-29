@@ -1,0 +1,217 @@
+namespace sweep
+
+// Never traverse a link, including a link in an intermediate directory.
+// Missing components are permitted only for a virtual editor document.
+priv fn mcp_confined(cwd: str, path: str, virtual: bool) -> bool needs { std.sys.Fs } {
+    if path == cwd { return true }
+    let relative = std.path.relative(cwd, path)
+    if relative.starts_with("/") || relative.split("/").contains("..") { return false }
+    let real = std.sys.Fs.resolve(path) ?? return false
+    if std.path.normalize(real) != path { return false }
+    let current = cwd.clone()
+    for part in relative.split("/") {
+        current = std.path.normalize(std.path.join(current, part))
+        let stat = std.sys.Fs.lstat(current) ?? return virtual
+        if stat.kind is .Dir { continue }
+        return current == path && stat.kind is .File
+    }
+    true
+}
+
+priv fn mcp_config_path(opts: CheckOptions, cwd: str, absolute: str) -> str needs { std.sys.Fs } {
+    if opts.isolated { return "" }
+    if !opts.config.is_empty() { return absolute_path(cwd, opts.config) }
+    let dir = if absolute == cwd { cwd.clone() } else { parent_directory(absolute) }
+    loop {
+        let candidate = std.path.normalize(std.path.join(dir, ".rubocop.yml"))
+        let found = try { let _ = std.sys.Fs.lstat(candidate)?; true } catch { std.sys.IoError { .. } => false }
+        if found { return candidate }
+        if dir == cwd || parent_directory(dir) == dir { return "" }
+        dir = parent_directory(dir)
+    }
+}
+
+priv fn mcp_project(opts: CheckOptions, registry: Registry, cwd: str, path: str) -> Project needs { std.sys.Fs } {
+    let base = if path.is_empty() { cwd.clone() } else { parent_directory(path) }
+    let project = Project { base, config: path.clone(), options: Map.new() }
+    if !path.is_empty() {
+        if !mcp_confined(cwd, path, false) {
+            project.issues.push("Unsafe configuration path: $path")
+            return project
+        }
+        let source = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => { project.issues.push("Cannot read $path"); return project },
+            std.Malformed { .. } => { project.issues.push("Invalid UTF-8 in $path"); return project },
+        }
+        let settings = sweep.config.mcp_settings(path, source)
+        for issue in settings.issues { project.issues.push("${issue.file}:${issue.line}: ${issue.message}") }
+        for entry in settings.entries { add_entry(mut project, registry, entry) }
+    }
+    for name in opts.plugins { activate_plugin(mut project, registry, name, "command line") }
+    for name in opts.rules {
+        let dept = department(name)
+        if registry.plugins.contains(dept) && !project.plugins.contains(dept) { project.plugins.push(dept.clone()) }
+    }
+    configure_project(mut project, registry, opts)
+    if needs_project_index(project) { project.issues.push("Project indexing is unavailable over MCP.") }
+    project
+}
+
+priv struct McpReport {
+    files: Vec<str> = []
+    targets: u64 = 0
+    offenses: u64 = 0
+    corrected: u64 = 0
+    counts: Map<str, u64>
+    writes: Vec<CheckedFile> = []
+}
+
+priv fn mcp_record(mut report: McpReport, args: McpArgs, result: CheckedFile) {
+    report.targets += 1
+    let all: Vec<OffenseJson> = []
+    add_offenses(final_source(result), result.diagnostics, mut all)
+    all.sort_by(offense_order)
+    let offenses: Vec<str> = []
+    for item in all {
+        let count = (report.counts.get_cloned(item.cop_name) ?? 0) + 1
+        report.counts.insert(item.cop_name.clone(), count)
+        if count <= args.limit {
+            let offense = item.clone()
+            offense.message = "${item.cop_name}: ${item.message}"
+            offenses.push(std.json.encode(offense))
+        }
+    }
+    let changed = final_source(result) != result.source
+    if !changed && offenses.is_empty() { return }
+    report.offenses += offenses.len()
+    let entry = "{\"path\":${std.json.encode(result.file)}"
+    if args.correct { entry.push(",\"corrected\":$changed") }
+    if changed {
+        report.corrected += 1
+        if args.apply && !args.preview { report.writes.push(result.clone()) }
+        else {
+            let patch = unified_diff(result.file, result.source, final_source(result))
+            let header = "--- ${result.file}\n+++ ${result.file}\n"
+            let diff = if patch.starts_with(header) {
+                "--- a/${result.file}\n+++ b/${result.file}\n${patch[header.len()..]}"
+            } else { patch }
+            entry.push(",\"diff\":${std.json.encode(diff)}")
+        }
+    }
+    entry.push(",\"offenses\":[${std.text.join(offenses, ",")}]}")
+    report.files.push(entry)
+}
+
+priv fn mcp_finish(report: McpReport, args: McpArgs, cwd: str) -> str needs { std.sys.Fs } {
+    for result in report.writes {
+        if !mcp_confined(cwd, absolute_path(cwd, result.file), false) {
+            return mcp_content("Unsafe file path: ${result.file}", true)
+        }
+        if store_source(result) is .Some(error) { return mcp_content(error, true) }
+    }
+    let summary = "\"target_file_count\":${report.targets},\"offense_count\":${report.offenses}"
+    if args.correct { summary.push(",\"corrected_file_count\":${report.corrected}") }
+    let omitted: Vec<str> = []
+    for code in report.counts.keys_view() {
+        let count = report.counts.get_cloned(code) ?? 0
+        if count > args.limit { omitted.push("${std.json.encode(code)}:${count - args.limit}") }
+    }
+    omitted.sort()
+    if !omitted.is_empty() { summary.push(",\"unreported_offenses\":{${std.text.join(omitted, ",")}}") }
+    mcp_content("{\"files\":[${std.text.join(report.files, ",")}],\"summary\":{$summary}}", false)
+}
+
+priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str needs { std.sys.Fs } {
+    let inline = args.source.is_some()
+    if args.changed {
+        if inline { return mcp_content("`changed` only applies when checking files.", true) }
+        if args.revision.is_empty() { return mcp_content("`changed` takes `true` or a git revision.", true) }
+    }
+    if exact_selection(UNUSED_DISABLE, args.only) {
+        return mcp_content("Lint/RedundantCopDisableDirective cannot be used with `only`.", true)
+    }
+    if exact_selection("Lint/Syntax", args.except) { return mcp_content("Syntax checking cannot be turned off.", true) }
+    for names in [args.only.clone(), args.except.clone()] {
+        for name in names {
+            if !is_department(registry, name) && !registry.cops.contains(normalize_section(registry, name)) {
+                return mcp_content("Unrecognized cop or department: $name.", true)
+            }
+        }
+    }
+    let options = opts.clone()
+    options.command = .Check
+    options.rubocop = false
+    options.editing = !args.contextual
+    options.stdin = true
+    if !args.only.is_empty() { options.rules = args.only.clone() }
+    if !args.except.is_empty() { options.except = args.except.clone() }
+    options.fixes = if !args.correct { .None } else if args.safe { .Safe } else { .Unsafe }
+    let cwd = std.sys.Fs.resolve(".") ?? return mcp_content("Cannot resolve working directory.", true)
+    let path = if !args.path.is_empty() { args.path.clone() }
+               else if inline || !args.names.is_empty() { "example.rb" } else { "." }
+    for b in 0..path.len() {
+        if path.byte(b) < 32 { return mcp_content("Invalid file path.", true) }
+    }
+    let root = absolute_path(cwd, path)
+    if !mcp_confined(cwd, root, inline || !args.names.is_empty()) { return mcp_content("Unsafe file path: $path", true) }
+    if !args.names.is_empty() {
+        options.command = .ShowCops
+        let project = mcp_project(options, registry, cwd, mcp_config_path(opts, cwd, root))
+        if !project.issues.is_empty() { return mcp_content(std.text.join(project.issues, "\n"), true) }
+        options.rules = args.names.clone()
+        let response = explain_rules(options, registry, project, cwd, false)
+        let body = response.stdout.trim_end()
+        if !response.stderr.is_empty() {
+            if !body.is_empty() { body.push("\n\n") }
+            body.push(response.stderr.trim_end())
+        }
+        return mcp_content(body, response.exit_code != 0)
+    }
+    let files: Vec<str> = [root.clone()]
+    if !inline {
+        let found = sweep.discovery.walk(files)
+        if !found.errors.is_empty() { return mcp_content(std.text.join(found.errors, "\n"), true) }
+        files.clear()
+        for file in found.files {
+            if sweep.discovery.ruby_file(file) && mcp_confined(cwd, file, false) { files.push(file.clone()) }
+        }
+        // Use the same Git selector as find_targets, keeping MCP's confined
+        // discovery and config loader and treating the revision literally.
+        if args.changed {
+            let selection = sweep.vcs.changed_paths(cwd, args.revision, "", files)
+            if !selection.problem.is_empty() { return mcp_content(selection.problem, true) }
+            files = files.filter { file => selection.paths.contains(file) }
+        }
+    }
+    let projects: Map<str, Project> = Map.new()
+    let report = McpReport { counts: Map.new() }
+    for absolute in files {
+        let config = mcp_config_path(opts, cwd, absolute)
+        if !projects.contains(config) {
+            let project = mcp_project(options, registry, cwd, config)
+            if !project.issues.is_empty() { return mcp_content(std.text.join(project.issues, "\n"), true) }
+            projects.insert(config.clone(), move project)
+        }
+        let .Some(project) = projects.get_view(config) else { continue }
+        if !inline && excluded_file(project, absolute) { continue }
+        let file = std.path.relative(cwd, absolute)
+        let policy = policy_for(project, absolute, registry, options)
+        let result = if args.source is .Some(source) {
+            inspect_source(file, source.clone(), registry, policy, options.fixes)
+        } else {
+            let raw = std.sys.Fs.read(absolute) ?? return mcp_content("Cannot read $file", true)
+            let directive = sweep.mainspring.encoding_directive(raw)
+            let text = try { sweep.mainspring.decode_source(raw, directive)? } catch {
+                sweep.mainspring.ParseIssue { message, .. } => return mcp_content("$file: $message", true),
+            }
+            let checked = inspect_source(file, move text, registry, policy, options.fixes)
+            prepare_write(move checked, move raw, directive, false)
+        }
+        for d in result.diagnostics {
+            if is_error_diagnostic(d) && d.code != "SyntaxError" { return mcp_content(d.message, true) }
+        }
+        if inline && args.correct { return mcp_content(final_source(result), false) }
+        mcp_record(mut report, args, result)
+    }
+    mcp_finish(report, args, cwd)
+}

@@ -1,0 +1,1331 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared operator operand recovery
+
+priv fn perf_lhs_operand(ctx: RuleContext, scan: PerfScan, op_idx: u64) -> Option<sweep.mainspring.Span> {
+    if op_idx == 0 { return .None }
+    let last = op_idx - 1
+    let best: Option<u64> = .None
+    let best_lo = std.u64.MAX
+    for j in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[j]
+        let (lo, hi) = perf_range(ctx, scan, c.span.start, c.span.end)
+        if hi == op_idx && hi > 0 && hi - 1 == last && lo < best_lo {
+            best = .Some(j)
+            best_lo = lo
+        }
+    }
+    if best is .Some(j) {
+        let c = ctx.syntax.calls[j]
+        return .Some(c.span)
+    }
+    let text = perf_text(ctx, scan, last)
+    if text == ")" || text == "]" || text == "}" {
+        let open = scan.mate[last]
+        if open != std.u64.MAX && open < last {
+            let a = perf_span(ctx, scan, open)
+            let b = perf_span(ctx, scan, last)
+            return .Some(sweep.mainspring.Span { start: a.start, end: b.end })
+        }
+    }
+    .Some(perf_span(ctx, scan, last))
+}
+
+priv fn perf_rhs_operand(ctx: RuleContext, scan: PerfScan, start_idx: u64) -> Option<sweep.mainspring.Span> {
+    if start_idx >= perf_n(scan) { return .None }
+    let best_hi: u64 = 0
+    let best_idx: Option<u64> = .None
+    for j in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[j]
+        let (lo, hi) = perf_range(ctx, scan, c.span.start, c.span.end)
+        if lo == start_idx && hi > best_hi {
+            best_hi = hi
+            best_idx = .Some(j)
+        }
+    }
+    if best_idx is .Some(j) {
+        let c = ctx.syntax.calls[j]
+        return .Some(c.span)
+    }
+    let text = perf_text(ctx, scan, start_idx)
+    if text == "(" || text == "[" || text == "{" {
+        let close = scan.mate[start_idx]
+        if close != std.u64.MAX && close < perf_n(scan) {
+            let a = perf_span(ctx, scan, start_idx)
+            let b = perf_span(ctx, scan, close)
+            return .Some(sweep.mainspring.Span { start: a.start, end: b.end })
+        }
+    }
+    .Some(perf_span(ctx, scan, start_idx))
+}
+
+priv fn perf_span_of_tokens(ctx: RuleContext, scan: PerfScan, lo: u64, hi: u64) -> sweep.mainspring.Span {
+    perf_expr_span(ctx, scan, lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// Performance/Casecmp
+
+priv fn perf_call_is_send_sel(ctx: RuleContext, span: sweep.mainspring.Span, sel: str,
+                              zero_args: bool) -> Option<u64> {
+    let .Some(ci) = perf_find_call_span(ctx, span) else { return .None }
+    let c = ctx.syntax.calls[ci]
+    if !(c.kind is .Send) { return .None }
+    let name = ctx.selector(c)
+    if name != sel { return .None }
+    if c.receiver is .None { return .None }
+    if zero_args && !c.arguments.is_empty() { return .None }
+    .Some(ci)
+}
+
+// 0 none, 1 str, 2 begin(str), 3 downcase/upcase zero args, 4 downcase/upcase any args
+priv fn perf_case_operand(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> u64 {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if lo >= hi { return 0 }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return 1 }
+    if perf_text(ctx, scan, lo) == "(" && scan.mate[lo] == hi - 1 && hi >= lo + 3 {
+        if perf_string_type(ctx, scan, lo + 1, hi - 1) == 1 { return 2 }
+    }
+    let .Some(ci) = perf_find_call_span(ctx, span) else { return 0 }
+    let c = ctx.syntax.calls[ci]
+    if !(c.kind is .Send) { return 0 }
+    let sel = ctx.selector(c)
+    if sel != "downcase" && sel != "upcase" { return 0 }
+    if c.receiver is .None { return 0 }
+    if c.arguments.is_empty() { return 3 }
+    4
+}
+
+priv fn perf_case_receiver_span(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<sweep.mainspring.Span> {
+    let .Some(ci) = perf_find_call_span(ctx, span) else { return .None }
+    let c = ctx.syntax.calls[ci]
+    .Some(c.receiver ?? sweep.mainspring.Span { start: 0, end: 0 })
+}
+
+priv fn perf_casecmp_node(ctx: RuleContext, scan: PerfScan,
+                          left: sweep.mainspring.Span, method: str, right: sweep.mainspring.Span,
+                          node_span: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    let code = PERF_CASECMP
+    let lk = perf_case_operand(ctx, scan, left)
+    let rk = perf_case_operand(ctx, scan, right)
+    let var_span: Option<sweep.mainspring.Span> = .None
+    let arg_span: Option<sweep.mainspring.Span> = .None
+    let arg_is_send = false
+    let arg_parens = false
+    if lk == 3 && rk == 3 {
+        let .Some(lr) = perf_case_receiver_span(ctx, left) else { return }
+        let .Some(rr) = perf_case_receiver_span(ctx, right) else { return }
+        var_span = .Some(lr)
+        arg_span = .Some(rr)
+        arg_is_send = true
+    } else if lk == 3 && (rk == 1 || rk == 2 || rk == 4) {
+        let .Some(lr) = perf_case_receiver_span(ctx, left) else { return }
+        var_span = .Some(lr)
+        arg_span = .Some(right)
+        if rk == 4 { arg_is_send = true }
+        if rk == 2 { arg_parens = true }
+    } else if (lk == 1 || lk == 2 || lk == 4) && rk == 3 {
+        let .Some(rr) = perf_case_receiver_span(ctx, right) else { return }
+        var_span = .Some(rr)
+        arg_span = .Some(left)
+        if lk == 4 { arg_is_send = true }
+        if lk == 2 { arg_parens = true }
+    } else {
+        return
+    }
+    if !arg_is_send && arg_parens { }
+    let .Some(vs) = var_span else { return }
+    let .Some(ags) = arg_span else { return }
+    let var_src = ctx.source[vs.start..vs.end]
+    let arg_src = ctx.source[ags.start..ags.end]
+    let bang = if method == "!=" { "!" } else { "" }
+    let good = if arg_is_send || !arg_parens {
+        "$bang$var_src.casecmp($arg_src).zero?"
+    } else {
+        "$bang$var_src.casecmp$arg_src.zero?"
+    }
+    let bad = ctx.source[node_span.start..node_span.end]
+    let message = "Use `$good` instead of `$bad`."
+    out.push(perf_unsafe_edit(code, message, node_span.start, node_span.end,
+                              node_span.start, node_span.end, good))
+}
+
+priv fn check_perfcore_casecmp(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let n = perf_n(scan)
+    for op_idx in 1..n {
+        let op = perf_text(ctx, scan, op_idx)
+        if op != "==" && op != "!=" { continue }
+        let .Some(left) = perf_lhs_operand(ctx, scan, op_idx) else { continue }
+        let .Some(right) = perf_rhs_operand(ctx, scan, op_idx + 1) else { continue }
+        let node_span = sweep.mainspring.Span { start: left.start, end: right.end }
+        perf_casecmp_node(ctx, scan, left, op.to_owned(), right, node_span, mut out)
+    }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "eql?" { continue }
+        if call.arguments.len() != 1 { continue }
+        let .Some(left) = call.receiver else { continue }
+        let right = call.arguments[0]
+        perf_casecmp_node(ctx, scan, left, "eql?", right, call.span, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/ConstantRegexp
+
+priv fn perf_text_constant_path(raw: view str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    let at: u64 = 0
+    let limit = s.len()
+    while at < limit && (s.byte(at) == ' ' || s.byte(at) == '\t' || s.byte(at) == '\n') { at += 1 }
+    if at + 1 < limit && s.byte(at) == ':' && s.byte(at + 1) == ':' { at += 2 }
+    if at >= limit { return false }
+    let first = s.byte(at)
+    if !(std.text.is_ascii_upper(first)) { return false }
+    at += 1
+    while at < limit {
+        let b = s.byte(at)
+        if std.text.is_ascii_alnum(b) || b == '_' { at += 1; continue }
+        if b == ' ' || b == '\t' || b == '\n' { at += 1; continue }
+        if b == ':' && at + 1 < limit && s.byte(at + 1) == ':' {
+            at += 2
+            while at < limit && (s.byte(at) == ' ' || s.byte(at) == '\t' || s.byte(at) == '\n') { at += 1 }
+            if at >= limit || !std.text.is_ascii_upper(s.byte(at)) { return false }
+            at += 1
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn perf_text_regexp_escape(raw: view str) -> bool {
+    let s = raw.trim()
+    let prefix = "Regexp.escape"
+    if !s.starts_with(prefix) { return false }
+    if s.len() == prefix.len() { return false }
+    let rest = s[prefix.len()..s.len()].trim()
+    if rest.is_empty() { return false }
+    if rest.byte(0) == '(' {
+        if !rest.ends_with(")") { return false }
+        let inner = rest[1..rest.len() - 1].trim()
+        return perf_text_constant_path(inner)
+    }
+    perf_text_constant_path(rest)
+}
+
+priv fn perf_constant_intp_ok(raw: view str) -> bool {
+    perf_text_constant_path(raw) || perf_text_regexp_escape(raw)
+}
+
+priv fn perf_constant_regexp_assignment(ctx: RuleContext, scan: PerfScan, token_start: u64, token_end: u64) -> bool {
+    let regex_idx = perf_lower(ctx, scan, token_start)
+    for si in 0..ctx.syntax.statements.len() {
+        let st = ctx.syntax.statements[si]
+        if st.start > token_start || st.end < token_end { continue }
+        let (slo, _) = perf_range(ctx, scan, st.start, st.end)
+        let depth: u64 = 0
+        let depth_at: Vec<u64> = []
+        // Record bracket depth before each token up to regex.
+        let k = slo
+        while k < scan.sig.len() {
+            let sp = perf_span(ctx, scan, k)
+            if sp.start >= token_start { break }
+            let text = perf_text(ctx, scan, k)
+            if text == ")" || text == "]" || text == "}" {
+                if depth > 0 { depth -= 1 }
+            }
+            depth_at.push(depth)
+            if text == "(" || text == "[" || text == "{" { depth += 1 }
+            k += 1
+        }
+        let regex_depth = depth
+        // Active assignment candidates: (op_index, op_depth, lhs_ok)
+        let active_op: Vec<u64> = []
+        let active_depth: Vec<u64> = []
+        let active_lhs: Vec<bool> = []
+        let i = slo
+        let cur_depth: u64 = 0
+        while i < regex_idx && i < scan.sig.len() {
+            let text = perf_text(ctx, scan, i)
+            if text == ")" || text == "]" || text == "}" {
+                if cur_depth > 0 { cur_depth -= 1 }
+            }
+            // Invalidate candidates ended by a comma or semicolon at their depth or shallower.
+            if text == "," || text == ";" {
+                let keep_op: Vec<u64> = []
+                let keep_depth: Vec<u64> = []
+                let keep_lhs: Vec<bool> = []
+                for j in 0..active_op.len() {
+                    if active_depth[j] < cur_depth {
+                        keep_op.push(active_op[j])
+                        keep_depth.push(active_depth[j])
+                        keep_lhs.push(active_lhs[j])
+                    }
+                }
+                active_op.clear()
+                active_depth.clear()
+                active_lhs.clear()
+                for j in 0..keep_op.len() {
+                    active_op.push(keep_op[j])
+                    active_depth.push(keep_depth[j])
+                    active_lhs.push(keep_lhs[j])
+                }
+            }
+            if text == "||=" {
+                active_op.push(i)
+                active_depth.push(cur_depth)
+                active_lhs.push(true)
+            } else if text == "=" {
+                // Check LHS constant path back to the previous boundary at the same depth.
+                let mut_start = i
+                let j = i
+                let d = cur_depth
+                while j > slo {
+                    j -= 1
+                    let t = perf_text(ctx, scan, j)
+                    if t == ")" || t == "]" || t == "}" {
+                        // Walk back over a closed group? stop for simplicity.
+                        break
+                    }
+                    if t == "(" || t == "[" || t == "{" {
+                        d -= 1
+                        if d < cur_depth { break }
+                    }
+                    if t == "," || t == ";" || t == "=" || t == "||=" || t == "&&=" {
+                        break
+                    }
+                    if perf_kind(ctx, scan, j) is .Keyword {
+                        break
+                    }
+                    if d == cur_depth { mut_start = j }
+                    if d < cur_depth { break }
+                }
+                let lhs_ok = mut_start < i && perf_is_constant_path(ctx, scan, mut_start, i)
+                active_op.push(i)
+                active_depth.push(cur_depth)
+                active_lhs.push(lhs_ok)
+            }
+            if text == "(" || text == "[" || text == "{" { cur_depth += 1 }
+            i += 1
+        }
+        let _ = depth_at
+        for j in 0..active_op.len() {
+            if active_depth[j] <= regex_depth && active_lhs[j] { return true }
+        }
+        continue
+    }
+    false
+}
+
+priv fn check_perfcore_constant_regexp(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_CONSTANT_REGEXP
+    let msg = "Extract this regexp into a constant, memoize it, or append an `/o` option to its options."
+    for i in 0..perf_n(scan) {
+        let tok = ctx.syntax.tokens[scan.sig[i]]
+        if !(tok.kind is .String) { continue }
+        let .Some(r) = perf_parse_regex(ctx.source, tok.span) else { continue }
+        if !r.interpolated { continue }
+        if perf_regex_has_option(ctx, r, "o") { continue }
+        let inside: u64 = 0
+        let all_const = true
+        for sp in ctx.syntax.interpolations {
+            if sp.start >= r.content_start && sp.end <= r.content_end {
+                inside += 1
+                let raw = ctx.source[sp.start..sp.end]
+                if !perf_constant_intp_ok(raw) { all_const = false }
+            }
+        }
+        if inside == 0 || !all_const { continue }
+        if perf_constant_regexp_assignment(ctx, scan, tok.span.start, tok.span.end) { continue }
+        out.push(perf_edit(code, msg, tok.span.start, tok.span.end,
+                           tok.span.end, tok.span.end, "o"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StartWith / EndWith / StringInclude shared regex-match scanning
+
+priv fn perf_is_regex_token_span(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> Option<PerfRegex> {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    perf_regex_at(ctx, scan, lo, hi)
+}
+
+priv fn perf_is_literal_value_token(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> (bool, bool) {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if hi != lo + 1 { return (false, false) }
+    let tok = ctx.syntax.tokens[scan.sig[lo]]
+    if tok.kind is .Symbol { return (true, false) }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return (true, false) }
+    if perf_parse_regex(ctx.source, tok.span) is .Some(_) { return (true, true) }
+    (false, false)
+}
+
+// Emits StartWith/EndWith/StringInclude offenses from every syntactic match form.
+priv fn perf_scan_regex_match_cops(ctx: RuleContext, scan: PerfScan, code: str,
+                                   mode: u64, mut out: Vec<Diagnostic>) {
+    // mode: 1 StartWith, 2 EndWith, 3 StringInclude
+    let safe_multiline = ctx.flag(code, "SafeMultiline", true)
+    let msg_start = "Use `String#start_with?` instead of a regex match anchored to the beginning of the string."
+    let msg_end = "Use `String#end_with?` instead of a regex match anchored to the end of the string."
+    // Method-call forms (match / match? / ===) from the recorded call stream.
+    for call in ctx.syntax.calls {
+        let sel = ctx.selector(call)
+        let is_match_method = (call.kind is .Send | .SafeSend) &&
+            (sel == "match" || sel == "match?") &&
+            call.receiver is .Some(_) && call.arguments.len() == 1
+        let is_regex_receiver = (call.kind is .Send) &&
+            (sel == "match" || sel == "match?" || (mode == 3 && sel == "===")) &&
+            call.receiver is .Some(_) && call.arguments.len() == 1
+        if !is_match_method && !is_regex_receiver { continue }
+        let .Some(recv_span) = call.receiver else { continue }
+        let receiver_span: Option<sweep.mainspring.Span> = .None
+        let regex_span: Option<sweep.mainspring.Span> = .None
+        let dot = "."
+        let neg = false
+        if is_match_method {
+            let arg = call.arguments[0]
+            let ropt = perf_is_regex_token_span(ctx, scan, arg)
+            if ropt is .Some(r) {
+                regex_span = .Some(arg)
+                receiver_span = .Some(recv_span)
+                dot = perf_dot_of(ctx, call)
+                if sel == "!~" { neg = true }
+            } else if is_regex_receiver {
+                let rrecv = perf_is_regex_token_span(ctx, scan, recv_span)
+                if rrecv is .Some(r) {
+                    regex_span = .Some(recv_span)
+                    receiver_span = .Some(arg)
+                    dot = perf_dot_of(ctx, call)
+                }
+            }
+        } else if is_regex_receiver {
+            let rrecv = perf_is_regex_token_span(ctx, scan, recv_span)
+            if rrecv is .Some(r) {
+                regex_span = .Some(recv_span)
+                receiver_span = .Some(call.arguments[0])
+                dot = perf_dot_of(ctx, call)
+            }
+        }
+        let .Some(rsp) = regex_span else { continue }
+        let .Some(rcv) = receiver_span else { continue }
+        let .Some(r) = perf_is_regex_token_span(ctx, scan, rsp) else { continue }
+        perf_emit_regex_match_cop(ctx, scan, code, mode, r, rcv, call.span, dot, neg,
+                                  safe_multiline, msg_start, msg_end, mut out)
+    }
+    // Infix operator forms =~, !~, ===.
+    let n = perf_n(scan)
+    for op_idx in 1..n {
+        let op = perf_text(ctx, scan, op_idx)
+        if op != "=~" && op != "!~" && op != "===" { continue }
+        let .Some(left) = perf_lhs_operand(ctx, scan, op_idx) else { continue }
+        let .Some(right) = perf_rhs_operand(ctx, scan, op_idx + 1) else { continue }
+        let node_span = sweep.mainspring.Span { start: left.start, end: right.end }
+        let lregex = perf_is_regex_token_span(ctx, scan, left)
+        let rregex = perf_is_regex_token_span(ctx, scan, right)
+        if rregex is .Some(r) {
+            // String-receiver forms: receiver op regexp.
+            if op == "===" { continue }
+            if op == "!~" && mode != 3 { continue }
+            let receiver_text = ctx.source[left.start..left.end]
+            if receiver_text == "nil" { continue }
+            perf_emit_regex_match_cop(ctx, scan, code, mode, r, left, node_span,
+                                      ".", op == "!~", safe_multiline,
+                                      msg_start, msg_end, mut out)
+            continue
+        }
+        if lregex is .Some(r) {
+            // Regexp-receiver forms: regexp =~ arg (and === for StringInclude).
+            if op == "!~" { continue }
+            if op == "===" && mode != 3 { continue }
+            let receiver_text = ctx.source[right.start..right.end]
+            if receiver_text == "nil" { continue }
+            perf_emit_regex_match_cop(ctx, scan, code, mode, r, right, node_span,
+                                      ".", false, safe_multiline,
+                                      msg_start, msg_end, mut out)
+        }
+    }
+}
+
+priv fn perf_match_literal(value: str) -> str {
+    // Ruby single-quoted strings still consume pairs of backslashes.
+    if value.contains("\\") {
+        let rest = value.replace("\\", "")
+        if !perf_needs_double_quotes(rest[0..rest.len()]) {
+            let escaped = value.replace("\\", "\\\\")
+            return "'$escaped'"
+        }
+    }
+    perf_to_string_literal(value[0..value.len()])
+}
+
+priv fn perf_emit_regex_match_cop(ctx: RuleContext, scan: PerfScan, code: str, mode: u64,
+                                  r: PerfRegex, receiver_span: sweep.mainspring.Span,
+                                  node_span: sweep.mainspring.Span, dot: str, neg: bool,
+                                  safe_multiline: bool, msg_start: str, msg_end: str,
+                                  mut out: Vec<Diagnostic>) {
+    if r.interpolated { return }
+    if r.options_end != r.options_start { return }
+    let _ = scan
+    if mode == 1 {
+        if !perf_literal_at_start(ctx, r, safe_multiline) { return }
+    } else if mode == 2 {
+        if !perf_literal_at_end(ctx, r, safe_multiline) { return }
+    } else {
+        if !perf_literal_only(ctx, r) { return }
+    }
+    let receiver_src = ctx.source[receiver_span.start..receiver_span.end].clone()
+    if mode == 3 {
+        let msg = if neg {
+            "Use `!String#include?` instead of a regex match with literal-only pattern."
+        } else {
+            "Use `String#include?` instead of a regex match with literal-only pattern."
+        }
+        let raw = ctx.source[r.content_start..r.content_end].clone()
+        let interpreted = perf_interpret_escapes(raw[0..raw.len()])
+        let literal = perf_match_literal(interpreted)
+        let code_src = if neg {
+            "!$receiver_src${dot}include?($literal)".clone()
+        } else {
+            "$receiver_src${dot}include?($literal)".clone()
+        }
+        out.push(perf_unsafe_edit(code, msg, node_span.start, node_span.end,
+                                  node_span.start, node_span.end, code_src))
+        return
+    }
+    let method = if mode == 1 { "start_with?" } else { "end_with?" }
+    let raw = if mode == 1 { perf_drop_start_anchor(ctx, r) } else { perf_drop_end_anchor(ctx, r) }
+    let interpreted = perf_interpret_escapes(raw[0..raw.len()])
+    let literal = perf_match_literal(interpreted)
+    let new_source = "$receiver_src${dot}$method($literal)"
+    let msg = if mode == 1 { msg_start } else { msg_end }
+    out.push(perf_unsafe_edit(code, msg, node_span.start, node_span.end,
+                              node_span.start, node_span.end, new_source))
+}
+
+priv fn check_perfcore_start_with(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    perf_scan_regex_match_cops(ctx, scan, PERF_START_WITH, 1, mut out)
+}
+
+priv fn check_perfcore_end_with(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    perf_scan_regex_match_cops(ctx, scan, PERF_END_WITH, 2, mut out)
+}
+
+priv fn check_perfcore_string_include(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    perf_scan_regex_match_cops(ctx, scan, PERF_STRING_INCLUDE, 3, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Performance/RedundantBlockCall
+
+priv fn perf_single_ident_span(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> Option<str> {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if hi != lo + 1 { return .None }
+    if !(perf_kind(ctx, scan, lo) is .Identifier) { return .None }
+    .Some(perf_text(ctx, scan, lo).to_owned())
+}
+
+priv fn perf_body_is_shadowed_block(ctx: RuleContext, scan: PerfScan, blo: u64, bhi: u64,
+                                    name: str) -> bool {
+    if blo >= bhi { return false }
+    let brace = false
+    let open_idx: u64 = 0
+    // A brace block covers the whole body if its opener is in the body and its
+    // matching closer is the last body token.
+    let i = blo
+    while i < bhi {
+        let t = perf_text(ctx, scan, i)
+        if t == "{" && scan.mate[i] != std.u64.MAX && scan.mate[i] == bhi - 1 {
+            brace = true
+            open_idx = i
+            break
+        }
+        if t == "do" {
+            // Find the matching end by scanning body tokens with nesting.
+            let depth: u64 = 1
+            let j = i + 1
+            while j < bhi {
+                let u = perf_text(ctx, scan, j)
+                if u == "do" || u == "def" || u == "class" || u == "module" || u == "if" ||
+                    u == "unless" || u == "case" || u == "while" || u == "until" || u == "begin" {
+                    depth += 1
+                } else if u == "end" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                j += 1
+            }
+            if j == bhi - 1 {
+                brace = false
+                open_idx = i
+                break
+            }
+        }
+        i += 1
+    }
+    let found = false
+    let _ = found
+    if !brace && open_idx == 0 { return false }
+    // Parse optional |params| right after the opener.
+    let p = open_idx + 1
+    if p >= bhi { return false }
+    if perf_text(ctx, scan, p) == "|" || perf_text(ctx, scan, p) == "||" {
+        if perf_text(ctx, scan, p) == "||" { return false }
+        let q = p + 1
+        while q < bhi {
+            let t = perf_text(ctx, scan, q)
+            if t == "|" { break }
+            if perf_kind(ctx, scan, q) is .Identifier && t == name { return true }
+            q += 1
+        }
+    }
+    false
+}
+
+priv fn check_perfcore_redundant_block_call(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_REDUNDANT_BLOCK_CALL
+    for di in 0..ctx.syntax.definitions.len() {
+        let def = ctx.syntax.definitions[di]
+        if !(def.kind is .Method) { continue }
+        let .Some(name) = perf_method_block_arg(ctx, scan, def) else { continue }
+        let (blo, bhi) = perf_def_body_tokens(ctx, scan, def)
+        if bhi == 0 || blo >= bhi { continue }
+        if perf_body_assigns(ctx, scan, blo, bhi, name[0..name.len()]) { continue }
+        if perf_body_is_shadowed_block(ctx, scan, blo, bhi, name[0..name.len()]) { continue }
+        let has_block_pass = false
+        for call in ctx.syntax.calls {
+            if !(call.kind is .Send) || ctx.selector(call) != "call" { continue }
+            let .Some(recv) = call.receiver else { continue }
+            let .Some(rname) = perf_single_ident_span(ctx, scan, recv) else { continue }
+            if rname != name { continue }
+            let (clo, chi) = perf_range(ctx, scan, call.span.start, call.span.end)
+            if clo < blo || chi > bhi { continue }
+            for sp in call.arguments {
+                let (alo, ahi) = perf_range(ctx, scan, sp.start, sp.end)
+                if alo < ahi && perf_text(ctx, scan, alo) == "&" { has_block_pass = true }
+            }
+        }
+        if has_block_pass { continue }
+        for call in ctx.syntax.calls {
+            if !(call.kind is .Send) || ctx.selector(call) != "call" { continue }
+            let .Some(recv) = call.receiver else { continue }
+            let .Some(rname) = perf_single_ident_span(ctx, scan, recv) else { continue }
+            if rname != name { continue }
+            let (clo, chi) = perf_range(ctx, scan, call.span.start, call.span.end)
+            if clo < blo || chi > bhi { continue }
+            if call.block is .Some(_) { continue }
+            let args = perf_call_args_join(ctx, call)
+            let new_source = if args.is_empty() {
+                "yield"
+            } else if call.parenthesized {
+                "yield($args)".clone()
+            } else {
+                "yield $args".clone()
+            }
+            let message = "Use `yield` instead of `$name.call`."
+            out.push(perf_edit(code, message, call.span.start, call.span.end,
+                               call.span.start, call.span.end, new_source))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conditions, last-match search, and value-used analysis
+
+@derive(Copy)
+priv struct PerfCond {
+    start: u64
+    end: u64
+    flags: u64
+    branch_start: u64
+}
+
+// flags: 1 truthiness, 2 RegexpMatch condition, 4 modifier-if (branch_start set)
+priv fn perf_conditions(ctx: RuleContext, scan: PerfScan) -> Vec<PerfCond> {
+    let out: Vec<PerfCond> = []
+    let bodies = ctx.syntax.bodies
+    for bi in 0..bodies.len() {
+        let body = bodies[bi]
+        let ht = body.header
+        if ht.start >= ht.end { continue }
+        let h_idx = perf_lower(ctx, scan, ht.start)
+        if h_idx >= perf_n(scan) { continue }
+        let htext = perf_text(ctx, scan, h_idx).to_owned()
+        if htext == "if" || htext == "unless" || htext == "elsif" {
+            let lim_off = perf_body_limit(ctx, scan, bi, ht.end)
+            let (_, hi) = perf_range(ctx, scan, ht.end, lim_off)
+            let (elo, ehi) = perf_condition_tokens(ctx, scan, h_idx + 1, hi)
+            if elo < ehi {
+                let sp = perf_span_of_tokens(ctx, scan, elo, ehi)
+                out.push(PerfCond { start: sp.start, end: sp.end, flags: 3, branch_start: 0 })
+            }
+            continue
+        }
+        if htext == "while" || htext == "until" {
+            let lim_off = perf_body_limit(ctx, scan, bi, ht.end)
+            let (_, hi) = perf_range(ctx, scan, ht.end, lim_off)
+            let (elo, ehi) = perf_condition_tokens(ctx, scan, h_idx + 1, hi)
+            if elo < ehi {
+                let sp = perf_span_of_tokens(ctx, scan, elo, ehi)
+                out.push(PerfCond { start: sp.start, end: sp.end, flags: 1, branch_start: 0 })
+            }
+            continue
+        }
+        if htext == "when" {
+            let primary = body.primary
+            if primary < bodies.len() {
+                let pb = bodies[primary]
+                let case_idx = perf_lower(ctx, scan, pb.opener.start)
+                let when_idx = perf_lower(ctx, scan, pb.header.start)
+                if case_idx < perf_n(scan) && perf_text(ctx, scan, case_idx) == "case" {
+                    let subjectless = when_idx == case_idx + 1
+                    if subjectless {
+                        let lim_off = perf_body_limit(ctx, scan, bi, ht.end)
+                        let (_, hi) = perf_range(ctx, scan, ht.end, lim_off)
+                        let (elo, ehi) = perf_condition_tokens(ctx, scan, h_idx + 1, hi)
+                        let segments = perf_split_conditions(ctx, scan, elo, ehi)
+                        for seg in segments {
+                            out.push(PerfCond { start: seg.start, end: seg.end, flags: 2, branch_start: 0 })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if htext == "case" {
+            // Case expression with a subject: direct condition for truthiness only.
+        }
+    }
+    // Case subjects (case expr) for truthiness.
+    for bi in 0..bodies.len() {
+        let body = bodies[bi]
+        if body.parent is .Some(_) { }
+        let primary = body.primary
+        if primary >= bodies.len() { continue }
+        let pb = bodies[primary]
+        let case_idx = perf_lower(ctx, scan, pb.opener.start)
+        if case_idx >= perf_n(scan) || perf_text(ctx, scan, case_idx) != "case" { continue }
+        let when_idx = perf_lower(ctx, scan, pb.header.start)
+        if when_idx > case_idx + 1 {
+            // Make sure we only add once per case: only when bi == primary.
+            if bi == primary {
+                let (elo, ehi) = perf_condition_tokens(ctx, scan, case_idx + 1, when_idx)
+                if elo < ehi {
+                    let sp = perf_span_of_tokens(ctx, scan, elo, ehi)
+                    out.push(PerfCond { start: sp.start, end: sp.end, flags: 1, branch_start: 0 })
+                }
+            }
+        }
+    }
+    // Modifier statements (postfix if/unless/while/until/rescue).
+    for bi in 0..bodies.len() {
+        let stmts = bodies[bi].statements
+        for si in 0..stmts.len() {
+            let st = stmts[si]
+            if st.span.end <= st.expression.end { continue }
+            let (lo, hi) = perf_range(ctx, scan, st.expression.end, st.span.end)
+            let k = lo
+            while k < hi {
+                let t = perf_text(ctx, scan, k)
+                if t == "(" || t == "[" || t == "{" {
+                    let m = scan.mate[k]
+                    if m < hi { k = m + 1; continue }
+                }
+                if t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue" {
+                    // Find the next modifier keyword at the same nesting level.
+                    let nxt_hi = hi
+                    let j = k + 1
+                    while j < hi {
+                        let u = perf_text(ctx, scan, j)
+                        if u == "(" || u == "[" || u == "{" {
+                            let m = scan.mate[j]
+                            if m < hi { j = m + 1; continue }
+                        }
+                        if u == "if" || u == "unless" || u == "while" || u == "until" || u == "rescue" {
+                            nxt_hi = j
+                            break
+                        }
+                        j += 1
+                    }
+                    let (elo, ehi) = perf_condition_tokens(ctx, scan, k + 1, nxt_hi)
+                    if elo < ehi && t != "rescue" {
+                        let sp = perf_span_of_tokens(ctx, scan, elo, ehi)
+                        if t == "if" || t == "unless" {
+                            out.push(PerfCond { start: sp.start, end: sp.end, flags: 7,
+                                                branch_start: st.expression.start })
+                        } else {
+                            out.push(PerfCond { start: sp.start, end: sp.end, flags: 1, branch_start: 0 })
+                        }
+                    }
+                    k = nxt_hi
+                    continue
+                }
+                k += 1
+            }
+        }
+    }
+    // Ternaries.
+    for t in ctx.syntax.ternaries {
+        let sp = t.predicate
+        out.push(PerfCond { start: sp.start, end: sp.end, flags: 3, branch_start: 0 })
+    }
+    out
+}
+
+priv fn perf_body_limit(ctx: RuleContext, scan: PerfScan, bi: u64, after: u64) -> u64 {
+    let b = ctx.syntax.bodies[bi]
+    let mut_limit = b.closing.start
+    if b.next_branch is .Some(nb) {
+        let h = ctx.syntax.bodies[nb].header
+        if h.start < mut_limit { mut_limit = h.start }
+    }
+    if !b.statements.is_empty() {
+        let first = b.statements[0].span.start
+        if first > after && first < mut_limit { mut_limit = first }
+    }
+    mut_limit
+}
+
+priv fn perf_condition_tokens(ctx: RuleContext, scan: PerfScan, from_idx: u64, hi: u64) -> (u64, u64) {
+    let i = from_idx
+    while i < hi {
+        let t = perf_text(ctx, scan, i)
+        // A nested conditional may have its own then or statement separators.
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.mate[i]
+            if m < hi { i = m + 1; continue }
+        }
+        if t == "then" || t == ";" { break }
+        if t == "do" { break }
+        i += 1
+    }
+    let stop = i
+    let end = stop
+    while end > from_idx {
+        let t = perf_text(ctx, scan, end - 1)
+        if t == "then" || t == ";" || t == "do" { end -= 1 } else { break }
+    }
+    (from_idx, end)
+}
+
+priv fn perf_split_conditions(ctx: RuleContext, scan: PerfScan, lo: u64, hi: u64) -> Vec<sweep.mainspring.Span> {
+    let out: Vec<sweep.mainspring.Span> = []
+    let part = lo
+    let i = lo
+    while i < hi {
+        let t = perf_text(ctx, scan, i)
+        if t == "," {
+            if part < i {
+                out.push(perf_span_of_tokens(ctx, scan, part, i))
+            }
+            part = i + 1
+            i += 1
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.mate[i]
+            if m < hi { i = m + 1; continue }
+        }
+        i += 1
+    }
+    if part < hi { out.push(perf_span_of_tokens(ctx, scan, part, hi)) }
+    out
+}
+
+priv fn perf_in_conditions(conds: Vec<PerfCond>, span: sweep.mainspring.Span, mask: u64) -> bool {
+    for c in conds {
+        if (c.flags & mask) == 0 { continue }
+        if c.start == span.start && c.end == span.end { return true }
+    }
+    false
+}
+
+priv fn perf_scope_root(ctx: RuleContext, pos: u64) -> u64 {
+    let best: u64 = std.u64.MAX
+    let best_len = std.u64.MAX
+    for i in 0..ctx.syntax.definitions.len() {
+        let d = ctx.syntax.definitions[i]
+        if d.kind is .Method | .Class | .Module {
+            if d.span.start <= pos && pos <= d.span.end {
+                let len = d.span.end - d.span.start
+                if len < best_len { best = i; best_len = len }
+            }
+        }
+    }
+    best
+}
+
+priv fn perf_is_match_operator_operand(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> bool {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if lo >= hi { return false }
+    let len = hi - lo
+    if len == 1 && perf_text(ctx, scan, lo) == "nil" { return false }
+    true
+}
+
+@derive(Copy)
+priv struct PerfMatchNode {
+    start: u64
+    end: u64
+    kind: u64 // 0 match method, 1 match with int arg, 2 =~/!~ operator, 3 static regexp =~, 4 regexp ===
+    neg: bool
+    sel_start: u64
+    sel_end: u64
+    sel_text_is_op: bool
+    recv_start: u64
+    recv_end: u64
+    arg_start: u64
+    arg_end: u64
+}
+
+priv fn perf_match_nodes(ctx: RuleContext, scan: PerfScan) -> Vec<PerfMatchNode> {
+    let out: Vec<PerfMatchNode> = []
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if ctx.selector(call) != "match" { continue }
+        if call.arguments.len() == 2 {
+            let sp = call.arguments[1]
+            let (lo, hi) = perf_range(ctx, scan, sp.start, sp.end)
+            if perf_is_int_literal(ctx, scan, lo, hi) is .Some(_) {
+                out.push(PerfMatchNode {
+                    start: call.span.start, end: call.span.end, kind: 1, neg: false,
+                    sel_start: call.selector.start, sel_end: call.selector.end, sel_text_is_op: false,
+                    recv_start: 0, recv_end: 0, arg_start: 0, arg_end: 0,
+                })
+            }
+            continue
+        }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let (arg_lit, _) = perf_is_literal_value_token(ctx, scan, arg)
+        let receiver_lit = match call.receiver {
+            .Some(r) => perf_is_literal_value_token(ctx, scan, r).0,
+            .None => false,
+        }
+        if !arg_lit && !receiver_lit { continue }
+        out.push(PerfMatchNode {
+            start: call.span.start, end: call.span.end, kind: 0, neg: false,
+            sel_start: call.selector.start, sel_end: call.selector.end, sel_text_is_op: false,
+            recv_start: 0, recv_end: 0, arg_start: arg.start, arg_end: arg.end,
+        })
+    }
+    let n = perf_n(scan)
+    for op_idx in 1..n {
+        let op = perf_text(ctx, scan, op_idx).to_owned()
+        if op != "=~" && op != "!~" && op != "===" { continue }
+        let .Some(left) = perf_lhs_operand(ctx, scan, op_idx) else { continue }
+        let .Some(right) = perf_rhs_operand(ctx, scan, op_idx + 1) else { continue }
+        if !perf_is_match_operator_operand(ctx, scan, left) ||
+           !perf_is_match_operator_operand(ctx, scan, right) { continue }
+        let lregex = perf_is_regex_token_span(ctx, scan, left)
+        let op_sp = perf_span(ctx, scan, op_idx)
+        if op == "===" {
+            if lregex is .Some(r) {
+                if !r.interpolated && perf_regex_options(ctx, r).len() <= 1 {
+                    out.push(PerfMatchNode {
+                        start: left.start, end: right.end, kind: 4, neg: false,
+                        sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                        recv_start: left.start, recv_end: left.end,
+                        arg_start: right.start, arg_end: right.end,
+                    })
+                }
+            }
+            continue
+        }
+        if lregex is .Some(r) {
+            if op == "=~" && !r.interpolated {
+                out.push(PerfMatchNode {
+                    start: left.start, end: right.end, kind: 3, neg: false,
+                    sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                    recv_start: left.start, recv_end: left.end,
+                    arg_start: right.start, arg_end: right.end,
+                })
+            } else {
+                out.push(PerfMatchNode {
+                    start: left.start, end: right.end, kind: 2, neg: op == "!~",
+                    sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                    recv_start: left.start, recv_end: left.end,
+                    arg_start: right.start, arg_end: right.end,
+                })
+            }
+        } else {
+            out.push(PerfMatchNode {
+                start: left.start, end: right.end, kind: 2, neg: op == "!~",
+                sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                recv_start: left.start, recv_end: left.end,
+                arg_start: right.start, arg_end: right.end,
+            })
+        }
+    }
+    out
+}
+
+priv fn perf_is_type_const_or_lit(ctx: RuleContext, scan: PerfScan, start: u64, end: u64) -> bool {
+    let (lo, hi) = perf_range(ctx, scan, start, end)
+    if lo >= hi { return false }
+    if perf_is_constant_path(ctx, scan, lo, hi) { return true }
+    if perf_regex_at(ctx, scan, lo, hi) is .Some(_) { return true }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return true }
+    if hi == lo + 1 && perf_kind(ctx, scan, lo) is .Symbol { return true }
+    false
+}
+
+priv fn perf_regexp_match_correction(ctx: RuleContext, scan: PerfScan, node: PerfMatchNode) -> str {
+    if node.kind == 0 || node.kind == 1 {
+        return "match?"
+    }
+    let recv_src = ctx.source[node.recv_start..node.recv_end].clone()
+    let arg_src = ctx.source[node.arg_start..node.arg_end].clone()
+    let recv_type = perf_is_type_const_or_lit(ctx, scan, node.recv_start, node.recv_end)
+    let arg_type = perf_is_type_const_or_lit(ctx, scan, node.arg_start, node.arg_end)
+    let ends_paren = node.arg_start > node.recv_end && ctx.source.byte(node.arg_start - 1) == '('
+    let sep = if ends_paren { "" } else { ")" }
+    let base = if recv_type {
+        "$recv_src.match?($arg_src$sep".clone()
+    } else if arg_type {
+        "$arg_src.match?($recv_src$sep".clone()
+    } else {
+        "$recv_src&.match?($arg_src$sep".clone()
+    }
+    if node.kind == 2 && node.neg { return "!$base".clone() }
+    base
+}
+
+priv fn perf_last_match_refs(ctx: RuleContext, scan: PerfScan, body_lo: u64, body_hi: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in body_lo..body_hi {
+        let tok = ctx.syntax.tokens[scan.sig[i]]
+        if !(tok.kind is .Identifier) { continue }
+        let text = tok.text
+        if text.len() < 2 || text.byte(0) != '$' { continue }
+        let special = text == "$~" || text == "$&" || text == "$`" || text == "$'" ||
+            text == "$+" || text == "$$MATCH" || text == "$$PREMATCH" || text == "$$POSTMATCH" ||
+            text == "$$LAST_PAREN_MATCH" || text == "$$LAST_MATCH_INFO"
+        let digits = text.len() == 2 && text.byte(1) >= '1' && text.byte(1) <= '9'
+        if text.len() > 2 && text.byte(1) >= '1' && text.byte(1) <= '9' {
+            digits = true
+            for k in 2..text.len() {
+                if !std.text.is_ascii_digit(text.byte(k)) { digits = false }
+            }
+        }
+        if special || digits { out.push(tok.span.start) }
+    }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "last_match" { continue }
+        if call.arguments.len() > 1 { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let rtext = ctx.source[recv.start..recv.end]
+        if rtext != "Regexp" && rtext != "::Regexp" { continue }
+        out.push(call.span.start)
+    }
+    out
+}
+
+priv fn perf_last_match_used(ctx: RuleContext, scan: PerfScan, conds: Vec<PerfCond>,
+                             node_span: sweep.mainspring.Span, scope_id: u64) -> bool {
+    let body_lo: u64 = if scope_id == std.u64.MAX {
+        0
+    } else {
+        perf_range(ctx, scan, ctx.syntax.definitions[scope_id].span.start,
+                   ctx.syntax.definitions[scope_id].span.end).0
+    }
+    let body_hi: u64 = if scope_id == std.u64.MAX {
+        perf_n(scan)
+    } else {
+        perf_range(ctx, scan, ctx.syntax.definitions[scope_id].span.start,
+                   ctx.syntax.definitions[scope_id].span.end).1
+    }
+    let cur_begin = perf_match_begin(conds, node_span, node_span.start)
+    let next_pos: u64 = perf_next_match_pos(ctx, scan, conds, cur_begin, scope_id)
+    let refs = perf_last_match_refs(ctx, scan, body_lo, body_hi)
+    for rpos in refs {
+        if rpos < cur_begin { continue }
+        if next_pos != std.u64.MAX && rpos > next_pos { continue }
+        if perf_scope_root(ctx, rpos) == scope_id { return true }
+    }
+    false
+}
+
+priv fn perf_match_begin(conds: Vec<PerfCond>, node_span: sweep.mainspring.Span, fallback: u64) -> u64 {
+    for c in conds {
+        if (c.flags & 4) != 0 && c.start == node_span.start && c.end == node_span.end {
+            return c.branch_start
+        }
+    }
+    fallback
+}
+
+priv fn perf_next_match_pos(ctx: RuleContext, scan: PerfScan, conds: Vec<PerfCond>,
+                            cur_begin: u64, scope_id: u64) -> u64 {
+    let nodes = perf_match_nodes(ctx, scan)
+    let best: u64 = std.u64.MAX
+    for m in nodes {
+        let sp = sweep.mainspring.Span { start: m.start, end: m.end }
+        let bp = perf_match_begin(conds, sp, m.start)
+        if bp > cur_begin && bp < best && perf_scope_root(ctx, bp) == scope_id {
+            best = bp
+        }
+    }
+    best
+}
+
+priv fn perf_body_value_used(ctx: RuleContext, scan: PerfScan, bi: u64, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let bodies = ctx.syntax.bodies
+    if bi >= bodies.len() { return true }
+    let b = bodies[bi]
+    if b.parent is .None { return false }
+    let opener = b.opener
+    if opener.start >= opener.end || opener.start >= ctx.source.len() { return true }
+    let h_idx = perf_lower(ctx, scan, b.header.start)
+    let o_idx = perf_lower(ctx, scan, opener.start)
+    let htext = if h_idx < perf_n(scan) { perf_text(ctx, scan, h_idx).to_owned() } else { "" }
+    let otext = if o_idx < perf_n(scan) { perf_text(ctx, scan, o_idx).to_owned() } else { "" }
+    if htext == "while" || htext == "until" || otext == "while" || otext == "until" {
+        return false
+    }
+    if htext == "def" || otext == "def" || htext == "class" || otext == "class" ||
+       htext == "module" || otext == "module" || htext == "{" || otext == "{" ||
+       htext == "do" || otext == "do" || htext == "BEGIN" || otext == "BEGIN" {
+        return true
+    }
+    if htext == "if" || htext == "unless" || htext == "elsif" || htext == "else" ||
+       htext == "when" || htext == "in" {
+        let primary = b.primary
+        let pb = bodies[primary]
+        let last = bi
+        while bodies[last].next_branch is .Some(nb) { last = nb }
+        let cstart = pb.opener.start
+        let cend = bodies[last].closing.end
+        if cend <= cstart { return true }
+        return perf_value_used_span(ctx, scan, cstart, cend, depth + 1)
+    }
+    if htext == "begin" || otext == "begin" || htext == "rescue" || htext == "ensure" {
+        let last = bi
+        while bodies[last].next_branch is .Some(nb) { last = nb }
+        let cstart = opener.start
+        let cend = bodies[last].closing.end
+        if cend <= cstart { return true }
+        return perf_value_used_span(ctx, scan, cstart, cend, depth + 1)
+    }
+    true
+}
+
+priv fn perf_statement_value_used(ctx: RuleContext, scan: PerfScan, bi: u64, span: sweep.mainspring.Span,
+                                  depth: u64) -> Option<bool> {
+    let b = ctx.syntax.bodies[bi]
+    for si in 0..b.statements.len() {
+        let st = b.statements[si]
+        if st.expression.start == span.start && st.expression.end == span.end {
+            if si + 1 < b.statements.len() { return .Some(false) }
+            return .Some(perf_body_value_used(ctx, scan, bi, depth))
+        }
+    }
+    .None
+}
+
+priv fn perf_value_used_span(ctx: RuleContext, scan: PerfScan, start: u64, end: u64, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let span = sweep.mainspring.Span { start, end }
+    // Statement expression?
+    for bi in 0..ctx.syntax.bodies.len() {
+        let maybe = perf_statement_value_used(ctx, scan, bi, span, depth)
+        if maybe is .Some(v) { return v }
+    }
+    let (lo, hi) = perf_range(ctx, scan, start, end)
+    if lo >= hi { return true }
+    // Immediately used as a call argument or receiver.
+    for other in ctx.syntax.calls {
+        if other.span.start == start && other.span.end == end { continue }
+        if other.receiver is .Some(r) && r.start <= start && r.end >= end { return true }
+        for arg in other.arguments {
+            if arg.start <= start && arg.end >= end { return true }
+        }
+    }
+    // Token neighbour contexts.
+    if lo > 0 {
+        let before = perf_text(ctx, scan, lo - 1)
+        if before == "!" || before == "~" || before == "return" || before == "yield" ||
+           before == "=" || perf_is_binary_op_text(before) || perf_token_text_is_assign(before) {
+            return true
+        }
+    }
+    if hi < perf_n(scan) {
+        let after = perf_text(ctx, scan, hi)
+        if after == "." || after == "&." || after == "::" || after == "[" ||
+           perf_is_binary_op_text(after) || after == "?" {
+            return true
+        }
+    }
+    // Enclosing grouping/array/hash container: recurse into the smallest bracket pair.
+    let best_open: u64 = std.u64.MAX
+    let best_size = std.u64.MAX
+    for op in 0..perf_n(scan) {
+        let t = perf_text(ctx, scan, op)
+        if t != "(" && t != "[" && t != "{" { continue }
+        let cl = scan.mate[op]
+        if cl == std.u64.MAX || cl >= perf_n(scan) { continue }
+        let a = perf_span(ctx, scan, op)
+        let b = perf_span(ctx, scan, cl)
+        if a.start < start && b.end > end {
+            let size = b.end - a.start
+            if size < best_size { best_size = size; best_open = op }
+        }
+    }
+    if best_open != std.u64.MAX {
+        let txt = perf_text(ctx, scan, best_open)
+        let cl = scan.mate[best_open]
+        if txt == "(" {
+            // Method-call parentheses are argument lists, not grouping.
+            let is_call_paren = best_open > 0 &&
+                (perf_kind(ctx, scan, best_open - 1) is .Identifier | .Keyword)
+            let prev = if best_open > 0 { perf_text(ctx, scan, best_open - 1).to_owned() } else { "" }
+            let adjacent = if best_open > 0 {
+                perf_span(ctx, scan, best_open).start == perf_span(ctx, scan, best_open - 1).end
+            } else { false }
+            if is_call_paren && (prev == "if" || prev == "unless" || prev == "while" ||
+                prev == "until" || prev == "case" || prev == "return" || prev == "then" ||
+                prev == "when" || prev == "=" || prev == "def") { }
+            if is_call_paren && adjacent && !(prev == "if" || prev == "unless" || prev == "while" ||
+                prev == "until" || prev == "case" || prev == "return" || prev == "then") {
+                return true
+            }
+        }
+        let a = perf_span(ctx, scan, best_open)
+        let b = perf_span(ctx, scan, cl)
+        return perf_value_used_span(ctx, scan, a.start, b.end, depth + 1)
+    }
+    true
+}
+
+priv fn perf_string_or_regexp_side(ctx: RuleContext, scan: PerfScan,
+                                     span: sweep.mainspring.Span) -> bool {
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if hi != lo + 1 { return false }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return true }
+    perf_regex_at(ctx, scan, lo, hi) is .Some(_)
+}
+
+priv fn perf_redundant_match_autocorrectable(ctx: RuleContext, scan: PerfScan,
+                                              call: sweep.mainspring.CallSite) -> bool {
+    let ropt = call.receiver
+    if ropt is .Some(recv) {
+        if perf_is_regex_token_span(ctx, scan, recv) is .Some(_) { return true }
+    }
+    if call.arguments.len() >= 1 {
+        if perf_is_regex_token_span(ctx, scan, call.arguments[0]) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn perf_match_arg_parentheses(ctx: RuleContext, scan: PerfScan,
+                                   arg: sweep.mainspring.Span) -> bool {
+    let (lo, hi) = perf_range(ctx, scan, arg.start, arg.end)
+    if lo >= hi { return false }
+    // Equality and match operators share precedence with =~ and cannot chain.
+    let i = lo
+    while i < hi {
+        let t = perf_text(ctx, scan, i)
+        if i > lo && (t == "==" || t == "!=" || t == "===" || t == "<=>" || t == "=~" || t == "!~") {
+            let prev = perf_text(ctx, scan, i - 1)
+            if prev != "." && prev != "&." && prev != "::" { return true }
+        }
+        if t == ".." || t == "..." { return true }
+        if t == "?" { return true }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.mate[i]
+            if m < hi { i = m + 1; continue }
+        }
+        i += 1
+    }
+    if perf_top_logic(ctx, scan, lo, hi) is .Some(_) { return true }
+    let copt = perf_find_call_span(ctx, arg)
+    if copt is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        let sel = ctx.selector(c)
+        if sel == "yield" || sel == "super" {
+            if !c.arguments.is_empty() && !c.parenthesized { return true }
+            if c.arguments.is_empty() { return false }
+        }
+        let high = sel == "|" || sel == "^" || sel == "&" || sel == "+" || sel == "-" ||
+            sel == "*" || sel == "/" || sel == "%" || sel == "**" || sel == ">" ||
+            sel == ">=" || sel == "<" || sel == "<=" || sel == "<<" || sel == ">>"
+        if !c.arguments.is_empty() && !c.parenthesized && !high { return true }
+    }
+    false
+}
+
+priv fn check_perfcore_redundant_match(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_REDUNDANT_MATCH
+    let msg = "Use `=~` in places where the `MatchData` returned by `#match` will not be used."
+    let conds = perf_conditions(ctx, scan)
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "match" { continue }
+        if call.arguments.len() != 1 { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if call.block is .Some(_) { continue }
+        let receiver_lit = match call.receiver {
+            .Some(r) => perf_string_or_regexp_side(ctx, scan, r),
+            .None => false,
+        }
+        let arg_lit = perf_string_or_regexp_side(ctx, scan, call.arguments[0])
+        if !receiver_lit && !arg_lit { continue }
+        // Receiver must not be the nil literal.
+        let rtext = ctx.source[recv.start..recv.end]
+        if rtext == "nil" { continue }
+        let truthy = perf_in_conditions(conds, call.span, 1)
+        if !truthy && perf_value_used_span(ctx, scan, call.span.start, call.span.end, 0) { continue }
+        if perf_redundant_match_autocorrectable(ctx, scan, call) {
+            let arg = call.arguments[0]
+            let recv_src = ctx.source[recv.start..recv.end]
+            let arg_src = ctx.source[arg.start..arg.end]
+            let parens = perf_match_arg_parentheses(ctx, scan, arg)
+            let repl = if parens { "($arg_src)".clone() } else { arg_src.clone() }
+            let new_source = "$recv_src =~ $repl"
+            out.push(perf_edit(code, msg, call.span.start, call.span.end,
+                               call.span.start, call.span.end, new_source))
+        } else {
+            out.push(Diagnostic.new(code, msg, call.span.start, call.span.end))
+        }
+    }
+}
+
+priv fn check_perfcore_regexp_match(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_REGEXP_MATCH
+    let msg = "Use `%<neg>smatch?` instead of `%<cur>s` when `MatchData` is not used."
+    let _ = msg
+    let conds = perf_conditions(ctx, scan)
+    let nodes = perf_match_nodes(ctx, scan)
+    for node in nodes {
+        let span = sweep.mainspring.Span { start: node.start, end: node.end }
+        if !perf_in_conditions(conds, span, 2) { continue }
+        // Named capture regexps compiled with lvasgn are skipped.
+        if node.kind == 3 {
+            let rsp = sweep.mainspring.Span { start: node.recv_start, end: node.recv_end }
+            let ropt = perf_is_regex_token_span(ctx, scan, rsp)
+            if ropt is .Some(r) {
+                if perf_regex_named_captures(ctx, r) { continue }
+            }
+        }
+        let scope_id = perf_scope_root(ctx, node.start)
+        if perf_last_match_used(ctx, scan, conds, span, scope_id) { continue }
+        let neg_s = if node.neg { "!" } else { "" }
+        let cur = if node.sel_text_is_op {
+            ctx.source[node.sel_start..node.sel_end].clone()
+        } else if node.kind == 0 || node.kind == 1 {
+            "match"
+        } else {
+            ctx.source[node.sel_start..node.sel_end].clone()
+        }
+        let message = "Use `${neg_s}match?` instead of `$cur` when `MatchData` is not used."
+        if node.kind == 0 || node.kind == 1 {
+            out.push(perf_edit(code, message, node.start, node.end,
+                               node.sel_start, node.sel_end, "match?"))
+        } else {
+            let replacement = perf_regexp_match_correction(ctx, scan, node)
+            out.push(perf_edit(code, message, node.start, node.end,
+                               node.start, node.end, replacement))
+        }
+    }
+}

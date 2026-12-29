@@ -1,0 +1,477 @@
+namespace sweep
+
+// Builds the Style literal cop token/literal model from Mainspring's
+// authoritative syntax: `ctx.syntax.tokens` supplies every top-level token
+// boundary (including comments, data, numbers, regexps, commands, percent
+// literals and heredoc openers), and `ctx.syntax.interpolations` supplies the
+// exact embedded-expression ranges. Only the interior of a literal token is
+// inspected here to recover delimiters and bodies. Nested literals inside an
+// interpolation are discovered by parsing that Mainspring expression span with
+// Mainspring as well.
+
+@derive(Copy)
+priv struct LiteralsInterpExtent {
+    start: u64
+    end: u64
+}
+
+priv fn literals_syntax_interp_extent(source: str, span_start: u64,
+                                      span_end: u64) -> LiteralsInterpExtent {
+    let braced = span_start >= 2 && source.byte(span_start - 2) == '#'
+        && source.byte(span_start - 1) == '{'
+    if braced {
+        return LiteralsInterpExtent { start: span_start - 2, end: span_end + 1 }
+    }
+    if span_start >= 1 && source.byte(span_start - 1) == '#' {
+        return LiteralsInterpExtent { start: span_start - 1, end: span_end }
+    }
+    LiteralsInterpExtent { start: span_start, end: span_end }
+}
+
+priv fn literals_syntax_interp_record(source: str, span_start: u64, span_end: u64,
+                                      lit: u64, parent_interp: u64) -> LiteralsInterp {
+    let braced = span_start >= 2 && source.byte(span_start - 2) == '#'
+        && source.byte(span_start - 1) == '{'
+    if braced {
+        return LiteralsInterp {
+            lit, start: span_start - 2, end: span_end + 1,
+            code_start: span_start, code_end: span_end,
+            is_var: false, parent_interp,
+        }
+    }
+    let start = if span_start >= 1 && source.byte(span_start - 1) == '#' {
+        span_start - 1
+    } else { span_start }
+    LiteralsInterp {
+        lit, start, end: span_end,
+        code_start: span_start, code_end: span_end,
+        is_var: true, parent_interp,
+    }
+}
+
+priv fn literals_syntax_percent_close(open: u8) -> u8 {
+    match open {
+        '(' => ')', '[' => ']', '{' => '}', '<' => '>',
+        _ => open,
+    }
+}
+
+// Scan only within one percent literal or regexp token for its closing
+// delimiter, skipping escapes and embedded interpolation spans.
+priv fn literals_syntax_delim_end(source: str, body_start: u64, token_end: u64,
+                                  open: u8, close: u8, paired: bool,
+                                  extents: [LiteralsInterpExtent]) -> u64 {
+    let at = body_start
+    let nest: u64 = 0
+    while at < token_end {
+        let advanced = false
+        for e in extents {
+            if e.start == at {
+                if e.end > at { at = e.end } else { at += 1 }
+                advanced = true
+                break
+            }
+        }
+        if advanced { continue }
+        let b = source.byte(at)
+        if b == '\\' && close != '\\' {
+            if at + 1 < token_end { at += 2 } else { at += 1 }
+            continue
+        }
+        if paired && b == open {
+            nest += 1
+            at += 1
+            continue
+        }
+        if b == close {
+            if paired {
+                if nest == 0 { return at }
+                nest -= 1
+                at += 1
+                continue
+            }
+            return at
+        }
+        at += 1
+    }
+    token_end
+}
+
+priv fn literals_syntax_collect_extents(source: str,
+                                        interps: [sweep.mainspring.Span],
+                                        base: u64, win_start: u64,
+                                        win_end: u64) -> Vec<LiteralsInterpExtent> {
+    let out: Vec<LiteralsInterpExtent> = []
+    for sp in interps {
+        let s = base + sp.start
+        let e = base + sp.end
+        if s >= win_start && e <= win_end {
+            out.push(literals_syntax_interp_extent(source, s, e))
+        }
+    }
+    out
+}
+
+// Parse the interior fields of one Mainspring literal token. Regexp/percent
+// body ends are finalized in literals_syntax_finish_literal because they need
+// the interpolation extents to skip embedded expressions.
+priv fn literals_syntax_parse_literal(source: str, t_start: u64, t_end: u64,
+                                      ms_kind: sweep.mainspring.TokenKind,
+                                      label_colon: bool,
+                                      parent_lit: u64, parent_interp: u64) -> LiteralsLit {
+    let lit = LiteralsLit {
+        kind: .String, start: t_start, end: t_end,
+        body_start: t_start, body_end: t_end,
+        parent_lit, parent_interp,
+    }
+    let text = source[t_start..t_end]
+    if ms_kind is .Symbol {
+        lit.kind = .Symbol
+        if text.starts_with("%s") {
+            lit.form = 's'
+            let open = if t_start + 2 < t_end { source.byte(t_start + 2) } else { '(' }
+            lit.open = open
+            lit.close = literals_syntax_percent_close(open)
+            lit.body_start = t_start + 3
+            lit.body_end = if t_end > t_start + 3 { t_end - 1 } else { lit.body_start }
+            return lit
+        }
+        if text.len() >= 2 && (text.byte(1) == '"' || text.byte(1) == '\'') {
+            let quote = text.byte(1)
+            lit.form = quote
+            lit.open = quote
+            lit.close = quote
+            lit.body_start = t_start + 2
+            lit.body_end = if t_end > t_start + 2 { t_end - 1 } else { lit.body_start }
+            return lit
+        }
+        lit.form = 0
+        lit.body_start = t_start + 1
+        lit.body_end = t_end
+        return lit
+    }
+    if ms_kind is .String {
+        if label_colon {
+            let quote = text.byte(0)
+            lit.kind = .Symbol
+            lit.form = quote
+            lit.open = quote
+            lit.close = quote
+            lit.flags |= LITERALS_F_LABEL_COLON
+            lit.body_start = t_start + 1
+            lit.body_end = if t_end > t_start + 1 { t_end - 1 } else { lit.body_start }
+            return lit
+        }
+        if text.is_empty() { return lit }
+        let b0 = text.byte(0)
+        if b0 == '?' {
+            lit.kind = .Char
+            lit.form = '?'
+            lit.body_start = t_start + 1
+            lit.body_end = t_end
+            return lit
+        }
+        if b0 == '\'' || b0 == '"' {
+            lit.kind = .String
+            lit.form = b0
+            lit.open = b0
+            lit.close = b0
+            lit.body_start = t_start + 1
+            lit.body_end = if t_end > t_start + 1 { t_end - 1 } else { lit.body_start }
+            return lit
+        }
+        if b0 == '`' {
+            lit.kind = .Command
+            lit.form = '`'
+            lit.open = '`'
+            lit.close = '`'
+            lit.body_start = t_start + 1
+            lit.body_end = if t_end > t_start + 1 { t_end - 1 } else { lit.body_start }
+            return lit
+        }
+        if b0 == '/' {
+            lit.kind = .Regexp
+            lit.form = '/'
+            lit.open = '/'
+            lit.close = '/'
+            lit.body_start = t_start + 1
+            lit.body_end = t_end
+            return lit
+        }
+        if b0 == '%' && text.len() >= 2 {
+            let c1 = text.byte(1)
+            let style: u8 = match c1 {
+                'q' | 'Q' | 'w' | 'W' | 'i' | 'I' | 'r' | 's' | 'x' => c1,
+                _ => '%',
+            }
+            let delim_at = if style == '%' { t_start + 1 } else { t_start + 2 }
+            let open = if delim_at < t_end { source.byte(delim_at) } else { '(' }
+            let close = literals_syntax_percent_close(open)
+            lit.form = style
+            lit.open = open
+            lit.close = close
+            lit.body_start = if delim_at + 1 <= t_end { delim_at + 1 } else { t_end }
+            lit.body_end = t_end
+            if style == 'w' || style == 'W' || style == 'i' || style == 'I' {
+                lit.kind = .PercentArray
+            } else if style == 'r' {
+                lit.kind = .Regexp
+            } else if style == 's' {
+                lit.kind = .Symbol
+            } else if style == 'x' {
+                lit.kind = .Command
+            } else {
+                lit.kind = .String
+            }
+            return lit
+        }
+        if text.starts_with("<<") {
+            lit.kind = .Heredoc
+            lit.flags = LITERALS_F_HEREDOC
+            let at = t_start + 2
+            lit.open = if at < t_end && (source.byte(at) == '~' || source.byte(at) == '-') {
+                let c = source.byte(at)
+                at += 1
+                c
+            } else { 0 }
+            let quote = if at < t_end
+                    && (source.byte(at) == '\'' || source.byte(at) == '"' || source.byte(at) == '`') {
+                let c = source.byte(at)
+                at += 1
+                c
+            } else { 0 }
+            lit.form = quote
+            if quote == '`' { lit.flags |= LITERALS_F_HEREDOC_CMD }
+            if quote == '\'' { lit.flags |= LITERALS_F_HEREDOC_SINGLE }
+            lit.delim_start = at
+            if quote != 0 {
+                while at < t_end && source.byte(at) != quote {
+                    if source.byte(at) == '\\' && at + 1 < t_end { at += 2 } else { at += 1 }
+                }
+            } else {
+                while at < t_end && literals_is_ident_continue(source.byte(at)) { at += 1 }
+            }
+            lit.delim_end = at
+            lit.body_start = t_end
+            lit.body_end = t_end
+            return lit
+        }
+    }
+    lit
+}
+
+// Compute body_end for regexp/percent literals using authoritative embedded
+// interpolation extents to skip over interpolation bodies.
+priv fn literals_syntax_finish_literal(source: str,
+                                       interps: [sweep.mainspring.Span],
+                                       base: u64, lit_idx: u64,
+                                       mut scan: LiteralsScan) {
+    let lit = scan.literals[lit_idx]
+    if lit.kind == .Regexp || (lit.kind == .String && lit.form == '%')
+            || (lit.kind == .String && (lit.form == 'q' || lit.form == 'Q'))
+            || (lit.kind == .PercentArray)
+            || (lit.kind == .Command && lit.form == 'x')
+            || (lit.kind == .Symbol && lit.form == 's')
+            || (lit.kind == .Regexp && lit.form == 'r') {
+        if lit.form == '/' || lit.form == 'r' || lit.form == 'q' || lit.form == 'Q'
+                || lit.form == '%' || lit.form == 'w' || lit.form == 'W'
+                || lit.form == 'i' || lit.form == 'I' || lit.form == 'x'
+                || lit.form == 's' {
+            if lit.form != '\'' && lit.form != '"' && lit.form != '`' {
+                let extents = literals_syntax_collect_extents(source, interps, base,
+                    lit.start, lit.end)
+                let paired = lit.open != lit.close
+                let close_at = literals_syntax_delim_end(source, lit.body_start, lit.end,
+                    lit.open, lit.close, paired, extents)
+                scan.literals[lit_idx].body_end = close_at
+            }
+        }
+    }
+}
+
+priv fn literals_syntax_process_interps(source: str,
+                                        interps: [sweep.mainspring.Span],
+                                        base: u64, lit_idx: u64,
+                                        win_start: u64, win_end: u64,
+                                        parent_interp: u64, depth: u64,
+                                        mut scan: LiteralsScan) {
+    let found = false
+    for sp in interps {
+        let s = base + sp.start
+        let e = base + sp.end
+        if s < win_start || e > win_end { continue }
+        let rec = literals_syntax_interp_record(source, s, e, lit_idx, parent_interp)
+        let rec_idx = scan.interps.len()
+        scan.interps.push(rec)
+        found = true
+        if !rec.is_var && rec.code_end > rec.code_start && depth < 64 {
+            let expr = source[rec.code_start..rec.code_end].clone()
+            let child = sweep.mainspring.parse_ruby(expr)
+            if child.issues.is_empty() {
+                let child_toks: Vec<LiteralsTok> = []
+                literals_syntax_scan_into(source, child.tokens, child.interpolations,
+                    rec.code_start, lit_idx, rec_idx, depth + 1, mut scan, mut child_toks)
+            }
+        }
+    }
+    if found { scan.literals[lit_idx].flags |= LITERALS_F_INTERP }
+}
+
+priv fn literals_syntax_number_flags(text: str) -> u64 {
+    let base = false
+    if text.len() > 1 && text.byte(0) == '0' {
+        let b = text.byte(1)
+        if b == 'x' || b == 'X' || b == 'b' || b == 'B' || b == 'o' || b == 'O'
+                || b == 'd' || b == 'D' || std.text.is_ascii_digit(b) || b == '_' {
+            base = true
+        }
+    }
+    let flags: u64 = if base { LITERALS_TOK_F_NUM_BASE } else { 0 }
+    if !base && text.len() > 0 {
+        let i: u64 = 0
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '.' || b == 'e' || b == 'E' { flags |= LITERALS_TOK_F_FLOAT; break }
+            i += 1
+        }
+    }
+    if text.len() > 0 {
+        let last = text.byte(text.len() - 1)
+        if last == 'r' || last == 'i' { flags |= LITERALS_TOK_F_SUFFIX }
+    }
+    flags
+}
+
+priv fn literals_syntax_lit_kind(lit: LiteralsLit) -> LiteralsKind {
+    match lit.kind {
+        .String => .String,
+        .Symbol => .Symbol,
+        .Regexp => .Regexp,
+        .Command => .Command,
+        .PercentArray => .PercentArray,
+        .Heredoc => .Heredoc,
+        .Char => .Char,
+        _ => .String,
+    }
+}
+
+priv fn literals_syntax_scan_into(source: str, tokens: [sweep.mainspring.Token],
+                                  interps: [sweep.mainspring.Span], base: u64,
+                                  parent_lit: u64, parent_interp: u64, depth: u64,
+                                  mut scan: LiteralsScan, mut local_toks: Vec<LiteralsTok>) {
+    let pending: Vec<u64> = []
+    let pending_head: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let t_start = base + tok.span.start
+        let t_end = base + tok.span.end
+        if tok.kind is .Whitespace {
+            local_toks.push(LiteralsTok { kind: .Whitespace, start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Newline {
+            local_toks.push(LiteralsTok { kind: .Newline, start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Comment {
+            local_toks.push(LiteralsTok { kind: .Comment, start: t_start, end: t_end })
+            scan.comments.push(LiteralsSpan { start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Data {
+            if pending_head < pending.len() {
+                let lit_idx = pending[pending_head]
+                pending_head += 1
+                let content_end = if t_end > t_start && source.byte(t_end - 1) == '\n' {
+                    t_end - 1
+                } else { t_end }
+                let body_content_end = if content_end > t_start && source.byte(content_end - 1) == '\r' {
+                    content_end - 1
+                } else { content_end }
+                let line_start = body_content_end
+                while line_start > t_start && source.byte(line_start - 1) != '\n' {
+                    line_start -= 1
+                }
+                scan.literals[lit_idx].body_start = t_start
+                scan.literals[lit_idx].body_end = line_start
+                scan.literals[lit_idx].heredoc_end_start = line_start
+                scan.literals[lit_idx].heredoc_end_end = body_content_end
+                literals_syntax_process_interps(source, interps, base, lit_idx,
+                    t_start, line_start, parent_interp, depth, mut scan)
+            } else {
+                local_toks.push(LiteralsTok { kind: .Data, start: t_start, end: t_end })
+            }
+            i += 1
+            continue
+        }
+        if tok.kind is .Number {
+            let flags = literals_syntax_number_flags(source[t_start..t_end])
+            local_toks.push(LiteralsTok { kind: .Number, start: t_start, end: t_end,
+                flags })
+            i += 1
+            continue
+        }
+        if tok.kind is .Punct {
+            local_toks.push(LiteralsTok { kind: .Punct, start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Keyword {
+            local_toks.push(LiteralsTok { kind: .Keyword, start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Identifier {
+            let kind: LiteralsKind = if t_start < t_end
+                    && (source.byte(t_start) == '@' || source.byte(t_start) == '$') {
+                .Var
+            } else { .Ident }
+            local_toks.push(LiteralsTok { kind, start: t_start, end: t_end })
+            i += 1
+            continue
+        }
+        if tok.kind is .String || tok.kind is .Symbol {
+            let label_colon = false
+            if tok.kind is .String && t_start < t_end {
+                let b0 = source.byte(t_start)
+                if (b0 == '\'' || b0 == '"') && i + 1 < tokens.len() {
+                    let nt = tokens[i + 1]
+                    if nt.kind is .Punct && nt.text == ":" && base + nt.span.start == t_end
+                            && literals_label_context(source, local_toks) {
+                        label_colon = true
+                    }
+                }
+            }
+            let lit = literals_syntax_parse_literal(source, t_start, t_end, tok.kind,
+                label_colon, parent_lit, parent_interp)
+            let lit_idx = literals_add_lit(mut scan, lit)
+            literals_syntax_finish_literal(source, interps, base, lit_idx, mut scan)
+            let kind = literals_syntax_lit_kind(scan.literals[lit_idx])
+            local_toks.push(LiteralsTok { kind, start: t_start, end: t_end, lit: lit_idx })
+            if kind == .Heredoc {
+                pending.push(lit_idx)
+            } else {
+                literals_syntax_process_interps(source, interps, base, lit_idx,
+                    t_start, t_end, parent_interp, depth, mut scan)
+            }
+            i += 1
+            continue
+        }
+        // Remaining Mainspring kinds should only occur alongside syntax
+        // issues, which the engine handles before running groups.
+        i += 1
+    }
+}
+
+priv fn literals_syntax_scan(ctx: RuleContext) -> LiteralsScan {
+    let scan = LiteralsScan { tokens: [], literals: [], interps: [], comments: [] }
+    let toks: Vec<LiteralsTok> = []
+    literals_syntax_scan_into(ctx.source, ctx.syntax.tokens, ctx.syntax.interpolations,
+        0, LITERALS_NONE, LITERALS_NONE, 0, mut scan, mut toks)
+    scan.tokens = toks
+    scan
+}

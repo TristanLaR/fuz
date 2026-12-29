@@ -1,0 +1,582 @@
+namespace sweep
+
+priv fn pe_check_heavy(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    pe_check_redundant_merge(ctx, mut out)
+    pe_check_sum(ctx, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Performance/RedundantMerge
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PeMergePair {
+    key_start: u64
+    key_end: u64
+    val_start: u64
+    val_end: u64
+    label: bool
+}
+
+priv fn pe_pair_parts(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> (bool, bool, u64, u64, u64, u64) {
+    // returns (ok, label, key_start, key_end, value_start, value_end)
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return (false, false, 0, 0, 0, 0) }
+    if pe_tok_text(ctx, m, from) == "**" { return (false, false, 0, 0, 0, 0) }
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if t == "=>" {
+                if i <= from || i + 1 >= to { return (false, false, 0, 0, 0, 0) }
+                return (true, false,
+                    pe_tok_start(ctx, m, from), pe_tok_end(ctx, m, i - 1),
+                    pe_tok_start(ctx, m, i + 1), pe_tok_end(ctx, m, to - 1))
+            }
+            if t == ":" && i > from {
+                let prev_tok = ctx.syntax.tokens[m.sig[i - 1]]
+                let colon_tok = ctx.syntax.tokens[m.sig[i]]
+                if (prev_tok.kind is .Identifier | .Keyword | .String) &&
+                    prev_tok.span.end == colon_tok.span.start {
+                    if i + 1 >= to { return (false, false, 0, 0, 0, 0) }
+                    return (true, true,
+                        prev_tok.span.start, prev_tok.span.end,
+                        pe_tok_start(ctx, m, i + 1), pe_tok_end(ctx, m, to - 1))
+                }
+            }
+        }
+        i += 1
+    }
+    (false, false, 0, 0, 0, 0)
+}
+
+priv fn pe_merge_parse_pairs(ctx: RuleContext, m: PeModel, call: sweep.mainspring.CallSite) -> (bool, Vec<PeMergePair>, bool) {
+    let pairs: Vec<PeMergePair> = []
+    if call.arguments.is_empty() { return (false, pairs, false) }
+    let kwsplat = false
+    if call.arguments.len() == 1 {
+        let a0 = call.arguments[0]
+        if pe_literal_kind(ctx, m, a0) == "hash" {
+            if pe_literal_has_splat(ctx, m, a0, true) { return (false, pairs, true) }
+            let items = pe_literal_item_spans(ctx, m, a0)
+            for it in items {
+                let (ok, label, ks, ke, vs, ve) = pe_pair_parts(ctx, m, it)
+                if !ok { return (false, pairs, false) }
+                pairs.push(PeMergePair { key_start: ks, key_end: ke, val_start: vs, val_end: ve, label })
+            }
+            return (true, pairs, false)
+        }
+    }
+    for arg in call.arguments {
+        if !pe_is_hash_pair_span(ctx, m, arg) { return (false, pairs, false) }
+        let (af, at) = pe_span_sig(ctx, m, arg)
+        if at > af && pe_tok_text(ctx, m, af) == "**" {
+            kwsplat = true
+            return (false, pairs, true)
+        }
+        let (ok, label, ks, ke, vs, ve) = pe_pair_parts(ctx, m, arg)
+        if !ok { return (false, pairs, false) }
+        pairs.push(PeMergePair { key_start: ks, key_end: ke, val_start: vs, val_end: ve, label })
+    }
+    (true, pairs, kwsplat)
+}
+
+priv fn pe_merge_key_text(ctx: RuleContext, m: PeModel, pair: PeMergePair) -> str {
+    let raw = ctx.source[pair.key_start..pair.key_end].clone()
+    if pair.label {
+        return ":$raw"
+    }
+    raw.trim().clone()
+}
+
+priv fn pe_merge_assignments(ctx: RuleContext, m: PeModel, pairs: Vec<PeMergePair>, receiver: str, sep: str) -> str {
+    let parts: Vec<str> = []
+    for pair in pairs {
+        let key = pe_merge_key_text(ctx, m, pair)
+        let value = ctx.source[pair.val_start..pair.val_end].trim().clone()
+        parts.push("$receiver[$key] = $value")
+    }
+    std.text.join(parts, sep)
+}
+
+priv fn pe_recursive_pure(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span, locals: Set<str>) -> bool {
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind == "str" || kind == "int" || kind == "float" || kind == "sym" ||
+        kind == "bool" || kind == "nil" { return true }
+    if kind == "dstr" || kind == "dsym" { return true }
+    if kind == "array" {
+        if pe_literal_has_splat(ctx, m, span, false) { return false }
+        let (from, to) = pe_span_sig(ctx, m, span)
+        if to == from + 1 && ctx.syntax.tokens[m.sig[from]].kind is .String { return true }
+        let items = pe_literal_item_spans(ctx, m, span)
+        for it in items {
+            if !pe_recursive_pure(ctx, m, it, locals) { return false }
+        }
+        return true
+    }
+    if kind == "hash" {
+        if pe_literal_has_splat(ctx, m, span, true) { return false }
+        let items = pe_literal_item_spans(ctx, m, span)
+        for it in items {
+            let (ok, _, ks, ke, vs, ve) = pe_pair_parts(ctx, m, it)
+            if !ok { return false }
+            if !pe_hash_pair_is_label(ctx, m, it) {
+                if !pe_recursive_pure(ctx, m, sweep.mainspring.Span { start: ks, end: ke }, locals) { return false }
+            }
+            if !pe_recursive_pure(ctx, m, sweep.mainspring.Span { start: vs, end: ve }, locals) { return false }
+        }
+        return true
+    }
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return false }
+    // Parenthesized expression (begin node).
+    if to > from + 1 && pe_tok_text(ctx, m, from) == "(" {
+        let close = pe_match_pair(ctx, m, from, "(", ")")
+        if close == to - 1 {
+            let inner = sweep.mainspring.Span { start: pe_tok_start(ctx, m, from + 1),
+                end: pe_tok_end(ctx, m, to - 2) }
+            return pe_recursive_pure(ctx, m, inner, locals)
+        }
+    }
+    // Top-level range or logical operator.
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if t == ".." || t == "..." || t == "&&" || t == "||" || t == "and" || t == "or" {
+                let left_ok = true
+                let right_ok = true
+                if i > from {
+                    let ls = sweep.mainspring.Span { start: pe_tok_start(ctx, m, from), end: pe_tok_end(ctx, m, i - 1) }
+                    left_ok = pe_recursive_pure(ctx, m, ls, locals)
+                }
+                if i + 1 < to {
+                    let rs = sweep.mainspring.Span { start: pe_tok_start(ctx, m, i + 1), end: pe_tok_end(ctx, m, to - 1) }
+                    right_ok = pe_recursive_pure(ctx, m, rs, locals)
+                }
+                return left_ok && right_ok
+            }
+        }
+        i += 1
+    }
+    if to == from + 1 {
+        let tok = ctx.syntax.tokens[m.sig[from]]
+        if tok.text == "__FILE__" || tok.text == "__LINE__" { return true }
+        if tok.text == "self" || tok.text == "defined?" { return tok.text == "defined?" }
+        if tok.text.is_empty() { return false }
+        if tok.text.starts_with("@@") || tok.text.starts_with("@") || tok.text.starts_with("$") {
+            return true
+        }
+        if tok.kind is .Identifier {
+            let b = tok.text.byte(0)
+            if std.text.is_ascii_upper(b) { return true }
+            if locals.contains(tok.text) { return true }
+        }
+        return false
+    }
+    false
+}
+
+priv fn pe_statement_site_for(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<(u64, u64)> {
+    let best_len: u64 = PE_NONE
+    let best: Option<(u64, u64)> = .None
+    for bi in 0..ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[bi]
+        for si in 0..b.statements.len() {
+            let st = b.statements[si]
+            if st.span.start <= span.start && st.span.end >= span.end {
+                let len = st.span.end - st.span.start
+                if best_len == PE_NONE || len < best_len {
+                    best_len = len
+                    best = .Some((bi, si))
+                }
+            }
+        }
+    }
+    best
+}
+
+// Whether the AST value of the last statement in a body is used.
+priv fn pe_body_value_used(ctx: RuleContext, body_idx: u64) -> bool {
+    let b = ctx.syntax.bodies[body_idx]
+    if b.opener.start == ctx.source.len() && b.opener.end == ctx.source.len() { return false }
+    if b.opener.start >= ctx.source.len() { return false }
+    let open_pos = ctx.syntax.token_at(b.opener.start)
+    if open_pos >= ctx.syntax.tokens.len() { return false }
+    let opener = ctx.syntax.tokens[open_pos].text
+    if opener == "{" || opener == "do" || opener == "def" || opener == "class" || opener == "module" {
+        return true
+    }
+    if opener == "while" || opener == "until" || opener == "for" { return false }
+    let .Some(parent_idx) = b.parent else { return false }
+    let parent = ctx.syntax.bodies[parent_idx]
+    if parent.statements.is_empty() { return false }
+    let last = parent.statements[parent.statements.len() - 1]
+    if last.span.start <= b.opener.start && last.span.end >= b.opener.start {
+        return pe_body_value_used(ctx, parent_idx)
+    }
+    false
+}
+
+priv fn pe_merge_value_used(ctx: RuleContext, m: PeModel, call_span: sweep.mainspring.Span) -> bool {
+    let .Some(site) = pe_statement_site_for(ctx, call_span) else { return true }
+    let bi = site.0
+    let si = site.1
+    let body = ctx.syntax.bodies[bi]
+    let st = body.statements[si]
+    if st.expression.start != call_span.start || st.expression.end != call_span.end {
+        // Allow a simple parenthesized wrapping of the statement expression.
+        let pre = ctx.source[st.expression.start..call_span.start].trim()
+        let post = ctx.source[call_span.end..st.expression.end].trim()
+        if !(pre == "(" && post == ")") { return true }
+    }
+    if st.repeated { return false }
+    let is_last = si == body.statements.len() - 1
+    if !is_last { return false }
+    let has_modifier = st.span.end > st.expression.end
+    if has_modifier {
+        let mv = pe_pos_at_or_after(ctx, m, call_span.end)
+        if mv < m.sig.len() {
+            let kw = pe_tok_text(ctx, m, mv)
+            if kw == "rescue" { return true }
+            if kw == "while" || kw == "until" { return false }
+            if kw == "if" || kw == "unless" { return pe_body_value_used(ctx, bi) }
+        }
+        return true
+    }
+    pe_body_value_used(ctx, bi)
+}
+
+priv fn pe_unwind_lvar(ctx: RuleContext, m: PeModel, recv: sweep.mainspring.Span, locals: Set<str>) -> (bool, str) {
+    let span = recv
+    let i: u64 = 0
+    while i < 64 {
+        if pe_find_call_exact(ctx, span) is .Some(ci) {
+            let c = ctx.syntax.calls[ci]
+            if c.kind is .SafeSend || c.kind is .Invoke { return (false, "") }
+            if c.kind is .Bare {
+                let name = ctx.selector(c).to_owned()
+                if locals.contains(name) { return (true, name) }
+                return (false, "")
+            }
+            if c.receiver is .Some(r) {
+                span = r
+                i += 1
+                continue
+            }
+            return (false, "")
+        }
+        let (from, to) = pe_span_sig(ctx, m, span)
+        if to == from + 1 {
+            let tok = ctx.syntax.tokens[m.sig[from]]
+            if tok.kind is .Identifier && locals.contains(tok.text) {
+                return (true, tok.text.clone())
+            }
+        }
+        return (false, "")
+    }
+    (false, "")
+}
+
+priv fn pe_each_with_object_override(ctx: RuleContext, m: PeModel,
+                                     call_span: sweep.mainspring.Span,
+                                     recv: sweep.mainspring.Span, locals: Set<str>) -> bool {
+    let best_span: u64 = PE_NONE
+    let best_idx: Option<u64> = .None
+    for i in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if ctx.selector(c) != "each_with_object" { continue }
+        let .Some(block_span) = c.block else { continue }
+        if !(block_span.start <= call_span.start && block_span.end >= call_span.end) { continue }
+        let len = block_span.end - block_span.start
+        if best_span == PE_NONE || len < best_span {
+            best_span = len
+            best_idx = .Some(i)
+        }
+    }
+    let .Some(ci) = best_idx else { return false }
+    let c = ctx.syntax.calls[ci]
+    if c.arguments.len() != 1 { return false }
+    let .Some(block_span) = c.block else { return false }
+    let .Some(site_idx) = pe_body_site_for_block(ctx, block_span) else { return false }
+    let body = ctx.syntax.bodies[site_idx]
+    if body.statements.is_empty() { return false }
+    let last = body.statements[body.statements.len() - 1]
+    if last.span.start != call_span.start || last.span.end != call_span.end { return false }
+    let b = pe_block_info(ctx, m, block_span)
+    let params = pe_block_params(ctx, m, b)
+    if !b.has_params || params.len() != 2 { return false }
+    let second = params[1].trim()
+    if !pe_simple_ident(second) { return false }
+    let (ok, base) = pe_unwind_lvar(ctx, m, recv, locals)
+    ok && base == second
+}
+
+priv fn pe_merge_receiver_pure(ctx: RuleContext, m: PeModel, recv: sweep.mainspring.Span, locals: Set<str>) -> bool {
+    pe_recursive_pure(ctx, m, recv, locals)
+}
+
+priv fn pe_check_redundant_merge(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/RedundantMerge"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let max_pairs = ctx.number(code, "MaxKeyValuePairs", 2)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !(outer.kind is .Send) { continue }
+        if !pe_call_is(ctx, outer, "merge!") { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let (ok, pairs, kwsplat) = pe_merge_parse_pairs(ctx, m, outer)
+        if ok || kwsplat {
+            if !ok || pairs.is_empty() || kwsplat { continue }
+        } else { continue }
+        if pairs.len() > max_pairs { continue }
+        let locals = pe_known_locals(ctx, m, outer.span.start)
+        if pairs.len() > 1 && !pe_merge_receiver_pure(ctx, m, recv, locals) { continue }
+        let value_used = pe_merge_value_used(ctx, m, outer.span)
+        if value_used {
+            if !pe_each_with_object_override(ctx, m, outer.span, recv, locals) { continue }
+        }
+        let receiver_src = ctx.source[recv.start..recv.end].clone()
+        let msg_assign = pe_merge_assignments(ctx, m, pairs, receiver_src, "; ")
+        let current_src = ctx.source[outer.span.start..outer.span.end].clone()
+        let message = "Use `$msg_assign` instead of `$current_src`."
+        let new_source = pe_merge_assignments(ctx, m, pairs, receiver_src, "\n")
+        let .Some(site) = pe_statement_site_for(ctx, outer.span) else {
+            out.push(pe_edit(code, message, outer.span.start, outer.span.end,
+                outer.span.start, outer.span.end, new_source, false))
+            continue
+        }
+        let bi = site.0
+        let si = site.1
+        let body = ctx.syntax.bodies[bi]
+        let st = body.statements[si]
+        let top_level = body.opener.start == ctx.source.len() && body.opener.end == ctx.source.len()
+        let parent_exists = !(top_level && body.statements.len() == 1 &&
+            st.span.start == outer.span.start && st.span.end == outer.span.end)
+        if pairs.len() > 1 && parent_exists {
+            // Modifier flow control parent?
+            let modifier = false
+            let keyword = ""
+            let cond_src = ""
+            if st.expression.start == outer.span.start && st.expression.end == outer.span.end &&
+                st.span.end > st.expression.end {
+                let kw_pos = pe_pos_at_or_after(ctx, m, outer.span.end)
+                if kw_pos < m.sig.len() {
+                    let kw = pe_tok_text(ctx, m, kw_pos).to_owned()
+                    if (kw == "if" || kw == "unless" || kw == "while" || kw == "until") {
+                        modifier = true
+                        keyword = kw.clone()
+                        let cond_region = sweep.mainspring.Span { start: pe_tok_end(ctx, m, kw_pos), end: st.span.end }
+                        cond_src = pe_slice_sig(ctx, m, pe_span_sig(ctx, m, cond_region).0,
+                            pe_span_sig(ctx, m, cond_region).1).trim().clone()
+                    }
+                }
+            }
+            if modifier {
+                let width = ctx.number("Layout/IndentationWidth", "Width", 2)
+                let indent = std.text.repeat(" ", width)
+                let leading = pe_leading_spaces(ctx, m, outer.span.start)
+                let padding = "\n$indent$leading"
+                let body_src = new_source.replace("\n", padding)
+                let formatted = "$keyword $cond_src\n$leading$indent$body_src\n${leading}end"
+                out.push(pe_edit(code, message, outer.span.start, outer.span.end,
+                    st.span.start, st.span.end, formatted, false))
+            } else {
+                let leading = pe_leading_spaces(ctx, m, outer.span.start)
+                let padding = "\n$leading"
+                let padded = new_source.replace("\n", padding)
+                out.push(pe_edit(code, message, outer.span.start, outer.span.end,
+                    outer.span.start, outer.span.end, padded, false))
+            }
+        } else {
+            out.push(pe_edit(code, message, outer.span.start, outer.span.end,
+                outer.span.start, outer.span.end, new_source, false))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/Sum
+// ---------------------------------------------------------------------------
+
+priv fn pe_sum_good(ctx: RuleContext, m: PeModel, init: Option<sweep.mainspring.Span>,
+                    block_pass: Option<sweep.mainspring.Span>) -> str {
+    let args: Vec<str> = []
+    if init is .Some(s) {
+        let is_zero = pe_literal_kind(ctx, m, s) == "int" &&
+            (pe_int_literal(ctx, m, s) ?? 1) == 0
+        if !is_zero {
+            args.push(ctx.source[s.start..s.end].clone())
+        }
+    }
+    if block_pass is .Some(bp) {
+        args.push(ctx.source[bp.start..bp.end].clone())
+    }
+    if args.is_empty() { return "sum" }
+    "sum(${std.text.join(args, ", ")})"
+}
+
+priv fn pe_sum_bad_method(ctx: RuleContext, m: PeModel, method: str,
+                          init: Option<sweep.mainspring.Span>, is_block_pass: bool) -> str {
+    let op = if is_block_pass { "&:+" } else { ":+" }
+    let _ = m
+    if init is .Some(s) {
+        let src = ctx.source[s.start..s.end].clone()
+        return "$method($src, $op)"
+    }
+    "$method($op)"
+}
+
+priv fn pe_sum_empty_array_receiver(ctx: RuleContext, m: PeModel, recv: sweep.mainspring.Span) -> bool {
+    if pe_literal_kind(ctx, m, recv) != "array" { return false }
+    pe_literal_element_count(ctx, m, recv) == 0
+}
+
+priv fn pe_check_sum(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/Sum"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let only_with_init = ctx.flag(code, "OnlySumOrWithInitialValue", false)
+    let safe_auto = ctx.flag(code, "SafeAutoCorrect", false)
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(call) { continue }
+        let name = ctx.selector(call).to_owned()
+        if (name == "inject" || name == "reduce") && call.block is .Some(block_span) {
+            if call.receiver is .Some(r) {
+                if pe_sum_empty_array_receiver(ctx, m, r) { continue }
+            }
+            if call.arguments.len() > 1 { continue }
+            let init: Option<sweep.mainspring.Span> = if call.arguments.len() == 1 {
+                .Some(call.arguments[0])
+            } else { .None }
+            if init is .Some(s) {
+                if pe_call_is_block_pass(ctx, s) { continue }
+            }
+            let b = pe_block_info(ctx, m, block_span)
+            let params = pe_block_params(ctx, m, b)
+            if !b.has_params || params.len() != 2 { continue }
+            if !pe_simple_ident(params[0]) || !pe_simple_ident(params[1]) { continue }
+            let var_acc = params[0].clone()
+            let var_elem = params[1].clone()
+            let .Some(body_span) = pe_block_single_expr(ctx, block_span) else { continue }
+            let (bf, bt) = pe_span_sig(ctx, m, body_span)
+            if bt - bf != 3 { continue }
+            if pe_tok_text(ctx, m, bf + 1) != "+" { continue }
+            let left = pe_tok_text(ctx, m, bf).to_owned()
+            let right = pe_tok_text(ctx, m, bf + 2).to_owned()
+            let plus_ok = (left == var_acc && right == var_elem) ||
+                (left == var_elem && right == var_acc)
+            if !plus_ok { continue }
+            let good = pe_sum_good(ctx, m, init, .None)
+            let bad = name.clone()
+            if init is .Some(s) {
+                bad = "$name(${ctx.source[s.start..s.end]})"
+            }
+            let body_src = ctx.source[body_span.start..body_span.end].clone()
+            bad = "$bad { |$var_acc, $var_elem| $body_src }"
+            let message = "Use `$good` instead of `$bad`."
+            let start = call.selector.start
+            let end = block_span.end
+            if init is .None && safe_auto {
+                out.push(pe_diag(code, message, start, end))
+            } else {
+                out.push(pe_edit(code, message, start, end, start, end, good, safe_auto))
+            }
+            continue
+        }
+        if name == "inject" || name == "reduce" {
+            let .Some(recv) = call.receiver else { continue }
+            if pe_sum_empty_array_receiver(ctx, m, recv) { continue }
+            if call.arguments.len() > 2 { continue }
+            if call.arguments.is_empty() { continue }
+            let init: Option<sweep.mainspring.Span> = if call.arguments.len() == 2 {
+                .Some(call.arguments[0])
+            } else { .None }
+            if init is .Some(s) {
+                if pe_call_is_block_pass(ctx, s) { continue }
+            }
+            let op_arg = call.arguments[call.arguments.len() - 1]
+            let is_bp = false
+            let is_sym = false
+            if pe_call_is_block_pass(ctx, op_arg) {
+                if pe_block_pass_symbol(ctx, m, op_arg) is .Some(sym) {
+                    if sym == "+" { is_bp = true }
+                }
+            } else {
+                if pe_symbol_literal(ctx, m, op_arg) is .Some(sym) {
+                    if sym == "+" { is_sym = true }
+                }
+            }
+            if !is_bp && !is_sym { continue }
+            if only_with_init && init is .None { continue }
+            let good = pe_sum_good(ctx, m, init, .None)
+            let bad = pe_sum_bad_method(ctx, m, name, init, is_bp)
+            let array_lit = pe_literal_kind(ctx, m, recv) == "array"
+            let message = if init is .None && !array_lit {
+                "Use `$good` instead of `$bad`, unless calling `$bad` on an empty array."
+            } else {
+                "Use `$good` instead of `$bad`."
+            }
+            let start = call.selector.start
+            let end = call.span.end
+            if init is .None && safe_auto {
+                out.push(pe_diag(code, message, start, end))
+            } else {
+                out.push(pe_edit(code, message, start, end, start, end, good, safe_auto))
+            }
+            continue
+        }
+        if name != "sum" { continue }
+        if call.block is .Some(_) { continue }
+        if call.arguments.len() > 1 { continue }
+        let init: Option<sweep.mainspring.Span> = if call.arguments.len() == 1 {
+            .Some(call.arguments[0])
+        } else { .None }
+        if init is .Some(s) {
+            if pe_call_is_block_pass(ctx, s) { continue }
+        }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(inner_idx) = pe_find_call_receiver(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        let map_name = ctx.selector(inner).to_owned()
+        if map_name != "map" && map_name != "collect" { continue }
+        let block_pass: Option<sweep.mainspring.Span> = .None
+        if inner.block is .Some(_) {
+            if !inner.arguments.is_empty() { continue }
+            if inner.span.start != recv.start || pe_call_full_end(inner) != recv.end { continue }
+        } else {
+            if inner.arguments.len() != 1 { continue }
+            if !pe_call_is_block_pass(ctx, inner.arguments[0]) { continue }
+            if inner.span != recv { continue }
+            block_pass = .Some(inner.arguments[0])
+        }
+        let good_method = pe_sum_good(ctx, m, init, .None)
+        let good_full = "$good_method { ... }"
+        let dot_msg = if inner.operator is .Some(op) {
+            ctx.source[op.start..op.end].clone()
+        } else { "." }
+        let bad_full = "$map_name { ... }$dot_msg$good_method"
+        let message = "Use `$good_full` instead of `$bad_full`."
+        let start = inner.selector.start
+        let end = call.span.end
+        let replacement_sum = pe_sum_good(ctx, m, init, block_pass)
+        let dot_corr = if inner.operator is .Some(op) {
+            ctx.source[op.start..op.end].clone()
+        } else { "" }
+        let map_edit_start = if inner.receiver is .Some(r) { r.end } else { inner.span.start }
+        let map_edit_end = inner.span.end
+        let edits: Vec<PeEdit> = []
+        edits.push(pe_seed(map_edit_start, map_edit_end, "$dot_corr$replacement_sum", safe_auto))
+        edits.push(pe_seed(recv.end, call.span.end, "", safe_auto))
+        out.push(pe_combine(ctx, code, message, start, end, edits))
+    }
+}

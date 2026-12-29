@@ -1,0 +1,256 @@
+
+// Syntax belongs to Mainspring. Everything below consumes it as data.
+namespace sweep
+
+priv struct FilePolicy {
+    selected: Set<str>
+    groups: Set<str>
+    options: Map<str, Vec<str>>
+    ignore_directives: bool = false
+    rubocop: bool = false
+}
+
+priv fn parse_diagnostics(syntax: sweep.mainspring.RubySyntax) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for issue in syntax.issues {
+        let code = if issue.unsupported { "UnsupportedSyntax" } else { "SyntaxError" }
+        let span = issue.span
+        let primary = false
+        // Native editor diagnostics anchor an unfinished quoted string at
+        // the delimiter. The RuboCop formatter uses its parser's EOF range.
+        if span.start == span.end && issue.message == "unterminated string meets end of file" &&
+            !syntax.tokens.is_empty() {
+            let tail = syntax.tokens[syntax.tokens.len() - 1]
+            if tail.kind is .Other && tail.text.starts_with("\"") {
+                span = sweep.mainspring.Span { start: tail.span.start, end: tail.span.start + 1 }
+                primary = true
+            }
+        }
+        out.push(Diagnostic.new(code, issue.message, span.start, span.end))
+        // Unclosed containers are consequences of the missing quote. Keep
+        // the editable delimiter first, then preserve the recovery order.
+        if primary {
+            let at = out.len() - 1
+            while at > 0 {
+                out.swap(at - 1, at)
+                at -= 1
+            }
+        }
+    }
+    out
+}
+
+priv fn valid_offsets(source: str, start: u64, end: u64) -> bool {
+    start <= end && end <= source.len() && source.is_char_boundary(start) && source.is_char_boundary(end)
+}
+
+priv fn diagnostic_order(a: Diagnostic, b: Diagnostic) -> Ordering {
+    if a.start != b.start { return a.start.cmp(b.start) }
+    if a.end != b.end { return a.end.cmp(b.end) }
+    if a.code != b.code { return a.code.cmp(b.code) }
+    a.message.cmp(b.message)
+}
+
+// Safe and SafeAutoCorrect are independent project settings. The catalog
+// generator checks that at most one defaults to false for a correctable cop.
+// The rule can still decline a particular edit even when both are true.
+priv fn apply_metadata(ctx: RuleContext, info: CopInfo, mut d: Diagnostic) {
+    // Some cops assign a severity to a specific offense. A project may
+    // still override it through the cop's Severity setting.
+    if d.severity.is_empty() { d.severity = info.severity.clone() }
+    d.severity = ctx.option(d.code, "Severity", d.severity)
+    if d.edit.is_none() && !d.make_executable { return }
+    let setting = ctx.option(d.code, "AutoCorrect", info.autocorrect)
+    let automatic = setting != "disabled" && setting != "false" &&
+        (setting != "contextual" || !ctx.flag("Sweep", "Editing", false))
+    if info.correction == "none" || (!automatic && !ctx.flag("Sweep", "EditorActions", false)) {
+        d.edit = .None
+        d.make_executable = false
+    } else if !ctx.flag(d.code, "Safe", info.safe) ||
+        !ctx.flag(d.code, "SafeAutoCorrect", !info.safe || info.correction == "safe") {
+        if d.edit is .Some(e) {
+            let copy = e.clone()
+            copy.safe = false
+            d.edit = .Some(move copy)
+        }
+    }
+}
+
+priv fn hidden_by(ctx: RuleContext, mut d: Diagnostic, switches: [Switch],
+                  mut cache: Map<str, Vec<Disabled>>, mut used: Set<u64>) -> bool {
+    if switches.is_empty() { return false }
+    // An explicitly enabled directive policy cannot be switched off by
+    // the same comments it governs, even if they name a department or all.
+    if d.code == "Style/DisableCopsWithinSourceCodeDirective" && ctx.flag(d.code, "Enabled", false) {
+        return false
+    }
+    if !cache.contains(d.code) {
+        let ranges = switch_ranges(d.code, switches, ctx.source.len(), ctx.flag("Sweep.OptIn", d.code, false))
+        cache.insert(d.code.clone(), move ranges)
+    }
+    let .Some(ranges) = cache.get_view(d.code) else { return false }
+    if d.batch_only && d.edit.is_some() {
+        // Never rewrite one side of a grouped declaration when a directive
+        // suppresses its counterpart. Still report the enabled offenses.
+        for part in d.parts {
+            let site = Diagnostic.new(d.code, "", part.start, part.end)
+            if suppressed_at(ranges[..], site).is_some() {
+                d.edit = .None
+                break
+            }
+        }
+        if d.edit.is_none() { d.parts = [] }
+    }
+    let .Some(range) = suppressed_at(ranges[..], d) else { return false }
+    let which = range.by
+    if which < switches.len() {
+        if ctx.flag("Sweep", "DisplaySuppressed", false) {
+            let directive = switches[which]
+            let rest = ctx.source[directive.stop..directive.end].trim_view()
+            if rest.starts_with("--") {
+                let reason = rest[2..].trim()
+                if !reason.is_empty() { d.justification = .Some(move reason) }
+            }
+        }
+        if !ctx.annotated_locations.is_empty() && ctx.annotated_locations.contains(annotation_id(ctx.source, d)) {
+            return true
+        }
+        for t in switches[which].targets {
+            if !range.restored && !t.enable && matches_selector(d.code, t.name) {
+                let _ = used.insert(t.start)
+            }
+        }
+    }
+    if !ctx.flag("Sweep", "DisplaySuppressed", false) { return true }
+    d.suppressed = true
+    d.edit = .None
+    d.parts = []
+    d.make_executable = false
+    false
+}
+
+priv fn filter_diagnostics(ctx: RuleContext, registry: Registry, switches: [Switch],
+                           move raw: Vec<Diagnostic>, mut cache: Map<str, Vec<Disabled>>,
+                           mut used: Set<u64>, mut out: Vec<Diagnostic>) {
+    for d in move raw {
+        if is_error_diagnostic(d) { out.push(d); continue }
+        if !ctx.enabled(d.code) { continue }
+        if !valid_offsets(ctx.source, d.start, d.end) {
+            out.push(Diagnostic.new("InternalError", "invalid source range from ${d.code}", 0, 0))
+            continue
+        }
+        if ctx.syntax.data_section is .Some(data) && d.start >= data.start && d.end > data.start {
+            continue
+        }
+        if hidden_by(ctx, mut d, switches, mut cache, mut used) { continue }
+        if d.edit is .Some(edit) {
+            if !valid_offsets(ctx.source, edit.start, edit.end) {
+                out.push(Diagnostic.new("InternalError", "invalid correction range from ${d.code}", d.start, d.end))
+                continue
+            }
+        }
+        let .Some(info) = registry.cops.get_view(d.code) else {
+            out.push(Diagnostic.new("InternalError", "unregistered rule ${d.code}", d.start, d.end))
+            continue
+        }
+        apply_metadata(ctx, info, mut d)
+        if d.edit.is_some() { narrow_layout_edit(ctx.source, mut d) }
+        // Guard all edit consumers, including editor actions and previews.
+        if ctx.syntax.data_section is .Some(data) && d.edit is .Some(edit) {
+            let crosses = for part in d.parts {
+                if part.end > data.start { break true }
+            } else { edit.end > data.start }
+            if crosses {
+                d.edit = .None
+                d.parts = []
+            }
+        }
+        out.push(d)
+    }
+}
+
+priv fn analyze_context(move ctx: RuleContext, registry: Registry, move groups: Set<str>,
+                        ignore_directives: bool) -> Vec<Diagnostic> {
+    let report_syntax = ctx.rubocop || (ctx.selected.len() == 1 && ctx.enabled("Lint/Syntax"))
+    if !ctx.syntax.version_error && !ctx.syntax.version.at_least(3, 3) &&
+        (ctx.syntax.issues.is_empty() || !ctx.syntax.issues[0].unsupported) {
+        if legacy_pattern_name(ctx) is .Some(finding) {
+            if report_syntax { return [finding] }
+            let end = finding.message.find("\n") ?? finding.message.len()
+            return [Diagnostic.new("SyntaxError", finding.message[..end].clone(), finding.start, finding.end)]
+        }
+    }
+    if !ctx.syntax.issues.is_empty() {
+        if report_syntax {
+            return incomplete_syntax(ctx)
+        }
+        return parse_diagnostics(ctx.syntax)
+    }
+    if !ctx.fragments.is_empty() {
+        let errors = fragment_errors(ctx)
+        if !errors.is_empty() { return errors }
+    }
+    if ctx.flag("Sweep", "Migrated", false) { return [] }
+    let switches = if ignore_directives { [] } else { collect_switches(ctx) }
+    if !switches.is_empty() { activate_directives(mut ctx, registry, switches, mut groups) }
+    let raw: Vec<Diagnostic> = []
+    if ctx.enabled(DUPLICATE_HASH_KEY) { check_duplicate_keys(ctx, mut raw) }
+    run_groups(ctx, groups, mut raw)
+    run_indexed(ctx, registry, groups, mut raw)
+    check_fragments(ctx, registry, ignore_directives, mut raw)
+    let cache: Map<str, Vec<Disabled>> = Map.new()
+    let used: Set<u64> = Set.new()
+    let out: Vec<Diagnostic> = []
+    filter_diagnostics(ctx, registry, switches, move raw, mut cache, mut used, mut out)
+    if !switches.is_empty() {
+        let directives: Vec<Diagnostic> = []
+        check_switches(ctx, registry, switches, mut directives)
+        filter_diagnostics(ctx, registry, switches, move directives, mut cache, mut used, mut out)
+        if ctx.enabled(UNUSED_DISABLE) && !ctx.flag("Sweep", "Only", false) {
+            let redundant: Vec<Diagnostic> = []
+            for d in switches { redundant_disable(ctx, registry, d, used, mut redundant) }
+            filter_diagnostics(ctx, registry, switches, move redundant, mut cache, mut used, mut out)
+        }
+    }
+    if !ignore_directives && ctx.flag("Sweep", "DisableUncorrectable", false) {
+        propose_todos(ctx, registry, ctx.flag("Sweep", "SafeOnlyCorrections", false), mut out)
+    }
+    out.sort_by(diagnostic_order)
+    out
+}
+
+priv fn source_syntax(source: str, settings: Map<str, Vec<str>>) -> sweep.mainspring.RubySyntax {
+    let value = version_value(setting(settings, "AllCops.TargetRubyVersion", "2.7")) ?? 20007
+    let version = sweep.mainspring.RubyVersion { major: value / 10000, minor: value % 10000 }
+    sweep.mainspring.parse_versioned(source, version)
+}
+
+priv fn analyze(file: str, source: str, registry: Registry, policy: FilePolicy, correcting: bool) -> Vec<Diagnostic> {
+    analyze_with_annotations(file, source, registry, policy, correcting, [])
+}
+
+priv fn analyze_with_annotations(file: str, source: str, registry: Registry, policy: FilePolicy,
+                                correcting: bool, move annotated_locations: Vec<str>) -> Vec<Diagnostic> {
+    let syntax = source_syntax(source, policy.options)
+    let fragments = sweep.mainspring.bound_fragments(source, mut syntax)
+    let ctx = RuleContext {
+        file: file.clone(), source: source.clone(), syntax, fragments, correcting, annotated_locations,
+        selected: policy.selected.clone(), options: policy.options.clone(), rubocop: policy.rubocop,
+    }
+    analyze_context(move ctx, registry, policy.groups.clone(), policy.ignore_directives)
+}
+
+// Keep focused rule tests independent of changes to the default set.
+priv fn check_source(source: str) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY])
+    if !ctx.syntax.issues.is_empty() { return parse_diagnostics(ctx.syntax) }
+    let raw: Vec<Diagnostic> = []
+    check_duplicate_keys(ctx, mut raw)
+    let switches = collect_switches(ctx)
+    let ranges = switch_ranges(DUPLICATE_HASH_KEY, switches, source.len(), false)
+    let out: Vec<Diagnostic> = []
+    for item in move raw {
+        if suppressed_at(ranges, item).is_none() { out.push(item) }
+    }
+    out
+}

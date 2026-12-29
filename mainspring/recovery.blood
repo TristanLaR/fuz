@@ -1,0 +1,418 @@
+namespace sweep.mainspring
+
+// Describe the token at which a production could no longer continue.
+// This also handles an incomplete edit at a zero-width EOF sentinel.
+priv fn unexpected_token(token: Token) -> str {
+    match token.kind {
+        .Eof => "unexpected end-of-input",
+        .Newline => "unexpected newline",
+        .Number => if token.floating { "unexpected float" } else { "unexpected integer" },
+        .Identifier => if constant_name(token) { "unexpected constant" } else { "unexpected local variable or method" },
+        .Keyword => "unexpected `${token.text}`",
+        .String => "unexpected string literal",
+        .Symbol => "unexpected symbol literal",
+        _ => "unexpected '${token.text}'",
+    }
+}
+
+priv fn point_at(offset: u64) -> Span { Span { start: offset, end: offset } }
+
+priv fn invalid_target(tokens: [Token], mut st: ParseState, at: u64) -> ParseIssue {
+    let op = tokens[st.pos]
+    let lhs = tokens[at]
+    if lhs.span.end == st.last_end {
+        if lhs.text == "nil" || lhs.text == "true" || lhs.text == "false" {
+            return malformed(op.span, "Can't assign to ${lhs.text}")
+        }
+        if lhs.text == "self" { return malformed(op.span, "Can't change the value of self") }
+    }
+    let literal = lhs.span.end == st.last_end && (lhs.kind is .Number | .String | .Symbol)
+    if lhs.text == "[" || lhs.text == "{" || lhs.text == "(" {
+        let marker = if lhs.text == "[" { "]" } else if lhs.text == "{" { "}" } else { ")" }
+        if stray_list_closer(tokens, at + 1, marker) is .Some(close) { literal = close.end == st.last_end }
+    }
+    if literal {
+        let next = next_line_token(tokens, st.pos + 1)
+        let (span, unexpected) = argument_lookahead(tokens, next)
+        if !(tokens[next].kind is .Eof) && tokens[next].text != ";" {
+            st.related_issues.push(malformed(span, "$unexpected, expecting end-of-input"))
+        }
+        if op.text == "=" { return malformed(op.span, "unexpected '='; target cannot be written") }
+        if op.text == "&&=" || op.text == "||=" {
+            return malformed(op.span, "expected an expression after `${op.text}`")
+        }
+        return malformed(op.span, "$unexpected; expected an expression after the operator")
+    }
+    malformed(op.span, "unexpected write target")
+}
+
+// A second range cannot be chained without grouping. Dots following
+// a three-dot range are parsed as an incomplete receiver call as well.
+priv fn check_range_tail(tokens: [Token], mut st: ParseState, op: str) fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.text != ".." && token.text != "..." && token.text != "." { return }
+    let found = if token.text == "." { "'.'" } else { token.text.clone() }
+    if token.text == "." {
+        let next = tokens[next_significant(tokens, st.pos + 1)]
+        if !(next.kind is .Identifier | .Keyword) && !is_operator_method(next.text) && next.text != "(" {
+            st.related_issues.push(malformed(next.span, "${unexpected_token(next)}; expecting a message to send to the receiver"))
+        }
+    }
+    fail malformed(token.span, "unexpected $found; $op is a non-associative operator")
+}
+
+priv fn unexpected_eof(span: Span) -> ParseIssue {
+    malformed(span, "unexpected end-of-input, assuming it is closing the parent top level context")
+}
+
+// The token stream has an EOF sentinel. Search backwards only on the
+// error path so completed files pay no cost for recovery diagnostics.
+priv fn previous_code(tokens: [Token], from: u64) -> Option<u64> {
+    let i = from
+    while i > 0 {
+        i -= 1
+        if !(tokens[i].kind is .Whitespace | .Comment | .Newline | .Data) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unclosed_body(tokens: [Token], open: Span, closer: str) -> Option<ParseIssue> {
+    let index = token_lower_bound(tokens, open.start)
+    if index >= tokens.len() { return .None }
+    let word = tokens[index].text
+    let problem = match word {
+        "do" | "{" => "expected a block beginning with `$word` to end with `$closer`",
+        "if" | "unless" => "expected an `end` to close the conditional clause",
+        "for" => "expected an `end` to close the `for` loop",
+        "def" | "module" | "class" | "while" | "until" | "begin" | "case" =>
+            "expected an `end` to close the `$word` statement",
+        _ => return .None,
+    }
+    .Some(malformed(open, problem))
+}
+
+priv fn missing_body_end(tokens: [Token], mut st: ParseState, open: Span, closer: str,
+                         kind: BodyKind) -> ParseIssue {
+    if closer == ")" { return unexpected_eof(tokens[st.pos].span) }
+    let index = token_lower_bound(tokens, open.start)
+    // The else branch keeps the conditional opener as its source range.
+    if kind is .EndOnly && index < tokens.len() && (tokens[index].text is "if" | "unless") {
+        st.related_issues.push(unexpected_eof(tokens[st.pos].span))
+        return malformed(open, "expected an `end` to close the `else` clause")
+    }
+    if index < tokens.len() && (tokens[index].text == "{" || tokens[index].text == "do") {
+        st.related_issues.push(unexpected_eof(tokens[st.pos].span))
+        return unfinished_block(st, open, closer)
+    }
+    let .Some(issue) = unclosed_body(tokens, open, closer) else { return malformed(open, "Missing '$closer'.") }
+    st.related_issues.push(unexpected_eof(tokens[st.pos].span))
+    issue
+}
+
+// When typing a signature the method body has not been entered yet.
+// Preserve the opener of each unfinished outer declaration as well.
+priv fn unfinished_signature(tokens: [Token], mut st: ParseState, open: Span) {
+    st.related_issues.push(malformed(open, "expected an `end` to close the `def` statement"))
+    let enclosing = st.body
+    while enclosing is .Some(index) {
+        let start = st.bodies[index].opener
+        enclosing = st.bodies[index].parent
+        if enclosing.is_none() { break }
+        if unclosed_body(tokens, start, "end") is .Some(issue) { st.related_issues.push(issue) }
+    }
+}
+
+priv fn missing_parameters(eof: Span) -> ParseIssue {
+    malformed(eof, "unexpected end-of-input; expected a `)` to close the parameters")
+}
+
+priv fn missing_list_end(tokens: [Token], mut st: ParseState, open: Span, closer: str,
+                         call_args: bool) -> ParseIssue {
+    let eof = tokens[st.pos].span
+    if closer == "}" { return malformed(open, "expected a `}` to close the hash literal") }
+    if closer == "]" {
+        if call_args { return malformed(eof, "expected a matching `]`") }
+        let message = "unexpected end-of-input; expected a `]` to close the array"
+        if previous_code(tokens, st.pos) is .Some(index) && tokens[index].text == "," {
+            st.related_issues.push(unexpected_eof(eof))
+            return malformed(tokens[index].span, "expected an expression for the array element")
+        }
+        if previous_code(tokens, st.pos) is .Some(last) && tokens[last].span.start > open.start {
+            for i in last + 1..st.pos {
+                if tokens[i].kind is .Newline {
+                    return malformed(eof, "unexpected end-of-input; expected a `,` separator for the array elements")
+                }
+            }
+        }
+        return malformed(eof, message)
+    }
+    if closer == ")" {
+        return malformed(eof, "unexpected end-of-input; expected a `)` to close the arguments")
+    }
+    malformed(open, "Missing '$closer'.")
+}
+
+// At a missing argument the remainder of that call is not an expression.
+// Preserve the first error at each range, including its closing delimiter.
+// A bare name with no receiver can also begin a multiple assignment.
+priv fn empty_argument(tokens: [Token], mut st: ParseState, open: Span, first: bool) -> ParseIssue {
+    let comma = tokens[st.pos].span
+    if !st.version.at_least(3, 3) { return malformed(comma, "unexpected token tCOMMA") }
+    let bare = false
+    let before = token_lower_bound(tokens, open.start)
+    if previous_code(tokens, before) is .Some(name) && tokens[name].kind is .Identifier {
+        let receiver = false
+        if previous_code(tokens, name) is .Some(j) {
+            let op = tokens[j].text
+            receiver = op == "." || op == "::" || op == "&."
+        }
+        if !receiver {
+            bare = true
+            let end = if first { open.end } else { st.last_end }
+            st.related_issues.push(malformed(Span { start: tokens[name].span.start, end }, "unexpected write target"))
+        }
+    }
+    let tail = next_significant(tokens, st.pos + 1)
+    if first && label_at(tokens, tail) { abandoned_keyword(tokens, mut st, tail, bare) }
+    let depth: u64 = 0
+    let i = st.pos + 1
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.text == "(" { depth += 1 }
+        if t.text == ")" {
+            if depth == 0 {
+                // Without the call, the ellipsis starts a range.
+                if first && tokens[tail].text == "..." && next_significant(tokens, tail + 1) == i {
+                    if bare { st.related_issues.push(malformed(tokens[tail].span, "unexpected write target")) }
+                    st.related_issues.push(missing_operand(t))
+                } else {
+                    st.related_issues.push(malformed(t.span, "unexpected ')', expecting end-of-input"))
+                }
+                break
+            }
+            depth -= 1
+        }
+        if t.text == ";" && depth == 0 { break }
+        i += 1
+    }
+    let message = if first { "unexpected ','; expected an argument" }
+                  else { "unexpected ','; expected a `]` to close the array" }
+    malformed(comma, message)
+}
+
+// These tokens require something to their left. At the beginning of a
+// statement they are stray tokens, after an operator they mark a missing
+// operand. Unary operators and beginless ranges can start an expression.
+priv fn dangling_operator(text: str) -> bool {
+    text == "." || text == "&." || text == "<<" || text == "&&" || text == "||" || assignment_op(text)
+}
+
+// Only diagnose a missing operand at a boundary. Other tokens may start
+// valid less common operands, including class expressions and jump calls.
+priv fn operand_boundary(token: Token) -> bool {
+    if token.kind is .Eof || dangling_operator(token.text) { return true }
+    match token.text {
+        ")" | "}" | "]" | "," | ";" | "then" | "do" | "end" | "else" | "elsif" | "ensure" | "when" | "?" | ":" => true,
+        _ => false,
+    }
+}
+
+priv fn unexpected_boundary(token: Token) -> str {
+    if token.kind is .Eof { "unexpected end-of-input" } else { "unexpected '${token.text}'" }
+}
+
+priv fn missing_operand(token: Token) -> ParseIssue {
+    malformed(token.span, "${unexpected_boundary(token)}; expected an expression after the operator")
+}
+
+// A list separator terminates an argument, but an unfinished statement in
+// a block also reports the closing token and the enclosing production.
+priv fn closing_context(tokens: [Token], mut st: ParseState, eof_context: str) {
+    let token = tokens[st.pos]
+    let context = if token.kind is .Eof { eof_context.clone() }
+    else if token.text == ")" && st.enclosure is .Group { "parentheses" }
+    else if st.enclosure is .Body && (token.text == "}" || token.text == "end") {
+        let .Some(body) = st.body else { return }
+        let index = token_lower_bound(tokens, st.bodies[body].opener.start)
+        if index >= tokens.len() { return }
+        match tokens[index].text {
+            "{" => "'{'..'}' block",
+            "do" => "'do'..'end' block",
+            "def" => "method definition",
+            "class" => "class definition",
+            "module" => "module definition",
+            "if" => "'if' statement",
+            "unless" => "'unless' statement",
+            "for" => "for loop",
+            "begin" => "'begin' statement",
+            _ => "",
+        }
+    } else { "" }
+    if !context.is_empty() {
+        st.related_issues.push(malformed(token.span, "${unexpected_boundary(token)}, assuming it is closing the parent $context"))
+    }
+}
+
+priv fn missing_assignment(tokens: [Token], mut st: ParseState, op: Span, name: str) -> ParseIssue {
+    if name != "=" && name != "||=" && name != "&&=" { return missing_operand(tokens[st.pos]) }
+    closing_context(tokens, mut st, "top level context")
+    malformed(op, "expected an expression after `$name`")
+}
+
+priv fn missing_predicate(tokens: [Token], mut st: ParseState, mark: Span, keyword: str) -> ParseIssue {
+    let next = tokens[st.pos]
+    if next.kind is .Eof { st.related_issues.push(unexpected_eof(next.span)) }
+    else if dangling_operator(next.text) {
+        st.related_issues.push(malformed(next.span, "expected `then` or `;` or '\\n'"))
+    }
+    else if keyword == "if" || keyword == "unless" || keyword == "elsif" {
+        st.related_issues.push(malformed(next.span,
+            "${unexpected_boundary(next)}, assuming it is closing the parent predicate"))
+    }
+    // The reference parser uses the same predicate diagnostic for these branches.
+    let name = if keyword == "elsif" { "unless" } else { keyword.clone() }
+    malformed(mark, "expected a predicate expression for the `$name` statement")
+}
+
+priv fn unfinished_block(st: ParseState, open: Span, closer: str) -> ParseIssue {
+    let word = if closer == "}" { "{" } else { "do" }
+    if st.scopes[st.scope].kind is .Lambda {
+        let at = if closer == "}" { open } else { st.scopes[st.scope].span }
+        return malformed(at, "expected a lambda block beginning with `$word` to end with `$closer`")
+    }
+    malformed(open, "expected a block beginning with `$word` to end with `$closer`")
+}
+
+priv fn missing_modifier(tokens: [Token], mut st: ParseState, mark: Span, keyword: str) -> ParseIssue {
+    if keyword == "rescue" {
+        closing_context(tokens, mut st, "'rescue' clause")
+        return malformed(mark, "expected a value after the `rescue` modifier")
+    }
+    if dangling_operator(tokens[st.pos].text) {
+        let token = tokens[st.pos]
+        st.related_issues.push(malformed(token.span, "${unexpected_boundary(token)}, expecting end-of-input"))
+    } else { closing_context(tokens, mut st, "top level context") }
+    malformed(mark, "expected a predicate expression for the `$keyword` statement")
+}
+
+// A missing colon is reported at the end of the true branch, before
+// intervening spaces. Do not consume delimiters owned by an outer group.
+priv fn missing_ternary_colon(tokens: [Token], mut st: ParseState, after: u64) -> ParseIssue {
+    let pos = st.pos
+    if tokens[pos].text == ":" {
+        pos += 1
+        let token = tokens[pos]
+        if token.kind is .Number {
+            st.related_issues.push(malformed(at_byte(token.span.start), "invalid symbol"))
+        } else if token.text == "!" || token.text == "+" || token.text == "-" {
+            let tail = tokens[pos + 1]
+            if tail.kind is .Identifier | .Number {
+                st.related_issues.push(malformed(tail.span, "${unexpected_token(tail)}, expecting end-of-input"))
+            }
+        }
+    }
+    let closed = false
+    let depth: u64 = 0
+    while pos < tokens.len() {
+        let token = tokens[pos]
+        if token.kind is .Eof || separator(token) { break }
+        if token.text == "(" || token.text == "{" || token.text == "[" {
+            depth += 1
+        } else if token.text == ")" || token.text == "]" || token.text == "}" {
+            if depth > 0 { depth -= 1; pos += 1; continue }
+            if !(st.enclosure is .Body) || st.body.is_some() && token.text == "}" { break }
+            closed = true
+            if token.span.start > after {
+                st.related_issues.push(malformed(token.span, "${unexpected_boundary(token)}, expecting end-of-input"))
+            }
+        } else if depth == 0 && token.text == ":" {
+            let text = if closed { "unexpected token :" } else { "unexpected ':', expecting end-of-input" }
+            st.related_issues.push(malformed(token.span, text))
+            break
+        } else if token.text == "end" && st.definition is .Top {
+            st.related_issues.push(malformed(token.span, "unexpected 'end', expecting end-of-input"))
+            break
+        }
+        pos += 1
+    }
+    malformed(point_at(after), "expected a `:` after the true expression of a ternary operator")
+}
+
+// Operators without a receiver cannot start a grouped expression. Recover
+// at the matching close rather than mistaking the following line for a body.
+priv fn malformed_group_start(tokens: [Token], mut st: ParseState, open: Span) -> ParseIssue {
+    let op = tokens[st.pos]
+    if op.text == "||" {
+        st.related_issues.push(malformed(at_byte(op.span.start), "unexpected token |"))
+        st.related_issues.push(malformed(at_byte(op.span.start + 1),
+            "unexpected '|'; expected an expression after the operator"))
+    } else {
+        st.related_issues.push(malformed(op.span, "unexpected token ${op.text}"))
+    }
+    if op.text == "=" {
+        let opening = token_lower_bound(tokens, open.start)
+        let keyword = if previous_code(tokens, opening) is .Some(i) { tokens[i].text } else { "" }
+        let next = tokens[next_significant(tokens, st.pos + 1)]
+        if keyword == "while" || keyword == "until" {
+            st.related_issues.push(malformed(point_at(op.span.end),
+                "expected a predicate expression for the `$keyword` statement"))
+        } else if keyword == "if" || keyword == "unless" {
+            st.related_issues.push(malformed(next.span, "expected `then` or `;` or '\\n'"))
+        } else if next.kind is .Identifier | .Number {
+            st.related_issues.push(malformed(next.span, "${unexpected_token(next)}, expecting end-of-input"))
+        }
+    }
+    if stray_list_closer(tokens, st.pos + 1, ")") is .Some(close) {
+        st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+        let index = token_lower_bound(tokens, close.start)
+        recover_after_closer(tokens, mut st, index, "")
+    }
+    malformed(point_at(open.end), "expected a matching `)`")
+}
+
+// Once a singleton receiver has been read, a second dot no longer
+// extends the definition name. Recover to the end of the signature.
+priv fn invalid_receiver_tail(tokens: [Token], mut st: ParseState, open: Span, name: Span) -> ParseIssue {
+    let delimiter = malformed(point_at(name.end), "expected a delimiter to close the parameters")
+    if tokens[st.pos].text == "::" {
+        st.related_issues.push(malformed(tokens[st.pos].span, "unexpected token ::"))
+    }
+    let cursor = st.pos
+    while !separator(tokens[cursor]) && !(tokens[cursor].kind is .Eof) {
+        if tokens[cursor].text == "=" && previous_code(tokens, cursor) is .Some(prev) && tokens[prev].text == ")" {
+            st.related_issues.push(malformed(tokens[cursor].span, "unexpected write target"))
+        }
+        cursor = next_significant(tokens, cursor + 1)
+    }
+    let after = next_line_token(tokens, cursor)
+    if tokens[after].kind is .Eof {
+        unfinished_signature(tokens, mut st, open)
+        st.related_issues.push(unexpected_eof(tokens[after].span))
+    }
+    delimiter
+}
+
+// A splat can introduce a call argument or an element in an assignment
+// list, but a binary operator requires a single value on its right.
+priv fn invalid_binary_prefix(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let prefix = tokens[st.pos]
+    if prefix.text != "*" && prefix.text != "**" && prefix.text != "&" { return }
+    if prefix.text == "*" {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if st.enclosure is .Arguments && !(tokens[st.pos].kind is .Eof) {
+            let after = tokens[next_significant(tokens, st.pos + 1)]
+            if after.text == ")" { st.related_issues.push(malformed(after.span, "unexpected ')', expecting end-of-input")) }
+        }
+    }
+    let token = tokens[st.pos]
+    if prefix.text == "*" {
+        if trailing_target_list(tokens, st.pos) is .Some(target) {
+            st.related_issues.push(malformed(target, "unexpected write target"))
+        }
+    }
+    let span = token.span
+    if token.kind is .Symbol | .String { span.end = span.start + 1 }
+    let reason = if token.text == "**" { "unexpected **" } else { unexpected_token(token) }
+    fail malformed(span, "$reason; expected an expression after the operator")
+}

@@ -1,0 +1,1441 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared flow helpers
+
+priv fn sr_kw_token(ctx: RuleContext, offset: u64) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let i = ctx.syntax.token_at(offset)
+    if i < tokens.len() && tokens[i].span.start == offset { return .Some(i) }
+    .None
+}
+
+priv fn sr_def_primary_body(ctx: RuleContext, def_id: u64) -> Option<u64> {
+    let d = ctx.syntax.definitions[def_id]
+    let .Some(kw) = sr_kw_token(ctx, d.span.start) else { return .None }
+    let tokens = ctx.syntax.tokens
+    if tokens[kw].text != "def" { return .None }
+    sr_find_primary_body(ctx, tokens[kw].span)
+}
+
+priv fn sr_construct_bodies(ctx: RuleContext, kw_span: sweep.mainspring.Span) -> Vec<u64> {
+    let primary = sr_find_primary_body(ctx, kw_span) ?? return []
+    sr_branch_chain(ctx, primary)
+}
+
+priv fn sr_token_at_offset(ctx: RuleContext, offset: u64) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let i = ctx.syntax.token_at(offset)
+    if i < tokens.len() && tokens[i].span.start == offset { .Some(i) } else { .None }
+}
+
+priv fn sr_next_sig_offset(ctx: RuleContext, offset: u64) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let start = ctx.syntax.token_at(offset)
+    let mut_i = start
+    while mut_i < tokens.len() {
+        let t = tokens[mut_i]
+        if t.span.start < offset || sr_is_trivia(t.kind) {
+            mut_i += 1
+            continue
+        }
+        return .Some(mut_i)
+    }
+    .None
+}
+
+priv fn sr_prev_sig_offset(ctx: RuleContext, offset: u64) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let idx = ctx.syntax.token_at(offset)
+    let p = sr_prev_sig(tokens, idx)
+    if p == SR_NONE { .None } else { .Some(p) }
+}
+
+priv fn sr_all_statements(ctx: RuleContext) -> Vec<sweep.mainspring.StatementSite> {
+    let out: Vec<sweep.mainspring.StatementSite> = []
+    for b in ctx.syntax.bodies {
+        for st in b.statements { out.push(st) }
+    }
+    out
+}
+
+priv fn sr_statement_site_containing(ctx: RuleContext, span: sweep.mainspring.Span)
+    -> Option<sweep.mainspring.StatementSite> {
+    let best: Option<sweep.mainspring.StatementSite> = .None
+    for b in ctx.syntax.bodies {
+        for st in b.statements {
+            if st.span.start <= span.start && span.end <= st.span.end {
+                if best is .None {
+                    best = .Some(st)
+                } else {
+                    let .Some(old) = best else { continue }
+                    if st.span.end - st.span.start < old.span.end - old.span.start {
+                        best = .Some(st)
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn sr_sig_tokens_in(ctx: RuleContext, span: sweep.mainspring.Span) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let tokens = ctx.syntax.tokens
+    let trimmed = sr_trim_span(ctx, span)
+    let i = ctx.syntax.token_at(trimmed.start)
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= trimmed.end { break }
+        if !sr_is_trivia(t.kind) && t.span.start >= trimmed.start && t.span.end <= trimmed.end {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantAssignment
+
+priv fn sr_simple_lvar_assignment(ctx: RuleContext, stmt: sweep.mainspring.StatementSite)
+    -> Option<(str, sweep.mainspring.Span)> {
+    if stmt.repeated { return .None }
+    if stmt.span.start != stmt.expression.start || stmt.span.end != stmt.expression.end { return .None }
+    let sig = sr_sig_tokens_in(ctx, stmt.span)
+    if sig.len() < 3 { return .None }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]]
+    if !(first.kind is .Identifier) || first.text.is_empty() { return .None }
+    if first.span.start != stmt.span.start { return .None }
+    if first.text.contains("@") || first.text.contains("$") || std.text.is_ascii_upper(first.text.byte(0)) {
+        return .None
+    }
+    if tokens[sig[1]].text != "=" { return .None }
+    let rhs = sr_trim_span(ctx, sweep.mainspring.Span {
+        start: tokens[sig[2]].span.start, end: tokens[sig[sig.len() - 1]].span.end,
+    })
+    .Some((first.text.clone(), rhs))
+}
+
+priv fn sr_lvar_reference(ctx: RuleContext, stmt: sweep.mainspring.StatementSite) -> Option<str> {
+    if stmt.repeated { return .None }
+    if stmt.span.start != stmt.expression.start || stmt.span.end != stmt.expression.end { return .None }
+    sr_single_ident(ctx, stmt.span)
+}
+
+priv fn sr_assignment_construct_text(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let .Some(ti) = sr_token_at_offset(ctx, span.start) else { return false }
+    let text = ctx.syntax.tokens[ti].text
+    text == "if" || text == "unless" || text == "case" || text == "begin"
+}
+
+priv fn sr_check_assignment_sequence(ctx: RuleContext, stmts: [sweep.mainspring.StatementSite],
+                                     lines: SrLines, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantAssignment"
+    let msg = "Redundant assignment before returning detected."
+    let n = stmts.len()
+    if n == 0 { return }
+    if n >= 2 {
+        let last = stmts[n - 1]
+        let prev = stmts[n - 2]
+        if sr_lvar_reference(ctx, last) is .Some(name) {
+            if sr_simple_lvar_assignment(ctx, prev) is .Some(assign) {
+                if assign.0 == name {
+                    let a = prev.span
+                    let r = last.span
+                    let line_a = sr_line_of(lines, a.start)
+                    let line_r = sr_line_of(lines, r.end)
+                    let has_comment = false
+                    for t in ctx.syntax.tokens {
+                        if t.kind is .Comment {
+                            let cl = sr_line_of(lines, t.span.start)
+                            if cl >= line_a && cl <= line_r { has_comment = true }
+                        }
+                    }
+                    if has_comment {
+                        out.push(Diagnostic.new(code, msg, a.start, a.end))
+                    } else {
+                        let rhs = ctx.source[assign.1.start..assign.1.end].clone()
+                        let edits: Vec<SrEdit> = [
+                            sr_edit(a.start, a.end, rhs),
+                            sr_edit(r.start, r.end, ""),
+                        ]
+                        out.push(sr_diag_edits(code, msg, a.start, a.end, ctx.source, edits, true))
+                    }
+                    return
+                }
+            }
+        }
+    }
+    let last = stmts[n - 1]
+    if last.repeated { return }
+    if last.span.start != last.expression.start || last.span.end != last.expression.end { return }
+    if !sr_assignment_construct_text(ctx, last.span) { return }
+    let .Some(kw_idx) = sr_token_at_offset(ctx, last.span.start) else { return }
+    let kw_text = ctx.syntax.tokens[kw_idx].text
+    if kw_text == "while" || kw_text == "until" || kw_text == "for" { return }
+    let chain = sr_construct_bodies(ctx, ctx.syntax.tokens[kw_idx].span)
+    for bid in chain {
+        let body = ctx.syntax.bodies[bid]
+        sr_check_assignment_sequence(ctx, body.statements[..], lines, mut out)
+    }
+}
+
+priv fn check_styleredundant_assignment(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantAssignment"
+    if !ctx.enabled(code) { return }
+    let lines = sr_lines(ctx.source)
+    let defs = ctx.syntax.definitions
+    for di in 0..defs.len() {
+        let d = defs[di]
+        if !(d.kind is .Method) { continue }
+        let .Some(primary) = sr_def_primary_body(ctx, di) else { continue }
+        let chain = sr_branch_chain(ctx, primary)
+        let ensured = for bid in chain {
+            let header = ctx.syntax.bodies[bid].header
+            if ctx.text(header) == "ensure" { break true }
+        } else { false }
+        if ensured { continue }
+        for bid in chain {
+            let body = ctx.syntax.bodies[bid]
+            sr_check_assignment_sequence(ctx, body.statements[..], lines, mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantBegin
+
+priv fn sr_body_single_begin(ctx: RuleContext, body_id: u64) -> Option<u64> {
+    let body = ctx.syntax.bodies[body_id]
+    if body.statements.len() != 1 { return .None }
+    let st = body.statements[0]
+    if st.repeated || st.span.start != st.expression.start || st.span.end != st.expression.end {
+        return .None
+    }
+    let .Some(kw_idx) = sr_token_at_offset(ctx, st.span.start) else { return .None }
+    let tokens = ctx.syntax.tokens
+    if tokens[kw_idx].text != "begin" { return .None }
+    let .Some(begin_id) = sr_find_primary_body(ctx, tokens[kw_idx].span) else { return .None }
+    let end_span = sr_body_end_span(ctx, begin_id)
+    if end_span.end != st.span.end { return .None }
+    .Some(begin_id)
+}
+
+priv fn sr_begin_code_after_end(ctx: RuleContext, end_span: sweep.mainspring.Span, lines: SrLines) -> bool {
+    let line = sr_line_of(lines, end_span.start)
+    let lstart = sr_line_start(lines, line)
+    let lend = sr_line_end(lines, line, ctx.source.len())
+    let prefix = ctx.source[lstart..end_span.start]
+    let begins_line = prefix.trim().is_empty()
+    if !begins_line { return false }
+    let rest = ctx.source[end_span.end..lend].trim()
+    !rest.is_empty() && !rest.starts_with("#")
+}
+
+priv fn sr_begin_has_clauses(ctx: RuleContext, begin_id: u64) -> bool {
+    sr_body_has_clauses(ctx, begin_id)
+}
+
+priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantBegin"
+    if !ctx.enabled(code) { return }
+    let msg = "Redundant `begin` block detected."
+    let lines = sr_lines(ctx.source)
+    let target = sr_version_tuple(ctx)
+    let target_ok = target.0 > 2 || (target.0 == 2 && target.1 >= 5)
+    let bodies = ctx.syntax.bodies
+    let mut_flag_positions: Vec<u64> = []
+    // Classify branch bodies of conditionals and defs.
+    for bi in 0..bodies.len() {
+        let b = bodies[bi]
+        if b.primary != bi { continue }
+        let opener_text = ctx.source[b.opener.start..b.opener.end].clone()
+        if opener_text != "begin" { continue }
+        let begin_id = bi
+        let full_end = sr_body_end_span(ctx, begin_id).end
+        let full_start = b.opener.start
+        let parent_id = b.parent
+        let mut_flagged = false
+        let .Some(pid) = parent_id else {
+            continue
+        }
+        let parent = bodies[pid]
+        let popen = ctx.source[parent.opener.start..parent.opener.end].clone()
+        let mut_is_def = false
+        let pheaders_same = parent.header.start == parent.opener.start && parent.header.end == parent.opener.end
+        if popen == "def" && pheaders_same {
+            for di in 0..ctx.syntax.definitions.len() {
+                let d = ctx.syntax.definitions[di]
+                if d.kind is .Method && !d.endless && d.span.start == parent.opener.start {
+                    mut_is_def = true
+                }
+            }
+        }
+        if mut_is_def && pheaders_same {
+            if sr_body_single_begin(ctx, pid) is .Some(x) && x == begin_id {
+                mut_flagged = true
+            }
+        }
+        if !mut_flagged && parent.block_call is .Some(_) && popen == "do" && pheaders_same
+            && parent.next_branch is .None && !parent.lambda && target_ok {
+            if sr_body_single_begin(ctx, pid) is .Some(x) && x == begin_id {
+                mut_flagged = true
+            }
+        }
+        if !mut_flagged && (popen == "if" || popen == "unless" || popen == "case"
+            || popen == "while" || popen == "until") {
+            if sr_body_single_begin(ctx, pid) is .Some(x) && x == begin_id {
+                if !sr_begin_has_clauses(ctx, begin_id) {
+                    mut_flagged = true
+                }
+            }
+        }
+        // Generic on_kwbegin context: a standalone begin statement (top
+        // level or sequence member).
+        if !mut_flagged {
+            let is_statement = for st in parent.statements {
+                if st.span.start == full_start && st.span.end == full_end { break true }
+            } else { false }
+            if is_statement && !sr_begin_has_clauses(ctx, begin_id) {
+                // The generic kwbegin visitor reports the last eligible descendant.
+                let nested = for child in bi + 1..bodies.len() {
+                    let candidate = bodies[child]
+                    if candidate.opener.start >= full_end { break false }
+                    if ctx.text(candidate.opener) == "begin" && candidate.statements.len() == 1
+                        && !sr_begin_has_clauses(ctx, child) { break true }
+                } else { false }
+                if nested { continue }
+                let inner = b.statements.len()
+                if inner == 0 {
+                    mut_flagged = false
+                } else if inner >= 2 && popen != "" {
+                    mut_flagged = false
+                } else {
+                    mut_flagged = true
+                }
+            }
+        }
+        let end_span = sr_body_end_span(ctx, begin_id)
+        if end_span.start < b.opener.end || end_span.end > ctx.source.len() { continue }
+        let after = sr_begin_code_after_end(ctx, end_span, lines)
+        let end_start = end_span.start
+        let open_end = b.opener.end
+        let replacement = ""
+        let edits: Vec<SrEdit> = []
+        if b.statements.len() == 1 && !sr_begin_has_clauses(ctx, begin_id) {
+            let st = b.statements[0]
+            if st.span.end > end_span.start || st.span.start < open_end { continue }
+            let tokens = ctx.syntax.tokens
+            let prev = sr_prev_sig_offset(ctx, full_start) ?? SR_NONE
+            let next = sr_next_sig_offset(ctx, full_end) ?? SR_NONE
+            let left = if prev == SR_NONE { "" } else { tokens[prev].text.clone() }
+            let right = if next == SR_NONE { "" } else { tokens[next].text.clone() }
+            let line_start = sr_line_start(lines, sr_line_of(lines, full_start))
+            let prefix = ctx.source[line_start..full_start].trim()
+            let default_arg = for def in ctx.syntax.definitions {
+                if def.parameters is .Some(args) && args.start <= full_start && full_end <= args.end { break true }
+            } else { false }
+            let assignment = left == "=" || left == "||=" || left == "&&="
+            if !mut_flagged && assignment && !default_arg && !prefix.starts_with("def ") {
+                let direct = for site in ctx.syntax.assignments {
+                    if site.value.start == full_start && site.value.end == full_end { break true }
+                } else { false }
+                if !direct { continue }
+            }
+            let value = assignment || left == "return" || left == "next" || left == "break" || (default_arg && left == ":")
+            let modifier = (right == "if" || right == "unless") && !ctx.source[full_end..tokens[next].span.start].contains("\n")
+            let ternary = for t in ctx.syntax.ternaries {
+                if t.positive.start == full_start || t.negative.start == full_start { break true }
+            } else { false }
+            let sig = sr_sig_tokens_in(ctx, st.span)
+            let low = st.span.end != st.expression.end || sr_paren_top_level_has(ctx, sig, ["and", "or", "not"])
+            // Endless method bodies are expressions, even when the
+            // enclosing body exposes the begin as a standalone statement.
+            if value && (!mut_flagged || (prefix.starts_with("def ") && !default_arg)) {
+                let nested_begin = for inner in bodies {
+                    if inner.parent is .Some(id) && id == bi && ctx.text(inner.opener) == "begin"
+                        && inner.statements.len() == 1 && inner.next_branch is .None { break true }
+                } else { false }
+                if nested_begin { continue }
+                if prefix.starts_with("def ") && !default_arg {
+                    if !ctx.source[open_end..st.span.start].trim().is_empty() { continue }
+                    open_end = st.span.start
+                    replacement = " "
+                } else {
+                    let command = for c in ctx.syntax.calls {
+                        if c.span.start == st.span.start && !c.parenthesized && !c.arguments.is_empty()
+                            && !sr_operator_method_name(ctx.selector(c)) { break true }
+                    } else { false }
+                    let command_parent = for call in ctx.syntax.calls {
+                        if call.span.start < full_start && call.span.end >= full_end && call.arguments.len() > 0 { break true }
+                    } else { false }
+                    let nested = command_parent || default_arg || prefix.starts_with("if ") || prefix.starts_with("when ")
+                        || prefix.contains("(") || prefix.trim().contains(" ") && !prefix.ends_with(" =") && !prefix.ends_with(" ||=")
+                    let text = ctx.source[st.span.start..st.span.end].clone()
+                    if assignment && !text.contains("\n") && full_start - line_start + text.len() + (if low { 2 } else { 0 }) > 120 { continue }
+                    if low || (command && nested) { replacement = "($text)" } else { replacement = text }
+                    let comments = ctx.source[open_end..st.span.start]
+                    if comments.contains(";") && !comments.contains("#") {
+                        // RuboCop moves nonblank text before the value to
+                        // the parent statement, and only removes the end
+                        // keyword. A semicolon in an argument or before a
+                        // postfix condition would instead break the syntax.
+                        if !comments.trim().replace(";", "").trim().is_empty() { continue }
+                        let tail = ctx.source[st.span.end..end_span.start].trim()
+                        if !tail.replace(";", "").trim().is_empty() { continue }
+                        if right == "." || right == "&." || right == "::" { continue }
+                        if next != SR_NONE && !ctx.source[full_end..tokens[next].span.start].contains("\n")
+                            && !modifier && right != ";" && right != ")" && right != "]" && right != "}"
+                            && right != "," && right != "end" { continue }
+                        let owner = ctx.syntax.statement_containing(sweep.mainspring.Span { start: full_start, end: full_end })
+                        if owner is .Some(stmt) && !default_arg && (stmt.end == full_end || (modifier && tail.is_empty()))
+                            && stmt.start < full_start && line_start <= stmt.start
+                            && ctx.source[line_start..stmt.start].trim().is_empty() {
+                            edits.push(sr_edit(stmt.start, stmt.start, comments.clone()))
+                        } else { end_start = st.span.end }
+                    } else if !comments.trim().is_empty() {
+                        if !comments.contains("#") || !assignment { continue }
+                        edits.push(sr_edit(line_start, line_start, comments.clone()))
+                    }
+                    open_end = st.span.end
+                }
+                mut_flagged = true
+            } else if !mut_flagged && !low && (ternary || left == "[" || ((left == "if" || left == "unless") && ctx.text(st.span).starts_with("begin")) || (modifier && prefix.is_empty())) {
+                mut_flagged = true
+            }
+            if after && end_start != st.span.end {
+                if !ctx.source[st.span.end..end_span.start].trim().is_empty() {
+                    if !modifier || value { continue }
+                    let line_end = sr_line_end(lines, sr_line_of(lines, full_end), ctx.source.len())
+                    let condition = sr_sig_tokens_in(ctx, sweep.mainspring.Span { start: full_end, end: line_end })
+                    if condition.len() < 2 { continue }
+                    let stop = tokens[condition[condition.len() - 1]].span.end
+                    if stop <= full_end || !ctx.source[stop..line_end].trim().starts_with("#") { continue }
+                    edits.push(sr_edit(st.span.end, st.span.end, ctx.source[full_end..stop].clone()))
+                    let finish = stop
+                    while finish < line_end && ctx.source.byte(finish) == ' ' { finish += 1 }
+                    edits.push(sr_edit(full_end, finish, ""))
+                } else { end_start = st.span.end }
+            }
+        } else if after { continue }
+        if !mut_flagged { continue }
+        let mut_already = false
+        for pos in mut_flag_positions {
+            if pos == b.opener.start { mut_already = true }
+        }
+        if mut_already { continue }
+        mut_flag_positions.push(b.opener.start)
+        edits.push(sr_edit(b.opener.start, open_end, replacement))
+        edits.push(sr_edit(end_start, end_span.end, ""))
+        out.push(sr_diag_edits(code, msg, b.opener.start, b.opener.end, ctx.source, edits, true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantConditional
+
+priv fn sr_is_bool_literal(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<bool> {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.len() != 1 { return .None }
+    let t = ctx.syntax.tokens[sig[0]]
+    if t.span.start != trimmed.start || t.span.end != trimmed.end { return .None }
+    if t.text == "true" { return .Some(true) }
+    if t.text == "false" { return .Some(false) }
+    .None
+}
+
+priv fn sr_condition_is_comparison(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.len() < 3 { return false }
+    let tokens = ctx.syntax.tokens
+    let depth: u64 = 0
+    let op_count: u64 = 0
+    let op_pos: u64 = SR_NONE
+    let mut_i = 0
+    while mut_i < sig.len() {
+        let t = tokens[sig[mut_i]]
+        let text = t.text
+        if text == "(" || text == "[" || text == "{" {
+            depth += 1
+        } else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            let is_cmp = text == "==" || text == "===" || text == "!=" || text == "<="
+                || text == ">=" || text == ">" || text == "<"
+            if is_cmp {
+                op_count += 1
+                op_pos = mut_i
+            } else {
+                let bad = text == "&&" || text == "||" || text == "and" || text == "or"
+                    || text == "=" || text == "+" || text == "-" || text == "*" || text == "/"
+                    || text == "%" || text == "?" || text == ":" || text == ".." || text == "..."
+                if bad { return false }
+            }
+        }
+        mut_i += 1
+    }
+    op_count == 1 && op_pos > 0 && op_pos + 1 < sig.len()
+}
+
+priv fn sr_branch_condition_span(ctx: RuleContext, kw_idx: u64) -> Option<sweep.mainspring.Span> {
+    let tokens = ctx.syntax.tokens
+    let depth: u64 = 0
+    let first: u64 = SR_NONE
+    let last: u64 = SR_NONE
+    let i = kw_idx + 1
+    while i < tokens.len() {
+        let t = tokens[i]
+        if sr_is_trivia(t.kind) {
+            if t.kind is .Newline && depth == 0 { break }
+            i += 1
+            continue
+        }
+        if depth == 0 && (t.text == ";" || t.text == "then") { break }
+        let text = t.text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        if first == SR_NONE { first = t.span.start }
+        last = t.span.end
+        i += 1
+    }
+    if first == SR_NONE { return .None }
+    .Some(sweep.mainspring.Span { start: first, end: last })
+}
+
+priv fn sr_conditional_node_span(ctx: RuleContext, primary: u64) -> sweep.mainspring.Span {
+    let open = ctx.syntax.bodies[primary].opener
+    let closing = sr_body_end_span(ctx, primary)
+    sweep.mainspring.Span { start: open.start, end: closing.end }
+}
+
+priv fn check_styleredundant_conditional(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantConditional"
+    if !ctx.enabled(code) { return }
+    // Ternaries.
+    for t in ctx.syntax.ternaries {
+        let pred = sr_trim_span(ctx, t.predicate)
+        if !sr_condition_is_comparison(ctx, pred) { continue }
+        let pos = sr_is_bool_literal(ctx, t.positive)
+        let neg = sr_is_bool_literal(ctx, t.negative)
+        let .Some(pos_b) = pos else { continue }
+        let .Some(neg_b) = neg else { continue }
+        if pos_b == neg_b { continue }
+        let inverted = !pos_b
+        let cond = ctx.source[pred.start..pred.end].clone()
+        let expr = if inverted {
+            let e = "!("
+            e.push(cond)
+            e.push(")")
+            e
+        } else {
+            cond
+        }
+        let message = "This conditional expression can just be replaced by `$expr`."
+        let start = t.span.start
+        let end = t.span.end
+        let d = sr_diag_fix(code, message, start, end, start, end, expr, true)
+        out.push(d)
+    }
+    // Block conditionals.
+    let bodies = ctx.syntax.bodies
+    for bi in 0..bodies.len() {
+        let b = bodies[bi]
+        if b.primary != bi { continue }
+        let opener = ctx.source[b.opener.start..b.opener.end].clone()
+        if opener != "if" && opener != "unless" { continue }
+        let mut_is_block = false
+        let .Some(kw_idx) = sr_token_at_offset(ctx, b.opener.start) else { continue }
+        // Must be a block keyword, not a modifier (opener is the keyword).
+        let _ = kw_idx
+        mut_is_block = true
+        if !mut_is_block { continue }
+        let chain = sr_branch_chain(ctx, bi)
+        if chain.len() < 2 { continue }
+        let mut_has_else = false
+        let mut_else_id: u64 = SR_NONE
+        let mut_has_elsif = false
+        for bid in chain {
+            let br = bodies[bid]
+            let htext = ctx.source[br.header.start..br.header.end].clone()
+            if htext == "else" {
+                mut_has_else = true
+                mut_else_id = bid
+            } else if htext == "elsif" {
+                mut_has_elsif = true
+            }
+        }
+        if !mut_has_else { continue }
+        let branch = if mut_has_elsif { chain[chain.len() - 2] } else { bi }
+        let header = bodies[branch].header
+        if mut_has_elsif {
+            if ctx.text(header) != "elsif" { continue }
+            kw_idx = ctx.syntax.token_at(header.start)
+        }
+        let .Some(cond_span) = sr_branch_condition_span(ctx, kw_idx) else { continue }
+        let cond = sr_trim_span(ctx, cond_span)
+        if !sr_condition_is_comparison(ctx, cond) { continue }
+        let primary_body = bodies[branch]
+        let else_body = bodies[mut_else_id]
+        if primary_body.statements.len() != 1 || else_body.statements.len() != 1 { continue }
+        let pb = sr_is_bool_literal(ctx, primary_body.statements[0].span)
+        let eb = sr_is_bool_literal(ctx, else_body.statements[0].span)
+        let .Some(pb) = pb else { continue }
+        let .Some(eb) = eb else { continue }
+        if pb == eb { continue }
+        // For `unless`, the AST swaps the branches.
+        let is_unless = opener == "unless"
+        let mut_inverted = !pb
+        if is_unless { mut_inverted = !mut_inverted }
+        let cond_text = ctx.source[cond.start..cond.end].clone()
+        let expr = if mut_inverted {
+            let e = "!("
+            e.push(cond_text)
+            e.push(")")
+            e
+        } else {
+            cond_text
+        }
+        let node_span = sr_conditional_node_span(ctx, bi)
+        if mut_has_elsif {
+            let start = header.start
+            let end = else_body.statements[0].span.end
+            let lines = sr_lines(ctx.source)
+            let line = sr_line_start(lines, sr_line_of(lines, start))
+            let indent = ctx.source[line..start]
+            if !indent.trim().is_empty() { continue }
+            let replacement = "else\n$indent  $expr"
+            let message = "This conditional expression can just be replaced by `\n$replacement`."
+            out.push(sr_diag_fix(code, message, start, end, start, end, replacement, true))
+            continue
+        }
+        let message = "This conditional expression can just be replaced by `$expr`."
+        let d = sr_diag_fix(code, message, node_span.start, node_span.end,
+                            node_span.start, node_span.end, expr, true)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantInitialize
+
+priv struct SrInitParams {
+    names: Vec<str>
+    count: u64
+    forwards: bool
+    plain_all: bool
+}
+
+priv fn sr_init_params(ctx: RuleContext, def_id: u64) -> SrInitParams {
+    let names: Vec<str> = []
+    let count: u64 = 0
+    let forwards = false
+    let plain_all = true
+    let d = ctx.syntax.definitions[def_id]
+    let .Some(p) = d.parameters else {
+        return SrInitParams { names, count, forwards, plain_all }
+    }
+    let tokens = ctx.syntax.tokens
+    let sig = sr_sig_tokens_in(ctx, p)
+    let lo: u64 = 0
+    let hi = sig.len()
+    while lo < hi && tokens[sig[lo]].text == "(" { lo += 1 }
+    while hi > lo && tokens[sig[hi - 1]].text == ")" { hi -= 1 }
+    let piece: Vec<u64> = []
+    let depth: u64 = 0
+    let idx = lo
+    while idx < hi {
+        let sidx = sig[idx]
+        let text = tokens[sidx].text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        if text == "," && depth == 0 {
+            if !piece.is_empty() {
+                sr_init_consume_segment(ctx, piece[..], mut names, mut count, mut forwards, mut plain_all)
+            }
+            piece.clear()
+            idx += 1
+            continue
+        }
+        piece.push(sidx)
+        idx += 1
+    }
+    if !piece.is_empty() {
+        sr_init_consume_segment(ctx, piece[..], mut names, mut count, mut forwards, mut plain_all)
+    }
+    SrInitParams { names, count, forwards, plain_all }
+}
+
+priv fn sr_init_consume_segment(ctx: RuleContext, seg: [u64], mut names: Vec<str>,
+                                mut count: u64, mut forwards: bool, mut plain_all: bool) {
+    if seg.is_empty() { return }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[seg[0]]
+    let text = first.text
+    if text == "*" || text == "**" || text == "..." {
+        count += 1
+        forwards = true
+        plain_all = false
+        return
+    }
+    if text == "&" {
+        count += 1
+        plain_all = false
+        return
+    }
+    if text == "(" {
+        count += 1
+        plain_all = false
+        return
+    }
+    if first.kind is .Identifier && !text.contains("@") && !text.contains("$") {
+        count += 1
+        if !std.text.is_ascii_upper(text.byte(0)) && !text.ends_with("?") && !text.ends_with("!") {
+            // Keyword arg or default value makes this non-plain.
+            if seg.len() > 1 {
+                plain_all = false
+            } else {
+                names.push(text.clone())
+            }
+        } else {
+            plain_all = false
+        }
+        return
+    }
+    count += 1
+    plain_all = false
+}
+
+priv fn sr_def_own_lines(ctx: RuleContext, span: sweep.mainspring.Span, lines: SrLines)
+    -> (bool, bool, u64, u64) {
+    // Returns (own_lines, trailing_comment, line_start, removal_end)
+    let line1 = sr_line_of(lines, span.start)
+    let line_last = sr_line_of(lines, if span.end > span.start { span.end - 1 } else { span.start })
+    let lstart = sr_line_start(lines, line1)
+    let prefix = ctx.source[lstart..span.start]
+    let before_ok = prefix.trim().is_empty() || prefix.trim() == "private"
+    let lend = sr_line_end(lines, line_last, ctx.source.len())
+    let rest = ctx.source[span.end..lend]
+    let mut_trailing = false
+    let mut_after_ok = false
+    if rest.trim().is_empty() {
+        mut_after_ok = true
+    } else if rest.trim().starts_with("#") {
+        mut_trailing = true
+        mut_after_ok = true
+    }
+    let removal_end = if lend < ctx.source.len() { lend + 1 } else { ctx.source.len() }
+    if prefix.trim().ends_with(";") && (rest.trim().starts_with(";") || rest.trim().is_empty()) {
+        if line1 != line_last && prefix.contains("<<") { return (false, false, lstart, removal_end) }
+        let start = span.start
+        while start > lstart && ctx.source.byte(start - 1) != ';' { start -= 1 }
+        if start > lstart { return (true, false, start - 1, span.end) }
+    }
+    if before_ok && rest.trim().starts_with(";") {
+        if rest.trim() == ";" { return (true, false, lstart, removal_end) }
+        let end = span.end
+        while end < lend && ctx.source.byte(end) != ';' { end += 1 }
+        if end < lend { end += 1 }
+        while end < lend && (ctx.source.byte(end) == ' ' || ctx.source.byte(end) == '\t') { end += 1 }
+        if prefix.trim().is_empty() { return (true, false, span.start, end) }
+    }
+    (before_ok && mut_after_ok, mut_trailing, lstart, removal_end)
+}
+
+priv fn sr_def_name_is(ctx: RuleContext, def_id: u64, name: str) -> bool {
+    let d = ctx.syntax.definitions[def_id]
+    ctx.source[d.name.start..d.name.end] == name
+}
+
+// CommentsHelp counts whole lines up to (but excluding) the next sibling.
+// A sole nested statement has the enclosing end as its boundary. A sequence
+// without a right sibling has no closing delimiter of its own.
+priv fn sr_init_comment_limit(ctx: RuleContext, span: sweep.mainspring.Span, lines: SrLines) -> u64 {
+    let boundary = span.end
+    for body in ctx.syntax.bodies {
+        let statements = body.statements
+        for i in 0..statements.len() {
+            if statements[i].span.start != span.start { continue }
+            if i + 1 < statements.len() {
+                boundary = statements[i + 1].span.start
+            } else if statements.len() > 1 {
+                boundary = statements[0].span.start
+            } else if body.parent is .Some(_) {
+                boundary = body.closing.start
+            }
+            return sr_line_start(lines, sr_line_of(lines, boundary))
+        }
+    }
+    sr_line_start(lines, sr_line_of(lines, boundary))
+}
+
+priv fn check_styleredundant_initialize(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantInitialize"
+    if !ctx.enabled(code) { return }
+    let msg = "Remove unnecessary `initialize` method."
+    let msg_empty = "Remove unnecessary empty `initialize` method."
+    let allow_comments = ctx.flag(code, "AllowComments", true)
+    let lines = sr_lines(ctx.source)
+    let defs = ctx.syntax.definitions
+    for di in 0..defs.len() {
+        let d = defs[di]
+        if !(d.kind is .Method) { continue }
+        if !sr_def_name_is(ctx, di, "initialize") { continue }
+        let used = for call in ctx.syntax.calls {
+            if call.span.start < d.span.start && d.span.end < call.span.end && call.parenthesized { break true }
+        } else { false }
+        if used { continue }
+        let assigned = for assignment in ctx.syntax.assignments {
+            if assignment.value.start < d.span.start && d.span.end <= assignment.value.end { break true }
+        } else { false }
+        if assigned {
+            let discarded = for body in ctx.syntax.bodies {
+                if body.statements.len() < 2 { continue }
+                if body.statements[0].span.start <= d.span.start && d.span.end < body.statements[body.statements.len() - 1].span.start { break true }
+            } else { false }
+            if !discarded { continue }
+        }
+        let params = sr_init_params(ctx, di)
+        if params.forwards { continue }
+        if allow_comments {
+            let limit = sr_init_comment_limit(ctx, d.span, lines)
+            let has_comment = for t in ctx.syntax.tokens {
+                if t.span.start >= limit { break false }
+                if t.kind is .Comment && t.span.start > d.span.start { break true }
+            } else { false }
+            if has_comment { continue }
+        }
+        if d.endless && params.plain_all && ctx.text(d.span).trim().ends_with("= super") {
+            let own = sr_def_own_lines(ctx, d.span, lines)
+            if own.0 && !own.1 {
+                out.push(sr_diag_fix(code, msg, d.span.start, d.span.end, own.2, own.3, "", false))
+            }
+            continue
+        }
+        let .Some(primary) = sr_def_primary_body(ctx, di) else { continue }
+        let has_clauses = sr_body_has_clauses(ctx, primary)
+        let body = ctx.syntax.bodies[primary]
+        let mut_offense = false
+        let mut_message = msg
+        if body.statements.is_empty() && !has_clauses {
+            if params.count == 0 {
+                mut_offense = true
+                mut_message = msg_empty
+            }
+        } else if !has_clauses && body.statements.len() == 1 && params.plain_all {
+            let st = body.statements[0]
+            if !st.repeated && st.span.start == st.expression.start && st.span.end == st.expression.end {
+                // Find a super call covering the statement.
+                let super_idx: Option<u64> = .None
+                let scalls = ctx.syntax.calls
+                for ci in 0..scalls.len() {
+                    let call = scalls[ci]
+                    if ctx.selector(call) != "super" { continue }
+                    if call.kind is .Index || call.kind is .Bare { continue }
+                    if call.span.start == st.span.start && call.span.end == st.span.end {
+                        super_idx = .Some(ci)
+                        break
+                    }
+                }
+                if super_idx is .Some(ci) {
+                    let call = scalls[ci]
+                    let zsuper = call.arguments.is_empty() && !call.parenthesized
+                    let mut_same = false
+                    if zsuper {
+                        mut_same = true
+                    } else if call.arguments.len() == params.names.len() {
+                        mut_same = true
+                        for ai in 0..call.arguments.len() {
+                            let arg = sr_trim_span(ctx, call.arguments[ai])
+                            let .Some(nm) = sr_single_ident(ctx, arg) else {
+                                mut_same = false
+                                break
+                            }
+                            if nm != params.names[ai] {
+                                mut_same = false
+                                break
+                            }
+                        }
+                    }
+                    if mut_same { mut_offense = true }
+                }
+            }
+        }
+        if !mut_offense { continue }
+        let own = sr_def_own_lines(ctx, d.span, lines)
+        if !own.0 { continue }
+        let off_start = d.span.start
+        let off_end = d.span.end
+        let edit_start = if own.1 { d.span.start } else { own.2 }
+        let mut_edit_end = own.3
+        if own.1 {
+            // Remove the method and surrounding space before its comment.
+            let end_line = sr_line_of(lines, if d.span.end > d.span.start { d.span.end - 1 } else { d.span.start })
+            let lend = sr_line_end(lines, end_line, ctx.source.len())
+            let comment_pos = ctx.source.find_from("#", d.span.end) ?? lend
+            let p = d.span.end
+            while p < comment_pos {
+                let b = ctx.source.byte(p)
+                if b == ' ' || b == '\t' { p += 1 } else { break }
+            }
+            mut_edit_end = p
+        }
+        let d2 = sr_diag_fix(code, mut_message, off_start, off_end,
+                             edit_start, mut_edit_end, "", false)
+        out.push(d2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantSelfAssignmentBranch
+
+priv fn sr_simple_local_assignment_at(ctx: RuleContext, stmt: sweep.mainspring.StatementSite)
+    -> Option<(str, u64, u64)> {
+    // Returns (lhs name, lhs_start, rhs_start)
+    if stmt.repeated { return .None }
+    let sig = sr_sig_tokens_in(ctx, stmt.span)
+    if sig.len() < 3 { return .None }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]]
+    if !(first.kind is .Identifier) || first.text.is_empty() { return .None }
+    if first.text.contains("@") || first.text.contains("$") || std.text.is_ascii_upper(first.text.byte(0)) {
+        return .None
+    }
+    if tokens[sig[1]].text != "=" { return .None }
+    let rhs_start = tokens[sig[2]].span.start
+    .Some((first.text.clone(), first.span.start, rhs_start))
+}
+
+priv fn sr_branch_single_source(ctx: RuleContext, body_id: u64) -> Option<(str, sweep.mainspring.Span)> {
+    let body = ctx.syntax.bodies[body_id]
+    if body.statements.len() != 1 { return .None }
+    let st = body.statements[0]
+    if st.repeated || st.span.start != st.expression.start || st.span.end != st.expression.end {
+        return .None
+    }
+    let trimmed = sr_trim_span(ctx, st.span)
+    // Multiple expressions separated by ';' or newline are not simple.
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    for si in sig {
+        let text = ctx.syntax.tokens[si].text
+        if text == ";" { return .None }
+    }
+    .Some((ctx.source[trimmed.start..trimmed.end].clone(), trimmed))
+}
+
+priv fn check_styleredundant_self_assignment_branch(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelfAssignmentBranch"
+    if !ctx.enabled(code) { return }
+    let msg = "Remove the self-assignment branch."
+    let ternaries = ctx.syntax.ternaries
+    let statements = sr_all_statements(ctx)
+    for si in 0..statements.len() {
+        let st = statements[si]
+        let .Some(asgn) = sr_simple_local_assignment_at(ctx, st) else { continue }
+        let lhs = asgn.0
+        let rhs_start = asgn.2
+        let mut_may_conditional = false
+        let toks = ctx.syntax.tokens
+        let ti = ctx.syntax.token_at(rhs_start)
+        while ti < toks.len() {
+            let tt = toks[ti]
+            if tt.span.start >= st.span.end { break }
+            if tt.text == "?" || tt.text == "if" || tt.text == "unless" {
+                mut_may_conditional = true
+                break
+            }
+            ti += 1
+        }
+        if !mut_may_conditional { continue }
+        // Ternary RHS.
+        let mut_handled = for t in ternaries {
+            if t.span.start == rhs_start && t.span.end == st.span.end {
+                let cond = sr_trim_span(ctx, t.predicate)
+                let pos = sr_trim_span(ctx, t.positive)
+                let neg = sr_trim_span(ctx, t.negative)
+                let pos_src = ctx.source[pos.start..pos.end].clone()
+                let neg_src = ctx.source[neg.start..neg.end].clone()
+                let cond_src = ctx.source[cond.start..cond.end].clone()
+                if pos_src == lhs && neg_src != lhs {
+                    let replacement = "$neg_src unless $cond_src"
+                    let d = sr_diag_fix(code, msg, pos.start, pos.end,
+                                        t.span.start, t.span.end, replacement, true)
+                    out.push(d)
+                } else if neg_src == lhs && pos_src != lhs {
+                    let replacement = "$pos_src if $cond_src"
+                    let d = sr_diag_fix(code, msg, neg.start, neg.end,
+                                        t.span.start, t.span.end, replacement, true)
+                    out.push(d)
+                }
+                break true
+            }
+        } else { false }
+        if mut_handled { continue }
+        // Block `if` RHS.
+        let .Some(kw_idx) = sr_token_at_offset(ctx, rhs_start) else { continue }
+        let tokens = ctx.syntax.tokens
+        let kw_text = tokens[kw_idx].text
+        if kw_text != "if" && kw_text != "unless" { continue }
+        let .Some(primary) = sr_find_primary_body(ctx, tokens[kw_idx].span) else { continue }
+        let node_end = sr_body_end_span(ctx, primary).end
+        if node_end != st.span.end { continue }
+        let chain = sr_branch_chain(ctx, primary)
+        if chain.len() < 2 { continue }
+        let .Some(cond_span) = sr_branch_condition_span(ctx, kw_idx) else { continue }
+        let cond = sr_trim_span(ctx, cond_span)
+        let cond_src = ctx.source[cond.start..cond.end].clone()
+        let if_br = if ctx.syntax.bodies[primary].statements.is_empty() { ("nil", cond) }
+            else { sr_branch_single_source(ctx, primary) ?? continue }
+        let mut_else: Option<(str, sweep.mainspring.Span)> = .None
+        let mut_has_elsif = false
+        for bid in chain {
+            let br = ctx.syntax.bodies[bid]
+            let htext = ctx.source[br.header.start..br.header.end].clone()
+            if htext == "else" {
+                mut_else = sr_branch_single_source(ctx, bid)
+                if mut_else is .None && !br.statements.is_empty() { mut_has_elsif = true }
+            } else if htext == "elsif" {
+                mut_has_elsif = true
+            }
+        }
+        if mut_has_elsif { continue }
+        if if_br.0 == lhs {
+            let opposite = if mut_else is .Some(e) { e.0.clone() } else { "nil" }
+            let replacement = "$opposite unless $cond_src"
+            if opposite.starts_with("<<") && mut_else is .Some(other) {
+                let closing = sr_body_end_span(ctx, primary)
+                if other.1.end > closing.start { continue }
+                let tail = ctx.source[other.1.end..closing.start]
+                if !tail.contains("\n") { continue }
+                let end = closing.start
+                while end > other.1.end && (ctx.source.byte(end - 1) == ' ' || ctx.source.byte(end - 1) == '\t' || ctx.source.byte(end - 1) == '\n' || ctx.source.byte(end - 1) == '\r') { end -= 1 }
+                replacement.push(ctx.source[other.1.end..end])
+            }
+            let d = sr_diag_fix(code, msg, if_br.1.start, if_br.1.end,
+                                rhs_start, node_end, replacement, true)
+            out.push(d)
+        } else if mut_else is .Some(e) && e.0 == lhs {
+            let replacement = "${if_br.0} if $cond_src"
+            let d = sr_diag_fix(code, msg, e.1.start, e.1.end,
+                                rhs_start, node_end, replacement, true)
+            out.push(d)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantSelfAssignment
+
+priv fn sr_self_modifying_method(name: str) -> bool {
+    match name {
+        "append" | "clear" | "collect!" | "compare_by_identity" | "concat" | "delete_if"
+        | "fill" | "initialize_copy" | "insert" | "keep_if" | "map!" | "merge!" | "prepend"
+        | "push" | "rehash" | "replace" | "reverse!" | "rotate!" | "shuffle!" | "sort!"
+        | "sort_by!" | "transform_keys!" | "transform_values!" | "unshift" | "update" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_var_name_ok(text: str) -> bool {
+    if text.is_empty() { return false }
+    if text.starts_with("@") || text.starts_with("$") { return true }
+    if std.text.is_ascii_upper(text.byte(0)) { return false }
+    if text.contains("?") || text.contains("!") { return false }
+    let b = text.byte(0)
+    b == '_' || std.text.is_ascii_alpha(b)
+}
+
+priv fn sr_rhs_self_call(ctx: RuleContext, rhs_start: u64, lhs: str, expr_end: u64) -> Option<(str, u64, u64)> {
+    let calls = ctx.syntax.calls
+    let mut_best: u64 = SR_NONE
+    let mut_best_end: u64 = 0
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if c.span.start != rhs_start { continue }
+        let full = sr_call_full_end(c)
+        if full > expr_end { continue }
+        if mut_best == SR_NONE || full > mut_best_end {
+            mut_best = i
+            mut_best_end = full
+        }
+    }
+    if mut_best == SR_NONE { return .None }
+    let c = calls[mut_best]
+    if mut_best_end != expr_end { return .None }
+    let sel = ctx.selector(c).to_owned()
+    if !sr_self_modifying_method(sel) { return .None }
+    let .Some(recv) = c.receiver else { return .None }
+    if ctx.text(recv) != lhs { return .None }
+    .Some((sel, c.span.start, sr_call_full_end(c)))
+}
+
+priv fn sr_prefix_is_unsafe(ctx: RuleContext, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let single = !ctx.source[start..end].contains("\n")
+    let has_shl = ctx.source[start..end].contains("<<")
+    if single && !has_shl { return false }
+    for t in ctx.syntax.tokens {
+        if t.span.end <= start || t.span.start >= end { continue }
+        if t.kind is .Comment || t.kind is .Data { return true }
+        if t.kind is .String {
+            let raw = t.text
+            if raw.starts_with("<<") || raw.starts_with("`") { return true }
+            if t.span.end <= end && t.span.start >= start {
+                // A string inside the prefix counts as unsafe only for heredoc
+                // or xstring starts; plain strings are covered by comments.
+            }
+        }
+    }
+    false
+}
+
+// Heredoc identifiers may differ while the argument values are identical.
+// A receiver with a pending body can be reported, but never removed.
+priv fn sr_heredoc_receiver(ctx: RuleContext, lhs: sweep.mainspring.Span,
+                            rhs: sweep.mainspring.Span) -> bool {
+    let a = sr_sig_tokens_in(ctx, lhs)
+    let b = sr_sig_tokens_in(ctx, rhs)
+    if a.len() != b.len() { return false }
+    let tokens = ctx.syntax.tokens
+    let found = false
+    for i in 0..a.len() {
+        let x = tokens[a[i]]
+        let y = tokens[b[i]]
+        if x.kind is .String && y.kind is .String && x.text.starts_with("<<") && y.text.starts_with("<<") {
+            if found || x.text.contains("'") || y.text.contains("'") || x.text.contains("`") || y.text.contains("`") { return false }
+            if x.text.starts_with("<<~") != y.text.starts_with("<<~") { return false }
+            found = true
+        } else if x.text != y.text { return false }
+    }
+    if !found { return false }
+    let first = ctx.syntax.token_at(rhs.end)
+    while first < tokens.len() && !(tokens[first].kind is .Data) {
+        if tokens[first].kind is .String && tokens[first].text.starts_with("<<") { return false }
+        first += 1
+    }
+    if first + 1 >= tokens.len() || !(tokens[first + 1].kind is .Data) { return false }
+    let bodies: Vec<str> = []
+    for j in first..first + 2 {
+        let raw = tokens[j].text
+        let end = raw.len()
+        if end > 0 && raw.byte(end - 1) == '\n' { end -= 1 }
+        while end > 0 && raw.byte(end - 1) != '\n' { end -= 1 }
+        bodies.push(raw[..end].clone())
+    }
+    bodies[0] == bodies[1]
+}
+
+priv fn check_styleredundant_self_assignment(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelfAssignment"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    for ti in 0..tokens.len() {
+        let t = tokens[ti]
+        if t.text != "=" || !(t.kind is .Punct) { continue }
+        let .Some(pi) = sr_prev_sig_offset(ctx, t.span.start) else { continue }
+        let lhs_tok = tokens[pi]
+        if !(lhs_tok.kind is .Identifier) { continue }
+        let lhs = lhs_tok.text.clone()
+        let dot = sr_prev_sig(tokens, pi)
+        if dot != SR_NONE && (tokens[dot].text == "." || tokens[dot].text == "&.") {
+            let base = sr_prev_sig(tokens, dot)
+            if base == SR_NONE { continue }
+            if tokens[base].text == ")" {
+                let .Some(st) = sr_statement_site_containing(ctx, t.span) else { continue }
+                let lhs_span = sweep.mainspring.Span { start: st.expression.start, end: lhs_tok.span.end }
+                if !ctx.text(lhs_span).contains("<<") { continue }
+                let .Some(ni) = sr_next_sig_offset(ctx, t.span.end) else { continue }
+                for call in ctx.syntax.calls {
+                    if call.span.start != tokens[ni].span.start || sr_call_full_end(call) != st.expression.end { continue }
+                    let .Some(recv) = call.receiver else { continue }
+                    let method = ctx.selector(call)
+                    if !sr_self_modifying_method(method) || !sr_heredoc_receiver(ctx, lhs_span, recv) { continue }
+                    let msg = "Redundant self assignment detected. Method `$method` modifies its receiver in place."
+                    out.push(Diagnostic.new(code, msg, t.span.start, t.span.end))
+                    break
+                }
+                continue
+            }
+            if !(tokens[base].kind is .Identifier) || tokens[base].text == "self" { continue }
+            let before = sr_prev_sig(tokens, base)
+            if before != SR_NONE && (tokens[before].text == "." || tokens[before].text == "&." || tokens[before].text == "::") { continue }
+            let start = tokens[base].span.start
+            let target = ctx.source[start..lhs_tok.span.end].clone()
+            let .Some(ni) = sr_next_sig_offset(ctx, t.span.end) else { continue }
+            let .Some(st) = sr_statement_site_containing(ctx, t.span) else { continue }
+            let .Some(rhs) = sr_rhs_self_call(ctx, tokens[ni].span.start, target, st.expression.end) else { continue }
+            let message = "Redundant self assignment detected. Method `${rhs.0}` modifies its receiver in place."
+            if sr_prefix_is_unsafe(ctx, start, rhs.1) {
+                out.push(Diagnostic.new(code, message, t.span.start, t.span.end))
+            } else {
+                out.push(sr_diag_fix(code, message, t.span.start, t.span.end, start, rhs.1, "", false))
+            }
+            continue
+        }
+        if !sr_var_name_ok(lhs) { continue }
+        let pp = sr_prev_sig(tokens, pi)
+        if pp != SR_NONE {
+            let lines = sr_lines(ctx.source)
+            let same_line = sr_line_of(lines, tokens[pp].span.start) == sr_line_of(lines, lhs_tok.span.start)
+            if same_line {
+                let pt = tokens[pp].text
+                if pt == "." || pt == "&." || pt == "::" || pt == ")" || pt == "]" || pt == "}" {
+                    continue
+                }
+            }
+        }
+        let .Some(ni) = sr_next_sig_offset(ctx, t.span.end) else { continue }
+        let rhs_tok = tokens[ni]
+        if !(rhs_tok.kind is .Identifier) || rhs_tok.text != lhs { continue }
+        let .Some(dot_i) = sr_next_sig_offset(ctx, rhs_tok.span.end) else { continue }
+        let dot_text = tokens[dot_i].text
+        if dot_text != "." && dot_text != "&." { continue }
+        let .Some(method_i) = sr_next_sig_offset(ctx, tokens[dot_i].span.end) else { continue }
+        let pre_method = tokens[method_i].text.clone()
+        if !sr_self_modifying_method(pre_method) { continue }
+        let rhs_start = rhs_tok.span.start
+        // The assignment must sit directly between the left-hand side and
+        // the right-hand side with only spaces.
+        let left_gap = ctx.source[lhs_tok.span.end..t.span.start]
+        if !left_gap.trim().is_empty() { continue }
+        // Find the enclosing statement for expression extent.
+        let .Some(st) = sr_statement_site_containing(ctx, t.span) else { continue }
+        let expr_end = st.expression.end
+        for site in ctx.syntax.assignments {
+            if site.operator == t.span && site.value.start == rhs_start { expr_end = site.value.end; break }
+        }
+        let .Some(rhs) = sr_rhs_self_call(ctx, rhs_start, lhs, expr_end) else { continue }
+        let method_name = rhs.0
+        let rhs_begin = rhs.1
+        let message = "Redundant self assignment detected. Method `$method_name` modifies its receiver in place."
+        let prefix_start = lhs_tok.span.start
+        let prefix_end = rhs_begin
+        if sr_prefix_is_unsafe(ctx, prefix_start, prefix_end) {
+            out.push(Diagnostic.new(code, message, t.span.start, t.span.end))
+        } else {
+            let d = sr_diag_fix(code, message, t.span.start, t.span.end,
+                                prefix_start, prefix_end, "", false)
+            out.push(d)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantSelf
+
+priv fn sr_operator_method_name(name: str) -> bool {
+    match name {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<"
+        | ">>" | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "+@" | "-@" | "!@" | "~@"
+        | "[]" | "[]=" | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_self_keyword(name: str) -> bool {
+    match name {
+        "alias" | "and" | "begin" | "break" | "case" | "class" | "def" | "defined?"
+        | "do" | "else" | "elsif" | "end" | "ensure" | "false" | "for" | "if" | "in"
+        | "module" | "next" | "nil" | "not" | "or" | "redo" | "rescue" | "retry"
+        | "return" | "self" | "super" | "then" | "true" | "undef" | "unless" | "until"
+        | "when" | "while" | "yield" | "__FILE__" | "__LINE__" | "__ENCODING__" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_self_it_in_empty_block(ctx: RuleContext, pos: u64) -> bool {
+    for b in ctx.syntax.bodies {
+        if b.block_call is .Some(_) && b.opener.start < pos && pos < b.closing.end {
+            if b.lambda { continue }
+            let .Some(open_idx) = ctx.syntax.single_token(b.opener) else { continue }
+            let next = sr_next_sig(ctx.syntax.tokens, open_idx)
+            if next != SR_NONE {
+                let text = ctx.syntax.tokens[next].text
+                if text == "|" || text == "||" { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_styleredundant_self(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelf"
+    if !ctx.enabled(code) { return }
+    // Fragment contexts lack the enclosing Ruby scope. Check them here
+    // so a bare replacement cannot turn into a read of an outer local.
+    if ctx.flag("Sweep", "Interpolation", false) { return }
+    sr_self_calls(ctx, ctx, .None, mut out)
+    for child in ctx.fragments {
+        let span = child.span
+        if !ctx.source[span.start..span.end].contains("self") { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: ctx.source[span.start..span.end].clone(),
+                                  syntax: child.syntax.clone(), selected: ctx.selected.clone(),
+                                  options: ctx.options.clone() }
+        let rows: Vec<Diagnostic> = []
+        sr_self_calls(inner, ctx, .Some(span), mut rows)
+        for d in move rows {
+            shift_diagnostic(mut d, span.start)
+            out.push(move d)
+        }
+    }
+}
+
+priv fn sr_self_in_condition(ctx: RuleContext, pos: u64, declaration: u64) -> bool {
+    // A write in either branch also disambiguates a same-name send in
+    // the condition, including the predicate of a statement modifier.
+    for condition in ctx.syntax.conditions {
+        // In a modifier the predicate executes before the statement.
+        if condition.modified is .Some(statement) && statement.start <= pos && pos < statement.end &&
+            condition.predicate.start <= declaration && declaration < condition.predicate.end { return true }
+        if pos < condition.predicate.start || pos >= condition.predicate.end { continue }
+        if condition.modified is .Some(statement) {
+            if statement.start <= declaration && declaration < statement.end { return true }
+        } else {
+            for body in ctx.syntax.bodies {
+                if body.opener == condition.keyword && body.header.start <= declaration &&
+                    declaration < body.closing.start { return true }
+            }
+        }
+    }
+    false
+}
+
+// File and class assignments guard their own RHS. For a send with
+// arguments RuboCop associates the local only with those arguments.
+priv fn sr_self_in_rhs(ctx: RuleContext, name: str, pos: u64) -> bool {
+    for write in ctx.syntax.assignments {
+        if pos < write.value.start || pos >= write.value.end { continue }
+        if write.multiple {
+            let match_name = for t in ctx.tokens_in(write.target) {
+                if t.kind is .Identifier && t.text == name { break true }
+            } else { false }
+            if match_name { return true }
+        }
+        if ctx.text(write.target) != name { continue }
+        for call in ctx.syntax.calls {
+            if call.span != write.value || call.arguments.is_empty() { continue }
+            for arg in call.arguments {
+                if arg.start <= pos && pos < arg.end { return true }
+            }
+            return false
+        }
+        for op in ctx.syntax.operators {
+            if op.span == write.value && op.argument is .Some(arg) {
+                return arg.start <= pos && pos < arg.end
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn sr_self_calls(ctx: RuleContext, outer: RuleContext, fragment: Option<sweep.mainspring.Span>, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelf"
+    let msg = "Redundant `self` detected."
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if ctx.source[recv.start..recv.end] != "self" { continue }
+        let .Some(op) = call.operator else { continue }
+        if ctx.source[op.start..op.end] != "." { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel.is_empty() { continue }
+        if sr_operator_method_name(sel) { continue }
+        if sr_self_keyword(sel) { continue }
+        if sel.ends_with("=") { continue }
+        if sel.starts_with("@") { continue }
+        if std.text.is_ascii_upper(sel.byte(0)) { continue }
+        // Assignment operator targets are allowed.
+        if sr_next_sig_offset(ctx, call.span.end) is .Some(ni) {
+            let nt = tokens[ni]
+            match nt.text {
+                "=" | "||=" | "&&=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "|=" | "&="
+                | "^=" | "<<=" | ">>=" => continue,
+                "," => {
+                    let target = for assignment in ctx.syntax.assignments {
+                        if assignment.multiple && assignment.target.start <= recv.start && call.span.end <= assignment.target.end { break true }
+                    } else { false }
+                    if target { continue }
+                },
+                _ => (),
+            }
+        }
+        let ambiguous = false
+        let bound = for local in ctx.syntax.locals {
+            if local.name != sel { continue }
+            let scope = ctx.syntax.scopes[local.scope]
+            // RuboCop records assignments encountered in a block for the
+            // surrounding method, but a later block cannot shadow this send.
+            if scope.span.start > recv.start || scope.span.end < recv.end {
+                if !(scope.kind is .Block | .Lambda) || !(local.kind is .Assignment)
+                    || local.declaration.start >= recv.start { continue }
+                let owner = sr_enclosing_def(ctx, recv.start) ?? continue
+                if sr_enclosing_def(ctx, local.declaration.start) is .Some(other) && owner == other { break true }
+                continue
+            }
+            if local.kind is .Assignment {
+                if sr_self_in_condition(ctx, recv.start, local.declaration.start) { break true }
+                if local.declaration.start > recv.start { continue }
+                if !(scope.kind is .File | .ClassBody) || sr_self_in_rhs(ctx, sel, recv.start) { break true }
+                ambiguous = true
+                continue
+            }
+            if local.kind is .Pattern {
+                let same_branch = for branch in ctx.syntax.bodies {
+                    if branch.header.start <= local.declaration.start && local.declaration.start < branch.closing.start && branch.closing.start >= recv.end
+                        && ctx.text(branch.header) == "in" { break true }
+                } else { false }
+                if !same_branch {
+                    if local.declaration.start < recv.start { ambiguous = true }
+                    continue
+                }
+            }
+            break true
+        } else { false }
+        if bound { continue }
+        if fragment is .Some(span) {
+            if outer.syntax.visible_local(sel, span.start) is .Some(index) {
+                let local = outer.syntax.locals[index]
+                if !(local.kind is .Assignment) || !(outer.syntax.scopes[local.scope].kind is .File | .ClassBody) ||
+                    sr_self_in_condition(outer, span.start, local.declaration.start) ||
+                    sr_self_in_rhs(outer, sel, span.start) { continue }
+                ambiguous = true
+            }
+            let shadowed = for parent in outer.fragments {
+                if parent.span.start < span.start && span.end <= parent.span.end
+                    && parent.syntax.visible_local(sel, span.start - parent.span.start).is_some() { break true }
+            } else { false }
+            if shadowed { continue }
+        }
+        if sel == "it" && call.arguments.is_empty() && call.block is .None {
+            if sr_self_it_in_empty_block(ctx, call.span.start) { continue }
+            // In Ruby 3.4 a bare it conflicts with explicit block parameters.
+            // Preserve the diagnostic without proposing an invalid correction.
+            let version = sr_version_tuple(ctx)
+            if !call.parenthesized && (version.0 > 3 || (version.0 == 3 && version.1 >= 4))
+                && ctx.syntax.scopes[call.scope].kind is .Block | .Lambda {
+                out.push(Diagnostic.new(code, msg, recv.start, recv.end))
+                continue
+            }
+        }
+        if SR_KERNEL_METHODS.contains(" $sel ") { continue }
+        let edit_end = op.end
+        let gap = ctx.source[recv.end..op.start].clone()
+        // Keep the diagnostic, but a bare name can read the existing
+        // local instead of calling its method. Require unsafe corrections
+        // for that change. Explicit parentheses disambiguate a call.
+        let safe = !ambiguous || call.parenthesized || call.block.is_some()
+        let d = sr_diag_fix(code, msg, recv.start, recv.end,
+                            recv.start, edit_end, gap, safe)
+        out.push(d)
+    }
+}

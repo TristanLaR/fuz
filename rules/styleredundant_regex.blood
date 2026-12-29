@@ -1,0 +1,505 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared regexp scanning helpers
+
+priv fn sr_regex_token_at_target(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<(u64, SrRegexParts)> {
+    let trimmed = sr_trim_span(ctx, span)
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(trimmed.start)
+    if first >= tokens.len() { return .None }
+    let t = tokens[first]
+    if t.span.start != trimmed.start || t.span.end != trimmed.end { return .None }
+    let .Some(parts) = sr_regex_parts(ctx.source, t) else { return .None }
+    .Some((first, parts))
+}
+
+priv fn sr_regex_content(ctx: RuleContext, parts: SrRegexParts) -> str {
+    ctx.source[parts.content_start..parts.content_end].clone()
+}
+
+priv fn sr_regex_has_flags(ctx: RuleContext, parts: SrRegexParts) -> bool {
+    parts.token_end > parts.close_end
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantRegexpArgument
+
+priv fn sr_deterministic_regex(raw: str) -> bool {
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == ' ' || b == '\t' || b == '\n'
+            || b == '\r' || b == 12 || b == 11 { at += 1; continue }
+        let direct = false
+        match b {
+            '-' | ',' | '"' | '\'' | '!' | '#' | '%' | '&' | '<' | '>' | '=' | ';'
+            | ':' | '`' | '~' | '/' => direct = true,
+            _ => (),
+        }
+        if direct {
+            at += 1
+            continue
+        }
+        if b == '\\' {
+            if at + 1 >= raw.len() { return false }
+            let n = raw.byte(at + 1)
+            let excluded = n == 'A' || n == 'b' || n == 'B' || n == 'd' || n == 'D' || n == 'g'
+                || n == 'G' || n == 'h' || n == 'H' || n == 'k' || n == 'p' || n == 'P' || n == 'R'
+                || n == 'w' || n == 'W' || n == 'X' || n == 's' || n == 'S' || n == 'z' || n == 'Z'
+                || (n >= '0' && n <= '9')
+            if excluded { return false }
+            at += 2
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn sr_str_special_escape(group: str) -> bool {
+    match group {
+        "\\a" | "\\c" | "\\C" | "\\e" | "\\f" | "\\M" | "\\n" | "\\\"" | "\\'"
+        | "\\\\" | "\\t" | "\\b" | "\\r" | "\\u" | "\\v" | "\\x" | "\\0" | "\\1"
+        | "\\2" | "\\3" | "\\4" | "\\5" | "\\6" | "\\7" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_regex_replacement(content: str) -> str {
+    let groups: Vec<str> = []
+    let pending = false
+    let at: u64 = 0
+    while at < content.len() {
+        let step = std.text.decode_char(content, at).len
+        let ch = content[at..at + step].clone()
+        if !pending && ch == "\\" {
+            pending = true
+        } else {
+            let g = ""
+            if pending {
+                g.push("\\")
+                pending = false
+            }
+            g.push(ch)
+            groups.push(g)
+        }
+        at += step
+    }
+    if pending { groups.push("\\") }
+    let out = ""
+    for g in groups {
+        if sr_str_special_escape(g) {
+            out.push(g)
+        } else {
+            let clean = ""
+            let i: u64 = 0
+            while i < g.len() {
+                if g.byte(i) != '\\' { clean.push(g[i..i + 1]) }
+                i += 1
+            }
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn sr_replace_all(text: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let pos = text.find_from(needle, at) ?? SR_NONE
+        if pos == SR_NONE {
+            out.push(text[at..])
+            break
+        }
+        out.push(text[at..pos])
+        out.push(replacement)
+        at = pos + needle.len()
+    }
+    out
+}
+
+priv fn sr_escape_interpolation_like(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '#' && at + 1 < text.len() {
+            let n = text.byte(at + 1)
+            if n == '{' || n == '$' || n == '@' {
+                out.push("\\#")
+                at += 1
+                continue
+            }
+        }
+        let step = std.text.decode_char(text, at).len
+        out.push(text[at..at + step])
+        at += step
+    }
+    out
+}
+
+priv fn sr_preferred_regexp_argument(ctx: RuleContext, content: str) -> str {
+    let new_arg = sr_regex_replacement(content)
+    let quote = "'"
+    if new_arg.contains("\"") {
+        new_arg = sr_replace_all(new_arg, "'", "\\'")
+        new_arg = sr_replace_all(new_arg, "\\\"", "\"")
+        quote = "'"
+    } else if new_arg.contains("\\'") {
+        // Escape unescaped single quotes (preceded by an even number of
+        // backslashes).
+        let fixed = ""
+        let at: u64 = 0
+        while at < new_arg.len() {
+            let b = new_arg.byte(at)
+            if b == '\\' {
+                let count: u64 = 0
+                while at < new_arg.len() && new_arg.byte(at) == '\\' {
+                    count += 1
+                    at += 1
+                }
+                let i: u64 = 0
+                while i < count { fixed.push("\\"); i += 1 }
+                if at < new_arg.len() && new_arg.byte(at) == '\'' && count % 2 == 0 {
+                    fixed.push("\\'")
+                    at += 1
+                }
+                continue
+            }
+            let step = std.text.decode_char(new_arg, at).len
+            fixed.push(new_arg[at..at + step])
+            at += step
+        }
+        new_arg = fixed
+        quote = "'"
+    } else if new_arg.contains("'") {
+        new_arg = sr_replace_all(new_arg, "'", "\\'")
+        quote = "'"
+    } else if new_arg.contains("\\") {
+        quote = "\""
+    } else {
+        let style = ctx.option("Style/StringLiterals", "EnforcedStyle", "single_quotes")
+        if style == "double_quotes" { quote = "\"" }
+    }
+    if quote == "\"" { new_arg = sr_escape_interpolation_like(new_arg) }
+    let out = quote.clone()
+    out.push(new_arg)
+    out.push(quote)
+    out
+}
+
+priv fn sr_regexp_arg_method(name: str) -> bool {
+    match name {
+        "byteindex" | "byterindex" | "gsub" | "gsub!" | "partition" | "rpartition"
+        | "scan" | "split" | "start_with?" | "sub" | "sub!" => true,
+        _ => false,
+    }
+}
+
+priv fn check_styleredundant_regexp_argument(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantRegexpArgument"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if call.kind is .Bare || call.kind is .Index { continue }
+        let sel = ctx.selector(call).to_owned()
+        if !sr_regexp_arg_method(sel) { continue }
+        if call.arguments.is_empty() { continue }
+        let arg = sr_trim_span(ctx, call.arguments[0])
+        let first = ctx.syntax.token_at(arg.start)
+        if first >= tokens.len() { continue }
+        let t = tokens[first]
+        if t.span.start != arg.start || t.span.end != arg.end { continue }
+        let .Some(parts) = sr_regex_parts(ctx.source, t) else { continue }
+        if sr_regex_has_flags(ctx, parts) { continue }
+        let content = sr_regex_content(ctx, parts)
+        if content == " " { continue }
+        if !sr_deterministic_regex(t.text) { continue }
+        let prefer = sr_preferred_regexp_argument(ctx, content)
+        let current = ctx.source[t.span.start..t.span.end].clone()
+        let message = "Use string `$prefer` as argument instead of regexp `$current`."
+        let d = sr_diag_fix(code, message, t.span.start, t.span.end,
+                            t.span.start, t.span.end, prefer, true)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantRegexpCharacterClass
+
+priv fn sr_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn sr_regex_elem_end(content: str, start: u64, body_end: u64) -> (u64, bool) {
+    // Returns (end, multi_codepoint)
+    let b = content.byte(start)
+    if b == '\\' {
+        if start + 1 >= body_end { return (body_end, false) }
+        let n = content.byte(start + 1)
+        if n == '0' {
+            let at = start + 2
+            while at < body_end && at < start + 4 && content.byte(at) >= '0' && content.byte(at) <= '7' { at += 1 }
+            return (at, false)
+        }
+        if n == 'x' {
+            let at = start + 2
+            let count: u64 = 0
+            while at < body_end && count < 2 {
+                if !sr_hex_digit(content.byte(at)) { break }
+                at += 1
+                count += 1
+            }
+            return (at, false)
+        }
+        if n == 'u' {
+            if start + 2 < body_end && content.byte(start + 2) == '{' {
+                let at = start + 3
+                let groups: u64 = 0
+                let in_hex = false
+                while at < body_end && content.byte(at) != '}' {
+                    let hv = sr_hex_digit(content.byte(at))
+                    if hv && !in_hex {
+                        groups += 1
+                        in_hex = true
+                    } else if !hv && content.byte(at) == ' ' {
+                        in_hex = false
+                    }
+                    at += 1
+                }
+                if at < body_end { at += 1 }
+                return (at, groups > 1)
+            }
+            let at = start + 2
+            let count: u64 = 0
+            while at < body_end && count < 4 {
+                if !sr_hex_digit(content.byte(at)) { break }
+                at += 1
+                count += 1
+            }
+            return (at, false)
+        }
+        if n == 'c' || n == 'C' || n == 'M' {
+            let at = start + 2
+            if at < body_end {
+                if content.byte(at) == '\\' && at + 1 < body_end { at += 2 }
+                else { at += std.text.decode_char(content, at).len }
+            }
+            return (at, false)
+        }
+        if n == 'p' || n == 'P' {
+            let at = start + 2
+            if at < body_end && content.byte(at) == '{' {
+                while at < body_end && content.byte(at) != '}' { at += 1 }
+                if at < body_end { at += 1 }
+            } else if at < body_end {
+                at += std.text.decode_char(content, at).len
+            }
+            return (at, false)
+        }
+        let step = std.text.decode_char(content, start + 1).len
+        return (start + 1 + step, false)
+    }
+    if b == '[' { return (body_end, true) }
+    let step = std.text.decode_char(content, start).len
+    (start + step, false)
+}
+
+priv fn sr_regex_skip(ctx: RuleContext, parts: SrRegexParts, content: str, at: u64, extended: bool) -> u64 {
+    if at + 1 < content.len() && content.byte(at + 1) == '{' {
+        for span in ctx.syntax.interpolations {
+            if span.start == parts.content_start + at + 2 && span.end < parts.content_start + content.len() {
+                return span.end + 1 - parts.content_start
+            }
+        }
+        return content.len()
+    }
+    if !extended { return at + 1 }
+    let end = at
+    while end < content.len() && content.byte(end) != '\n' { end += 1 }
+    end
+}
+
+priv fn check_styleredundant_regexp_character_class(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantRegexpCharacterClass"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if !(t.kind is .String) { continue }
+        let .Some(parts) = sr_regex_parts(ctx.source, t) else { continue }
+        let content = sr_regex_content(ctx, parts)
+        let flags = ctx.source[parts.close_end..parts.token_end]
+        let extended = flags.contains("x")
+        let at: u64 = 0
+        while at < content.len() {
+            let b = content.byte(at)
+            if b == '#' {
+                at = sr_regex_skip(ctx, parts, content, at, extended)
+                continue
+            }
+            if b == '\\' {
+                at += 2
+                continue
+            }
+            if b != '[' {
+                at += 1
+                continue
+            }
+            // Find matching closing bracket, counting nested '['.
+            let negative = at + 1 < content.len() && content.byte(at + 1) == '^'
+            let j = at + 1
+            let depth: u64 = 1
+            let close = SR_NONE
+            let first_literal = j < content.len() && content.byte(j) == ']'
+            if first_literal { j += 1 }
+            while j < content.len() {
+                let c = content.byte(j)
+                if c == '\\' {
+                    j += 2
+                    continue
+                }
+                if c == '[' {
+                    depth += 1
+                    j += 1
+                    continue
+                }
+                if c == ']' {
+                    depth -= 1
+                    if depth == 0 {
+                        close = j
+                        break
+                    }
+                    j += 1
+                    continue
+                }
+                j += 1
+            }
+            if close == SR_NONE { break }
+            if negative {
+                at = close + 1
+                continue
+            }
+            let body_start = at + 1
+            let body_end = close
+            if body_end <= body_start {
+                at = close + 1
+                continue
+            }
+            let (elem_end, multi) = sr_regex_elem_end(content, body_start, body_end)
+            if multi || elem_end != body_end {
+                at = close + 1
+                continue
+            }
+            let elem = content[body_start..body_end].clone()
+            let class_raw = content[at..close + 1].clone()
+            // Non-redundant conditions.
+            let skip = false
+            if extended {
+                if elem.len() == 1 && (elem.byte(0) == ' ' || elem.byte(0) == '\t' || elem.byte(0) == '\n' || elem.byte(0) == '\r') {
+                    skip = true
+                }
+            }
+            if elem == "\\b" { skip = true }
+            if elem.len() == 2 && elem.byte(0) == '\\' && elem.byte(1) >= '1' && elem.byte(1) <= '9' {
+                skip = true
+            }
+            if elem.len() == 1 {
+                let esc = ".*+?{}()|$"
+                if esc.contains(elem) { skip = true }
+            }
+            if skip {
+                at = close + 1
+                continue
+            }
+            let replacement = if class_raw == "[#]" {
+                let r = "\\"
+                r.push(elem)
+                r
+            } else {
+                elem.clone()
+            }
+            let message = "Redundant single-element character class, `$class_raw` can be replaced with `$replacement`."
+            let start = parts.content_start + at
+            let end = parts.content_start + close + 1
+            let d = sr_diag_fix(code, message, start, end, start, end, replacement, true)
+            out.push(d)
+            at = close + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantRegexpEscape
+
+priv fn sr_regex_always_escape(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '[' || c == ']' || c == '^' || c == '\\' || c == '#'
+}
+
+priv fn sr_regex_outside_escape(c: u8) -> bool {
+    c == '.' || c == '*' || c == '+' || c == '?' || c == '{' || c == '}' || c == '('
+        || c == ')' || c == '|' || c == '$'
+}
+
+priv fn check_styleredundant_regexp_escape(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantRegexpEscape"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    for ti in 0..tokens.len() {
+        let t = tokens[ti]
+        if !(t.kind is .String) { continue }
+        let .Some(parts) = sr_regex_parts(ctx.source, t) else { continue }
+        let content = sr_regex_content(ctx, parts)
+        let extended = ctx.source[parts.close_end..parts.token_end].contains("x")
+        let class_depth: u64 = 0
+        let i: u64 = 0
+        while i < content.len() {
+            let b = content.byte(i)
+            if b == '#' && (class_depth == 0 || (i + 1 < content.len() && content.byte(i + 1) == '{')) {
+                i = sr_regex_skip(ctx, parts, content, i, extended && class_depth == 0)
+                continue
+            }
+            if b == '\\' && i + 1 < content.len() {
+                let next = content.byte(i + 1)
+                let ok = false
+                if std.text.is_ascii_alnum(next) { ok = true }
+                if !ok && sr_regex_always_escape(next) { ok = true }
+                if !ok && (next == parts.open_delim || next == parts.close_delim) { ok = true }
+                if !ok && i > 0 && content.byte(i - 1) == '#' && (next == '@' || next == '$') {
+                    ok = true
+                }
+                if !ok && class_depth == 0 {
+                    if sr_regex_outside_escape(next) { ok = true }
+                } else if !ok && class_depth > 0 {
+                    if next == '-' {
+                        let begins_ends = false
+                        if i + 2 < content.len() && content.byte(i + 2) == ']' {
+                            begins_ends = true
+                        } else if i >= 1 && content.byte(i - 1) == '[' {
+                            begins_ends = i < 2 || content.byte(i - 2) != '\\'
+                        }
+                        if !begins_ends { ok = true }
+                    }
+                }
+                if !ok {
+                    let start = parts.content_start + i
+                    let message = "Redundant escape inside regexp literal"
+                    let d = sr_diag_fix(code, message, start, start + 1 + std.text.decode_char(content, i + 1).len,
+                                        start, start + 1, "", true)
+                    out.push(d)
+                }
+                i += 2
+                continue
+            }
+            if b == '[' {
+                class_depth += 1
+            } else if b == ']' && class_depth > 0 {
+                class_depth -= 1
+            }
+            i += 1
+        }
+    }
+}

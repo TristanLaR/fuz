@@ -1,0 +1,621 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Style/MutableConstant
+// ---------------------------------------------------------------------------
+
+priv struct StyleclassesExpr {
+    kind: str
+    start: u64
+    end: u64
+    sig_start: u64
+    sig_end: u64
+    method_name: str
+    has_recv: bool
+    recv_start: u64
+    recv_end: u64
+    bracketed: bool
+    is_block: bool
+}
+
+priv fn styleclasses_expr_empty() -> StyleclassesExpr {
+    StyleclassesExpr {
+        kind: "other", start: 0, end: 0, sig_start: 0, sig_end: 0,
+        method_name: "", has_recv: false, recv_start: 0, recv_end: 0,
+        bracketed: false, is_block: false,
+    }
+}
+
+priv fn styleclasses_expr_has_top_op(
+    ctx: RuleContext, model: StyleclassesModel, from: u64, to: u64, ops: [str]
+) -> str {
+    let mut_i = from
+    let mut_depth: u64 = 0
+    let mut_do: u64 = 0
+    while mut_i <= to && mut_i < model.sig.len() {
+        let tok = ctx.syntax.tokens[model.sig[mut_i]]
+        let t = tok.text
+        if t == "(" || t == "[" || t == "{" { mut_depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && mut_depth > 0 { mut_depth -= 1 }
+        if tok.kind is .Keyword && t == "do" { mut_do += 1 }
+        if tok.kind is .Keyword && t == "end" && mut_do > 0 { mut_do -= 1 }
+        if mut_depth == 0 && mut_do == 0 && mut_i > from {
+            for op in ops {
+                if t == op { return t.clone() }
+            }
+        }
+        mut_i += 1
+    }
+    ""
+}
+
+priv fn styleclasses_expr_from_sig(
+    ctx: RuleContext, model: StyleclassesModel, from: u64, to: u64
+) -> StyleclassesExpr {
+    let empty = styleclasses_expr_empty()
+    if from > to || to >= model.sig.len() { return empty }
+    let start = styleclasses_start_byte(ctx, model, from)
+    let end = styleclasses_end_byte(ctx, model, to)
+    let first = ctx.syntax.tokens[model.sig[from]]
+    let ft = first.text
+    let mut_kind = "other"
+    let mut_bracketed = false
+    let mut_method = ""
+    let mut_has_recv = false
+    let mut_recv_start: u64 = 0
+    let mut_recv_end: u64 = 0
+    let mut_is_block = false
+    if ft == "[" && styleclasses_match_close(ctx, model, from) == to {
+        mut_kind = "array"
+        mut_bracketed = true
+    } else if ft == "{" && styleclasses_match_close(ctx, model, from) == to {
+        mut_kind = "hash"
+        mut_bracketed = true
+    } else if ft == "(" && styleclasses_match_close(ctx, model, from) == to {
+        mut_kind = "paren"
+    } else if from == to {
+        if first.kind is .String {
+            if ft.starts_with("/") || ft.starts_with("%r") {
+                mut_kind = "regexp"
+            } else if ft.starts_with("%w") || ft.starts_with("%W") {
+                mut_kind = "array"
+                mut_bracketed = false
+            } else if ft.starts_with("%i") || ft.starts_with("%I") {
+                mut_kind = "array"
+                mut_bracketed = false
+            } else {
+                mut_kind = "string"
+            }
+        } else if first.kind is .Symbol {
+            mut_kind = "symbol"
+        } else if first.kind is .Number {
+            mut_kind = "number"
+        } else if first.kind is .Keyword && (ft == "true" || ft == "false" || ft == "nil") {
+            mut_kind = "immutable"
+        } else if first.kind is .Identifier {
+            if !ft.is_empty() && std.text.is_ascii_upper(ft.byte(0)) {
+                mut_kind = "const"
+            } else { mut_kind = "var" }
+        } else { mut_kind = "other" }
+    }
+    // Check for a call covering the expression.
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.span.start == start {
+            let covers_end = c.span.end == end
+            let mut_block_cover = false
+            if c.block is .Some(blk) {
+                if blk.end == end { mut_block_cover = true }
+            }
+            if covers_end || mut_block_cover {
+                let sel = ctx.text(c.selector).to_owned()
+                if !sel.is_empty() && c.selector.start >= start && c.selector.end <= end {
+                    mut_kind = if mut_block_cover && c.block is .Some(_) { "block" } else { "send" }
+                    mut_method = sel
+                    if c.receiver is .Some(rs) {
+                        mut_has_recv = true
+                        mut_recv_start = rs.start
+                        mut_recv_end = rs.end
+                        mut_is_block = mut_block_cover
+                    }
+                }
+            }
+        }
+        mut_c += 1
+    }
+    if mut_kind == "other" {
+        // Unbracketed hash literal in an assignment value.
+        if from + 1 <= to {
+            let mut_i = from
+            let mut_depth: u64 = 0
+            while mut_i <= to && mut_i < model.sig.len() {
+                let t = styleclasses_text(ctx, model, mut_i)
+                if t == "(" || t == "[" || t == "{" { mut_depth += 1 }
+                if (t == ")" || t == "]" || t == "}") && mut_depth > 0 { mut_depth -= 1 }
+                if mut_depth == 0 && t == "=>" && mut_i > from {
+                    mut_kind = "hash"
+                    break
+                }
+                if mut_depth == 0 && t == ":" && mut_i == from + 1 {
+                    let prev = ctx.syntax.tokens[model.sig[from]]
+                    let cur = ctx.syntax.tokens[model.sig[mut_i]]
+                    if prev.span.end == cur.span.start { mut_kind = "hash"; break }
+                }
+                mut_i += 1
+            }
+        }
+    }
+    if mut_kind == "other" || mut_kind == "var" {
+        // Top-level operators and assignments.
+        let assign = styleclasses_expr_has_top_op(ctx, model, from, to, ["=", "+=", "-=", "*=", "/=", "||=", "&&="])
+        if !assign.is_empty() {
+            mut_kind = "assign"
+        } else {
+            let op = styleclasses_expr_has_top_op(ctx, model, from, to,
+                ["==", "!=", "===", "=~", "!~", "<", ">", "<=", ">=", "<=>", "+", "-", "*", "/", "%", "**", "<<", ">>"])
+            if !op.is_empty() {
+                mut_kind = "op"
+                mut_method = op
+            }
+        }
+    }
+    if from < to {
+        let op = styleclasses_expr_has_top_op(ctx, model, from, to, ["..", "...", "||", "&&", "?"])
+        if op == ".." || op == "..." { mut_kind = "range" }
+        if ft == "*" { mut_kind = "splat" }
+        if first.kind is .String && ctx.syntax.tokens[model.sig[to]].kind is .String {
+            let adjacent = true
+            for k in from..=to {
+                let token = ctx.syntax.tokens[model.sig[k]]
+                if !(token.kind is .String) && token.text != "\\" { adjacent = false }
+            }
+            if adjacent { mut_kind = "string" }
+        }
+    }
+    // Constant paths (possibly rooted or qualified).
+    if mut_kind == "other" {
+        let mut_i = from
+        if styleclasses_text(ctx, model, mut_i) == "::" { mut_i += 1 }
+        if mut_i <= to {
+            let t = ctx.syntax.tokens[model.sig[mut_i]]
+            if t.kind is .Identifier && styleclasses_is_const_name_text(t.text) {
+                let mut_ok = true
+                mut_i += 1
+                while mut_i <= to {
+                    if styleclasses_text(ctx, model, mut_i) != "::" { mut_ok = false }
+                    mut_i += 1
+                    if mut_i > to { mut_ok = false; break }
+                    let nt = ctx.syntax.tokens[model.sig[mut_i]]
+                    if !(nt.kind is .Identifier) || !styleclasses_is_const_name_text(nt.text) { mut_ok = false }
+                    mut_i += 1
+                }
+                if mut_ok { mut_kind = "const" }
+            }
+        }
+    }
+    StyleclassesExpr {
+        kind: mut_kind.clone(), start, end, sig_start: from, sig_end: to,
+        method_name: mut_method, has_recv: mut_has_recv,
+        recv_start: mut_recv_start, recv_end: mut_recv_end,
+        bracketed: mut_bracketed, is_block: mut_is_block,
+    }
+}
+
+priv fn styleclasses_expr_from_bytes(
+    ctx: RuleContext, model: StyleclassesModel, start: u64, end: u64
+) -> StyleclassesExpr {
+    let from = styleclasses_sig_at_or_after(ctx, model, start)
+    let stop = styleclasses_sig_at_or_after(ctx, model, end)
+    if from >= stop || from >= model.sig.len() { return styleclasses_expr_empty() }
+    let first = ctx.syntax.tokens[model.sig[from]]
+    if first.span.start < start { return styleclasses_expr_empty() }
+    styleclasses_expr_from_sig(ctx, model, from, stop - 1)
+}
+
+priv fn styleclasses_split_commas(
+    ctx: RuleContext, model: StyleclassesModel, from: u64, to: u64
+) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if from > to || to >= model.sig.len() { return out }
+    let mut_seg = from
+    let mut_i = from
+    let mut_depth: u64 = 0
+    let mut_do: u64 = 0
+    while mut_i <= to {
+        let tok = ctx.syntax.tokens[model.sig[mut_i]]
+        let t = tok.text
+        if t == "(" || t == "[" || t == "{" { mut_depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && mut_depth > 0 { mut_depth -= 1 }
+        if tok.kind is .Keyword && t == "do" { mut_do += 1 }
+        if tok.kind is .Keyword && t == "end" && mut_do > 0 { mut_do -= 1 }
+        let split = mut_i == to || (mut_depth == 0 && mut_do == 0 && t == ",")
+        if split {
+            let seg_stop = if mut_depth == 0 && mut_do == 0 && t == "," { mut_i } else { mut_i + 1 }
+            if mut_seg < seg_stop { out.push((mut_seg, seg_stop - 1)) }
+            if mut_i == to { break }
+            mut_seg = mut_i + 1
+        }
+        mut_i += 1
+    }
+    out
+}
+
+priv fn styleclasses_expr_children(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr
+) -> Vec<StyleclassesExpr> {
+    let out: Vec<StyleclassesExpr> = []
+    if expr.kind == "array" {
+        if !expr.bracketed { return out }
+        if expr.sig_end <= expr.sig_start + 1 { return out }
+        let parts = styleclasses_split_commas(ctx, model, expr.sig_start + 1, expr.sig_end - 1)
+        for pair in parts {
+            let frst = styleclasses_text(ctx, model, pair.0)
+            if frst == "*" || frst == "**" { continue }
+            out.push(styleclasses_expr_from_sig(ctx, model, pair.0, pair.1))
+        }
+    } else if expr.kind == "hash" {
+        let from: u64 = if expr.bracketed { expr.sig_start + 1 } else { expr.sig_start }
+        let to: u64 = if expr.bracketed { if expr.sig_end > 0 { expr.sig_end - 1 } else { 0 } } else { expr.sig_end }
+        if from > to || to >= model.sig.len() { return out }
+        let parts = styleclasses_split_commas(ctx, model, from, to)
+        for pair in parts {
+            // Find => or a label colon at top level of this pair.
+            let mut_i = pair.0
+            let mut_depth: u64 = 0
+            let mut_arrow = STYLECLASSES_NONE
+            let mut_label = STYLECLASSES_NONE
+            let mut_last = pair.1
+            while mut_i <= pair.1 {
+                let t = styleclasses_text(ctx, model, mut_i)
+                if t == "(" || t == "[" || t == "{" { mut_depth += 1 }
+                if (t == ")" || t == "]" || t == "}") && mut_depth > 0 { mut_depth -= 1 }
+                if mut_depth == 0 && t == "=>" { mut_arrow = mut_i; mut_last = mut_i; break }
+                if mut_depth == 0 && t == ":" && mut_i == pair.0 + 1 {
+                    let prev = ctx.syntax.tokens[model.sig[pair.0]]
+                    let cur = ctx.syntax.tokens[model.sig[mut_i]]
+                    if prev.span.end == cur.span.start { mut_label = mut_i; mut_last = mut_i; break }
+                }
+                mut_i += 1
+            }
+            if mut_arrow != STYLECLASSES_NONE {
+                if pair.0 <= mut_arrow - 1 {
+                    out.push(styleclasses_expr_from_sig(ctx, model, pair.0, mut_arrow - 1))
+                }
+                if mut_arrow + 1 <= pair.1 {
+                    out.push(styleclasses_expr_from_sig(ctx, model, mut_arrow + 1, pair.1))
+                }
+            } else if mut_label != STYLECLASSES_NONE {
+                // Symbol label key.
+                let key_tok = ctx.syntax.tokens[model.sig[pair.0]]
+                let mut_key = styleclasses_expr_empty()
+                mut_key.kind = "symbol"
+                mut_key.start = key_tok.span.start
+                mut_key.end = key_tok.span.end
+                mut_key.sig_start = pair.0
+                mut_key.sig_end = pair.0
+                if mut_label == pair.1 { mut_key.kind = "omitted" }
+                out.push(mut_key)
+                if mut_label + 1 <= pair.1 {
+                    out.push(styleclasses_expr_from_sig(ctx, model, mut_label + 1, pair.1))
+                }
+            } else {
+                out.push(styleclasses_expr_from_sig(ctx, model, pair.0, pair.1))
+            }
+            let _ = mut_last
+        }
+    }
+    out
+}
+
+priv fn styleclasses_expr_receiver(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr
+) -> StyleclassesExpr {
+    if !expr.has_recv { return styleclasses_expr_empty() }
+    styleclasses_expr_from_bytes(ctx, model, expr.recv_start, expr.recv_end)
+}
+
+priv fn styleclasses_expr_mutable_literal(expr: StyleclassesExpr) -> bool {
+    expr.kind == "array" || expr.kind == "hash" || expr.kind == "string"
+}
+
+priv fn styleclasses_expr_immutable_literal(expr: StyleclassesExpr) -> bool {
+    expr.kind == "symbol" || expr.kind == "number" || expr.kind == "immutable"
+        || expr.kind == "regexp" || expr.kind == "range"
+}
+
+priv fn styleclasses_frozen_string_enabled(ctx: RuleContext, model: StyleclassesModel) -> bool {
+    let mut_first_code_line: u64 = STYLECLASSES_NONE
+    for tok in ctx.syntax.tokens {
+        if !(tok.kind is .Comment | .Whitespace | .Newline | .Data | .Eof) {
+            mut_first_code_line = styleclasses_line_of(model, tok.span.start)
+            break
+        }
+    }
+    if mut_first_code_line == STYLECLASSES_NONE { return false }
+    let mut_ln: u64 = 1
+    while mut_ln < mut_first_code_line {
+        let text = styleclasses_line_text(ctx.source, model, mut_ln).trim()
+        if text.starts_with("#") {
+            let mut_p: u64 = 1
+            while mut_p < text.len() && (text.byte(mut_p) == ' ' || text.byte(mut_p) == '\t') { mut_p += 1 }
+            let rest = text[mut_p..]
+            if rest.starts_with("frozen_string_literal:") || rest.starts_with("frozen-string-literal:") {
+                let val = rest["frozen_string_literal:".len()..].trim()
+                return std.text.eq_ignore_ascii_case(val, "true")
+            }
+        }
+        mut_ln += 1
+    }
+    false
+}
+
+priv fn styleclasses_expr_frozen_string(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr
+) -> bool {
+    if expr.kind != "string" { return false }
+    if ctx.option("AllCops", "TargetRubyVersion", "3.4").starts_with("2.") {
+        return styleclasses_frozen_string_enabled(ctx, model)
+    }
+    let tok_idx = ctx.syntax.single_token(sweep.mainspring.Span { start: expr.start, end: expr.end })
+    match tok_idx {
+        .Some(ti) => {
+            let t = ctx.syntax.tokens[ti]
+            if t.text.starts_with("<<") {
+                let k = ti + 1
+                while k < ctx.syntax.tokens.len() {
+                    let body = ctx.syntax.tokens[k]
+                    if body.kind is .Data {
+                        for sp in ctx.syntax.interpolations {
+                            if sp.start >= body.span.start && sp.end <= body.span.end { return false }
+                        }
+                        break
+                    }
+                    k += 1
+                }
+            } else if t.dynamic { return false }
+        },
+        .None => (),
+    }
+    for sp in ctx.syntax.interpolations {
+        if sp.start >= expr.start && sp.end <= expr.end { return false }
+    }
+    styleclasses_frozen_string_enabled(ctx, model)
+}
+
+priv fn styleclasses_shareable_enabled(ctx: RuleContext, model: StyleclassesModel, offset: u64) -> bool {
+    let line = styleclasses_line_of(model, offset)
+    let mut_ln = line
+    while mut_ln >= 1 {
+        let text = styleclasses_line_text(ctx.source, model, mut_ln).trim()
+        if text.starts_with("#") {
+            let mut_p: u64 = 1
+            while mut_p < text.len() && (text.byte(mut_p) == ' ' || text.byte(mut_p) == '\t') { mut_p += 1 }
+            let rest = text[mut_p..]
+            if rest.starts_with("shareable_constant_value:") {
+                let val = rest["shareable_constant_value:".len()..].trim()
+                return val == "literal" || val == "experimental_everything" || val == "experimental_copy"
+            }
+        }
+        if mut_ln == 1 { break }
+        mut_ln -= 1
+    }
+    false
+}
+
+priv fn styleclasses_global_const_text(ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr) -> str {
+    if expr.kind != "const" { return "" }
+    let raw = ctx.source[expr.start..expr.end].clone()
+    if raw.starts_with("::") { return raw[2..].clone() }
+    raw
+}
+
+priv fn styleclasses_expr_op_immutable(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr
+) -> bool {
+    if expr.kind == "const" { return true }
+    let from = expr.sig_start
+    if styleclasses_text(ctx, model, from) == "::" { from += 1 }
+    if from + 1 <= expr.sig_end && styleclasses_text(ctx, model, from) == "ENV"
+        && styleclasses_text(ctx, model, from + 1) == "[" {
+        let close = styleclasses_match_close(ctx, model, from + 1)
+        if close == expr.sig_end || (close < expr.sig_end && styleclasses_text(ctx, model, close + 1) == "||") { return true }
+    }
+    if expr.kind == "send" || expr.kind == "block" {
+        let m = expr.method_name
+        if m == "freeze" { return true }
+        if expr.has_recv {
+            let recv = styleclasses_expr_receiver(ctx, model, expr)
+            let root = styleclasses_global_const_text(ctx, model, recv)
+            if root == "Struct" && m == "new" { return true }
+            if root == "Data" && m == "define" { return true }
+            if root == "ENV" && m == "[]" { return true }
+            if (m == "==" || m == "===" || m == "!=" || m == "<=" || m == ">=" || m == "<" || m == ">") {
+                return true
+            }
+            if (m == "count" || m == "length" || m == "size") { return true }
+            if m == "+" || m == "-" || m == "*" || m == "**" || m == "/" || m == "%" || m == "<<" {
+                if recv.kind == "number" { return true }
+            }
+        }
+        if m == "count" || m == "length" || m == "size" { return true }
+    }
+    if expr.kind == "op" {
+        let m = expr.method_name
+        if m == "==" || m == "!=" || m == "===" || m == "<" || m == ">" || m == "<=" || m == ">=" || m == "<=>" {
+            return true
+        }
+        if m == "+" || m == "-" || m == "*" || m == "**" || m == "/" || m == "%" || m == "<<" {
+            let mut_i = expr.sig_start
+            while mut_i <= expr.sig_end && mut_i < model.sig.len() {
+                let t = ctx.syntax.tokens[model.sig[mut_i]]
+                if t.kind is .Number { return true }
+                mut_i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn styleclasses_expr_parenthesized_immutable(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr, style: str
+) -> bool {
+    if expr.kind != "paren" { return false }
+    if expr.sig_end <= expr.sig_start + 1 { return false }
+    // Exactly one inner expression.
+    let inner_from = expr.sig_start + 1
+    let inner_to = expr.sig_end - 1
+    let parts = styleclasses_split_commas(ctx, model, inner_from, inner_to)
+    if parts.len() != 1 { return false }
+    let inner = styleclasses_expr_from_sig(ctx, model, parts[0].0, parts[0].1)
+    if inner.kind == "assign" { return false }
+    !styleclasses_expr_offending(ctx, model, inner, style)
+}
+
+priv fn styleclasses_expr_offending(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr, style: str
+) -> bool {
+    if expr.kind == "assign" { return false }
+    if expr.kind == "regexp" || expr.kind == "range" {
+        return ctx.option("AllCops", "TargetRubyVersion", "3.4").starts_with("2.")
+    }
+    if expr.kind == "splat" || expr.kind == "list" { return true }
+    if style == "strict" {
+        if styleclasses_expr_immutable_literal(expr) { return false }
+        if styleclasses_expr_op_immutable(ctx, model, expr) { return false }
+        if styleclasses_expr_frozen_string(ctx, model, expr) { return false }
+        if styleclasses_shareable_enabled(ctx, model, expr.start) { return false }
+        if styleclasses_expr_parenthesized_immutable(ctx, model, expr, style) { return false }
+        true
+    } else {
+        if !styleclasses_expr_mutable_literal(expr) { return false }
+        if styleclasses_expr_frozen_string(ctx, model, expr) { return false }
+        if styleclasses_shareable_enabled(ctx, model, expr.start) { return false }
+        true
+    }
+}
+
+priv fn styleclasses_expr_explicitly_frozen(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr
+) -> bool {
+    if expr.kind != "send" || expr.method_name != "freeze" || !expr.has_recv { return false }
+    let recv = styleclasses_expr_receiver(ctx, model, expr)
+    styleclasses_expr_mutable_literal(recv)
+}
+
+priv fn styleclasses_mutable_nodes_into(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr,
+    style: str, recursive: bool, mut out: Vec<StyleclassesExpr>
+) {
+    if recursive && styleclasses_expr_explicitly_frozen(ctx, model, expr) {
+        let recv = styleclasses_expr_receiver(ctx, model, expr)
+        for child in styleclasses_expr_children(ctx, model, recv) {
+            styleclasses_mutable_nodes_into(ctx, model, child, style, recursive, mut out)
+        }
+    } else {
+        if styleclasses_expr_offending(ctx, model, expr, style) {
+            out.push(expr.clone())
+        }
+    }
+}
+
+priv fn styleclasses_append_freeze(expr: StyleclassesExpr, mut edits: Vec<StyleclassesEdit>) {
+    if expr.kind == "hash" && !expr.bracketed {
+        edits.push(styleclasses_edit(expr.start, expr.start, "{ "))
+        edits.push(styleclasses_edit(expr.end, expr.end, " }.freeze"))
+    } else {
+        edits.push(styleclasses_edit(expr.end, expr.end, ".freeze"))
+    }
+}
+
+priv fn styleclasses_freeze_nested(
+    ctx: RuleContext, model: StyleclassesModel, expr: StyleclassesExpr,
+    mut edits: Vec<StyleclassesEdit>
+) {
+    for child in styleclasses_expr_children(ctx, model, expr) {
+        if styleclasses_expr_explicitly_frozen(ctx, model, child) {
+            let recv = styleclasses_expr_receiver(ctx, model, child)
+            styleclasses_freeze_nested(ctx, model, recv, mut edits)
+        } else {
+            let freezable = !styleclasses_expr_frozen_string(ctx, model, child)
+                && !styleclasses_shareable_enabled(ctx, model, child.start)
+                && styleclasses_expr_mutable_literal(child)
+            if freezable {
+                styleclasses_freeze_nested(ctx, model, child, mut edits)
+                styleclasses_append_freeze(child, mut edits)
+            }
+        }
+    }
+}
+
+priv fn styleclasses_check_mutable_constant(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/MutableConstant"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "literals")
+    let recursive = ctx.flag(code, "Recursive", false)
+    // Statement expressions exclude postfix guards, which must stay outside .freeze.
+    let assigns: Vec<StyleclassesConstAssign> = []
+    for body in ctx.syntax.bodies {
+        for statement in body.statements {
+            if styleclasses_parse_const_assignment(ctx, model, statement.expression) is .Some(a) {
+                assigns.push(a)
+            }
+        }
+    }
+    // Array elements can assign constants independently of the enclosing statement.
+    for array in ctx.syntax.collections {
+        if array.hash { continue }
+        for element in array.elements {
+            if styleclasses_parse_const_assignment(ctx, model, element) is .Some(a) {
+                assigns.push(a)
+            }
+        }
+    }
+    for a in assigns {
+        let from = a.value_sig_start
+        while from + 2 <= a.value_sig_end && styleclasses_is_const_name_text(styleclasses_text(ctx, model, from))
+            && styleclasses_text(ctx, model, from + 1) == "=" { from += 2 }
+        let expr = styleclasses_expr_from_sig(ctx, model, from, a.value_sig_end)
+        if from + 1 < a.value_sig_end && styleclasses_text(ctx, model, from + 1) == ","
+            && styleclasses_expr_has_top_op(ctx, model, from, a.value_sig_end, [","]) == "," {
+            expr.kind = "list"
+        }
+        let offenders: Vec<StyleclassesExpr> = []
+        styleclasses_mutable_nodes_into(ctx, model, expr, style, recursive, mut offenders)
+        for off in offenders {
+            let mut_edits: Vec<StyleclassesEdit> = []
+            let raw = ctx.source[off.start..off.end].clone()
+            if off.kind == "splat" {
+                let value = raw[1..].trim()
+                let grouped = if value.starts_with("(") && value.ends_with(")") { value.clone() } else { "($value)" }
+                mut_edits.push(styleclasses_edit(off.start, off.end, "$grouped.to_a.freeze"))
+            } else if off.kind == "list" {
+                mut_edits.push(styleclasses_edit(off.start, off.end, "[$raw].freeze"))
+            } else if off.kind == "omitted" {
+                mut_edits.push(styleclasses_edit(off.start, off.end + 1, "$raw: $raw.freeze"))
+            } else if off.kind == "op" || off.kind == "range"
+                || styleclasses_expr_has_top_op(ctx, model, off.sig_start, off.sig_end, ["?", "and", "or", "&&", "||"]) != ""
+                || styleclasses_freeze_command(ctx, off) {
+                mut_edits.push(styleclasses_edit(off.start, off.end, "($raw).freeze"))
+            } else {
+                if recursive { styleclasses_freeze_nested(ctx, model, off, mut mut_edits) }
+                styleclasses_append_freeze(off, mut mut_edits)
+            }
+            let finding = styleclasses_diag(code, "Freeze mutable objects assigned to constants.",
+                off.start, off.end, ctx.source, mut_edits, false)
+            finding.append_anchor_length = off.end - off.start
+            out.push(finding)
+        }
+    }
+}
+
+
+priv fn styleclasses_freeze_command(ctx: RuleContext, expr: StyleclassesExpr) -> bool {
+    if expr.kind != "send" { return false }
+    for call in ctx.syntax.calls {
+        if call.span.start == expr.start && call.span.end == expr.end {
+            return call.receiver.is_none() || (!call.parenthesized && !call.arguments.is_empty())
+        }
+    }
+    false
+}

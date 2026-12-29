@@ -1,0 +1,672 @@
+namespace sweep
+
+// Shared line and token analysis for the Layout line-break and empty-line cops.
+// All spans are zero-based, end-exclusive byte offsets into ctx.source.
+
+@derive(Copy)
+priv struct LBLine {
+    start: u64
+    end: u64
+}
+
+priv struct LBPairs {
+    open_to_close: Map<u64, u64>
+    close_to_open: Map<u64, u64>
+}
+
+@derive(Copy, Eq)
+priv enum LBBlockKind {
+    Def,
+    Class,
+    Module,
+    If,
+    Unless,
+    While,
+    Until,
+    Case,
+    Begin,
+    DoBlock,
+    For,
+}
+
+@derive(Copy)
+priv struct LBBlock {
+    kind: LBBlockKind
+    open_idx: u64
+    end_idx: u64
+    is_brace: bool
+}
+
+@derive(Copy)
+priv struct LBStackEntry {
+    kind: LBBlockKind
+    open_idx: u64
+    header_done: bool
+}
+
+priv struct LBModel {
+    lines: Vec<LBLine>
+    pairs: LBPairs
+    blocks: Vec<LBBlock>
+    kw_open_to_end: Map<u64, u64>
+    kw_end_to_open: Map<u64, u64>
+    brace_block: Map<u64, u64>
+}
+
+priv fn linebreaks_lines(source: str) -> Vec<LBLine> {
+    let out: Vec<LBLine> = []
+    if source.len() == 0 { return out }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' {
+            let finish = at
+            let clean_end = if finish > start && source.byte(finish - 1) == '\r' { finish - 1 } else { finish }
+            out.push(LBLine { start, end: clean_end })
+            start = at + 1
+        }
+        at += 1
+    }
+    if start < source.len() {
+        out.push(LBLine { start, end: source.len() })
+    } else {
+        out.push(LBLine { start, end: start })
+    }
+    out
+}
+
+priv fn linebreaks_line_of_offset(lines: [LBLine], offset: u64) -> u64 {
+    if lines.is_empty() { return 0 }
+    let lo: u64 = 0
+    let hi = lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid].start <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn linebreaks_line_text(source: str, lines: [LBLine], idx: u64) -> str {
+    if idx >= lines.len() { return "" }
+    let line = lines[idx]
+    source[line.start..line.end].clone()
+}
+
+priv fn linebreaks_is_blank_byte(b: u8) -> bool {
+    b <= 32
+}
+
+priv fn linebreaks_line_blank(source: str, lines: [LBLine], idx: u64) -> bool {
+    if idx >= lines.len() { return true }
+    let line = lines[idx]
+    let at = line.start
+    while at < line.end {
+        if !linebreaks_is_blank_byte(source.byte(at)) { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn linebreaks_line_empty(source: str, lines: [LBLine], idx: u64) -> bool {
+    if idx >= lines.len() { return true }
+    lines[idx].start == lines[idx].end
+}
+
+priv fn linebreaks_leading_spaces(source: str, lines: [LBLine], idx: u64) -> u64 {
+    if idx >= lines.len() { return 0 }
+    let line = lines[idx]
+    let at = line.start
+    while at < line.end {
+        let b = source.byte(at)
+        if b != ' ' && b != '\t' { break }
+        at += 1
+    }
+    at - line.start
+}
+
+priv fn linebreaks_first_nonspace(source: str, lines: [LBLine], idx: u64) -> u64 {
+    if idx >= lines.len() { return lines.len() }
+    let line = lines[idx]
+    let at = line.start
+    while at < line.end && linebreaks_is_blank_byte(source.byte(at)) { at += 1 }
+    at
+}
+
+priv fn linebreaks_comment_line(source: str, lines: [LBLine], idx: u64) -> bool {
+    if idx >= lines.len() { return false }
+    let at = linebreaks_first_nonspace(source, lines, idx)
+    at < lines[idx].end && source.byte(at) == '#'
+}
+
+priv fn linebreaks_kind_space(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Whitespace | .Comment | .Data
+}
+
+priv fn linebreaks_kind_trivia(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Whitespace | .Comment | .Newline | .Data
+}
+
+priv fn linebreaks_next_any(tokens: [sweep.mainspring.Token], from: u64) -> u64 {
+    let at = from
+    while at < tokens.len() && linebreaks_kind_space(tokens[at].kind) { at += 1 }
+    at
+}
+
+priv fn linebreaks_next_code(tokens: [sweep.mainspring.Token], from: u64) -> u64 {
+    let at = from
+    while at < tokens.len() && linebreaks_kind_trivia(tokens[at].kind) { at += 1 }
+    at
+}
+
+priv fn linebreaks_prev_any(tokens: [sweep.mainspring.Token], from: u64) -> Option<u64> {
+    let at = std.num.min(from, tokens.len())
+    while at > 0 {
+        at -= 1
+        if !linebreaks_kind_space(tokens[at].kind) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn linebreaks_prev_code(tokens: [sweep.mainspring.Token], from: u64) -> Option<u64> {
+    let at = std.num.min(from, tokens.len())
+    while at > 0 {
+        at -= 1
+        if !linebreaks_kind_trivia(tokens[at].kind) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn linebreaks_token_line(lines: [LBLine], tokens: [sweep.mainspring.Token], idx: u64) -> u64 {
+    if idx >= tokens.len() { return 0 }
+    linebreaks_line_of_offset(lines, tokens[idx].span.start)
+}
+
+priv fn linebreaks_line_index_at(source_len: u64, lines: [LBLine], token: sweep.mainspring.Token) -> u64 {
+    let _ = source_len
+    linebreaks_line_of_offset(lines, token.span.start)
+}
+
+// Last non-trivia token strictly before `limit`, or None.
+priv fn linebreaks_last_code(tokens: [sweep.mainspring.Token], limit: u64) -> Option<u64> {
+    let at = std.num.min(limit, tokens.len())
+    while at > 0 {
+        at -= 1
+        if !linebreaks_kind_trivia(tokens[at].kind) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn linebreaks_matching_close(open: str, close: str) -> bool {
+    open == "(" && close == ")" || open == "[" && close == "]" || open == "{" && close == "}"
+}
+
+priv fn linebreaks_build_pairs(tokens: [sweep.mainspring.Token]) -> LBPairs {
+    let open_to_close: Map<u64, u64> = Map.new()
+    let close_to_open: Map<u64, u64> = Map.new()
+    let stack: Vec<u64> = []
+    let sp: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let text = tokens[i].text
+        if text == "(" || text == "[" || text == "{" {
+            if sp < stack.len() { stack[sp] = i } else { stack.push(i) }
+            sp += 1
+        } else if text == ")" || text == "]" || text == "}" {
+            if sp > 0 {
+                let top = stack[sp - 1]
+                if linebreaks_matching_close(tokens[top].text, text) {
+                    sp -= 1
+                    open_to_close.insert(top, i)
+                    close_to_open.insert(i, top)
+                }
+            }
+        }
+        i += 1
+    }
+    LBPairs { open_to_close, close_to_open }
+}
+
+priv fn linebreaks_can_end_expr(token: sweep.mainspring.Token) -> bool {
+    if token.kind is .Identifier | .Number | .String | .Symbol { return true }
+    match token.text {
+        ")" | "]" | "}" | "end" | "self" | "true" | "false" | "nil" | "super" | "yield"
+        | "return" | "break" | "next" | "redo" | "retry" | "__FILE__" | "__LINE__"
+        | "__ENCODING__" => true,
+        _ => false,
+    }
+}
+
+// An if/unless/while/until keyword is a modifier when an expression precedes
+// it on the same logical line. Newlines and separators end the statement.
+priv fn linebreaks_keyword_is_modifier(tokens: [sweep.mainspring.Token], idx: u64) -> bool {
+    let prev = linebreaks_prev_any(tokens, idx) ?? return false
+    let token = tokens[prev]
+    if token.kind is .Newline { return false }
+    if token.text == ";" { return false }
+    linebreaks_can_end_expr(token)
+}
+
+// Brace blocks attach to an expression with no line break before the brace.
+priv fn linebreaks_brace_is_block(tokens: [sweep.mainspring.Token], idx: u64) -> bool {
+    if idx == 0 { return false }
+    let prev = linebreaks_prev_any(tokens, idx) ?? return false
+    let token = tokens[prev]
+    if token.kind is .Newline { return false }
+    if token.kind is .Identifier | .Number | .String | .Symbol { return true }
+    if token.text == "->" || token.text == ")" || token.text == "]" { return true }
+    match token.text {
+        "self" | "true" | "false" | "nil" | "super" | "yield" | "__FILE__" | "__LINE__"
+        | "__ENCODING__" => true,
+        _ => false,
+    }
+}
+
+priv fn linebreaks_is_loop_kind(kind: LBBlockKind) -> bool {
+    kind is .While | .Until | .For
+}
+
+priv fn linebreaks_push_block(mut blocks: Vec<LBBlock>, mut open_to_end: Map<u64, u64>,
+                              mut end_to_open: Map<u64, u64>, kind: LBBlockKind,
+                              open_idx: u64, end_idx: u64, is_brace: bool) {
+    blocks.push(LBBlock { kind, open_idx, end_idx, is_brace })
+    open_to_end.insert(open_idx, end_idx)
+    end_to_open.insert(end_idx, open_idx)
+}
+
+priv fn linebreaks_build_model(source: str, syntax: sweep.mainspring.RubySyntax) -> LBModel {
+    let tokens = syntax.tokens
+    let modifiers = syntax.modifier_offsets()
+    let endless: Set<u64> = Set.new()
+    for defn in syntax.definitions {
+        if defn.endless { let _ = endless.insert(defn.span.start) }
+    }
+    let lines = linebreaks_lines(source)
+    let pairs = linebreaks_build_pairs(tokens)
+    let blocks: Vec<LBBlock> = []
+    let open_to_end: Map<u64, u64> = Map.new()
+    let end_to_open: Map<u64, u64> = Map.new()
+    let brace_block: Map<u64, u64> = Map.new()
+    let stack: Vec<LBStackEntry> = []
+    let sp: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind is .Keyword {
+            let word = token.text
+            if modifiers.contains(token.span.start) { i += 1; continue }
+            // Keyword labels such as if: do not open control-flow blocks.
+            if i + 1 < tokens.len() && tokens[i + 1].text == ":" && token.span.end == tokens[i + 1].span.start {
+                i += 1
+                continue
+            }
+            if word == "end" {
+                if sp > 0 {
+                    let top = stack[sp - 1]
+                    sp -= 1
+                    linebreaks_push_block(mut blocks, mut open_to_end, mut end_to_open,
+                                          top.kind, top.open_idx, i, false)
+                }
+            } else if word == "def" {
+                if !endless.contains(token.span.start) {
+                    let entry = LBStackEntry { kind: .Def, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            } else if word == "class" {
+                let entry = LBStackEntry { kind: .Class, open_idx: i, header_done: false }
+                if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                sp += 1
+            } else if word == "module" {
+                let entry = LBStackEntry { kind: .Module, open_idx: i, header_done: false }
+                if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                sp += 1
+            } else if word == "if" {
+                if !linebreaks_keyword_is_modifier(tokens, i) {
+                    let entry = LBStackEntry { kind: .If, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            } else if word == "unless" {
+                if !linebreaks_keyword_is_modifier(tokens, i) {
+                    let entry = LBStackEntry { kind: .Unless, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            } else if word == "while" {
+                if !linebreaks_keyword_is_modifier(tokens, i) {
+                    let entry = LBStackEntry { kind: .While, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            } else if word == "until" {
+                if !linebreaks_keyword_is_modifier(tokens, i) {
+                    let entry = LBStackEntry { kind: .Until, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            } else if word == "case" {
+                let entry = LBStackEntry { kind: .Case, open_idx: i, header_done: false }
+                if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                sp += 1
+            } else if word == "begin" {
+                let entry = LBStackEntry { kind: .Begin, open_idx: i, header_done: false }
+                if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                sp += 1
+            } else if word == "for" {
+                let entry = LBStackEntry { kind: .For, open_idx: i, header_done: false }
+                if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                sp += 1
+            } else if word == "do" {
+                let loop_do = false
+                if sp > 0 {
+                    let top = stack[sp - 1]
+                    if linebreaks_is_loop_kind(top.kind) && !top.header_done { loop_do = true }
+                }
+                if !loop_do {
+                    let entry = LBStackEntry { kind: .DoBlock, open_idx: i, header_done: false }
+                    if sp < stack.len() { stack[sp] = entry } else { stack.push(entry) }
+                    sp += 1
+                }
+            }
+        } else if token.kind is .Newline || token.text == ";" {
+            if sp > 0 {
+                let top_index = sp - 1
+                if linebreaks_is_loop_kind(stack[top_index].kind) && !stack[top_index].header_done {
+                    stack[top_index].header_done = true
+                }
+            }
+        }
+        i += 1
+    }
+    // Classify curly-brace blocks and attach them to the block list.
+    let j: u64 = 0
+    while j < tokens.len() {
+        if tokens[j].text == "{" && pairs.open_to_close.lookup(j) is .Some(close) {
+            if linebreaks_brace_is_block(tokens, j) {
+                brace_block.insert(j, close)
+                linebreaks_push_block(mut blocks, mut open_to_end, mut end_to_open,
+                                      .DoBlock, j, close, true)
+            }
+        }
+        j += 1
+    }
+    // Sort blocks by source start.
+    if blocks.len() > 1 {
+        let a: u64 = 1
+        while a < blocks.len() {
+            let key = blocks[a]
+            let b = a
+            while b > 0 && blocks[b - 1].open_idx > key.open_idx {
+                blocks[b] = blocks[b - 1]
+                b -= 1
+            }
+            blocks[b] = key
+            a += 1
+        }
+    }
+    LBModel {
+        lines, pairs, blocks,
+        kw_open_to_end: open_to_end,
+        kw_end_to_open: end_to_open,
+        brace_block,
+    }
+}
+
+// Find the end token of a keep-open structure starting at `idx` (or MAX).
+priv fn linebreaks_skip_nested(tokens: [sweep.mainspring.Token], model: LBModel, at: u64) -> u64 {
+    if at >= tokens.len() { return at }
+    let text = tokens[at].text
+    if text == "(" || text == "[" || text == "{" {
+        if model.pairs.open_to_close.lookup(at) is .Some(close) { return close + 1 }
+    }
+    if model.kw_open_to_end.lookup(at) is .Some(close) { return close + 1 }
+    at + 1
+}
+
+@derive(Copy)
+priv struct LBRange {
+    start: u64
+    end: u64
+    first_tok: u64
+    last_tok: u64
+    valid: bool
+}
+
+// Split a delimiter-owned list into elements at top-level commas. Elements
+// exclude commas and trailing/leading trivia. Nested containers and blocks
+// are skipped atomically so commas inside them do not split.
+priv fn linebreaks_split_elements(tokens: [sweep.mainspring.Token], model: LBModel,
+                                  open_idx: u64, close_idx: u64) -> Vec<LBRange> {
+    let out: Vec<LBRange> = []
+    if close_idx >= tokens.len() || open_idx >= close_idx { return out }
+    let i = linebreaks_next_code(tokens, open_idx + 1)
+    let elem_start: u64 = tokens.len()
+    let elem_last: u64 = tokens.len()
+    while i < close_idx {
+        let token = tokens[i]
+        if token.kind is .Comment | .Whitespace | .Newline | .Data { i += 1; continue }
+        if token.text == "," {
+            if elem_start < tokens.len() {
+                out.push(LBRange {
+                    start: tokens[elem_start].span.start,
+                    end: tokens[elem_last].span.end,
+                    first_tok: elem_start, last_tok: elem_last, valid: true,
+                })
+                elem_start = tokens.len()
+                elem_last = tokens.len()
+            }
+            i += 1
+            continue
+        }
+        if elem_start == tokens.len() { elem_start = i }
+        elem_last = i
+        let next = linebreaks_skip_nested(tokens, model, i)
+        if next > i + 1 {
+            // The nested construct's last significant token is the closer.
+            let close_tok = next - 1
+            if close_tok < close_idx {
+                elem_last = close_tok
+            } else {
+                elem_last = close_idx
+            }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    if elem_start < tokens.len() && elem_last < tokens.len() {
+        out.push(LBRange {
+            start: tokens[elem_start].span.start,
+            end: tokens[elem_last].span.end,
+            first_tok: elem_start, last_tok: elem_last, valid: true,
+        })
+    }
+    out
+}
+
+// Split tokens in [first, stop) at top-level commas, like split_elements but
+// without delimiter tokens (for bare parameter and argument lists).
+priv fn linebreaks_split_token_between(tokens: [sweep.mainspring.Token], model: LBModel,
+                                       first: u64, stop: u64) -> Vec<LBRange> {
+    let out: Vec<LBRange> = []
+    let end_limit = std.num.min(stop, tokens.len())
+    if first >= end_limit { return out }
+    let i = linebreaks_next_code(tokens, first)
+    let elem_start: u64 = tokens.len()
+    let elem_last: u64 = tokens.len()
+    let cursor = i
+    while cursor < end_limit {
+        let token = tokens[cursor]
+        if token.kind is .Comment | .Whitespace | .Newline | .Data {
+            cursor += 1
+            continue
+        }
+        if token.text == "," {
+            if elem_start < tokens.len() {
+                out.push(LBRange {
+                    start: tokens[elem_start].span.start,
+                    end: tokens[elem_last].span.end,
+                    first_tok: elem_start, last_tok: elem_last, valid: true,
+                })
+                elem_start = tokens.len()
+                elem_last = tokens.len()
+            }
+            cursor += 1
+            continue
+        }
+        if elem_start == tokens.len() { elem_start = cursor }
+        elem_last = cursor
+        let next = linebreaks_skip_nested(tokens, model, cursor)
+        if next > cursor + 1 {
+            let close_tok = next - 1
+            if close_tok < end_limit { elem_last = close_tok } else { elem_last = end_limit - 1 }
+            cursor = next
+            continue
+        }
+        cursor += 1
+    }
+    if elem_start < tokens.len() && elem_last < tokens.len() {
+        out.push(LBRange {
+            start: tokens[elem_start].span.start,
+            end: tokens[elem_last].span.end,
+            first_tok: elem_start, last_tok: elem_last, valid: true,
+        })
+    }
+    out
+}
+
+priv fn linebreaks_elem_first_line(lines: [LBLine], tokens: [sweep.mainspring.Token], el: LBRange) -> u64 {
+    linebreaks_token_line(lines, tokens, el.first_tok)
+}
+
+priv fn linebreaks_elem_last_line(lines: [LBLine], tokens: [sweep.mainspring.Token], el: LBRange) -> u64 {
+    let line = linebreaks_line_of_offset(lines, el.end)
+    // A non-empty range ending exactly at a line start belongs to the prior line.
+    if line > 0 && el.end > el.start && lines[line].start == el.end { return line - 1 }
+    line
+}
+
+priv fn linebreaks_has_comment_between_lines(lines: [LBLine], comments: [sweep.mainspring.Span],
+                                             from_line: u64, to_line: u64) -> bool {
+    for span in comments {
+        let line = linebreaks_line_of_offset(lines, span.start)
+        if line >= from_line && line < to_line { return true }
+    }
+    false
+}
+
+priv fn linebreaks_comment_on_line(lines: [LBLine], comments: [sweep.mainspring.Span], idx: u64) -> bool {
+    for span in comments {
+        if linebreaks_line_of_offset(lines, span.start) == idx { return true }
+    }
+    false
+}
+
+priv fn linebreaks_comment_starts_on_line(lines: [LBLine], comments: [sweep.mainspring.Span], idx: u64) -> bool {
+    linebreaks_comment_on_line(lines, comments, idx)
+}
+
+priv fn linebreaks_prev_line_ignoring_comments(source: str, lines: [LBLine], line_idx: u64) -> Option<u64> {
+    // Search empty/comments-free non-comment line above line_idx (0-based).
+    if line_idx == 0 { return .None }
+    let at = line_idx
+    while at > 0 {
+        at -= 1
+        if !linebreaks_comment_line(source, lines, at) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn linebreaks_is_access_modifier_word(word: str) -> bool {
+    word == "public" || word == "protected" || word == "private" || word == "module_function"
+}
+
+priv fn linebreaks_is_module_inclusion_word(word: str) -> bool {
+    word == "include" || word == "extend" || word == "prepend"
+}
+
+priv fn linebreaks_count_empty_lines_after(lines: [LBLine], source: str, last_line: u64) -> u64 {
+    // last_line is 1-based line number of last magic comment.
+    let count: u64 = 0
+    while last_line + count < lines.len() {
+        if !linebreaks_line_blank(source, lines, last_line + count) { break }
+        count += 1
+    }
+    count
+}
+
+priv fn linebreaks_edit_newline_pair(source: str, line_idx: u64) -> Option<Edit> {
+    // Replace the line break that ends line_idx with two line breaks.
+    if line_idx >= linebreaks_lines(source).len() { return .None }
+    let lines = linebreaks_lines(source)
+    let line = lines[line_idx]
+    let newline_pos = line.end
+    if newline_pos >= source.len() { return .None }
+    let end = newline_pos + 1
+    if source.byte(newline_pos) == '\r' && end < source.len() && source.byte(end) == '\n' { end += 1 }
+    .Some(Edit { start: newline_pos, end, replacement: "\n\n" })
+}
+
+priv fn linebreaks_is_heredoc_opener(token: sweep.mainspring.Token) -> bool {
+    token.kind is .String && token.dynamic && token.text.starts_with("<<")
+}
+
+// A line may open several heredocs, including in a sibling expression.
+// Their data is emitted in source order immediately after the newline.
+priv fn linebreaks_line_heredoc_data(tokens: [sweep.mainspring.Token], at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 && !(tokens[i - 1].kind is .Newline | .Data) { i -= 1 }
+    let found = false
+    while i < tokens.len() && !(tokens[i].kind is .Newline) {
+        if linebreaks_is_heredoc_opener(tokens[i]) { found = true }
+        i += 1
+    }
+    if !found || i + 1 >= tokens.len() || !(tokens[i + 1].kind is .Data) { return .None }
+    while i + 1 < tokens.len() && tokens[i + 1].kind is .Data { i += 1 }
+    .Some(i)
+}
+
+priv fn linebreaks_statement_heredoc_data(tokens: [sweep.mainspring.Token],
+                                          start_tok: u64, end_tok: u64) -> Option<u64> {
+    let i = end_tok
+    while i >= start_tok && i < tokens.len() {
+        if tokens[i].kind is .Newline | .Data { break }
+        if linebreaks_is_heredoc_opener(tokens[i]) { return linebreaks_line_heredoc_data(tokens, i) }
+        if i == 0 { break }
+        i -= 1
+    }
+    .None
+}
+
+priv fn linebreaks_trim_line_end(source: str, end_byte: u64) -> u64 {
+    let at = std.num.min(end_byte, source.len())
+    if at > 0 && source.byte(at - 1) == '\n' {
+        at -= 1
+        if at > 0 && source.byte(at - 1) == '\r' { return at - 1 }
+        return at
+    }
+    if at > 0 && source.byte(at - 1) == '\r' { return at - 1 }
+    at
+}
+
+priv fn linebreaks_lstrip(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && linebreaks_is_blank_byte(s.byte(at)) { at += 1 }
+    s[at..].clone()
+}
+
+priv fn linebreaks_rstrip(s: str) -> str {
+    let at = s.len()
+    while at > 0 && linebreaks_is_blank_byte(s.byte(at - 1)) { at -= 1 }
+    s[..at].clone()
+}
+
+priv fn linebreaks_char_column(source: str, line_start: u64, offset: u64) -> u64 {
+    let count: u64 = 0
+    let i = line_start
+    while i < offset && i < source.len() {
+        if (source.byte(i) & 0xC0) != 0x80 { count += 1 }
+        i += 1
+    }
+    count
+}

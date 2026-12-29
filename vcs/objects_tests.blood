@@ -1,0 +1,956 @@
+namespace sweep.vcs
+
+priv struct ObjectsTestPackBuilder {
+    body: Vec<u8>
+    oids: Vec<str>
+    offsets: Map<str, u64>
+}
+
+priv struct ObjectsTestPack {
+    pack_path: str
+    idx_path: str
+}
+
+priv fn objects_test_repo(root: str, width: u64) -> Repo {
+    Repo { root: root.clone(), git_dir: "$root/.git", common_dir: "$root/.git", width: width }
+}
+
+priv fn objects_test_digest(width: u64, data: [u8]) -> Vec<u8> {
+    if width == 32 {
+        let h = std.crypto.Sha256.new()
+        h.update(data)
+        return std.enc.hex_decode_vec(std.enc.hex_32(h.finish())) ?? []
+    }
+    let h = std.crypto.Sha1.new()
+    h.update(data)
+    std.enc.hex_decode_vec(std.enc.hex_str(h.finish())) ?? []
+}
+
+priv fn objects_test_hex_raw(oid: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(oid) ?? []
+}
+
+priv fn objects_test_push_u32_be(mut out: Vec<u8>, x: u64) {
+    out.push_byte(((x >> 24) & 0xff).to_u8())
+    out.push_byte(((x >> 16) & 0xff).to_u8())
+    out.push_byte(((x >> 8) & 0xff).to_u8())
+    out.push_byte((x & 0xff).to_u8())
+}
+
+priv fn objects_test_push_u64_be(mut out: Vec<u8>, x: u64) {
+    objects_test_push_u32_be(mut out, x >> 32)
+    objects_test_push_u32_be(mut out, x & 0xffffffff)
+}
+
+priv fn objects_test_write_loose(repo: Repo, kind: str, data: [u8], oid: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = "$kind ${data.len()}\0"
+    let raw: Vec<u8> = []
+    raw.push_str(header)
+    let i: u64 = 0
+    while i < data.len() {
+        raw.push_byte(data[i])
+        i += 1
+    }
+    objects_test_write_loose_raw(repo, oid, raw)?
+}
+
+priv fn objects_test_write_loose_raw(repo: Repo, oid: str, raw: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    let dir = "${repo.common_dir}/objects/${oid[0..2]}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/${oid[2..]}", compressed)?
+}
+
+priv fn objects_test_write_loose_compressed(repo: Repo, oid: str, compressed: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${repo.common_dir}/objects/${oid[0..2]}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/${oid[2..]}", compressed)?
+}
+
+priv fn objects_test_push_pack_header(mut out: Vec<u8>, obj_type: u64, size: u64) {
+    let n = size
+    let first = ((obj_type & 7) << 4) | (n & 0x0f)
+    n = n >> 4
+    if n == 0 {
+        out.push_byte(first.to_u8())
+        return
+    }
+    out.push_byte((first | 0x80).to_u8())
+    while n > 0 {
+        let b = n & 0x7f
+        n = n >> 7
+        if n > 0 {
+            out.push_byte((b | 0x80).to_u8())
+        } else {
+            out.push_byte(b.to_u8())
+        }
+    }
+}
+
+priv fn objects_test_push_ofs(mut out: Vec<u8>, distance: u64) {
+    let bytes: Vec<u8> = []
+    let v = distance
+    bytes.push_byte((v & 0x7f).to_u8())
+    v = v >> 7
+    while v > 0 {
+        v -= 1
+        bytes.push_byte((0x80 | (v & 0x7f)).to_u8())
+        v = v >> 7
+    }
+    bytes.reverse()
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+}
+
+priv fn objects_test_push_bytes(mut out: Vec<u8>, data: [u8]) {
+    let i: u64 = 0
+    while i < data.len() {
+        out.push_byte(data[i])
+        i += 1
+    }
+}
+
+priv fn objects_test_builder() -> ObjectsTestPackBuilder {
+    ObjectsTestPackBuilder {
+        body: Vec.new<u8>(),
+        oids: Vec.new<str>(),
+        offsets: Map.new<str, u64>(),
+    }
+}
+
+priv fn objects_test_record(mut b: ObjectsTestPackBuilder, oid: str, offset: u64) {
+    b.oids.push(oid.clone())
+    b.offsets.insert(oid.clone(), offset)
+}
+
+priv fn objects_test_add_plain(mut b: ObjectsTestPackBuilder, obj_type: u64, raw: [u8], oid: str) -> u64 {
+    let offset = 12 + b.body.len()
+    objects_test_push_pack_header(mut b.body, obj_type, raw.len())
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    objects_test_push_bytes(mut b.body, compressed)
+    objects_test_record(mut b, oid, offset)
+    offset
+}
+
+priv fn objects_test_add_ofs(mut b: ObjectsTestPackBuilder, base_offset: u64, delta: [u8], oid: str) -> u64 {
+    let offset = 12 + b.body.len()
+    objects_test_push_pack_header(mut b.body, 6, delta.len())
+    objects_test_push_ofs(mut b.body, offset - base_offset)
+    let compressed = std.compress.deflate.deflate_zlib(delta)
+    objects_test_push_bytes(mut b.body, compressed)
+    objects_test_record(mut b, oid, offset)
+    offset
+}
+
+priv fn objects_test_add_ref(mut b: ObjectsTestPackBuilder, base_oid: str, delta: [u8], oid: str) -> u64 {
+    let offset = 12 + b.body.len()
+    objects_test_push_pack_header(mut b.body, 7, delta.len())
+    let base_raw = objects_test_hex_raw(base_oid)
+    objects_test_push_bytes(mut b.body, base_raw)
+    let compressed = std.compress.deflate.deflate_zlib(delta)
+    objects_test_push_bytes(mut b.body, compressed)
+    objects_test_record(mut b, oid, offset)
+    offset
+}
+
+priv fn objects_test_finish_pack(b: ObjectsTestPackBuilder, dir: str, name: str, width: u64, large: bool) -> ObjectsTestPack needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full: Vec<u8> = []
+    full.push_str("PACK")
+    objects_test_push_u32_be(mut full, 2)
+    objects_test_push_u32_be(mut full, b.oids.len())
+    objects_test_push_bytes(mut full, b.body)
+    let pack_checksum = objects_test_digest(width, full.view_of())
+    objects_test_push_bytes(mut full, pack_checksum)
+    std.sys.Fs.make_dir_all("$dir/pack")?
+    let pack_path = "$dir/pack/$name.pack"
+    std.sys.Fs.write(pack_path, full)?
+
+    let sorted = b.oids.clone()
+    sorted.sort()
+    let idx: Vec<u8> = []
+    idx.push_byte(0xff)
+    idx.push_str("tOc")
+    objects_test_push_u32_be(mut idx, 2)
+    let counts: Vec<u64> = std.Vec.filled(256, 0)
+    let n: u64 = 0
+    while n < sorted.len() {
+        let raw = objects_test_hex_raw(sorted[n])
+        if !raw.is_empty() { counts[raw[0].to_u64()] += 1 }
+        n += 1
+    }
+    let cum: u64 = 0
+    let f: u64 = 0
+    while f < 256 {
+        cum += counts[f]
+        objects_test_push_u32_be(mut idx, cum)
+        f += 1
+    }
+    n = 0
+    while n < sorted.len() {
+        let raw = objects_test_hex_raw(sorted[n])
+        objects_test_push_bytes(mut idx, raw)
+        n += 1
+    }
+    n = 0
+    while n < sorted.len() * 4 {
+        idx.push_byte(0)
+        n += 1
+    }
+    let large_vals: Vec<u64> = []
+    n = 0
+    while n < sorted.len() {
+        let off = b.offsets.get_cloned(sorted[n].clone()) ?? 0
+        if large {
+            objects_test_push_u32_be(mut idx, 0x80000000 | n)
+            large_vals.push(off)
+        } else {
+            objects_test_push_u32_be(mut idx, off)
+        }
+        n += 1
+    }
+    if large {
+        n = 0
+        while n < large_vals.len() {
+            objects_test_push_u64_be(mut idx, large_vals[n])
+            n += 1
+        }
+    }
+    objects_test_push_bytes(mut idx, pack_checksum)
+    let idx_checksum = objects_test_digest(width, idx.view_of())
+    objects_test_push_bytes(mut idx, idx_checksum)
+    let idx_path = "$dir/pack/$name.idx"
+    std.sys.Fs.write(idx_path, idx)?
+    ObjectsTestPack { pack_path: pack_path, idx_path: idx_path }
+}
+
+priv fn objects_test_push_delta_varint(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    out.push_byte((v & 0x7f).to_u8())
+}
+
+priv fn objects_test_push_insert(mut out: Vec<u8>, data: [u8]) {
+    let pos: u64 = 0
+    while pos < data.len() {
+        let take = std.num.min(127, data.len() - pos)
+        out.push_byte(take.to_u8())
+        let i = pos
+        while i < pos + take {
+            out.push_byte(data[i])
+            i += 1
+        }
+        pos += take
+    }
+}
+
+priv fn objects_test_delta_insert(source_size: u64, target: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    objects_test_push_delta_varint(mut out, source_size)
+    objects_test_push_delta_varint(mut out, target.len())
+    objects_test_push_insert(mut out, target)
+    out
+}
+
+priv fn objects_test_delta_copy_insert(source_size: u64, target_size: u64, offset: u64, size: u64, insert: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    objects_test_push_delta_varint(mut out, source_size)
+    objects_test_push_delta_varint(mut out, target_size)
+    let operands: Vec<u8> = []
+    let cmd: u64 = 0x80
+    let i: u64 = 0
+    while i < 4 {
+        let b = (offset >> (i * 8)) & 0xff
+        if b != 0 {
+            cmd = cmd | (1 << i)
+            operands.push_byte(b.to_u8())
+        }
+        i += 1
+    }
+    if size != 0x10000 {
+        let j: u64 = 0
+        while j < 3 {
+            let b = (size >> (j * 8)) & 0xff
+            if b != 0 {
+                cmd = cmd | (1 << (4 + j))
+                operands.push_byte(b.to_u8())
+            }
+            j += 1
+        }
+    }
+    out.push_byte(cmd.to_u8())
+    objects_test_push_bytes(mut out, operands)
+    objects_test_push_insert(mut out, insert)
+    out
+}
+
+priv fn objects_test_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn objects_test_option_is(opt: Option<str>, want: str) -> bool {
+    if opt is .Some(value) { return value == want }
+    false
+}
+
+priv fn objects_test_payload(seed: str, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block: u64 = 0
+    while out.len() < len {
+        let digest = std.hash.blake3(std.bytes.of_str("$seed-$block"))
+        let j: u64 = 0
+        while j < 32 && out.len() < len {
+            out.push_byte(digest[j])
+            j += 1
+        }
+        block += 1
+    }
+    out
+}
+
+priv fn objects_test_patch_file(path: str, at: u64, value: u8) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert at < bytes.len()
+    bytes[at] = value
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "objects reads loose blobs for SHA1 and SHA256 and resolves unique prefixes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-loose")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+        let data = std.bytes.of_str("hello\n")
+        let oid = object_id(repo, "blob", data)
+        assert oid == "ce013625030ba8dba906f756967f9e9ca394464a"
+        objects_test_write_loose(repo, "blob", data, oid)?
+        let got = read_object(repo, oid)
+        assert got.problem.is_empty()
+        assert got.kind == "blob"
+        assert objects_test_bytes_equal(got.data, data)
+        assert objects_test_option_is(resolve_prefix(repo, oid[0..7]), oid)
+        assert objects_test_option_is(resolve_prefix(repo, oid[0..39]), oid)
+        assert resolve_prefix(repo, "ffffffffffffffffffffffffffffffffffffffff").is_none()
+        assert resolve_prefix(repo, "").is_none()
+        assert resolve_prefix(repo, "CE013625030BA8DBA906F756967F9E9CA394464A").is_none()
+        assert resolve_prefix(repo, "xyz").is_none()
+        assert resolve_prefix(repo, "${oid}0").is_none()
+
+        let first = oid.byte(0)
+        let second_oid = ""
+        let attempt: u64 = 0
+        while attempt < 100000 && second_oid.is_empty() {
+            let candidate = std.bytes.of_str("collision-$attempt")
+            let cid = object_id(repo, "blob", candidate)
+            if cid.byte(0) == first && cid != oid {
+                objects_test_write_loose(repo, "blob", candidate, cid)?
+                second_oid = cid
+            }
+            attempt += 1
+        }
+        assert !second_oid.is_empty()
+        assert resolve_prefix(repo, oid[0..1]).is_none()
+
+        assert !read_object(repo, "XYZ").problem.is_empty()
+        assert !read_object(repo, "CE013625030BA8DBA906F756967F9E9CA394464A").problem.is_empty()
+        assert !read_object(repo, oid[0..39].clone()).problem.is_empty()
+
+        let repo256 = objects_test_repo(root, 32)
+        let data256 = std.bytes.of_str("sha256 loose object\n")
+        let oid256 = object_id(repo256, "tree", data256)
+        assert oid256.len() == 64
+        objects_test_write_loose(repo256, "tree", data256, oid256)?
+        let got256 = read_object(repo256, oid256)
+        assert got256.problem.is_empty()
+        assert got256.kind == "tree"
+        assert objects_test_bytes_equal(got256.data, data256)
+        assert objects_test_option_is(resolve_prefix(repo256, oid256[0..13]), oid256)
+        assert !read_object(repo256, oid256[0..63].clone()).problem.is_empty()
+
+        let bad_repo = objects_test_repo(root, 16)
+        assert !read_object(bad_repo, oid256).problem.is_empty()
+        assert resolve_prefix(bad_repo, "abc").is_none()
+    }
+}
+
+test "objects reads v2 packs with plain, ofs-delta, ref-delta and chained deltas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-pack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+        let base = std.bytes.of_str("base content for delta\n")
+        let base_oid = object_id(repo, "blob", base)
+        let tail1 = std.bytes.of_str("\ntail one\n")
+        let target1: Vec<u8> = []
+        objects_test_push_bytes(mut target1, base)
+        objects_test_push_bytes(mut target1, tail1)
+        let target1_oid = object_id(repo, "blob", target1)
+        let tail2 = std.bytes.of_str(" ref tail")
+        let target2: Vec<u8> = []
+        objects_test_push_bytes(mut target2, base)
+        objects_test_push_bytes(mut target2, tail2)
+        let target2_oid = object_id(repo, "blob", target2)
+        let tail3 = std.bytes.of_str(" more")
+        let target3: Vec<u8> = []
+        objects_test_push_bytes(mut target3, target1)
+        objects_test_push_bytes(mut target3, tail3)
+        let target3_oid = object_id(repo, "blob", target3)
+
+        let b = objects_test_builder()
+        let base_offset = objects_test_add_plain(mut b, 3, base, base_oid)
+        let delta1 = objects_test_delta_copy_insert(base.len(), target1.len(), 0, base.len(), tail1)
+        let off1 = objects_test_add_ofs(mut b, base_offset, delta1, target1_oid)
+        let delta2 = objects_test_delta_copy_insert(base.len(), target2.len(), 0, base.len(), tail2)
+        let _ = objects_test_add_ref(mut b, base_oid, delta2, target2_oid)
+        let delta3 = objects_test_delta_copy_insert(target1.len(), target3.len(), 0, target1.len(), tail3)
+        let _ = objects_test_add_ref(mut b, target1_oid, delta3, target3_oid)
+        let delta4 = objects_test_delta_insert(target1.len(), tail1)
+        let _ = objects_test_add_ofs(mut b, off1, delta4, object_id(repo, "blob", tail1))
+        let _ = objects_test_finish_pack(b, "$root/.git/objects", "pack-one", 20, false)?
+
+        let got_base = read_object(repo, base_oid)
+        assert got_base.problem.is_empty()
+        assert objects_test_bytes_equal(got_base.data, base)
+        let got1 = read_object(repo, target1_oid)
+        assert got1.problem.is_empty()
+        assert objects_test_bytes_equal(got1.data, target1)
+        let got2 = read_object(repo, target2_oid)
+        assert got2.problem.is_empty()
+        assert objects_test_bytes_equal(got2.data, target2)
+        let got3 = read_object(repo, target3_oid)
+        assert got3.problem.is_empty()
+        assert objects_test_bytes_equal(got3.data, target3)
+        let got4_oid = object_id(repo, "blob", tail1)
+        let got4 = read_object(repo, got4_oid)
+        assert got4.problem.is_empty()
+        assert objects_test_bytes_equal(got4.data, tail1)
+        assert objects_test_option_is(resolve_prefix(repo, target1_oid[0..8]), target1_oid)
+        assert objects_test_option_is(resolve_prefix(repo, target3_oid), target3_oid)
+        assert resolve_prefix(repo, "0000000000000000000000000000000000000000").is_none()
+
+        let b2 = objects_test_builder()
+        let extra_data = std.bytes.of_str("large offset plain object\n")
+        let extra_oid = object_id(repo, "blob", extra_data)
+        let _ = objects_test_add_plain(mut b2, 3, extra_data, extra_oid)
+        let second_data = std.bytes.of_str("second large offset object\n")
+        let second_oid = object_id(repo, "blob", second_data)
+        let _ = objects_test_add_plain(mut b2, 3, second_data, second_oid)
+        let _ = objects_test_finish_pack(b2, "$root/.git/objects", "pack-two", 20, true)?
+        let got_extra = read_object(repo, extra_oid)
+        assert got_extra.problem.is_empty()
+        assert objects_test_bytes_equal(got_extra.data, extra_data)
+        let got_second = read_object(repo, second_oid)
+        assert got_second.problem.is_empty()
+        assert objects_test_bytes_equal(got_second.data, second_data)
+        assert objects_test_option_is(resolve_prefix(repo, extra_oid[0..6]), extra_oid)
+    }
+}
+
+test "objects reads SHA256 packs with 32-byte names, ref deltas and large offsets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-pack256")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 32)
+        let base = std.bytes.of_str("sha256 packed base\n")
+        let base_oid = object_id(repo, "blob", base)
+        let tail = std.bytes.of_str("\nwith delta")
+        let target: Vec<u8> = []
+        objects_test_push_bytes(mut target, base)
+        objects_test_push_bytes(mut target, tail)
+        let target_oid = object_id(repo, "blob", target)
+        let b = objects_test_builder()
+        let base_offset = objects_test_add_plain(mut b, 3, base, base_oid)
+        let delta = objects_test_delta_copy_insert(base.len(), target.len(), 0, base.len(), tail)
+        let _ = objects_test_add_ofs(mut b, base_offset, delta, target_oid)
+        let delta2 = objects_test_delta_insert(base.len(), tail)
+        let oid2 = object_id(repo, "blob", tail)
+        let _ = objects_test_add_ref(mut b, base_oid, delta2, oid2)
+        let _ = objects_test_finish_pack(b, "$root/.git/objects", "pack-sha256", 32, true)?
+        let got = read_object(repo, target_oid)
+        assert got.problem.is_empty()
+        assert objects_test_bytes_equal(got.data, target)
+        let got2 = read_object(repo, oid2)
+        assert got2.problem.is_empty()
+        assert objects_test_bytes_equal(got2.data, tail)
+        assert objects_test_option_is(resolve_prefix(repo, target_oid[0..9]), target_oid)
+        assert resolve_prefix(repo, "0000000000000000000000000000000000000000000000000000000000000000").is_none()
+    }
+}
+
+test "objects rejects corrupt loose objects and pack metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+        let good = std.bytes.of_str("good\n")
+        let good_oid = object_id(repo, "blob", good)
+
+        let bad_zlib: Vec<u8> = [1, 2, 3, 4]
+        objects_test_write_loose_compressed(repo, good_oid, bad_zlib)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let bad_header = std.bytes.of_str("blob 99\0abc")
+        objects_test_write_loose_raw(repo, good_oid, bad_header)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let bad_type = std.bytes.of_str("widget 2\0ab")
+        objects_test_write_loose_raw(repo, good_oid, bad_type)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let no_nul = std.bytes.of_str("blob 1 null-less")
+        objects_test_write_loose_raw(repo, good_oid, no_nul)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let mismatch = std.bytes.of_str("blob 5\0abc")
+        objects_test_write_loose_raw(repo, good_oid, mismatch)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let wrong_hash = std.bytes.of_str("blob 5\0other")
+        objects_test_write_loose_raw(repo, good_oid, wrong_hash)?
+        assert !read_object(repo, good_oid).problem.is_empty()
+
+        let packed_data = std.bytes.of_str("packed corruption target\n")
+        let packed_oid = object_id(repo, "blob", packed_data)
+        let b = objects_test_builder()
+        let _ = objects_test_add_plain(mut b, 3, packed_data, packed_oid)
+        let pack = objects_test_finish_pack(b, "$root/.git/objects", "pack-bad", 20, false)?
+        let original_pack = std.sys.Fs.read(pack.pack_path)?
+        let original_idx = std.sys.Fs.read(pack.idx_path)?
+
+        objects_test_patch_file(pack.idx_path, 0, 0)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        assert resolve_prefix(repo, packed_oid[0..8]).is_none()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        objects_test_patch_file(pack.idx_path, 7, 1)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        let truncated_idx = original_idx.slice(0, original_idx.len() - 1)
+        std.sys.Fs.write(pack.idx_path, truncated_idx)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        objects_test_patch_file(pack.idx_path, 8, 5)?
+        objects_test_patch_file(pack.idx_path, 12, 0)?
+        objects_test_patch_file(pack.idx_path, 16, 0)?
+        objects_test_patch_file(pack.idx_path, 20, 0)?
+        objects_test_patch_file(pack.idx_path, 24, 0)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        let offsets_off = 8 + 1024 + 20 + 4
+        objects_test_patch_file(pack.idx_path, offsets_off, 0)?
+        objects_test_patch_file(pack.idx_path, offsets_off + 1, 0)?
+        objects_test_patch_file(pack.idx_path, offsets_off + 2, 0)?
+        objects_test_patch_file(pack.idx_path, offsets_off + 3, 0)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        objects_test_patch_file(pack.idx_path, offsets_off, 0x80)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.idx_path, original_idx)?
+
+        objects_test_patch_file(pack.pack_path, 0, 88)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+
+        objects_test_patch_file(pack.pack_path, 4, 0)?
+        objects_test_patch_file(pack.pack_path, 7, 1)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+
+        objects_test_patch_file(pack.pack_path, 8, 0)?
+        objects_test_patch_file(pack.pack_path, 9, 0)?
+        objects_test_patch_file(pack.pack_path, 10, 0)?
+        objects_test_patch_file(pack.pack_path, 11, 0)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+
+        objects_test_patch_file(pack.pack_path, 12, 0x50)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+
+        objects_test_patch_file(pack.pack_path, 12, 0x32)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+
+        let short_pack = original_pack.slice(0, 12)
+        std.sys.Fs.write(pack.pack_path, short_pack)?
+        assert !read_object(repo, packed_oid).problem.is_empty()
+        std.sys.Fs.write(pack.pack_path, original_pack)?
+        assert read_object(repo, packed_oid).problem.is_empty()
+    }
+}
+
+test "objects rejects malformed deltas, delta cycles and excessive depth" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-delta-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+        let base = std.bytes.of_str("0123456789abcdefghij\n")
+        let base_oid = object_id(repo, "blob", base)
+        let fake_oid = object_id(repo, "blob", std.bytes.of_str("fake target"))
+
+        let b = objects_test_builder()
+        let base_offset = objects_test_add_plain(mut b, 3, base, base_oid)
+        let bad_source = objects_test_delta_copy_insert(base.len() + 1, 4, 0, 4, [])
+        let _ = objects_test_add_ofs(mut b, base_offset, bad_source, fake_oid)
+        let _ = objects_test_finish_pack(b, "$root/.git/objects", "pack-delta-one", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-one.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-one.pack")?
+
+        let b2 = objects_test_builder()
+        let base_offset2 = objects_test_add_plain(mut b2, 3, base, base_oid)
+        let empty_delta: Vec<u8> = []
+        let _ = objects_test_add_ofs(mut b2, base_offset2, empty_delta, fake_oid)
+        let _ = objects_test_finish_pack(b2, "$root/.git/objects", "pack-delta-two", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-two.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-two.pack")?
+
+        let b3 = objects_test_builder()
+        let base_offset3 = objects_test_add_plain(mut b3, 3, base, base_oid)
+        let invalid_cmd: Vec<u8> = []
+        objects_test_push_delta_varint(mut invalid_cmd, base.len())
+        objects_test_push_delta_varint(mut invalid_cmd, 1)
+        invalid_cmd.push_byte(0)
+        let _ = objects_test_add_ofs(mut b3, base_offset3, invalid_cmd, fake_oid)
+        let _ = objects_test_finish_pack(b3, "$root/.git/objects", "pack-delta-three", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-three.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-three.pack")?
+
+        let b4 = objects_test_builder()
+        let base_offset4 = objects_test_add_plain(mut b4, 3, base, base_oid)
+        let copy_oob = objects_test_delta_copy_insert(base.len(), 4, base.len(), 4, [])
+        let _ = objects_test_add_ofs(mut b4, base_offset4, copy_oob, fake_oid)
+        let _ = objects_test_finish_pack(b4, "$root/.git/objects", "pack-delta-four", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-four.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-four.pack")?
+
+        let b5 = objects_test_builder()
+        let base_offset5 = objects_test_add_plain(mut b5, 3, base, base_oid)
+        let target_mismatch = objects_test_delta_copy_insert(base.len(), 5, 0, 4, [])
+        let _ = objects_test_add_ofs(mut b5, base_offset5, target_mismatch, fake_oid)
+        let _ = objects_test_finish_pack(b5, "$root/.git/objects", "pack-delta-five", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-five.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-delta-five.pack")?
+
+        let b6 = objects_test_builder()
+        let _ = objects_test_add_ref(mut b6, fake_oid, objects_test_delta_insert(0, std.bytes.of_str("x")), fake_oid)
+        let _ = objects_test_finish_pack(b6, "$root/.git/objects", "pack-cycle-one", 20, false)?
+        assert !read_object(repo, fake_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-cycle-one.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-cycle-one.pack")?
+
+        let oid_a = object_id(repo, "blob", std.bytes.of_str("cycle a"))
+        let oid_b = object_id(repo, "blob", std.bytes.of_str("cycle b"))
+        let b7 = objects_test_builder()
+        let _ = objects_test_add_ref(mut b7, oid_b, objects_test_delta_insert(0, std.bytes.of_str("a")), oid_a)
+        let _ = objects_test_add_ref(mut b7, oid_a, objects_test_delta_insert(0, std.bytes.of_str("b")), oid_b)
+        let _ = objects_test_finish_pack(b7, "$root/.git/objects", "pack-cycle-two", 20, false)?
+        assert !read_object(repo, oid_a).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-cycle-two.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-cycle-two.pack")?
+
+        let b8 = objects_test_builder()
+        let deep_base = object_id(repo, "blob", std.bytes.of_str("deep base"))
+        let _ = objects_test_add_plain(mut b8, 3, std.bytes.of_str("deep base"), deep_base)
+        let previous = deep_base
+        let i: u64 = 0
+        while i < 70 {
+            let oid = object_id(repo, "blob", std.bytes.of_str("deep-$i"))
+            let _ = objects_test_add_ref(mut b8, previous, objects_test_delta_insert(9, std.bytes.of_str("x")), oid)
+            previous = oid
+            i += 1
+        }
+        let _ = objects_test_finish_pack(b8, "$root/.git/objects", "pack-deep", 20, false)?
+        assert !read_object(repo, previous).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-deep.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-deep.pack")?
+
+        let b9 = objects_test_builder()
+        let base_offset9 = objects_test_add_plain(mut b9, 3, base, base_oid)
+        let ok_delta = objects_test_delta_copy_insert(base.len(), 4, 0, 4, [])
+        let ok_oid = object_id(repo, "blob", std.bytes.of_str("0123"))
+        let at9 = objects_test_add_ofs(mut b9, base_offset9, ok_delta, ok_oid)
+        let _ = objects_test_finish_pack(b9, "$root/.git/objects", "pack-ofs-bad", 20, false)?
+        let pack9 = "$root/.git/objects/pack/pack-ofs-bad.pack"
+        // The delta header is one byte at at9; its ofs distance byte follows.
+        objects_test_patch_file(pack9, at9 + 1, 0)?
+        assert !read_object(repo, ok_oid).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-ofs-bad.idx")?
+        std.sys.Fs.remove(pack9)?
+
+        let b10 = objects_test_builder()
+        let base_offset10 = objects_test_add_plain(mut b10, 3, base, base_oid)
+        let ok_delta10 = objects_test_delta_copy_insert(base.len(), 4, 0, 4, [])
+        let ok_oid10 = object_id(repo, "blob", std.bytes.of_str("0123"))
+        let _ = objects_test_add_ofs(mut b10, base_offset10, ok_delta10, ok_oid10)
+        let pack10 = objects_test_finish_pack(b10, "$root/.git/objects", "pack-size-bad", 20, false)?
+        objects_test_patch_file(pack10.pack_path, 12, 0x35)?
+        assert !read_object(repo, ok_oid10).problem.is_empty()
+        std.sys.Fs.remove(pack10.idx_path)?
+        std.sys.Fs.remove(pack10.pack_path)?
+    }
+}
+
+test "objects reads empty, large, multi-kind and multi-byte ofs-delta packed objects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-large")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+        let empty: Vec<u8> = []
+        let empty_oid = object_id(repo, "blob", empty)
+        assert empty_oid == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        let large = objects_test_payload("large", 20000)
+        let large_oid = object_id(repo, "blob", large)
+        let commit_data = objects_test_payload("commit", 200)
+        let commit_oid = object_id(repo, "commit", commit_data)
+        let tree_data = objects_test_payload("tree", 100)
+        let tree_oid = object_id(repo, "tree", tree_data)
+        let tag_data = objects_test_payload("tag", 80)
+        let tag_oid = object_id(repo, "tag", tag_data)
+
+        let base = std.bytes.of_str("ofs base data\n")
+        let base_oid = object_id(repo, "blob", base)
+        let filler = objects_test_payload("filler", 500)
+        let filler_oid = object_id(repo, "blob", filler)
+        let tail = std.bytes.of_str("\noffset tail")
+        let target: Vec<u8> = []
+        objects_test_push_bytes(mut target, base)
+        objects_test_push_bytes(mut target, tail)
+        let target_oid = object_id(repo, "blob", target)
+
+        let base2 = objects_test_payload("delta-base", 20000)
+        let base2_oid = object_id(repo, "blob", base2)
+        let tail2 = std.bytes.of_str("large delta tail")
+        let target2: Vec<u8> = []
+        objects_test_push_bytes(mut target2, base2)
+        objects_test_push_bytes(mut target2, tail2)
+        let target2_oid = object_id(repo, "blob", target2)
+
+        let base3 = objects_test_payload("copy-64k", 65536)
+        let base3_oid = object_id(repo, "blob", base3)
+        let tail3 = std.bytes.of_str("!")
+        let target3: Vec<u8> = []
+        objects_test_push_bytes(mut target3, base3)
+        objects_test_push_bytes(mut target3, tail3)
+        let target3_oid = object_id(repo, "blob", target3)
+
+        let b = objects_test_builder()
+        let _ = objects_test_add_plain(mut b, 3, empty, empty_oid)
+        let _ = objects_test_add_plain(mut b, 3, large, large_oid)
+        let _ = objects_test_add_plain(mut b, 1, commit_data, commit_oid)
+        let _ = objects_test_add_plain(mut b, 2, tree_data, tree_oid)
+        let _ = objects_test_add_plain(mut b, 4, tag_data, tag_oid)
+        let base_offset = objects_test_add_plain(mut b, 3, base, base_oid)
+        let _ = objects_test_add_plain(mut b, 3, filler, filler_oid)
+        let delta = objects_test_delta_copy_insert(base.len(), target.len(), 0, base.len(), tail)
+        let _ = objects_test_add_ofs(mut b, base_offset, delta, target_oid)
+        let base2_offset = objects_test_add_plain(mut b, 3, base2, base2_oid)
+        let delta2 = objects_test_delta_copy_insert(base2.len(), target2.len(), 0, base2.len(), tail2)
+        let _ = objects_test_add_ofs(mut b, base2_offset, delta2, target2_oid)
+        let _ = objects_test_add_plain(mut b, 3, base3, base3_oid)
+        let delta3 = objects_test_delta_copy_insert(base3.len(), target3.len(), 0, 0x10000, tail3)
+        let _ = objects_test_add_ref(mut b, base3_oid, delta3, target3_oid)
+        let pack = objects_test_finish_pack(b, "$root/.git/objects", "pack-large", 20, false)?
+
+        let got_empty = read_object(repo, empty_oid)
+        assert got_empty.problem.is_empty()
+        assert got_empty.kind == "blob"
+        assert got_empty.data.is_empty()
+        let got_large = read_object(repo, large_oid)
+        assert got_large.problem.is_empty()
+        assert got_large.kind == "blob"
+        assert objects_test_bytes_equal(got_large.data, large)
+        let got_commit = read_object(repo, commit_oid)
+        assert got_commit.problem.is_empty()
+        assert got_commit.kind == "commit"
+        assert objects_test_bytes_equal(got_commit.data, commit_data)
+        let got_tree = read_object(repo, tree_oid)
+        assert got_tree.problem.is_empty()
+        assert got_tree.kind == "tree"
+        assert objects_test_bytes_equal(got_tree.data, tree_data)
+        let got_tag = read_object(repo, tag_oid)
+        assert got_tag.problem.is_empty()
+        assert got_tag.kind == "tag"
+        assert objects_test_bytes_equal(got_tag.data, tag_data)
+        let got_target = read_object(repo, target_oid)
+        assert got_target.problem.is_empty()
+        assert objects_test_bytes_equal(got_target.data, target)
+        let got_target2 = read_object(repo, target2_oid)
+        assert got_target2.problem.is_empty()
+        assert objects_test_bytes_equal(got_target2.data, target2)
+        let got_target3 = read_object(repo, target3_oid)
+        assert got_target3.problem.is_empty()
+        assert objects_test_bytes_equal(got_target3.data, target3)
+        assert objects_test_option_is(resolve_prefix(repo, large_oid[0..8]), large_oid)
+        assert objects_test_option_is(resolve_prefix(repo, target3_oid[0..8]), target3_oid)
+
+        // Duplicate same object in loose storage must not make a prefix ambiguous.
+        objects_test_write_loose(repo, "blob", large, large_oid)?
+        assert objects_test_option_is(resolve_prefix(repo, large_oid[0..8]), large_oid)
+        assert read_object(repo, large_oid).problem.is_empty()
+
+        // Pack version 3 is accepted.
+        objects_test_patch_file(pack.pack_path, 7, 3)?
+        assert read_object(repo, tree_oid).problem.is_empty()
+        std.sys.Fs.remove(pack.idx_path)?
+        std.sys.Fs.remove(pack.pack_path)?
+
+        // Ambiguous one-nibble prefix inside one index.
+        let first = tree_oid.byte(0)
+        let other_data: Vec<u8> = []
+        let other_oid = ""
+        let attempt: u64 = 0
+        while attempt < 100000 && other_oid.is_empty() {
+            let candidate = objects_test_payload("ambig-$attempt", 12)
+            let cid = object_id(repo, "blob", candidate)
+            if cid.byte(0) == first && cid != tree_oid {
+                other_data = candidate
+                other_oid = cid
+            }
+            attempt += 1
+        }
+        assert !other_oid.is_empty()
+        let b2 = objects_test_builder()
+        let _ = objects_test_add_plain(mut b2, 2, tree_data, tree_oid)
+        let _ = objects_test_add_plain(mut b2, 3, other_data, other_oid)
+        let _ = objects_test_finish_pack(b2, "$root/.git/objects", "pack-ambig", 20, false)?
+        assert resolve_prefix(repo, tree_oid[0..1]).is_none()
+    }
+}
+
+test "objects resolves ref-delta bases across packs and loose objects and rejects more bad deltas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sweep-objects-cross")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let repo = objects_test_repo(root, 20)
+
+        let base = std.bytes.of_str("cross pack base data\n")
+        let base_oid = object_id(repo, "blob", base)
+        let tail = std.bytes.of_str(" cross tail")
+        let target: Vec<u8> = []
+        objects_test_push_bytes(mut target, base)
+        objects_test_push_bytes(mut target, tail)
+        let target_oid = object_id(repo, "blob", target)
+        let b1 = objects_test_builder()
+        let _ = objects_test_add_plain(mut b1, 3, base, base_oid)
+        let _ = objects_test_finish_pack(b1, "$root/.git/objects", "pack-cross-base", 20, false)?
+        let b2 = objects_test_builder()
+        let delta = objects_test_delta_copy_insert(base.len(), target.len(), 0, base.len(), tail)
+        let _ = objects_test_add_ref(mut b2, base_oid, delta, target_oid)
+        let _ = objects_test_finish_pack(b2, "$root/.git/objects", "pack-cross-delta", 20, false)?
+        let got = read_object(repo, target_oid)
+        assert got.problem.is_empty()
+        assert objects_test_bytes_equal(got.data, target)
+
+        let loose_base = std.bytes.of_str("loose delta base\n")
+        let loose_oid = object_id(repo, "blob", loose_base)
+        let loose_tail = std.bytes.of_str(" loose tail")
+        let loose_target: Vec<u8> = []
+        objects_test_push_bytes(mut loose_target, loose_base)
+        objects_test_push_bytes(mut loose_target, loose_tail)
+        let loose_target_oid = object_id(repo, "blob", loose_target)
+        objects_test_write_loose(repo, "blob", loose_base, loose_oid)?
+        let b3 = objects_test_builder()
+        let loose_delta = objects_test_delta_copy_insert(loose_base.len(), loose_target.len(), 0, loose_base.len(), loose_tail)
+        let _ = objects_test_add_ref(mut b3, loose_oid, loose_delta, loose_target_oid)
+        let _ = objects_test_finish_pack(b3, "$root/.git/objects", "pack-loose-delta", 20, false)?
+        let got_loose = read_object(repo, loose_target_oid)
+        assert got_loose.problem.is_empty()
+        assert objects_test_bytes_equal(got_loose.data, loose_target)
+
+        let empty_target: Vec<u8> = []
+        let empty_oid = object_id(repo, "blob", empty_target)
+        let b4 = objects_test_builder()
+        let base4_offset = objects_test_add_plain(mut b4, 3, base, base_oid)
+        let zero_delta: Vec<u8> = []
+        objects_test_push_delta_varint(mut zero_delta, base.len())
+        objects_test_push_delta_varint(mut zero_delta, 0)
+        let _ = objects_test_add_ofs(mut b4, base4_offset, zero_delta, empty_oid)
+        let _ = objects_test_finish_pack(b4, "$root/.git/objects", "pack-empty-delta", 20, false)?
+        let got_empty = read_object(repo, empty_oid)
+        assert got_empty.problem.is_empty()
+        assert got_empty.kind == "blob"
+        assert got_empty.data.is_empty()
+
+        let fake = object_id(repo, "blob", std.bytes.of_str("bad delta fake"))
+        let b5 = objects_test_builder()
+        let base5 = objects_test_add_plain(mut b5, 3, base, base_oid)
+        let too_big: Vec<u8> = []
+        objects_test_push_delta_varint(mut too_big, base.len())
+        objects_test_push_delta_varint(mut too_big, 67108865)
+        let _ = objects_test_add_ofs(mut b5, base5, too_big, fake)
+        let _ = objects_test_finish_pack(b5, "$root/.git/objects", "pack-too-big", 20, false)?
+        assert !read_object(repo, fake).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-too-big.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-too-big.pack")?
+
+        let b6 = objects_test_builder()
+        let base6 = objects_test_add_plain(mut b6, 3, base, base_oid)
+        let truncated_insert: Vec<u8> = []
+        objects_test_push_delta_varint(mut truncated_insert, base.len())
+        objects_test_push_delta_varint(mut truncated_insert, 5)
+        truncated_insert.push_byte(10)
+        truncated_insert.push_byte(65)
+        let _ = objects_test_add_ofs(mut b6, base6, truncated_insert, fake)
+        let _ = objects_test_finish_pack(b6, "$root/.git/objects", "pack-trunc-insert", 20, false)?
+        assert !read_object(repo, fake).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-trunc-insert.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-trunc-insert.pack")?
+
+        let b7 = objects_test_builder()
+        let base7 = objects_test_add_plain(mut b7, 3, base, base_oid)
+        let truncated_copy: Vec<u8> = []
+        objects_test_push_delta_varint(mut truncated_copy, base.len())
+        objects_test_push_delta_varint(mut truncated_copy, 4)
+        truncated_copy.push_byte(0x81)
+        let _ = objects_test_add_ofs(mut b7, base7, truncated_copy, fake)
+        let _ = objects_test_finish_pack(b7, "$root/.git/objects", "pack-trunc-copy", 20, false)?
+        assert !read_object(repo, fake).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-trunc-copy.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-trunc-copy.pack")?
+
+        let b8 = objects_test_builder()
+        let base8 = objects_test_add_plain(mut b8, 3, base, base_oid)
+        let over_target = objects_test_delta_copy_insert(base.len(), 3, 0, 4, [])
+        let _ = objects_test_add_ofs(mut b8, base8, over_target, fake)
+        let _ = objects_test_finish_pack(b8, "$root/.git/objects", "pack-over-target", 20, false)?
+        assert !read_object(repo, fake).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-over-target.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-over-target.pack")?
+
+        let b9 = objects_test_builder()
+        let base9 = objects_test_add_plain(mut b9, 3, base, base_oid)
+        let bad_varint: Vec<u8> = [0x80]
+        let _ = objects_test_add_ofs(mut b9, base9, bad_varint, fake)
+        let _ = objects_test_finish_pack(b9, "$root/.git/objects", "pack-bad-varint", 20, false)?
+        assert !read_object(repo, fake).problem.is_empty()
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-bad-varint.idx")?
+        std.sys.Fs.remove("$root/.git/objects/pack/pack-bad-varint.pack")?
+    }
+}

@@ -1,0 +1,162 @@
+namespace sweep
+
+priv fn specsetup_move(ctx: RuleContext, n: SpecsetupNode, target: SpecsetupNode, lines: Vec<u64>, after: bool, mut d: Diagnostic) {
+    if target.last >= n.line { return }
+    let first_line = n.line
+    while first_line > target.last + 1 {
+        let preceding = ctx.source[lines[first_line - 1]..lines[first_line]].trim()
+        if !preceding.starts_with("#") { break }
+        first_line -= 1
+    }
+    let start = lines[first_line]
+    let end = lines.get_cloned(n.last + 1) ?? ctx.source.len()
+    let text = ctx.source[start..specsetup_eol(ctx, lines, n.last)]
+    let at = if after { specsetup_eol(ctx, lines, target.last) } else { lines[target.line] }
+    let insert = if after { "\n$text" } else { "$text\n" }
+    d.edit = .Some(Edit { start: at, end, replacement: "$insert${ctx.source[at..start]}" })
+    if after { return }
+    d.parts.push(Edit { start: at, end: at, replacement: insert })
+    d.parts.push(Edit { start, end, replacement: "" })
+}
+
+priv fn specsetup_ancestor(nodes: Vec<SpecsetupNode>, parent: u64, child: u64) -> bool {
+    parent > 0 && nodes[parent - 1].start <= nodes[child].start && nodes[child].end <= nodes[parent - 1].end
+}
+
+priv fn specsetup_helpers(ctx: RuleContext, nodes: Vec<SpecsetupNode>, i: u64, mut out: Vec<Diagnostic>) {
+    let code = "RSpec/MultipleMemoizedHelpers"
+    if !ctx.enabled(code) { return }
+    let count_subject = !ctx.flag(code, "AllowSubject", true)
+    let names: Vec<str> = []
+    for item in nodes {
+        if item.kind != "let" && !(count_subject && item.kind == "subject") { continue }
+        if specsetup_ancestor(nodes, item.parent, i) && !names.contains(item.args) { names.push(item.args.clone()) }
+    }
+    let max = ctx.number(code, "Max", 5)
+    if names.len() > max {
+        out.push(Diagnostic.new(code, "Example group has too many memoized helpers [${names.len()}/$max]", nodes[i].start, nodes[i].end))
+    }
+}
+
+priv fn specsetup_allowed(ctx: RuleContext, code: str, name: str) -> bool {
+    for pattern in ctx.values(code, "AllowedPatterns") {
+        if flow_regex_match(pattern, name, false) { return true }
+    }
+    ctx.values(code, "AllowedIdentifiers").contains(name)
+}
+
+priv fn specsetup_index(ctx: RuleContext, name: str) -> (str, str) {
+    let code = "RSpec/IndexedLet"
+    if name.is_empty() || specsetup_allowed(ctx, code, name) || specsetup_allowed(ctx, "Naming/VariableNumber", name) { return ("", "") }
+    let base = ""
+    let index = ""
+    let start: u64 = 0
+    for j in 0..name.len() {
+        if name.byte(j) >= '0' && name.byte(j) <= '9' {
+            if start < j { base.push(name[start..j]) }
+            start = j + 1
+            if index.is_empty() {
+                let end = start
+                while end < name.len() && name.byte(end) >= '0' && name.byte(end) <= '9' { end += 1 }
+                index = name[j..end].clone()
+            }
+        }
+    }
+    if start == name.len() { (base, index) } else { ("", "") }
+}
+
+priv fn specsetup_setup(ctx: RuleContext, nodes: Vec<SpecsetupNode>, i: u64, lines: Vec<u64>, mut out: Vec<Diagnostic>) {
+    let n = nodes[i]
+    if specsetup_group(n.kind) { specsetup_helpers(ctx, nodes, i, mut out) }
+    if n.parent == 0 || (n.kind != "let" && n.kind != "subject") { return }
+    if n.scope == 0 { return }
+    let group = nodes[n.scope - 1]
+    if !specsetup_group(group.kind) && !specsetup_include(group.kind) { return }
+    let c = ctx.syntax.calls[n.call]
+    if n.method == "let!" && !n.name.is_empty() && ctx.enabled("RSpec/LetSetup") {
+        let used = false
+        for call in ctx.syntax.calls {
+            if call.span.start > group.start && call.span.end < group.end && call.receiver.is_none() && call.local.is_none() && call.arguments.is_empty() && ctx.selector(call) == n.name { used = true }
+        }
+        for item in nodes {
+            if item.scope != n.scope && item.method == "let!" && item.name == n.name && specsetup_ancestor(nodes, item.scope, n.scope - 1) { used = true }
+        }
+        if !used { out.push(Diagnostic.new("RSpec/LetSetup", "Do not use `let!` to setup objects not referenced in tests.", n.start, c.span.end)) }
+    }
+    if n.scope != n.parent || !specsetup_group(group.kind) { return }
+    let declared = if n.args.is_empty() { "subject" } else { n.name.clone() }
+    let limit = nodes.len()
+    let first = limit
+    let target = limit
+    let example = limit
+    let reference = limit
+    let gap = false
+    let hook = false
+    let included = false
+    let duplicate = false
+    let another = false
+    let count: u64 = 0
+    let indexed = n.kind == "let" && ctx.enabled("RSpec/IndexedLet")
+    let idx = if indexed { specsetup_index(ctx, n.name) } else { ("", "") }
+    for j in n.parent..limit {
+        let sibling = nodes[j]
+        if sibling.start >= group.end { break }
+        if sibling.parent != n.parent { continue }
+        let kind = sibling.kind
+        if kind == "let" && !idx.1.is_empty() {
+            let candidate = specsetup_index(ctx, sibling.name)
+            if !candidate.1.is_empty() && candidate.0 == idx.0 { count += 1 }
+        }
+        if sibling.method == "include_examples" { included = true }
+        if j >= i {
+            if j > i && kind == "subject" { another = true }
+            continue
+        }
+        if (kind == "subject" || kind == "let") && !declared.is_empty() && ctx.syntax.calls[sibling.call].block.is_some() {
+            if sibling.name == declared || (sibling.args.is_empty() && declared == "subject") { duplicate = true }
+        }
+        if kind == "subject" { target = limit } else if !kind.is_empty() && kind != "expect" {
+            if first == limit { first = j }
+            if target == limit { target = j }
+        }
+        if example == limit && (kind == "example" || kind == "group" || kind == "include") { example = j }
+        if kind == "let" && !gap { reference = j }
+        if reference != limit && kind != "let" { gap = true }
+        if reference != limit && kind == "hook" { hook = true }
+    }
+    if count > ctx.number("RSpec/IndexedLet", "Max", 1) {
+        out.push(Diagnostic.new("RSpec/IndexedLet", "This `let` statement uses `${idx.1}` in its name. Please give it a meaningful name.", n.start, n.end))
+    }
+    if n.kind == "subject" && first != limit && ctx.enabled("RSpec/LeadingSubject") {
+        let d = Diagnostic.new("RSpec/LeadingSubject", "Declare `subject` above any other `${nodes[first].method}` declarations.", n.start, n.end)
+        if target != limit { specsetup_move(ctx, n, nodes[target], lines, false, mut d) }
+        out.push(d)
+    }
+    if group.kind != "group" { return }
+    if duplicate && ctx.enabled("RSpec/OverwritingSetup") && c.block.is_some() {
+        let name = if n.name.is_empty() { "subject" } else { n.name.clone() }
+        out.push(Diagnostic.new("RSpec/OverwritingSetup", "`$name` is already defined.", n.start, n.end))
+    }
+    if n.kind == "subject" && another && ctx.enabled("RSpec/MultipleSubjects") {
+        let code = "RSpec/MultipleSubjects"
+        let message = "Do not set more than one subject per example group"
+        let d = Diagnostic.new(code, message, n.start, n.end)
+        if n.method == "subject" {
+            if c.arguments.is_empty() {
+                d = Diagnostic.edit(code, message, n.start, n.end, lines[n.line], lines.get_cloned(n.last + 1) ?? ctx.source.len(), "")
+            } else { d = Diagnostic.edit(code, message, n.start, n.end, c.selector.start, c.selector.end, "let") }
+        }
+        out.push(d)
+    }
+    if n.kind != "let" { return }
+    if example != limit && ctx.enabled("RSpec/LetBeforeExamples") {
+        let d = Diagnostic.new("RSpec/LetBeforeExamples", "Move `let` before the examples in the group.", n.start, n.end)
+        if !included { specsetup_move(ctx, n, nodes[example], lines, false, mut d) }
+        out.push(d)
+    }
+    if gap && ctx.enabled("RSpec/ScatteredLet") {
+        let d = Diagnostic.new("RSpec/ScatteredLet", "Group all let/let! blocks in the example group together.", n.start, n.end)
+        if !hook || n.method != "let!" { specsetup_move(ctx, n, nodes[reference], lines, true, mut d) }
+        out.push(d)
+    }
+}

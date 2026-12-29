@@ -1,0 +1,708 @@
+namespace sweep
+
+priv const PACKAGES_DUP_GEM: str = "Bundler/DuplicatedGem"
+priv const PACKAGES_DUP_GROUP: str = "Bundler/DuplicatedGroup"
+priv const PACKAGES_GEM_COMMENT: str = "Bundler/GemComment"
+priv const PACKAGES_GEM_FILENAME: str = "Bundler/GemFilename"
+priv const PACKAGES_GEM_VERSION: str = "Bundler/GemVersion"
+priv const PACKAGES_INSECURE_SOURCE: str = "Bundler/InsecureProtocolSource"
+priv const PACKAGES_ORDERED_GEMS: str = "Bundler/OrderedGems"
+
+@derive(Copy)
+priv struct PackagesGemDecl {
+    method_sig: u64
+    end_sig: u64
+    node_start: u64
+    node_end: u64
+    name_sig: u64
+}
+
+@derive(Copy)
+priv struct PackagesSourceBlock {
+    method_code: u8
+    span_start: u64
+    span_end: u64
+    start_sig: u64
+    end_sig: u64
+    arg_start: u64
+    arg_end: u64
+    has_arg: bool
+}
+
+priv fn packages_receiverless(tokens: [sweep.mainspring.Token], sig: [u64], word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k: u64 = 0
+    while k < sig.len() {
+        let t = tokens[sig[k]]
+        if t.kind is .Identifier && t.text == word {
+            let nested = packages_label_at(tokens, sig, k)
+            let ok = !nested && if k == 0 { true } else {
+                let prev = tokens[sig[k - 1]].text
+                !(prev == "." || prev == "&." || prev == "::" || prev == "def"
+                    || prev == "class" || prev == "module" || prev == "alias" || prev == "undef")
+            }
+            if ok { out.push(k) }
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn packages_gem_name(tokens: [sweep.mainspring.Token], sig: [u64], decl: PackagesGemDecl) -> str {
+    if decl.name_sig >= sig.len() { return "" }
+    tokens[sig[decl.name_sig]].value.clone()
+}
+
+priv fn packages_gem_decls(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64]) -> Vec<PackagesGemDecl> {
+    let out: Vec<PackagesGemDecl> = []
+    for k in packages_receiverless(tokens, sig, "gem") {
+        let call = packages_call_args(tokens, sig, pairs, lines, k)
+        if call.args.is_empty() { continue }
+        let first = call.args[0]
+        if !(first.kind is .StringLit) { continue }
+        out.push(PackagesGemDecl {
+            method_sig: k,
+            end_sig: call.end_sig,
+            node_start: tokens[sig[k]].span.start,
+            node_end: call.end,
+            name_sig: first.start_sig,
+        })
+    }
+    out
+}
+
+priv fn packages_group_decls(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64]) -> Vec<PackagesGemDecl> {
+    let out: Vec<PackagesGemDecl> = []
+    for k in packages_receiverless(tokens, sig, "group") {
+        let call = packages_call_args(tokens, sig, pairs, lines, k)
+        let has_block = k + 1 < sig.len()
+            && (tokens[sig[k + 1]].text == "do" || tokens[sig[k + 1]].text == "{")
+        if call.args.is_empty() && !call.has_parens && !has_block { continue }
+        let first_sig = if call.args.is_empty() { k } else { call.args[0].start_sig }
+        out.push(PackagesGemDecl {
+            method_sig: k,
+            end_sig: call.end_sig,
+            node_start: tokens[sig[k]].span.start,
+            node_end: call.end,
+            name_sig: first_sig,
+        })
+    }
+    out
+}
+
+priv fn packages_gem_has_block(tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], decl: PackagesGemDecl) -> bool {
+    if decl.end_sig >= sig.len() { return false }
+    let t = tokens[sig[decl.end_sig]]
+    if !(t.kind is .Keyword && t.text == "do") && !(t.kind is .Punct && t.text == "{") { return false }
+    if decl.end_sig > 0 && packages_newline_between(tokens, sig, lines, decl.end_sig - 1, decl.end_sig) { return false }
+    true
+}
+
+priv fn packages_only_space_before(source: str, lines: [u64], pos: u64) -> bool {
+    let line = packages_line_of(lines, pos)
+    let begin = packages_line_begin(lines, line)
+    let i = begin
+    while i < pos && i < source.len() {
+        let b = source.byte(i)
+        if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn packages_skipped_comment(ctx: RuleContext, lines: [u64], span: sweep.mainspring.Span) -> bool {
+    let line = packages_line_of(lines, span.start)
+    let text = ctx.source[span.start..span.end]
+    if line == 0 && text.starts_with("#!") { return true }
+    if line <= 1 && packages_is_magic_comment(text) { return true }
+    false
+}
+
+priv fn packages_gem_commented(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], decl: PackagesGemDecl) -> bool {
+    let ls = packages_line_of(lines, decl.node_start)
+    let last_pos = if decl.node_end > 0 { decl.node_end - 1 } else { decl.node_start }
+    let le = packages_line_of(lines, last_pos)
+    let has_block = packages_gem_has_block(tokens, sig, lines, decl)
+    for span in ctx.syntax.comments {
+        if packages_skipped_comment(ctx, lines, span) { continue }
+        let text = ctx.source[span.start..span.end]
+        if !packages_comment_line(text) { continue }
+        let cl = packages_line_of(lines, span.start)
+        if cl >= ls && cl <= le { return true }
+        if !has_block && cl + 1 == ls && packages_only_space_before(ctx.source, lines, span.start) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn packages_restrictive_version(value: str) -> bool {
+    let t = packages_trim(value)
+    if t.is_empty() { return false }
+    let b = t.byte(0)
+    if b == '<' || b == '=' { return true }
+    if b >= '0' && b <= '9' { return true }
+    if t.starts_with("~>") { return true }
+    false
+}
+
+priv fn packages_version_specification(value: str) -> bool {
+    let s = value
+    let at: u64 = 0
+    while at <= s.len() {
+        // Try matching at the start of this line.
+        let p = at
+        let pos = p
+        while pos < s.len() && (s.byte(pos) == ' ' || s.byte(pos) == '\t' || s.byte(pos) == 12 || s.byte(pos) == 11) {
+            pos += 1
+        }
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b == '~' || b == '<' || b == '>' || b == '=' { pos += 1 } else { break }
+        }
+        while pos < s.len() && (s.byte(pos) == ' ' || s.byte(pos) == '\t' || s.byte(pos) == 12 || s.byte(pos) == 11) {
+            pos += 1
+        }
+        if pos < s.len() {
+            let b = s.byte(pos)
+            if (b >= '0' && b <= '9') || b == '.' { return true }
+        }
+        let next_nl = s.find_from("\n", at) ?? return false
+        at = next_nl + 1
+    }
+    false
+}
+
+priv fn packages_gem_option_keys(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], call: PackagesCall) -> Vec<str> {
+    let out: Vec<str> = []
+    if call.args.is_empty() { return out }
+    let last = call.args[call.args.len() - 1]
+    if !(last.kind is .HashLit) { return out }
+    for pair in packages_arg_pairs(tokens, sig, pairs, lines, last) {
+        if pair.key_kind is .Symbol || pair.key_kind is .String {
+            out.push(packages_pair_key_value(tokens, sig, pair))
+        }
+    }
+    out
+}
+
+priv fn packages_call_has_commit_ref(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], call: PackagesCall) -> bool {
+    for arg in call.args {
+        if !(arg.kind is .HashLit) { continue }
+        for pair in packages_arg_pairs(tokens, sig, pairs, lines, arg) {
+            if !(pair.key_kind is .Symbol) { continue }
+            let key = packages_pair_key_value(tokens, sig, pair)
+            if key != "branch" && key != "ref" && key != "tag" { continue }
+            if !pair.has_value { continue }
+            if pair.value_end_sig != pair.value_start_sig + 1 { continue }
+            if pair.value_start_sig < sig.len() {
+                let value_tok = tokens[sig[pair.value_start_sig]]
+                if value_tok.kind is .String && !value_tok.dynamic { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn packages_call_has_version_spec(tokens: [sweep.mainspring.Token], sig: [u64], call: PackagesCall) -> bool {
+    for arg in call.args {
+        if arg.kind is .StringLit {
+            let value = tokens[sig[arg.start_sig]].value
+            if packages_version_specification(value) { return true }
+        }
+    }
+    false
+}
+
+priv fn packages_gem_comment_checked(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64],
+                                     lines: [u64], decl: PackagesGemDecl, call: PackagesCall) -> bool {
+    let only = ctx.values(PACKAGES_GEM_COMMENT, "OnlyFor")
+    if only.is_empty() { return true }
+    let version_specified = call.args.len() > 1 && call.args[1].kind is .StringLit
+    if packages_contains_str(only, "version_specifiers") && version_specified { return true }
+    if packages_contains_str(only, "restrictive_version_specifiers") && version_specified {
+        let i: u64 = 1
+        while i < call.args.len() {
+            let arg = call.args[i]
+            if arg.kind is .StringLit {
+                let value = tokens[sig[arg.start_sig]].value
+                if packages_restrictive_version(value) { return true }
+            }
+            i += 1
+        }
+    }
+    for key in packages_gem_option_keys(tokens, sig, pairs, lines, call) {
+        if packages_contains_str(only, key) { return true }
+    }
+    false
+}
+
+priv fn packages_call_form(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], decl: PackagesGemDecl) -> str {
+    let call = packages_call_args(tokens, sig, pairs, lines, decl.method_sig)
+    let out = packages_text(tokens, sig, decl.method_sig)
+    for arg in call.args {
+        out.push("|")
+        if arg.kind is .StringLit || arg.kind is .SymbolLit {
+            let t = tokens[sig[arg.start_sig]]
+            let kc: u64 = if arg.kind is .StringLit { 7 } else { 6 }
+            out.push("$kc:${t.value}")
+        } else {
+            let code: u64 = match arg.kind {
+                .StringLit => 1, .SymbolLit => 2, .ArrayLit => 3, .HashLit => 4, .Other => 5,
+            }
+            out.push("$code:")
+            out.push(packages_structural_form(tokens, sig, arg.start_sig, arg.end_sig))
+        }
+    }
+    out
+}
+
+priv fn packages_conditional_root(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], pos_sig: u64) -> Option<(u64, u64)> {
+    let best_open: Option<u64> = .None
+    let k: u64 = 0
+    while k < sig.len() {
+        let t = tokens[sig[k]]
+        if t.kind is .Keyword && (t.text == "if" || t.text == "unless" || t.text == "case") {
+            let close = if k < pairs.len() { pairs[k] } else { sig.len() }
+            if close > k && close < sig.len() && k < pos_sig && pos_sig < close {
+                let mut_ok = if t.text == "case" {
+                    let has_when = false
+                    let q = k + 1
+                    while q < pos_sig {
+                        if tokens[sig[q]].kind is .Keyword && tokens[sig[q]].text == "when" { has_when = true }
+                        q += 1
+                    }
+                    has_when
+                } else {
+                    true
+                }
+                if mut_ok {
+                    let replace = if best_open is .Some(b) { k > b } else { true }
+                    if replace { best_open = .Some(k) }
+                }
+            }
+        }
+        k += 1
+    }
+    if best_open is .Some(open) {
+        let close = pairs[open]
+        return .Some((open, close))
+    }
+    .None
+}
+
+priv fn packages_conditional_declaration(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                        decls: [PackagesGemDecl], group: [u64]) -> bool {
+    if group.is_empty() { return false }
+    let first = decls[group[0]]
+    let .Some((open, close)) = packages_conditional_root(tokens, sig, pairs, lines, first.method_sig) else {
+        return false
+    }
+    let forms: Vec<str> = []
+    for i in 0..decls.len() {
+        let d = decls[i]
+        if d.method_sig > open && d.method_sig < close {
+            let form = packages_call_form(tokens, sig, pairs, lines, d)
+            if !packages_contains_str(forms[..], form) { forms.push(form) }
+        }
+    }
+    for idx in group {
+        let form = packages_call_form(tokens, sig, pairs, lines, decls[idx])
+        if !packages_contains_str(forms[..], form) { return false }
+    }
+    true
+}
+
+priv fn packages_source_blocks(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64]) -> Vec<PackagesSourceBlock> {
+    let out: Vec<PackagesSourceBlock> = []
+    let names = ["source", "git", "platforms", "path"]
+    let n: u64 = 0
+    while n < names.len() {
+        let word = names[n]
+        for k in packages_receiverless(tokens, sig, word) {
+            let call = packages_call_args(tokens, sig, pairs, lines, k)
+            if call.end_sig >= sig.len() { continue }
+            let t = tokens[sig[call.end_sig]]
+            let is_do = t.kind is .Keyword && t.text == "do"
+            let is_brace = t.kind is .Punct && t.text == "{"
+            if !is_do && !is_brace { continue }
+            if call.end_sig > 0 && packages_newline_between(tokens, sig, lines, call.end_sig - 1, call.end_sig) { continue }
+            let close = if call.end_sig < pairs.len() { pairs[call.end_sig] } else { sig.len() }
+            if close <= call.end_sig || close >= sig.len() { continue }
+            let arg_start_sig = if call.args.is_empty() { k } else { call.args[0].start_sig }
+            let arg_end_sig = if call.args.is_empty() { k } else { call.args[0].end_sig }
+            let has_arg = !call.args.is_empty()
+            out.push(PackagesSourceBlock {
+                method_code: (n + 1).to_u8(),
+                span_start: tokens[sig[k]].span.start,
+                span_end: tokens[sig[close]].span.end,
+                start_sig: k,
+                end_sig: close,
+                arg_start: if has_arg { tokens[sig[arg_start_sig]].span.start } else { 0 },
+                arg_end: if has_arg { tokens[sig[arg_end_sig - 1]].span.end } else { 0 },
+                has_arg: has_arg,
+            })
+        }
+        n += 1
+    }
+    out
+}
+
+priv fn packages_group_source_key(ctx: RuleContext, blocks: [PackagesSourceBlock], method_sig: u64,
+                                  tokens: [sweep.mainspring.Token], sig: [u64]) -> str {
+    if method_sig >= sig.len() { return "" }
+    let pos = tokens[sig[method_sig]].span.start
+    let chosen: Option<u64> = .None
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.span_start <= pos && pos < b.span_end {
+            if chosen is .Some(c) {
+                if b.span_start > blocks[c].span_start { chosen = .Some(i) }
+            } else {
+                chosen = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = chosen else { return "" }
+    let b = blocks[idx]
+    let name = match b.method_code {
+        1 => "source", 2 => "git", 3 => "platforms", 4 => "path", _ => "",
+    }
+    let out = name
+    if b.has_arg && b.arg_start <= b.arg_end && b.arg_end <= ctx.source.len()
+        && ctx.source.is_char_boundary(b.arg_start) && ctx.source.is_char_boundary(b.arg_end) {
+        out.push(ctx.source[b.arg_start..b.arg_end].clone())
+    }
+    out
+}
+
+priv fn packages_group_attrs_join(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64],
+                                  lines: [u64], call: PackagesCall) -> str {
+    let vals: Vec<str> = []
+    for arg in call.args {
+        if arg.kind is .HashLit {
+            let ps: Vec<str> = []
+            for pair in packages_arg_pairs(tokens, sig, pairs, lines, arg) {
+                let r = PackagesRange { start: pair.start, end: pair.end }
+                ps.push(packages_source_range(ctx.source, r))
+            }
+            ps.sort()
+            vals.push(std.text.join(ps, ", "))
+        } else if arg.kind is .StringLit || arg.kind is .SymbolLit {
+            vals.push(tokens[sig[arg.start_sig]].value.clone())
+        } else if arg.end_sig == arg.start_sig + 1 {
+            let t = tokens[sig[arg.start_sig]]
+            if t.kind is .Number {
+                vals.push(if t.value.is_empty() { t.text.clone() } else { t.value.clone() })
+            } else if t.kind is .Keyword && (t.text == "true" || t.text == "false" || t.text == "nil") {
+                vals.push(t.text.clone())
+            } else {
+                let r = PackagesRange { start: arg.start, end: arg.end }
+                vals.push(packages_source_range(ctx.source, r))
+            }
+        } else {
+            let r = PackagesRange { start: arg.start, end: arg.end }
+            vals.push(packages_source_range(ctx.source, r))
+        }
+    }
+    vals.sort()
+    std.text.join(vals, "")
+}
+
+priv fn packages_leading_comment_start(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], method_sig: u64) -> Option<u64> {
+    if method_sig >= sig.len() { return .None }
+    let raw = sig[method_sig]
+    if raw == 0 { return .None }
+    let comments: Vec<u64> = []
+    let prev_code: Option<u64> = .None
+    let i = raw
+    while i > 0 {
+        i -= 1
+        let kind = tokens[i].kind
+        if kind is .Whitespace | .Newline { continue }
+        if kind is .Comment {
+            comments.push(tokens[i].span.start)
+            continue
+        }
+        prev_code = .Some(i)
+        break
+    }
+    let prev_line = if prev_code is .Some(p) {
+        let end = tokens[p].span.end
+        packages_line_of(lines, if end > 0 { end - 1 } else { 0 })
+    } else {
+        std.u64.MAX
+    }
+    let earliest: Option<u64> = .None
+    for c in comments {
+        let line = packages_line_of(lines, c)
+        if line == prev_line { continue }
+        let text = ctx.source[c..ctx.source.len()]
+        // The text extends to the end of the line; magic/directive testing is
+        // only needed for its first characters.
+        let _ = text
+        if earliest is .Some(e) {
+            if c < e { earliest = .Some(c) }
+        } else {
+            earliest = .Some(c)
+        }
+    }
+    earliest
+}
+
+priv fn packages_ordered_decl_start(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64],
+                                    decl: PackagesGemDecl, comments_as_separators: bool) -> u64 {
+    let line_start = packages_whole_line_start(lines, decl.node_start)
+    if comments_as_separators { return line_start }
+    if packages_leading_comment_start(ctx, tokens, sig, lines, decl.method_sig) is .Some(c) {
+        return packages_whole_line_start(lines, c)
+    }
+    line_start
+}
+
+priv fn packages_ordered_decl_end(ctx: RuleContext, lines: [u64], decl: PackagesGemDecl) -> u64 {
+    let last_pos = if decl.node_end > 0 { decl.node_end - 1 } else { decl.node_start }
+    let last_line = packages_line_of(lines, last_pos)
+    packages_line_after(ctx.source, lines, last_line)
+}
+
+priv fn packages_basename(path: str) -> str {
+    let i = path.len()
+    let start: u64 = 0
+    while i > 0 {
+        let p = i - 1
+        if path.byte(p) == '/' || path.byte(p) == '\\' {
+            start = i
+            break
+        }
+        i -= 1
+    }
+    if start <= path.len() && path.is_char_boundary(start) { path[start..].clone() } else { "" }
+}
+
+priv fn check_packages_bundler(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64],
+                               pairs: [u64], mut out: Vec<Diagnostic>) {
+    // Bundler/GemFilename does not depend on source tokens.
+    if ctx.enabled(PACKAGES_GEM_FILENAME) {
+        let base = packages_basename(ctx.file)
+        let display_path = ctx.option("Sweep", "AbsolutePath", ctx.file)
+        let style = ctx.option(PACKAGES_GEM_FILENAME, "EnforcedStyle", "Gemfile")
+        let gemfile_required = style == "Gemfile"
+        let gems_rb_required = style == "gems.rb"
+        let mut_msg = ""
+        if gemfile_required {
+            if base == "gems.rb" {
+                mut_msg = "`gems.rb` file was found but `Gemfile` is required (file path: ${display_path})."
+            } else if base == "gems.locked" {
+                mut_msg = "Expected a `Gemfile.lock` with `Gemfile` but found `gems.locked` file (file path: ${display_path})."
+            }
+        } else if gems_rb_required {
+            if base == "Gemfile" {
+                mut_msg = "`Gemfile` was found but `gems.rb` file is required (file path: ${display_path})."
+            } else if base == "Gemfile.lock" {
+                mut_msg = "Expected a `gems.locked` file with `gems.rb` but found `Gemfile.lock` (file path: ${display_path})."
+            }
+        }
+        if !mut_msg.is_empty() {
+            out.push(Diagnostic.new(PACKAGES_GEM_FILENAME, mut_msg, 0, 0))
+        }
+    }
+
+    let gem_decls = packages_gem_decls(tokens, sig, pairs, lines)
+
+    // Bundler/DuplicatedGem
+    if ctx.enabled(PACKAGES_DUP_GEM) {
+        let groups: Vec<Vec<u64>> = []
+        let i: u64 = 0
+        while i < gem_decls.len() {
+            let name = packages_gem_name(tokens, sig, gem_decls[i])
+            let found: Option<u64> = .None
+            let g: u64 = 0
+            while g < groups.len() {
+                let first_idx = groups[g][0]
+                let existing = packages_gem_name(tokens, sig, gem_decls[first_idx])
+                if existing == name { found = .Some(g); break }
+                g += 1
+            }
+            if found is .Some(idx) {
+                groups[idx].push(i)
+            } else {
+                let fresh: Vec<u64> = []
+                fresh.push(i)
+                groups.push(fresh)
+            }
+            i += 1
+        }
+        for group in groups {
+            if group.len() < 2 { continue }
+            if packages_conditional_declaration(tokens, sig, pairs, lines, gem_decls[..], group[..]) { continue }
+            let first = gem_decls[group[0]]
+            let first_line = packages_line_of(lines, first.node_start) + 1
+            let j: u64 = 1
+            while j < group.len() {
+                let d = gem_decls[group[j]]
+                let name = packages_gem_name(tokens, sig, d)
+                let range = packages_first_line_range(ctx.source, lines, d.node_start, d.node_end)
+                out.push(Diagnostic.new(PACKAGES_DUP_GEM,
+                    "Gem `$name` requirements already given on line $first_line of the Gemfile.",
+                    range.start, range.end))
+                j += 1
+            }
+        }
+    }
+
+    // Bundler/OrderedGems
+    if ctx.enabled(PACKAGES_ORDERED_GEMS) && gem_decls.len() > 1 {
+        let separators = ctx.flag(PACKAGES_ORDERED_GEMS, "TreatCommentsAsGroupSeparators", true)
+        let consider = ctx.flag(PACKAGES_ORDERED_GEMS, "ConsiderPunctuation", false)
+        let i: u64 = 1
+        while i < gem_decls.len() {
+            let previous = gem_decls[i - 1]
+            let current = gem_decls[i]
+            let prev_last_pos = if previous.node_end > 0 { previous.node_end - 1 } else { previous.node_start }
+            let prev_last_line = packages_line_of(lines, prev_last_pos)
+            let mut_cur_start = packages_ordered_decl_start(ctx, tokens, sig, lines, current, separators)
+            let cur_first_line = packages_line_of(lines, mut_cur_start)
+            if prev_last_line + 1 == cur_first_line {
+                let cur_name = packages_gem_name(tokens, sig, current)
+                let prev_name = packages_gem_name(tokens, sig, previous)
+                let cur_canon = packages_canonical_gem_name(cur_name, consider)
+                let prev_canon = packages_canonical_gem_name(prev_name, consider)
+                if cur_canon < prev_canon {
+                    let msg = "Gems should be sorted in an alphabetical order within their section of the Gemfile. Gem `$cur_name` should appear before `$prev_name`."
+                    let diag_start = current.node_start
+                    let diag_end = current.node_end
+                    let prev_range_start = packages_ordered_decl_start(ctx, tokens, sig, lines, previous, separators)
+                    let prev_range_end = packages_ordered_decl_end(ctx, lines, previous)
+                    let cur_range_end = packages_ordered_decl_end(ctx, lines, current)
+                    let edit_start = std.num.min(prev_range_start, mut_cur_start)
+                    let edit_end = std.num.max(prev_range_end, cur_range_end)
+                    let replacement = ""
+                    if edit_start < edit_end && edit_end <= ctx.source.len() {
+                        let prev_text = ctx.source[prev_range_start..prev_range_end].clone()
+                        let cur_text = ctx.source[mut_cur_start..cur_range_end].clone()
+                        if cur_text.ends_with("\n") {
+                            replacement = "${cur_text}${prev_text}"
+                        } else {
+                            replacement = "${cur_text}\n${prev_text}"
+                        }
+                    }
+                    if edit_start < edit_end && replacement != ctx.source[edit_start..edit_end] {
+                        out.push(Diagnostic.edit(PACKAGES_ORDERED_GEMS, msg, diag_start, diag_end,
+                            edit_start, edit_end, replacement))
+                    } else {
+                        out.push(Diagnostic.new(PACKAGES_ORDERED_GEMS, msg, diag_start, diag_end))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Bundler/GemComment
+    if ctx.enabled(PACKAGES_GEM_COMMENT) {
+        let allowed = ctx.values(PACKAGES_GEM_COMMENT, "AllowedGems")
+        for decl in gem_decls {
+            let name = packages_gem_name(tokens, sig, decl)
+            if packages_contains_str(allowed[..], name) { continue }
+            if packages_gem_commented(ctx, tokens, sig, lines, decl) { continue }
+            let call = packages_call_args(tokens, sig, pairs, lines, decl.method_sig)
+            if !packages_gem_comment_checked(ctx, tokens, sig, pairs, lines, decl, call) { continue }
+            out.push(Diagnostic.new(PACKAGES_GEM_COMMENT, "Missing gem description comment.",
+                decl.node_start, decl.node_end))
+        }
+    }
+
+    // Bundler/GemVersion
+    if ctx.enabled(PACKAGES_GEM_VERSION) {
+        let allowed = ctx.values(PACKAGES_GEM_VERSION, "AllowedGems")
+        let style = ctx.option(PACKAGES_GEM_VERSION, "EnforcedStyle", "required")
+        let forbidden = style == "forbidden"
+        for decl in gem_decls {
+            let name = packages_gem_name(tokens, sig, decl)
+            if packages_contains_str(allowed[..], name) { continue }
+            let call = packages_call_args(tokens, sig, pairs, lines, decl.method_sig)
+            let has_version = packages_call_has_version_spec(tokens, sig, call)
+            let has_commit = packages_call_has_commit_ref(tokens, sig, pairs, lines, call)
+            let offense = if forbidden { has_version || has_commit } else { !has_version && !has_commit }
+            if offense {
+                let msg = if forbidden { "Gem version specification is forbidden." } else { "Gem version specification is required." }
+                out.push(Diagnostic.new(PACKAGES_GEM_VERSION, msg, decl.node_start, decl.node_end))
+            }
+        }
+    }
+
+    // Bundler/InsecureProtocolSource
+    if ctx.enabled(PACKAGES_INSECURE_SOURCE) {
+        let allow_http = ctx.flag(PACKAGES_INSECURE_SOURCE, "AllowHttpProtocol", true)
+        for k in packages_receiverless(tokens, sig, "source") {
+            let call = packages_call_args(tokens, sig, pairs, lines, k)
+            if call.args.len() != 1 { continue }
+            let arg = call.args[0]
+            let mut_symbol = ""
+            let mut_http = false
+            if arg.kind is .SymbolLit {
+                let value = tokens[sig[arg.start_sig]].value
+                if value == "gemcutter" || value == "rubygems" || value == "rubyforge" {
+                    mut_symbol = value.clone()
+                } else { continue }
+            } else if arg.kind is .StringLit {
+                let value = tokens[sig[arg.start_sig]].value
+                if value == "http://rubygems.org" {
+                    if allow_http { continue }
+                    mut_http = true
+                } else { continue }
+            } else {
+                continue
+            }
+            let msg = if mut_http {
+                "Use `https://rubygems.org` instead of `http://rubygems.org`."
+            } else {
+                "The source `:$mut_symbol` is deprecated because HTTP requests are insecure. Please change your source to 'https://rubygems.org' if possible, or 'http://rubygems.org' if not."
+            }
+            out.push(Diagnostic.fix(PACKAGES_INSECURE_SOURCE, msg, arg.start, arg.end, "'https://rubygems.org'"))
+        }
+    }
+
+    // Bundler/DuplicatedGroup
+    if ctx.enabled(PACKAGES_DUP_GROUP) {
+        let group_decls = packages_group_decls(tokens, sig, pairs, lines)
+        let blocks = packages_source_blocks(tokens, sig, pairs, lines)
+        let keys: Vec<str> = []
+        let i: u64 = 0
+        while i < group_decls.len() {
+            let decl = group_decls[i]
+            let call = packages_call_args(tokens, sig, pairs, lines, decl.method_sig)
+            let source_key = packages_group_source_key(ctx, blocks[..], decl.method_sig, tokens, sig)
+            let attrs = packages_group_attrs_join(ctx, tokens, sig, pairs, lines, call)
+            let key = "${source_key}${attrs}"
+            keys.push(key)
+            let first: Option<u64> = .None
+            let j: u64 = 0
+            while j < i {
+                if keys[j] == keys[i] {
+                    first = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            if first is .Some(idx) {
+                let first_decl = group_decls[idx]
+                let mut_group_name = ""
+                if !call.args.is_empty() {
+                    let ranges: Vec<PackagesRange> = []
+                    for arg in call.args {
+                        ranges.push(PackagesRange { start: arg.start, end: arg.end })
+                    }
+                    mut_group_name = packages_join_sources(ctx.source, ranges[..], ", ")
+                }
+                let first_line = packages_line_of(lines, first_decl.node_start) + 1
+                let range = packages_first_line_range(ctx.source, lines, decl.node_start, decl.node_end)
+                out.push(Diagnostic.new(PACKAGES_DUP_GROUP,
+                    "Gem group `$mut_group_name` already defined on line $first_line of the Gemfile.",
+                    range.start, range.end))
+            }
+            i += 1
+        }
+    }
+}

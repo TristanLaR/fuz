@@ -1,0 +1,512 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared literal helpers
+
+priv fn sr_inspect_string(value: str) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < value.len() {
+        let b = value.byte(at)
+        if b == '"' {
+            out.push("\\\"")
+            at += 1
+        } else if b == '\\' {
+            out.push("\\\\")
+            at += 1
+        } else if b == 7 {
+            out.push("\\a")
+            at += 1
+        } else if b == 8 {
+            out.push("\\b")
+            at += 1
+        } else if b == 9 {
+            out.push("\\t")
+            at += 1
+        } else if b == 10 {
+            out.push("\\n")
+            at += 1
+        } else if b == 11 {
+            out.push("\\v")
+            at += 1
+        } else if b == 12 {
+            out.push("\\f")
+            at += 1
+        } else if b == 13 {
+            out.push("\\r")
+            at += 1
+        } else if b == 27 {
+            out.push("\\e")
+            at += 1
+        } else if b < 32 || b == 127 {
+            out.push("\\x")
+            out.push(std.text.to_hex([b]))
+            at += 1
+        } else {
+            out.push(value[at..at + std.text.decode_char(value, at).len])
+            at += std.text.decode_char(value, at).len
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn sr_has_control(value: str) -> bool {
+    let at: u64 = 0
+    while at < value.len() {
+        let b = value.byte(at)
+        if b < 32 || b == 127 { return true }
+        at += 1
+    }
+    false
+}
+
+priv fn sr_is_array_literal(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    if trimmed.end <= trimmed.start { return false }
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(trimmed.start)
+    let .Some(last) = sr_last_token_in(ctx, trimmed) else { return false }
+    if first >= tokens.len() || last >= tokens.len() { return false }
+    if tokens[first].span.start != trimmed.start || tokens[last].span.end != trimmed.end { return false }
+    if tokens[first].text != "[" || tokens[last].text != "]" { return false }
+    // Ensure the brackets match each other at depth zero.
+    let depth: u64 = 0
+    let i = first
+    while i <= last {
+        let t = tokens[i]
+        if !sr_is_trivia(t.kind) {
+            if t.text == "[" { depth += 1 }
+            if t.text == "]" {
+                if depth == 0 { return false }
+                depth -= 1
+                if depth == 0 {
+                    if i != last { return false }
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sr_is_nil_literal(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(trimmed.start)
+    let .Some(last) = sr_last_token_in(ctx, trimmed) else { return false }
+    if first >= tokens.len() || last >= tokens.len() { return false }
+    if tokens[first].span.start != trimmed.start || tokens[last].span.end != trimmed.end { return false }
+    tokens[first].text == "nil" && tokens[first].span == tokens[last].span
+}
+
+priv fn sr_is_constant_text(text: str, name: str) -> bool {
+    if text == name { return true }
+    let rooted = "::$name"
+    text == rooted
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantArgument
+
+priv fn sr_arg_default_name(method: str) -> Option<(u8, str)> {
+    match method {
+        "join" => .Some((0, "")),
+        "sum" => .Some((1, "0")),
+        "exit" => .Some((2, "true")),
+        "exit!" => .Some((2, "false")),
+        "to_i" => .Some((1, "10")),
+        "split" => .Some((0, " ")),
+        "chomp" => .Some((0, "\n")),
+        "chomp!" => .Some((0, "\n")),
+        _ => .None,
+    }
+}
+
+priv fn sr_all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    let at: u64 = 0
+    if text.byte(0) == '-' {
+        if text.len() == 1 { return false }
+        at = 1
+    }
+    while at < text.len() {
+        let b = text.byte(at)
+        if !std.text.is_ascii_digit(b) { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn sr_arg_spec(ctx: RuleContext, code: str, method: str) -> Option<(u8, str)> {
+    let key = "$code.Methods.$method"
+    if ctx.options.get_cloned(key.clone()) is .Some(values) {
+        if values.len() == 0 { return .Some((0, "")) }
+        let raw = values[0].clone()
+        if raw == "true" || raw == "false" { return .Some((2, raw)) }
+        if sr_all_digits(raw) { return .Some((1, raw)) }
+        return .Some((0, raw))
+    }
+    let .Some(spec) = sr_arg_default_name(method) else { return .None }
+    // A user-supplied Methods list without this key removes the default.
+    if ctx.options.contains("$code.Methods") {
+        let names = ctx.values(code, "Methods")
+        let listed = for n in names {
+            if n == method { break true }
+        } else { false }
+        if !listed { return .None }
+    }
+    .Some(spec)
+}
+
+priv fn sr_arg_expected_inspect(kind: u8, value: str) -> str {
+    if kind == 0 { return sr_inspect_string(value) }
+    value.clone()
+}
+
+priv fn sr_arg_matches(ctx: RuleContext, code: str, call: sweep.mainspring.CallSite, method: str) -> bool {
+    let .Some(spec) = sr_arg_spec(ctx, code, method) else { return false }
+    let expected = sr_arg_expected_inspect(spec.0, spec.1)
+    let span = sr_trim_span(ctx, call.arguments[0])
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(span.start)
+    let .Some(last) = sr_last_token_in(ctx, span) else { return false }
+    if first >= tokens.len() || last >= tokens.len() { return false }
+    if tokens[first].span.start != span.start || tokens[last].span.end != span.end { return false }
+    if first != last {
+        // Unary sign or non-literal node: compare raw source.
+        let raw = ctx.source[span.start..span.end].clone()
+        return raw == expected
+    }
+    let t = tokens[first]
+    if t.kind is .String {
+        if t.dynamic || t.binary { return false }
+        let inspect = sr_inspect_string(t.value)
+        if sr_has_control(t.value) {
+            return inspect == expected
+        }
+        // A control-free target uses inspect; the expected inspect is also
+        // double quoted for string specs.
+        if spec.0 == 0 { return inspect == expected }
+        return t.value == expected
+    }
+    if t.kind is .Number {
+        if t.floating { return false }
+        if spec.0 == 1 { return t.value == expected }
+        return false
+    }
+    if t.kind is .Symbol {
+        let text = ":"
+        text.push(t.value)
+        return text == expected
+    }
+    if t.text == "true" || t.text == "false" {
+        if spec.0 == 2 { return t.text == expected }
+        return false
+    }
+    t.text.clone() == expected
+}
+
+priv fn check_styleredundant_argument(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantArgument"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let candidates: Vec<str> = []
+    if ctx.options.contains("$code.Methods") {
+        for name in ctx.values(code, "Methods") { candidates.push(name.clone()) }
+    } else {
+        for name in ["join", "sum", "exit", "exit!", "to_i", "split", "chomp", "chomp!"] {
+            candidates.push(name.clone())
+        }
+    }
+    for call in ctx.syntax.calls {
+        if call.arguments.len() != 1 { continue }
+        let method = ctx.selector(call).to_owned()
+        if method.is_empty() { continue }
+        if !sr_has_name(candidates, method) { continue }
+        let no_receiver = method == "exit" || method == "exit!"
+        if call.receiver is .None && !no_receiver { continue }
+        if call.kind is .Index { continue }
+        if !sr_arg_matches(ctx, code, call, method) { continue }
+        let arg = sr_trim_span(ctx, call.arguments[0])
+        let raw = ctx.source[arg.start..arg.end].clone()
+        let edit_start = arg.start
+        let edit_end = arg.end
+        if call.parenthesized {
+            let first = ctx.syntax.token_at(arg.start)
+            let before = sr_prev_sig(tokens, first)
+            if before != SR_NONE && tokens[before].text == "(" {
+                edit_start = tokens[before].span.start
+            }
+            edit_end = call.span.end
+        } else {
+            while edit_start > 0 {
+                let b = ctx.source.byte(edit_start - 1)
+                if b == ' ' || b == '\t' { edit_start -= 1 } else { break }
+            }
+            while edit_end < ctx.source.len() {
+                let b = ctx.source.byte(edit_end)
+                if b == ' ' || b == '\t' { edit_end += 1 } else { break }
+            }
+        }
+        let message = "Argument $raw is redundant because it is implied by default."
+        let d = sr_diag_fix(code, message, edit_start, edit_end, edit_start, edit_end, "", false)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantArrayConstructor
+
+priv fn sr_const_receiver(ctx: RuleContext, call: sweep.mainspring.CallSite, name: str) -> bool {
+    let .Some(recv) = call.receiver else { return false }
+    let text = ctx.text(recv).trim()
+    sr_is_constant_text(text, name)
+}
+
+priv fn check_styleredundant_array_constructor(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantArrayConstructor"
+    if !ctx.enabled(code) { return }
+    let msg = "Remove the redundant `Array` constructor."
+    for call in ctx.syntax.calls {
+        let selector = ctx.selector(call).to_owned()
+        if call.kind is .Index {
+            if !sr_const_receiver(ctx, call, "Array") { continue }
+            if !selector.starts_with("[") { continue }
+            let .Some(recv) = call.receiver else { continue }
+            let replacement = ctx.source[call.selector.start..call.span.end].clone()
+            let d = sr_diag_fix(code, msg, recv.start, recv.end,
+                               call.span.start, call.span.end, replacement, true)
+            out.push(d)
+            continue
+        }
+        if call.kind is .Bare { continue }
+        if selector == "new" {
+            if !sr_const_receiver(ctx, call, "Array") { continue }
+            if call.arguments.len() != 1 { continue }
+            if !sr_is_array_literal(ctx, call.arguments[0]) { continue }
+            let replacement = ctx.argument(call, 0).to_owned()
+            let .Some(recv) = call.receiver else { continue }
+            let d = sr_diag_fix(code, msg, recv.start, call.selector.end,
+                               call.span.start, call.span.end, replacement, true)
+            out.push(d)
+            continue
+        }
+        if selector == "Array" && call.receiver is .None {
+            if call.arguments.len() != 1 { continue }
+            if !sr_is_array_literal(ctx, call.arguments[0]) { continue }
+            let replacement = ctx.argument(call, 0).to_owned()
+            let d = sr_diag_fix(code, msg, call.selector.start, call.selector.end,
+                               call.span.start, call.span.end, replacement, true)
+            out.push(d)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantArrayFlatten
+
+priv fn check_styleredundant_array_flatten(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantArrayFlatten"
+    if !ctx.enabled(code) { return }
+    let msg = "Remove the redundant `flatten`."
+    let calls = ctx.syntax.calls
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if ctx.selector(c) != "flatten" { continue }
+        if c.kind is .Bare || c.kind is .Index { continue }
+        if c.receiver is .None { continue }
+        if c.block is .Some(_) { continue }
+        if c.arguments.len() > 1 { continue }
+        let .Some(dot) = c.operator else { continue }
+        let found = for j in 0..calls.len() {
+            let outer = calls[j]
+            if ctx.selector(outer) != "join" { continue }
+            if outer.kind is .Bare || outer.kind is .Index { continue }
+            if !outer.arguments.is_empty() && !(outer.arguments.len() == 1 && sr_is_nil_literal(ctx, outer.arguments[0])) { continue }
+            if outer.block is .Some(_) { continue }
+            let .Some(orecv) = outer.receiver else { continue }
+            if orecv.start == c.span.start && orecv.end == c.span.end {
+                break true
+            }
+        } else { false }
+        if !found { continue }
+        let d = sr_diag_fix(code, msg, dot.start, c.span.end,
+                           dot.start, c.span.end, "", false)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantConstantBase
+
+priv fn sr_constant_base_start_token(tokens: [sweep.mainspring.Token], index: u64) -> bool {
+    let prev = sr_prev_sig(tokens, index)
+    if prev == SR_NONE { return true }
+    let mut_i = prev + 1
+    while mut_i < index {
+        if tokens[mut_i].kind is .Newline { return true }
+        mut_i += 1
+    }
+    let text = tokens[prev].text
+    // A selector such as self.class is a receiver, even when its name is a keyword.
+    let before = sr_prev_sig(tokens, prev)
+    if before != SR_NONE && (tokens[before].text == "." || tokens[before].text == "&.") { return false }
+    match text {
+        "(" | "[" | "{" | "," | ";" | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**="
+        | "||=" | "&&=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | "=>" | "?" | ":"
+        | "&&" | "||" | "!" | "~" | "and" | "or" | "not" | "return" | "yield" | "super"
+        | "then" | "do" | "else" | "begin" | "if" | "unless" | "while"
+        | "until" | "when" | "in" | "rescue" | "class" | "module"
+        | "*" | "**" | "==" | "===" | "!=" | "<=>" | "<" | ">" | "<=" | ">=" | "=~" | "!~"
+        | "+" | "-" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => true,
+        _ => false,
+    }
+}
+
+priv fn check_styleredundant_constant_base(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantConstantBase"
+    if !ctx.enabled(code) { return }
+    if ctx.flag("Lint/ConstantResolution", "Enabled", false) { return }
+    // The independent interpolation pass has lost the surrounding namespace.
+    if ctx.flag("Sweep", "Interpolation", false) { return }
+    sr_constant_bases(ctx.syntax, 0, mut out)
+    for child in ctx.fragments {
+        let span = child.span
+        if !ctx.text(span).contains("::") { continue }
+        if sr_base_nested(ctx.syntax, span.start) { continue }
+        let nested = for parent in ctx.fragments {
+            if parent.span.start >= span.start { break false }
+            if span.end <= parent.span.end && sr_base_nested(parent.syntax, span.start - parent.span.start) {
+                break true
+            }
+        } else { false }
+        if !nested { sr_constant_bases(child.syntax, span.start, mut out) }
+    }
+}
+
+priv fn sr_base_nested(syntax: sweep.mainspring.RubySyntax, position: u64) -> bool {
+    let at = syntax.expression_offset(position)
+    for d in syntax.definitions {
+        if !(d.kind is .Class | .Module) || at < d.span.start || at >= d.span.end { continue }
+        if d.superclass is .Some(sc) && sc.start <= at && at < sc.end { continue }
+        return true
+    }
+    false
+}
+
+priv fn sr_constant_bases(syntax: sweep.mainspring.RubySyntax, offset: u64, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantConstantBase"
+    let msg = "Remove redundant `::`."
+    let tokens = syntax.tokens
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.text != "::" { continue }
+        if !sr_constant_base_start_token(tokens, i) {
+            let argument = for call in syntax.calls {
+                if !call.arguments.is_empty() && call.arguments[0].start == t.span.start { break true }
+            } else { false }
+            if !argument { continue }
+        }
+        let next = sr_next_sig(tokens, i)
+        if next == SR_NONE || next >= tokens.len() { continue }
+        let nt = tokens[next]
+        if !(nt.kind is .Identifier) || nt.text.is_empty() { continue }
+        if !std.text.is_ascii_upper(nt.text.byte(0)) { continue }
+        if nt.text.ends_with("?") || nt.text.ends_with("!") { continue }
+        if sr_base_nested(syntax, t.span.start) { continue }
+        let start = offset + t.span.start
+        let end = offset + t.span.end
+        out.push(sr_diag_fix(code, msg, start, end, start, end, "", true))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantCurrentDirectoryInPath
+
+priv fn sr_leading_literal_content(ctx: RuleContext, t: sweep.mainspring.Token, raw: str) -> Option<str> {
+    if !(t.kind is .String) { return .None }
+    if raw.starts_with("<<") || raw.starts_with("`") || raw.starts_with("/") { return .None }
+    if raw.starts_with("%r") || raw.starts_with("%x") || raw.starts_with("%w") || raw.starts_with("%W") || raw.starts_with("%i") || raw.starts_with("%I") { return .None }
+    if !t.dynamic { return .Some(t.value.clone()) }
+    if raw.starts_with("\"") || raw.starts_with("'") {
+        let at: u64 = 1
+        let out = ""
+        while at < raw.len() {
+            let b = raw.byte(at)
+            if b == '\'' || b == '"' { break }
+            if b == '#' && at + 1 < raw.len() {
+                let nb = raw.byte(at + 1)
+                if nb == '{' || nb == '@' || nb == '$' { break }
+            }
+            let step = std.text.decode_char(raw, at).len
+            out.push(raw[at..at + step])
+            at += step
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn check_styleredundant_current_directory_in_path(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantCurrentDirectoryInPath"
+    if !ctx.enabled(code) { return }
+    let msg = "Remove the redundant current directory path."
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if ctx.selector(call) != "require_relative" { continue }
+        if call.arguments.is_empty() { continue }
+        let arg = call.arguments[0]
+        let first = ctx.syntax.token_at(arg.start)
+        if first >= tokens.len() { continue }
+        let t = tokens[first]
+        if t.span.start != arg.start || t.span.end != arg.end { continue }
+        let raw = ctx.text(arg).to_owned()
+        let index = raw.find("./") ?? continue
+        let .Some(content) = sr_leading_literal_content(ctx, t, raw) else { continue }
+        if content.len() < 2 || content.byte(0) != '.' || content.byte(1) != '/' { continue }
+        let redundant: u64 = 1
+        while redundant < content.len() && content.byte(redundant) == '/' { redundant += 1 }
+        let begin_pos = arg.start + index
+        let end_pos = begin_pos + redundant
+        if end_pos > ctx.source.len() { continue }
+        let d = sr_diag_fix(code, msg, begin_pos, end_pos,
+                           begin_pos, end_pos, "", true)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/RedundantFileExtensionInRequire
+
+priv fn check_styleredundant_file_extension_in_require(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantFileExtensionInRequire"
+    if !ctx.enabled(code) { return }
+    let msg = "Redundant `.rb` file extension detected."
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        let sel = ctx.selector(call)
+        if sel != "require" && sel != "require_relative" { continue }
+        if call.receiver is .Some(_) { continue }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let first = ctx.syntax.token_at(arg.start)
+        if first >= tokens.len() { continue }
+        let t = tokens[first]
+        if t.span.start != arg.start || t.span.end != arg.end { continue }
+        if !(t.kind is .String) || t.dynamic || t.binary { continue }
+        if !t.value.ends_with(".rb") { continue }
+        let raw = ctx.source[arg.start..arg.end]
+        if raw.starts_with("<<") || raw.starts_with("`") || raw.starts_with("/") || raw.starts_with("%r") { continue }
+        if raw.len() < 6 { continue }
+        let ext_end = arg.end - 1
+        let ext_start = ext_end - 3
+        if ext_start <= arg.start { continue }
+        if ctx.source.byte(ext_start - 1) == '\\' { continue }
+        if ctx.source[ext_start..ext_end] != ".rb" { continue }
+        let d = sr_diag_fix(code, msg, ext_start, ext_end,
+                           ext_start, ext_end, "", true)
+        out.push(d)
+    }
+}

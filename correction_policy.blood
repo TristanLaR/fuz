@@ -1,0 +1,229 @@
+namespace sweep
+
+// RuboCop merges one corrector per cop in registration order. Incompatible
+// cops and conflicting edit sets get another chance after the next parse.
+priv struct CorrectionRule {
+    priority: u64
+    incompatible: Vec<str> = []
+}
+
+priv fn correction_rules() -> Map<str, CorrectionRule> {
+    let rules: Map<str, CorrectionRule> = Map.new()
+    for row in CORRECTOR_ORDER.lines() {
+        if row.is_empty() { continue }
+        let names = row.split("\t")
+        let rule = CorrectionRule { priority: rules.len() }
+        for i in 1..names.len() { rule.incompatible.push(names[i].clone()) }
+        rules.insert(names[0].clone(), move rule)
+    }
+    rules
+}
+
+priv struct CopEdits {
+    code: str
+    priority: u64
+    edits: Vec<Candidate> = []
+}
+
+priv fn replacement_text(diagnostics: Vec<Diagnostic>, item: Candidate) -> str {
+    let d = diagnostics[item.index]
+    if item.part is .Some(n) { return d.parts[n].replacement.clone() }
+    if d.edit is .Some(e) { return e.replacement.clone() }
+    ""
+}
+
+// A closing wrapper and a newline after its containing statement are
+// distinct operations even though both insert at the same byte.
+priv fn compatible_insertions(diagnostics: Vec<Diagnostic>, a: Candidate, b: Candidate) -> bool {
+    // Wrapping adjacent or nested nodes preserves both insertions. A
+    // point shift belongs before a prefix anchored to its original line.
+    if a.after != 0 && (b.after != 0 || b.before != 0) { return true }
+    let first = diagnostics[a.index].code
+    let second = diagnostics[b.index].code
+    // Each cop inserts its own space after a bare label. RuboCop then
+    // measures any alignment work against that intermediate line.
+    if (first == "Layout/HashAlignment" && second == "Layout/SpaceAfterColon") ||
+        (second == "Layout/HashAlignment" && first == "Layout/SpaceAfterColon") { return true }
+    if b.before != 0 && (a.before != 0 || (a.after == 0 && (b.part.is_some() || line_indentation(first)))) {
+        return true
+    }
+    indentation_pair(first, second)
+}
+
+// Ruby's source rewriter can merge overlapping removals, and a containing
+// replacement subsumes a deletion inside it. A swallowed insertion, however,
+// would lose text. Defer the entire later cop when that would happen.
+priv fn append_change(diagnostics: Vec<Diagnostic>, mut merged: Vec<Candidate>, item: Candidate) -> bool {
+    if merged.is_empty() { merged.push(item); return true }
+    let last = merged.len() - 1
+    let prev = merged[last]
+    if prev.end < item.start { merged.push(item); return true }
+    if prev.start == item.start && prev.start == prev.end {
+        if item.end != item.start {
+            // SpaceBeforeBlockBraces inserts before the opening token.
+            // Replacing that brace together with the block argument bar
+            // would discard the insertion's anchor.
+            let d = diagnostics[prev.index]
+            if d.code == "Layout/SpaceBeforeBlockBraces" && d.end < item.end { return false }
+            if prev.before > 0 && prev.before < item.end - item.start { return false }
+        } else if !prev.prepend && (prev.part.is_none() || item.part.is_none()) &&
+                !compatible_insertions(diagnostics, prev, item) {
+            return diagnostics[prev.index].code == diagnostics[item.index].code
+        }
+        merged.push(item)
+        return true
+    }
+    if prev.end == item.start {
+        // An insertion after a child cannot be moved to the end of a
+        // replacement of its parent. The new text might not have that child.
+        if item.after > 0 && item.after < prev.end - prev.start { return false }
+        merged.push(item)
+        return true
+    }
+    if diagnostics[prev.index].code == diagnostics[item.index].code { return true }
+    let over = replacement_text(diagnostics, prev)
+    let inner = replacement_text(diagnostics, item)
+    if prev.start == item.start && prev.end == item.end { return over == inner }
+    if inner.is_empty() && prev.end >= item.end { return true }
+    if over.is_empty() && prev.start == item.start && item.end > prev.end {
+        merged[last] = item
+        return true
+    }
+    if inner.is_empty() && over.is_empty() {
+        merged[last].end = item.end
+        return true
+    }
+    false
+}
+
+priv fn line_indentation(code: str) -> bool {
+    code.starts_with("Layout/") && (code.ends_with("Indentation") || code.ends_with("Alignment") ||
+        code == "Layout/IndentationWidth" || code == "Layout/IndentationConsistency")
+}
+
+// A shift of an enclosing expression and a shift of a child expression
+// are additive. They can both insert indentation at a physical line start.
+priv fn indentation_pair(a: str, b: str) -> bool {
+    a != b && line_indentation(a) && line_indentation(b)
+}
+
+priv fn merge_batches(diagnostics: Vec<Diagnostic>, reserved: [Candidate], edits: [Candidate]) -> Option<Vec<Candidate>> {
+    let merged: Vec<Candidate> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < reserved.len() || j < edits.len() {
+        // On the same anchor a later wrap opens first and closes last.
+        // Cop registration order determines nesting, even when the
+        // diagnostics or their component edits were sorted differently.
+        let same_point = i < reserved.len() && j < edits.len() &&
+            reserved[i].start == edits[j].start && reserved[i].prepend == edits[j].prepend &&
+            reserved[i].start == reserved[i].end && edits[j].start == edits[j].end
+        let open_first = same_point && reserved[i].before != 0 && reserved[i].before == edits[j].before
+        let close_last = same_point && reserved[i].after != 0 && reserved[i].after == edits[j].after
+        if j >= edits.len() || close_last ||
+            (i < reserved.len() && !open_first && candidate_order(reserved[i], edits[j]) is .Less) {
+            if !append_change(diagnostics, mut merged, reserved[i]) { return .None }
+            i += 1
+        } else {
+            if !append_change(diagnostics, mut merged, edits[j]) { return .None }
+            j += 1
+        }
+    }
+    .Some(move merged)
+}
+
+priv fn schedule_corrections(registry: Registry, source: str, diagnostics: Vec<Diagnostic>, move choices: Vec<Candidate>) -> Vec<Candidate> {
+    if choices.len() < 2 { return choices }
+    let slots: Map<str, u64> = Map.new()
+    let groups: Vec<CopEdits> = []
+    for item in choices {
+        let code = diagnostics[item.index].code
+        let slot = slots.get_cloned(code) ?? groups.len()
+        if slot == groups.len() {
+            slots.insert(code.clone(), slot)
+            let priority = if registry.corrections.get_view(code) is .Some(rule) { rule.priority } else { std.u64.MAX }
+            groups.push(CopEdits { code: code.clone(), priority })
+        }
+        groups[slot].edits.push(item)
+    }
+    if groups.len() == 1 { return split_corrections(source, diagnostics, move choices) }
+    groups.sort_by { (a: CopEdits, b: CopEdits) -> Ordering =>
+        if a.priority == b.priority { a.code.cmp(b.code) } else { a.priority.cmp(b.priority) }
+    }
+    let blocked: Set<str> = Set.new()
+    let reserved: Vec<Candidate> = []
+    for group in move groups {
+        if blocked.contains(group.code) { continue }
+        if registry.corrections.get_view(group.code) is .Some(rule) {
+            for peer in rule.incompatible { let _ = blocked.insert(peer.clone()) }
+        }
+        let edits = split_corrections(source, diagnostics, group.edits)
+        if reserved.is_empty() { reserved = move edits; continue }
+        if merge_batches(diagnostics, reserved, edits) is .Some(batch) { reserved = move batch }
+    }
+    reserved
+}
+
+// A RuboCop correction report describes the pass in which each offense
+// was observed. That includes proposed fixes whose cop was deferred. The
+// original, intermediate and final buffers must never share byte offsets.
+priv struct CorrectionReport {
+    completed: Vec<Diagnostic> = []
+    snapshots: Vec<str> = []
+    observed: Set<str>
+}
+
+priv fn record_corrections(source: str, findings: Vec<Diagnostic>, choices: [Candidate],
+                           edition: u64, mut report: CorrectionReport) {
+    let eligible: Set<u64> = Set.new()
+    for item in choices { let _ = eligible.insert(item.index) }
+    let cursor = Cursor {}
+    for i in 0..findings.len() {
+        if !eligible.contains(i) { continue }
+        let d = findings[i]
+        if d.batch_only && !d.annotated { continue }
+        let loc = scan_to(source, mut cursor, d.start)
+        let key = "${loc.line}:${loc.column}:${d.code}:${d.severity}:${d.message}"
+        if !report.observed.insert(move key) { continue }
+        let fixed = d.clone()
+        fixed.edition = edition
+        fixed.corrected = true
+        report.completed.push(move fixed)
+    }
+}
+
+// A layout rule may construct its replacement from an entire expression.
+// Only reserve the changed bytes so, for example, aligning a hash key does
+// not postpone quote corrections anywhere in the file.
+priv fn narrow_layout_edit(source: str, mut finding: Diagnostic) {
+    if !finding.code.starts_with("Layout/") || !finding.parts.is_empty() { return }
+    // Some correctors replace the delimiter together with whitespace.
+    // Keep its anchor reserved, even when it survives unchanged. Otherwise
+    // a competing block rewrite could consume it during the same pass.
+    if finding.code == "Layout/SpaceInsideBlockBraces" || finding.code == "Layout/BlockEndNewline" ||
+        // ExtraSpacing may delete a prefix of the same argument gap.
+        // Reserve the entire replacement so one separator survives.
+        finding.code == "Layout/SpaceBeforeFirstArg" || finding.code == "Layout/SpaceAroundOperators" ||
+        finding.code == "Layout/SpaceAfterComma" || finding.code == "Layout/SpaceAfterSemicolon" ||
+        finding.code == "Layout/BeginEndAlignment" || finding.code == "Layout/IndentationStyle" ||
+        // A whole-line indentation replacement absorbs a simultaneous
+        // removal from the left edge by IndentationWidth.
+        finding.code == "Layout/RescueEnsureAlignment" || finding.code == "Layout/DefEndAlignment" ||
+        finding.code == "Layout/EndAlignment" || finding.code == "Layout/CaseIndentation" { return }
+    let .Some(edit) = finding.edit else { return }
+    if edit.start == edit.end || edit.replacement.is_empty() { return }
+    let before = source[edit.start..edit.end]
+    let after = edit.replacement
+    let limit = std.num.min(before.len(), after.len())
+    let left: u64 = 0
+    while left < limit && before.byte(left) == after.byte(left) { left += 1 }
+    left = before.floor_char_boundary(left)
+    let right: u64 = 0
+    while right < limit - left && before.byte(before.len() - right - 1) == after.byte(after.len() - right - 1) {
+        right += 1
+    }
+    while right > 0 && !before.is_char_boundary(before.len() - right) { right -= 1 }
+    if left == 0 && right == 0 { return }
+    finding.edit = .Some(Edit { start: edit.start + left, end: edit.end - right,
+                                replacement: after[left..after.len() - right].clone(), safe: edit.safe })
+}

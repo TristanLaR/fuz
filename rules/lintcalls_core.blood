@@ -1,0 +1,987 @@
+namespace sweep
+
+// Shared token inspection helpers for the lintcalls rule group. The syntax
+// layer is lossless, so all locations are computed from tokens and byte
+// offsets in the original source.
+
+priv const LINT_CALLS_NONE: u64 = 18446744073709551615
+
+priv struct LintcallsScan {
+    sig: Vec<u64>
+    lines: Vec<u64>
+    close_of: Vec<u64>
+    open_of: Vec<u64>
+    depth: Vec<u64>
+    parent_open: Vec<u64>
+    line_starts: Vec<u64>
+}
+
+priv fn lintcalls_is_skipped(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Whitespace | .Newline | .Comment | .Data | .Eof
+}
+
+priv fn lintcalls_tok_lines(tokens: [sweep.mainspring.Token]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let line: u64 = 1
+    for token in tokens {
+        out.push(line)
+        let at: u64 = 0
+        while at < token.text.len() {
+            if token.text.byte(at) == '\n' { line += 1 }
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn lintcalls_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    starts
+}
+
+priv fn lintcalls_member_before(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let prev = tokens[sig[pos - 1]].text
+    prev == "." || prev == "&." || prev == "::"
+}
+
+priv fn lintcalls_label_before_colon(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    let tok = tokens[sig[pos]]
+    if !(tok.kind is .Identifier | .Keyword | .String) { return false }
+    if pos + 1 >= sig.len() { return false }
+    let colon = tokens[sig[pos + 1]]
+    colon.text == ":" && colon.span.start == tok.span.end
+}
+
+priv fn lintcalls_keyword_at(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    tokens[sig[pos]].kind is .Keyword
+        && !lintcalls_member_before(tokens, sig, pos)
+        && !lintcalls_label_before_colon(tokens, sig, pos)
+}
+
+// Whether the token at pos opens a keyword block (if/unless/while/until etc.)
+// rather than being a postfix modifier.
+priv fn lintcalls_statement_keyword(
+    tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], pos: u64
+) -> bool {
+    if pos == 0 { return true }
+    if lines[pos - 1] != lines[pos] { return true }
+    let prev = tokens[sig[pos - 1]].text
+    prev == ";" || prev == "then" || prev == "else" || prev == "elsif" || prev == "when"
+        || prev == "in" || prev == "rescue" || prev == "ensure" || prev == "do" || prev == "begin"
+        || prev == "=" || prev == "(" || prev == "[" || prev == "{" || prev == ","
+        || prev == "=>" || prev == "&&" || prev == "||" || prev == "and" || prev == "or"
+        || prev == "!" || prev == "~" || prev == "?" || prev == ":" || prev == "->"
+        || prev == "||=" || prev == "&&="
+}
+
+priv fn lintcalls_brace_is_block(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let prev = tokens[sig[pos - 1]].text
+    if prev == "->" { return true }
+    let p = tokens[sig[pos - 1]]
+    if p.kind is .Identifier | .Number | .String | .Symbol { return true }
+    prev == ")" || prev == "]" || prev == "}" || prev == "?" || prev == "!"
+        || prev == "self" || prev == "true" || prev == "false" || prev == "nil"
+        || prev == "super" || prev == "yield" || prev == "do"
+}
+
+priv fn lintcalls_scan(tokens: [sweep.mainspring.Token], source: str) -> LintcallsScan {
+    let sig: Vec<u64> = []
+    let tok_lines = lintcalls_tok_lines(tokens)
+    let lines: Vec<u64> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        if !lintcalls_is_skipped(tokens[i].kind) {
+            sig.push(i)
+            lines.push(tok_lines[i])
+        }
+        i += 1
+    }
+    let n = sig.len()
+    let close_of: Vec<u64> = []
+    let open_of: Vec<u64> = []
+    for k in 0..n {
+        close_of.push(LINT_CALLS_NONE)
+        open_of.push(LINT_CALLS_NONE)
+    }
+    // First match (), [], {} pairs.
+    let stack: Vec<u64> = []
+    i = 0
+    while i < n {
+        let text = tokens[sig[i]].text
+        if text == "(" || text == "[" || text == "{" {
+            stack.push(i)
+        } else if text == ")" || text == "]" || text == "}" {
+            let want = if text == ")" { "(" } else if text == "]" { "[" } else { "{" }
+            let q = stack.len()
+            while q > 0 {
+                let top = stack.pop() ?? break
+                if tokens[sig[top]].text == want {
+                    close_of[top] = i
+                    open_of[i] = top
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    // Then match end with do/keyword openers. A keyword modifier is ignored.
+    let kstack: Vec<u64> = []
+    i = 0
+    while i < n {
+        let tok = tokens[sig[i]]
+        let text = tok.text
+        if text == "do" && tok.kind is .Keyword && lintcalls_keyword_at(tokens, sig, i) {
+            if !lintcalls_loop_do(tokens, sig, lines, i) { kstack.push(i) }
+        } else if tok.kind is .Keyword && lintcalls_keyword_at(tokens, sig, i) {
+            let opens = match text {
+                "def" => !lintcalls_endless_def(tokens, sig, lines, i),
+                "class" | "module" | "case" | "begin" | "for" => true,
+                "if" | "unless" | "while" | "until" => lintcalls_statement_keyword(tokens, sig, lines, i),
+                _ => false,
+            }
+            if opens { kstack.push(i) }
+            if text == "end" {
+                if kstack.len() > 0 {
+                    let top = kstack.pop() ?? LINT_CALLS_NONE
+                    close_of[top] = i
+                    open_of[i] = top
+                }
+            }
+        } else if text == "end" && tok.kind is .Keyword {
+            if kstack.len() > 0 {
+                let top = kstack.pop() ?? LINT_CALLS_NONE
+                close_of[top] = i
+                open_of[i] = top
+            }
+        }
+        i += 1
+    }
+    let depth: Vec<u64> = []
+    let parent_open: Vec<u64> = []
+    let dstack: Vec<u64> = []
+    i = 0
+    while i < n {
+        if open_of[i] != LINT_CALLS_NONE {
+            let want = open_of[i]
+            while dstack.len() > 0 {
+                let top = dstack.pop() ?? break
+                if top == want { break }
+            }
+            parent_open.push(if dstack.len() > 0 { dstack[dstack.len() - 1] } else { LINT_CALLS_NONE })
+            depth.push(dstack.len())
+        } else {
+            parent_open.push(if dstack.len() > 0 { dstack[dstack.len() - 1] } else { LINT_CALLS_NONE })
+            depth.push(dstack.len())
+            if close_of[i] != LINT_CALLS_NONE { dstack.push(i) }
+        }
+        i += 1
+    }
+    LintcallsScan {
+        sig, lines, close_of, open_of, depth, parent_open,
+        line_starts: lintcalls_line_starts(source),
+    }
+}
+
+priv fn lintcalls_sig_at(tokens: [sweep.mainspring.Token], scan: LintcallsScan, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = scan.sig.len()
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2
+        if tokens[scan.sig[middle]].span.start < offset { lo = middle + 1 } else { hi = middle }
+    }
+    if lo < scan.sig.len() && tokens[scan.sig[lo]].span.start == offset { return lo }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_loop_do(
+    tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], pos: u64
+) -> bool {
+    if pos == 0 { return false }
+    let line = lines[pos]
+    let i = pos
+    while i > 0 {
+        let j = i - 1
+        if lines[j] != line { return false }
+        let t = tokens[sig[j]].text
+        if t == ";" { return false }
+        if tokens[sig[j]].kind is .Keyword && (t == "while" || t == "until" || t == "for") {
+            if !lintcalls_member_before(tokens, sig, j) && !lintcalls_label_before_colon(tokens, sig, j) {
+                return true
+            }
+        }
+        if t == "do" || t == "end" { return false }
+        i = j
+    }
+    false
+}
+
+priv fn lintcalls_endless_def(
+    tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], pos: u64
+) -> bool {
+    let i = pos + 1
+    let depth: u64 = 0
+    while i < sig.len() {
+        let t = tokens[sig[i]].text
+        if depth == 0 && lines[i] != lines[pos] && t != "." && t != "&." && t != "::" {
+            return false
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        if depth == 0 && t == "=" {
+            return true
+        }
+        if depth == 0 && (t == ";" || t == "\n") { return false }
+        i += 1
+    }
+    false
+}
+
+
+
+priv fn lintcalls_close(scan: LintcallsScan, pos: u64) -> u64 {
+    if pos >= scan.close_of.len() { return LINT_CALLS_NONE }
+    scan.close_of[pos]
+}
+
+priv fn lintcalls_open(scan: LintcallsScan, pos: u64) -> u64 {
+    if pos >= scan.open_of.len() { return LINT_CALLS_NONE }
+    scan.open_of[pos]
+}
+
+priv fn lintcalls_text(tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64) -> view str {
+    tokens[scan.sig[pos]].text
+}
+
+priv fn lintcalls_start(tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64) -> u64 {
+    tokens[scan.sig[pos]].span.start
+}
+
+priv fn lintcalls_end(tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64) -> u64 {
+    tokens[scan.sig[pos]].span.end
+}
+
+priv fn lintcalls_line(scan: LintcallsScan, pos: u64) -> u64 {
+    if pos >= scan.lines.len() { return 0 }
+    scan.lines[pos]
+}
+
+// Start of the atom/expression ending at pos, walking backwards through
+// member calls, call arguments, indexing, blocks and constant paths.
+priv fn lintcalls_atom_start(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> u64 {
+    let i = pos
+    loop {
+        if i >= scan.sig.len() { return 0 }
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if text == ")" || text == "]" || text == "}" {
+            let open = lintcalls_open(scan, i)
+            if open == LINT_CALLS_NONE || open > i { return i }
+            if text == "}" && lintcalls_brace_is_block(tokens, scan.sig, open)
+                && open > 0 && scan.lines[open - 1] == scan.lines[open] {
+                if open == 0 { return 0 }
+                i = open - 1
+                continue
+            }
+            if open > 0 {
+                let prev = tokens[scan.sig[open - 1]]
+                let call_like = prev.kind is .Identifier
+                    || prev.kind is .Keyword && (prev.text == "self" || prev.text == "super"
+                        || prev.text == "yield" || prev.text == "defined?" || prev.text == "return")
+                    || prev.text == ")" || prev.text == "]" || prev.text == "}"
+                if call_like && text != "}" && scan.lines[open - 1] == scan.lines[open] {
+                    i = open - 1
+                    continue
+                }
+                if prev.text == "->" && text == "}" {
+                    i = open - 1
+                    continue
+                }
+            }
+            return open
+        }
+        if text == "end" && tok.kind is .Keyword {
+            let open = lintcalls_open(scan, i)
+            if open == LINT_CALLS_NONE || open > i { return i }
+            let op = tokens[scan.sig[open]].text
+            if op == "do" {
+                if open == 0 { return 0 }
+                i = open - 1
+                continue
+            }
+            return open
+        }
+        if text == "do" && tok.kind is .Keyword {
+            if i == 0 { return 0 }
+            i -= 1
+            continue
+        }
+        // Attached call arguments or indexing after a callee: foo(...) or foo[...].
+        if i >= 2 {
+            let sep = tokens[scan.sig[i - 1]].text
+            if sep == "." || sep == "&." || sep == "::" {
+                if i >= 2 {
+                    i -= 2
+                    continue
+                }
+                return i - 1
+            }
+        }
+        // A unary minus directly attached to a numeric literal is part of it.
+        if tok.kind is .Number && i > 0 {
+            let prev = tokens[scan.sig[i - 1]]
+            if (prev.text == "-" || prev.text == "+") && prev.span.end == tok.span.start {
+                return i - 1
+            }
+        }
+        // Include the callee token before a bracket pair previously jumped over
+        // is handled above by landing on the callee; now plain token is start.
+        return i
+    }
+    pos
+}
+
+priv fn lintcalls_strip_parens(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end: u64
+) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && tokens[scan.sig[a]].text == "(" && lintcalls_close(scan, a) == b {
+        a += 1
+        if b > 0 { b -= 1 }
+    }
+    (a, b)
+}
+
+priv fn lintcalls_expr_end(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64, limit: u64
+) -> u64 {
+    // End (exclusive) of a primary/call chain starting at pos. Stops at a
+    // binary operator, separator, comma or closing delimiter at top level.
+    let i = pos
+    let n = std.num.min(limit, scan.sig.len())
+    let depth: u64 = 0
+    while i < n {
+        if i > pos && depth == 0 {
+            let text = tokens[scan.sig[i]].text
+            if lintcalls_is_expr_boundary(text) { break }
+        }
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if text == "(" || text == "[" || text == "{" {
+            let close = lintcalls_close(scan, i)
+            if close == LINT_CALLS_NONE || close >= n { return n }
+            i = close + 1
+            continue
+        }
+        if text == ")" || text == "]" || text == "}" { break }
+        if text == "do" && tok.kind is .Keyword {
+            let close = lintcalls_close(scan, i)
+            if close == LINT_CALLS_NONE || close >= n { return n }
+            i = close + 1
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lintcalls_is_expr_boundary(text: str) -> bool {
+    match text {
+        "," | ";" | "=>" | "?" | ":" | "=" | "==" | "!=" | "===" | "<=>" | "=~" | "!~"
+        | "<" | ">" | "<=" | ">=" | "&&" | "||" | "and" | "or" | "|" | "^" | "&"
+        | "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "**" | ".." | "..." | "+="
+        | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|=" | "&=" | "^="
+        | "<<=" | ">>=" | "if" | "unless" | "while" | "until" | "rescue" | "then"
+        | "else" | "elsif" | "when" | "in" | "end" | "do" => true,
+        _ => false,
+    }
+}
+
+priv fn lintcalls_expr_boundary_kw(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Keyword && lintcalls_is_expr_boundary(tok.text)
+}
+
+// Determine whether a token position can begin an expression (roughly).
+priv fn lintcalls_expr_start_before(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> bool {
+    if pos == 0 { return true }
+    let prev = tokens[scan.sig[pos - 1]]
+    let text = prev.text
+    if lintcalls_is_expr_boundary(text) || lintcalls_expr_boundary_kw(prev) { return true }
+    if prev.kind is .Keyword {
+        match text {
+            "return" | "break" | "next" | "yield" | "then" | "do" | "else" | "elsif" | "when"
+            | "in" | "rescue" | "ensure" | "begin" | "not" => return true,
+            _ => {}
+        }
+    }
+    if text == "(" || text == "[" || text == "{" || text == ";" || text == "="
+        || text == "=>" || text == ".." || text == "..." || text == "->" { return true }
+    if scan.lines[pos - 1] != scan.lines[pos] { return true }
+    false
+}
+
+priv fn lintcalls_diag_code(ctx: RuleContext, code: str) -> bool {
+    ctx.enabled(code)
+}
+
+priv fn lintcalls_diag_push(mut out: Vec<Diagnostic>, move d: Diagnostic) {
+    out.push(d)
+}
+
+priv fn lintcalls_unsafe_edit(
+    code: str, message: str, start: u64, end: u64,
+    edit_start: u64, edit_end: u64, replacement: str
+) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit {
+        start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false,
+    })
+    d
+}
+
+priv fn lintcalls_sort_diags(mut v: Vec<Diagnostic>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a = v[j - 1]
+            let b = v[j]
+            if a.start > b.start || (a.start == b.start && a.end > b.end) {
+                v.swap(j - 1, j)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lintcalls_dedup(move v: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for d in move v {
+        let duplicate = false
+        for e in out {
+            if e.code == d.code && e.start == d.start && e.end == d.end && e.message == d.message {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate { out.push(move d) }
+    }
+    out
+}
+
+priv fn lintcalls_byte_outline(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end: u64
+) -> (u64, u64) {
+    let s = tokens[scan.sig[start]].span.start
+    let e = tokens[scan.sig[end]].span.end
+    (s, e)
+}
+
+priv fn lintcalls_contains_comment(
+    tokens: [sweep.mainspring.Token], start: u64, end: u64
+) -> bool {
+    for tok in tokens {
+        if tok.kind is .Comment && tok.span.start >= start && tok.span.end <= end { return true }
+        if tok.span.start >= end { break }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum LintcallsLiteral {
+    Str,
+    Sym,
+    Int,
+    Float,
+    Rational,
+    Complex,
+    ArrayLit,
+    HashLit,
+    Regexp,
+    Command,
+    Other,
+}
+
+priv fn lintcalls_number_has_suffix(tok: sweep.mainspring.Token, suffix: str) -> bool {
+    tok.kind is .Number && tok.value.len() > 0
+        && tok.value.byte(tok.value.len() - 1) == suffix.byte(0)
+}
+
+priv fn lintcalls_number_is_int(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Number && !tok.floating
+        && !lintcalls_number_has_suffix(tok, "r")
+        && !lintcalls_number_has_suffix(tok, "i")
+}
+
+priv fn lintcalls_number_is_float(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Number && tok.floating
+        && !lintcalls_number_has_suffix(tok, "r")
+        && !lintcalls_number_has_suffix(tok, "i")
+}
+
+priv fn lintcalls_string_literal_kind(token: sweep.mainspring.Token) -> LintcallsLiteral {
+    if token.kind is .Symbol { return .Sym }
+    if token.kind is .Number {
+        if lintcalls_number_has_suffix(token, "r") { return .Rational }
+        if lintcalls_number_has_suffix(token, "i") { return .Complex }
+        if token.floating { return .Float }
+        return .Int
+    }
+    if !(token.kind is .String) { return .Other }
+    if token.text.len() == 0 { return .Other }
+    let first = token.text.byte(0)
+    if first == '\'' || first == '"' || token.text.starts_with("<<") { return .Str }
+    if first == '`' || first == '/' { return if first == '`' { .Command } else { .Regexp } }
+    if first == '%' && token.text.len() > 1 {
+        match token.text.byte(1) {
+            'w' | 'W' | 'i' | 'I' => return .ArrayLit,
+            'r' => return .Regexp,
+            'x' => return .Command,
+            's' => return .Sym,
+            _ => return .Str,
+        }
+    }
+    .Other
+}
+
+priv fn lintcalls_literal_of_span(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end_excl: u64
+) -> LintcallsLiteral {
+    if start >= end_excl || end_excl > scan.sig.len() { return .Other }
+    if end_excl == start + 1 {
+        let tok = tokens[scan.sig[start]]
+        if tok.text == "[" || tok.text == "{" { return .Other }
+        return lintcalls_string_literal_kind(tok)
+    }
+    if end_excl == start + 2 {
+        let t0 = tokens[scan.sig[start]]
+        let t1 = tokens[scan.sig[start + 1]]
+        if (t0.text == "-" || t0.text == "+") && t1.kind is .Number {
+            if lintcalls_number_has_suffix(t1, "r") { return .Rational }
+            if lintcalls_number_has_suffix(t1, "i") { return .Complex }
+            if t1.floating { return .Float }
+            return .Int
+        }
+    }
+    let first = tokens[scan.sig[start]]
+    if first.text == "[" || first.text == "{" {
+        let close = lintcalls_close(scan, start)
+        if close + 1 == end_excl {
+            return if first.text == "[" { .ArrayLit } else { .HashLit }
+        }
+    }
+    .Other
+}
+
+priv fn lintcalls_member_receiver_span(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, dot_pos: u64
+) -> (u64, u64) {
+    if dot_pos == 0 || dot_pos >= scan.sig.len() { return (0, 0) }
+    let end_pos = dot_pos - 1
+    let start = lintcalls_atom_start(tokens, scan, end_pos)
+    let (a, b) = lintcalls_strip_parens(tokens, scan, start, end_pos)
+    (a, b)
+}
+
+// Method selector position of a call expression occupying [start, end_excl)
+// significant tokens, or NONE when the span is not a plain method dispatch.
+priv fn lintcalls_call_method_span(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end_excl: u64
+) -> u64 {
+    if start >= end_excl || end_excl > scan.sig.len() { return LINT_CALLS_NONE }
+    let last = end_excl - 1
+    let text = tokens[scan.sig[last]].text
+    if text == ")" {
+        let open = lintcalls_open(scan, last)
+        if open == LINT_CALLS_NONE || open <= start { return LINT_CALLS_NONE }
+        if open > start {
+            let m = open - 1
+            let sep = if m > start { tokens[scan.sig[m - 1]].text } else { "" }
+            if sep == "." || sep == "&." || sep == "::" {
+                return m
+            }
+            if tokens[scan.sig[m]].kind is .Identifier || tokens[scan.sig[m]].kind is .Keyword {
+                return m
+            }
+        }
+        return LINT_CALLS_NONE
+    }
+    if text == "}" || text == "end" { return LINT_CALLS_NONE }
+    if last > start {
+        let sep = tokens[scan.sig[last - 1]].text
+        if sep == "." || sep == "&." || sep == "::" {
+            let m = tokens[scan.sig[last]]
+            if m.kind is .Identifier || m.kind is .Keyword { return last }
+        }
+        // Constant indexing Array[...] is a dispatch to [].
+        if tokens[scan.sig[last]].text == "]" {
+            let open = lintcalls_open(scan, last)
+            if open != LINT_CALLS_NONE && open <= start { return LINT_CALLS_NONE }
+        }
+    }
+    if start + 1 == end_excl {
+        let tok = tokens[scan.sig[start]]
+        if tok.kind is .Identifier && !tok.text.is_empty() {
+            let c = tok.text.byte(0)
+            if (c == '@' || c == '$') { return LINT_CALLS_NONE }
+            if std.text.is_ascii_upper(c) { return LINT_CALLS_NONE }
+            return start
+        }
+    }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_call_has_args(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, selector: u64
+) -> (bool, u64) {
+    // Returns (has_arguments, end_sig_exclusive) for a call selector.
+    let after = selector + 1
+    if after >= scan.sig.len() { return (false, selector + 1) }
+    let next = tokens[scan.sig[after]]
+    if next.text == "(" && scan.lines[after] == scan.lines[selector] {
+        let close = lintcalls_close(scan, after)
+        if close == LINT_CALLS_NONE { return (true, after + 1) }
+        let has_args = close > after + 1
+        return (has_args, close + 1)
+    }
+    if next.text == "[" && scan.lines[after] == scan.lines[selector] {
+        let close = lintcalls_close(scan, after)
+        if close == LINT_CALLS_NONE { return (true, after + 1) }
+        return (true, close + 1)
+    }
+    if next.text == "{" || next.text == "do" || next.text == "." || next.text == "&."
+        || next.text == "::" { return (false, selector + 1) }
+    if lintcalls_is_expr_boundary(next.text) || lintcalls_expr_boundary_kw(next) {
+        return (false, selector + 1)
+    }
+    if scan.lines[selector] != scan.lines[after] { return (false, selector + 1) }
+    // Command-style call with an unparenthesized argument.
+    (true, selector + 2)
+}
+
+priv fn lintcalls_split_args(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, open: u64, close: u64
+) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if close <= open + 1 { return out }
+    let i = open + 1
+    let seg_start = i
+    while i < close {
+        let text = tokens[scan.sig[i]].text
+        if text == "(" || text == "[" || text == "{" {
+            let c = lintcalls_close(scan, i)
+            if c != LINT_CALLS_NONE && c < close {
+                i = c + 1
+                continue
+            }
+        }
+        if text == "," && i > seg_start {
+            out.push((seg_start, i))
+            i += 1
+            seg_start = i
+            continue
+        }
+        i += 1
+    }
+    if seg_start < close { out.push((seg_start, close)) }
+    out
+}
+
+priv fn lintcalls_byte_line(source: str, offset: u64) -> u64 {
+    let line: u64 = 1
+    let at: u64 = 0
+    let stop = std.num.min(offset, source.len())
+    while at < stop {
+        if source.byte(at) == '\n' { line += 1 }
+        at += 1
+    }
+    line
+}
+
+priv struct LintcallsParam {
+    simple: bool
+    name: str = ""
+    start: u64
+    end: u64
+}
+
+priv struct LintcallsBlock {
+    open: u64
+    close: u64
+    is_brace: bool
+    has_bars: bool = false
+    params: Vec<LintcallsParam> = []
+    body_start: u64 = 0
+    body_end: u64 = 0
+}
+
+priv fn lintcalls_block_at(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, open: u64
+) -> Option<LintcallsBlock> {
+    if open >= scan.sig.len() { return .None }
+    let tok = tokens[scan.sig[open]]
+    let is_brace = tok.text == "{"
+    let is_do = tok.text == "do" && tok.kind is .Keyword
+    if !is_brace && !is_do { return .None }
+    let close = lintcalls_close(scan, open)
+    if close == LINT_CALLS_NONE || close <= open { return .None }
+    let params: Vec<LintcallsParam> = []
+    let has_bars = false
+    let body_start = open + 1
+    let after = open + 1
+    if after < close && tokens[scan.sig[after]].text == "||" {
+        has_bars = true
+        body_start = after + 1
+    } else if after < close && tokens[scan.sig[after]].text == "|" {
+        has_bars = true
+        let stop = after + 1
+        while stop < close && tokens[scan.sig[stop]].text != "|" {
+            let t = tokens[scan.sig[stop]].text
+            if t == "(" || t == "[" || t == "{" {
+                let c = lintcalls_close(scan, stop)
+                if c != LINT_CALLS_NONE && c < close { stop = c + 1; continue }
+            }
+            stop += 1
+        }
+        if stop < close {
+            let seg_start = after + 1
+            let i = seg_start
+            while i <= stop {
+                let at_end = i == stop
+                let comma = !at_end && tokens[scan.sig[i]].text == ","
+                if at_end || comma {
+                    if i > seg_start {
+                        let p = lintcalls_parse_param(tokens, scan, seg_start, i)
+                        params.push(move p)
+                    }
+                    seg_start = i + 1
+                } else {
+                    let t = tokens[scan.sig[i]].text
+                    if t == "(" || t == "[" || t == "{" {
+                        let c = lintcalls_close(scan, i)
+                        if c != LINT_CALLS_NONE && c < stop { i = c }
+                    }
+                }
+                i += 1
+            }
+            body_start = stop + 1
+        }
+    }
+    .Some(LintcallsBlock {
+        open, close, is_brace, has_bars, params, body_start, body_end: close,
+    })
+}
+
+priv fn lintcalls_parse_param(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end_excl: u64
+) -> LintcallsParam {
+    if end_excl == start + 1 {
+        let tok = tokens[scan.sig[start]]
+        let c = if tok.text.len() > 0 { tok.text.byte(0) } else { 0 }
+        let name_ok = tok.kind is .Identifier && c != '@' && c != '$'
+            && !std.text.is_ascii_upper(c)
+        if name_ok {
+            return LintcallsParam {
+                simple: true, name: tok.text.clone(), start, end: start + 1,
+            }
+        }
+    }
+    LintcallsParam { simple: false, start, end: end_excl }
+}
+
+priv fn lintcalls_block_call_selector(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, block: LintcallsBlock
+) -> u64 {
+    if block.open == 0 { return LINT_CALLS_NONE }
+    let before = block.open - 1
+    let text = tokens[scan.sig[before]].text
+    if text == ")" {
+        let open = lintcalls_open(scan, before)
+        if open == LINT_CALLS_NONE || open == 0 { return LINT_CALLS_NONE }
+        let m = open - 1
+        let tok = tokens[scan.sig[m]]
+        if tok.kind is .Identifier || tok.kind is .Keyword { return m }
+        return LINT_CALLS_NONE
+    }
+    let tok = tokens[scan.sig[before]]
+    if tok.kind is .Identifier || tok.kind is .Keyword { return before }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_block_call_end(scan: LintcallsScan, block: LintcallsBlock) -> u64 {
+    if block.open == 0 { return 0 }
+    block.open
+}
+
+priv fn lintcalls_block_body_span(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, block: LintcallsBlock
+) -> (u64, u64) {
+    let start = block.body_start
+    let end = block.body_end
+    let i = start
+    while i < end && tokens[scan.sig[i]].text == ";" { i += 1 }
+    let j = end
+    while j > i && tokens[scan.sig[j - 1]].text == ";" { j -= 1 }
+    (i, j)
+}
+
+priv fn lintcalls_is_upper_name(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Identifier && !tok.text.is_empty() && std.text.is_ascii_upper(tok.text.byte(0))
+}
+
+priv fn lintcalls_is_local_name(tok: sweep.mainspring.Token) -> bool {
+    if !(tok.kind is .Identifier) || tok.text.is_empty() { return false }
+    let c = tok.text.byte(0)
+    !(c == '@' || c == '$' || std.text.is_ascii_upper(c))
+}
+
+priv fn lintcalls_value_start_before(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> bool {
+    if pos == 0 { return true }
+    let prev = tokens[scan.sig[pos - 1]]
+    let text = prev.text
+    if text == "." || text == "&." || text == "::" { return false }
+    if prev.kind is .Keyword {
+        match text {
+            "return" | "break" | "next" | "yield" | "then" | "do" | "else" | "elsif" | "when"
+            | "in" | "rescue" | "ensure" | "begin" | "not" => return true,
+            _ => {}
+        }
+        return false
+    }
+    match text {
+        "(" | "[" | "{" | "," | ";" | "=" | "=>" | "?" | ":" | "&&" | "||" | "and" | "or"
+        | "!" | "~" | ".." | "..." | "->" => return true,
+        _ => {}
+    }
+    if scan.lines[pos - 1] != scan.lines[pos] {
+        match text {
+            "." | "&." | "::" | "+" | "-" | "*" | "/" | "%" | "**" | "=" | "=>" | ","
+            | "&&" | "||" | "and" | "or" | "?" | ":" | "!" | "~" | "->" | ".." | "..." => return false,
+            _ => {}
+        }
+        return true
+    }
+    // A command-style call: `puts x + 0` has an expression after its callee.
+    if (prev.kind is .Identifier || prev.text == "return" || prev.text == "yield")
+        && tokens[scan.sig[pos]].span.start > prev.span.end {
+        let before_prev = if pos >= 2 { tokens[scan.sig[pos - 2]].text } else { "\n" }
+        if !(before_prev == "." || before_prev == "&." || before_prev == "::") { return true }
+    }
+    false
+}
+
+priv fn lintcalls_newline_between(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start: u64, end_excl: u64
+) -> bool {
+    if start >= end_excl { return false }
+    let _ = tokens
+    scan.lines[start] != scan.lines[end_excl - 1]
+}
+
+priv fn lintcalls_slice(source: str, start_byte: u64, end_byte: u64) -> str {
+    if end_byte <= start_byte || end_byte > source.len() { return "" }
+    source[start_byte..end_byte].clone()
+}
+
+// Lexical scope helpers used by several rules to distinguish local variables,
+// method calls and block bindings.
+
+priv fn lintcalls_def_scope_id(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> u64 {
+    let cur = pos
+    while cur < scan.parent_open.len() {
+        let parent = scan.parent_open[cur]
+        if parent == LINT_CALLS_NONE { break; }
+        let pt = tokens[scan.sig[parent]]
+        if pt.kind is .Keyword && (pt.text == "def" || pt.text == "class"
+            || pt.text == "module" || pt.text == "sclass") {
+            return parent
+        }
+        if parent >= cur { break; }
+        cur = parent
+    }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_block_scope_id(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> u64 {
+    let cur = pos
+    while cur < scan.parent_open.len() {
+        let parent = scan.parent_open[cur]
+        if parent == LINT_CALLS_NONE { break; }
+        let pt = tokens[scan.sig[parent]]
+        let is_do = pt.kind is .Keyword && pt.text == "do"
+        let is_brace = pt.text == "{" && lintcalls_brace_is_block(tokens, scan.sig, parent)
+        if is_do || is_brace { return parent }
+        if parent >= cur { break; }
+        cur = parent
+    }
+    LINT_CALLS_NONE
+}
+
+priv fn lintcalls_has_ancestor(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64, opener: u64
+) -> bool {
+    let cur = pos
+    while cur < scan.parent_open.len() {
+        let parent = scan.parent_open[cur]
+        if parent == LINT_CALLS_NONE { break; }
+        if parent == opener { return true; }
+        if parent >= cur { break; }
+        cur = parent
+    }
+    false
+}
+
+priv fn lintcalls_assignment_operator(text: str) -> bool {
+    match text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|="
+        | "&=" | "^=" | "<<=" | ">>=" => true,
+        _ => false,
+    }
+}
+
+priv fn lintcalls_local_before(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64, name: str
+) -> bool {
+    let def_scope = lintcalls_def_scope_id(tokens, scan, pos)
+    let block_scope = lintcalls_block_scope_id(tokens, scan, pos)
+    let j = pos
+    while j > 0 {
+        j -= 1
+        let tok = tokens[scan.sig[j]]
+        if tok.kind is .Identifier && tok.text == name
+            && !lintcalls_member_before(tokens, scan.sig, j)
+            && !lintcalls_label_before_colon(tokens, scan.sig, j) {
+            if j + 1 < scan.sig.len() && lintcalls_assignment_operator(tokens[scan.sig[j + 1]].text) {
+                if lintcalls_def_scope_id(tokens, scan, j) == def_scope {
+                    let j_block = lintcalls_block_scope_id(tokens, scan, j)
+                    let visible = j_block == LINT_CALLS_NONE || j_block == block_scope
+                        || (block_scope != LINT_CALLS_NONE
+                            && lintcalls_has_ancestor(tokens, scan, pos, j_block))
+                    if visible { return true }
+                }
+            }
+        }
+    }
+    false
+}

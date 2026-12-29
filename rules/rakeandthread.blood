@@ -1,0 +1,252 @@
+namespace sweep
+
+priv fn rakeandthread_rules() -> Vec<str> {
+    ["Rake/ClassDefinitionInTask",
+     "Rake/Desc",
+     "Rake/DuplicateNamespace",
+     "Rake/DuplicateTask",
+     "Rake/MethodDefinitionInTask",
+     "ThreadSafety/ActiveSupportCallbacks",
+     "ThreadSafety/ClassAndModuleAttributes",
+     "ThreadSafety/ClassInstanceVariable",
+     "ThreadSafety/DirChdir",
+     "ThreadSafety/EnvMutation",
+     "ThreadSafety/LazySynchronizationPrimitive",
+     "ThreadSafety/MethodRedefinition",
+     "ThreadSafety/MutableClassInstanceVariable",
+     "ThreadSafety/NewThread",
+     "ThreadSafety/RackMiddlewareInstanceVariable"]
+}
+
+priv fn rakeandthread_options(code: str) -> Vec<str> {
+    match code {
+        "ThreadSafety/ClassAndModuleAttributes" => ["ActiveSupportClassAttributeAllowed"],
+        "ThreadSafety/DirChdir" => ["AllowCallWithBlock"],
+        "ThreadSafety/MutableClassInstanceVariable" => ["EnforcedStyle"],
+        "ThreadSafety/RackMiddlewareInstanceVariable" => ["AllowedIdentifiers"],
+        _ => [],
+    }
+}
+
+priv fn rakeandthread_report(ctx: RuleContext, mut out: Vec<Diagnostic>, code: str, msg: str, span: sweep.mainspring.Span) {
+    if ctx.enabled(code) { out.push(Diagnostic.new(code, msg, span.start, span.end)) }
+}
+
+priv fn rakeandthread_root(name: str) -> view str {
+    if name.starts_with("::") { name[2..name.len()] } else { name[0..name.len()] }
+}
+
+priv fn rakeandthread_literal(ctx: RuleContext, c: sweep.mainspring.CallSite) -> str {
+    if c.arguments.is_empty() { return "" }
+    let .Some(i) = ctx.syntax.single_token(c.arguments[0]) else { return "" }
+    let t = ctx.syntax.tokens[i]
+    if !t.dynamic && (t.kind is .String | .Symbol) { return t.value.clone() }
+    ""
+}
+
+// Rake accepts both keyword pairs and an explicit one-entry hash.
+priv fn rakeandthread_pair(ctx: RuleContext, c: sweep.mainspring.CallSite) -> Option<u64> {
+    if c.arguments.is_empty() { return .None }
+    let arg = c.arguments[0]
+    let start = arg.start
+    if ctx.text(arg).starts_with("{") {
+        let i = ctx.after(ctx.syntax.token_at(start))
+        if i >= ctx.syntax.tokens.len() { return .None }
+        start = ctx.syntax.tokens[i].span.start
+    }
+    for i in 0..ctx.syntax.keys.len() {
+        let key = ctx.syntax.keys[i]
+        if key.span.start != start { continue }
+        for other in ctx.syntax.keys {
+            if other.hash_id == key.hash_id && other.span != key.span { return .None }
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn rakeandthread_task_name(ctx: RuleContext, c: sweep.mainspring.CallSite) -> str {
+    if rakeandthread_pair(ctx, c) is .Some(i) {
+        let key = ctx.syntax.keys[i]
+        if key.kind is .String | .Symbol { return key.value.clone() }
+    }
+    rakeandthread_literal(ctx, c)
+}
+
+priv fn rakeandthread_desc(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
+    if rakeandthread_task_name(ctx, c) == "default" { return true }
+    if c.arguments.len() == 1 && rakeandthread_pair(ctx, c) is .Some(k) {
+        let i = ctx.after(ctx.syntax.token_at(ctx.syntax.keys[k].span.start))
+        let j = ctx.after(i)
+        if j < ctx.syntax.tokens.len() && ctx.syntax.tokens[j].text == "[" { return true }
+    }
+    let body = ctx.syntax.bodies[c.body]
+    for i in 0..body.statements.len() {
+        if body.statements[i].span != c.expression() { continue }
+        if i > 0 {
+            if ctx.syntax.call_for(body.statements[i - 1].span) is .Some(j) {
+                return ctx.selector(ctx.syntax.calls[j]) == "desc"
+            }
+        }
+        return body.statements.len() == 1 && body.parent.is_some() && body.block_call.is_none() && ctx.text(body.opener) != "begin"
+    }
+    true
+}
+
+priv fn rakeandthread_rake(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let line: u64 = 1
+    let offset: u64 = 0
+    let seen: Map<str, u64> = Map.new()
+    for c in ctx.syntax.calls {
+        let sel = ctx.selector(c)
+        if c.receiver.is_some() || c.local.is_some() || (sel != "task" && sel != "namespace") { continue }
+        if sel == "task" && ctx.enabled("Rake/Desc") && !rakeandthread_desc(ctx, c) {
+            out.push(Diagnostic.new("Rake/Desc", "Describe the task with `desc` method.", c.span.start, c.span.end))
+        }
+        let kind = if sel == "task" { "Task" } else { "Namespace" }
+        let code = "Rake/Duplicate$kind"
+        if !ctx.enabled(code) { continue }
+        let path: Vec<str> = []
+        for parent in ctx.syntax.calls {
+            if parent.selector.start > c.selector.start { break }
+            if ctx.selector(parent) != "namespace" { continue }
+            if parent.block is .Some(b) {
+                if b.end >= c.span.end { path.push(rakeandthread_task_name(ctx, parent)) }
+            }
+        }
+        if sel == "task" { path.push(rakeandthread_task_name(ctx, c)) }
+        if path.contains("") { continue }
+        let name = std.text.join(path, ":")
+        let key = "$kind:$name"
+        while offset < c.span.start {
+            if ctx.source.byte(offset) == '\n' { line += 1 }
+            offset += 1
+        }
+        if seen.get_cloned(key) is .Some(first) {
+            let msg = "$kind `$name` is defined at both ${ctx.file}:$first and ${ctx.file}:$line."
+            out.push(Diagnostic.new(code, msg, c.span.start, c.span.end))
+        } else { let _ = seen.insert(key, line) }
+    }
+    for d in ctx.syntax.definitions {
+        if d.kind is .SingletonClass { continue }
+        let task = false
+        let nested = false
+        for parent in ctx.syntax.definitions {
+            if !(parent.kind is .Method) && parent.span.start < d.span.start && parent.span.end >= d.span.end { nested = true }
+        }
+        for c in ctx.syntax.calls {
+            let .Some(b) = c.block else { continue }
+            if b.start >= d.span.start || b.end < d.span.end { continue }
+            let sel = ctx.selector(c)
+            if sel == "namespace" || sel == "task" { task = true }
+            let recv = rakeandthread_root(ctx.receiver(c))
+            if sel == "new" && c.arguments.is_empty() && (recv == "Class" || recv == "Module") { nested = true }
+        }
+        if !task || nested { continue }
+        let kind = match d.kind { .Method => "method", .Module => "module", _ => "class" }
+        let code = if d.kind is .Method { "Rake/MethodDefinitionInTask" } else { "Rake/ClassDefinitionInTask" }
+        rakeandthread_report(ctx, mut out, code, "Do not define a $kind in rake task, because it will be defined to the top level.", d.span)
+    }
+}
+
+priv fn rakeandthread_redefined(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
+    if c.arguments.len() != 1 { return false }
+    let items = ctx.syntax.bodies[c.body].statements
+    for i in 1..items.len() {
+        if items[i - 1].span != c.span { continue }
+        for d in ctx.syntax.definitions {
+            if d.span == items[i].span && d.kind is .Method && d.receiver.is_none() && ctx.text(d.name) == rakeandthread_literal(ctx, c) { return true }
+        }
+    }
+    false
+}
+
+priv fn rakeandthread_attr(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
+    if c.receiver.is_some() { return false }
+    match ctx.selector(c) {
+        "mattr_writer" | "mattr_accessor" | "cattr_writer" | "cattr_accessor" => true,
+        "class_attribute" => !ctx.flag("ThreadSafety/ClassAndModuleAttributes", "ActiveSupportClassAttributeAllowed", false),
+        "attr" | "attr_accessor" | "attr_writer" | "attr_internal" | "attr_internal_accessor" | "attr_internal_writer" => {
+            let singleton = false
+            for d in ctx.syntax.definitions {
+                if d.span.start >= c.span.start || d.span.end < c.span.end { continue }
+                if d.kind is .Method && d.receiver.is_none() { return false }
+                if d.kind is .SingletonClass { singleton = true }
+            }
+            singleton
+        },
+        _ => false,
+    }
+}
+
+priv fn rakeandthread_constant(ctx: RuleContext, receiver: sweep.mainspring.Span) -> bool {
+    let s = receiver
+    while ctx.text(s).starts_with("(") && ctx.text(s).ends_with(")") {
+        let i = ctx.after(ctx.syntax.token_at(s.start))
+        let j = ctx.before(ctx.syntax.token_at(s.end - 1))
+        if i > j || j >= ctx.syntax.tokens.len() { return false }
+        s = sweep.mainspring.Span { start: ctx.syntax.tokens[i].span.start, end: ctx.syntax.tokens[j].span.end }
+    }
+    ctx.syntax.constant_path(s)
+}
+
+priv fn rakeandthread_calls(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for c in ctx.syntax.calls {
+        if c.local.is_some() { continue }
+        let sel = ctx.selector(c)
+        if rakeandthread_attr(ctx, c) {
+            rakeandthread_report(ctx, mut out, "ThreadSafety/ClassAndModuleAttributes", "Avoid mutating class and module attributes.", c.span)
+        }
+        if sel == "remove_method" && rakeandthread_redefined(ctx, c) {
+            rakeandthread_report(ctx, mut out, "ThreadSafety/MethodRedefinition", "Do not use `remove_method` followed by method definition.", c.span)
+        }
+        if (sel == "instance_variable_set" || sel == "instance_variable_get") &&
+                (ctx.enabled("ThreadSafety/ClassInstanceVariable") || ctx.enabled("ThreadSafety/RackMiddlewareInstanceVariable")) {
+            let arg = rakeandthread_literal(ctx, c)
+            if !arg.is_empty() && !rakeandthread_allowed(ctx, arg) {
+                rakeandthread_report(ctx, mut out, "ThreadSafety/RackMiddlewareInstanceVariable", "Avoid instance variables in Rack middleware.", c.span)
+            }
+            if ctx.enabled("ThreadSafety/ClassInstanceVariable") && c.receiver.is_none() && c.arguments.len() == (if sel == "instance_variable_set" { 2 } else { 1 }) && rakeandthread_class_method(ctx, c.span) {
+                rakeandthread_report(ctx, mut out, "ThreadSafety/ClassInstanceVariable", "Avoid class instance variables.", c.span)
+            }
+        }
+        let .Some(receiver) = c.receiver else { continue }
+        if (sel == "set_callback" || sel == "skip_callback") && rakeandthread_constant(ctx, receiver) {
+            let expr = "${ctx.receiver(c)}${ctx.text(c.operator ?? c.selector)}$sel"
+            rakeandthread_report(ctx, mut out, "ThreadSafety/ActiveSupportCallbacks", "Avoid process-wide ActiveSupport callback mutation with `$expr`.", c.selector)
+        }
+        let recv = rakeandthread_root(ctx.receiver(c))
+        if recv == "Thread" && (sel == "new" || sel == "fork" || sel == "start") {
+            rakeandthread_report(ctx, mut out, "ThreadSafety/NewThread", "Avoid starting new threads.", c.span)
+        }
+        if (recv == "Dir" && sel == "chdir") || (recv == "FileUtils" && (sel == "chdir" || sel == "cd")) {
+            let code = "ThreadSafety/DirChdir"
+            let block = c.block.is_some() || (!c.arguments.is_empty() && ctx.argument(c, c.arguments.len() - 1).starts_with("&"))
+            if block && ctx.flag(code, "AllowCallWithBlock", false) { continue }
+            let dot = ctx.text(c.operator ?? c.selector)
+            rakeandthread_report(ctx, mut out, code, "Avoid using `$recv$dot$sel` due to its process-wide effect.", c.span)
+        }
+        if recv == "ENV" {
+            let writes: Vec<str> = ["[]=", "store", "update", "merge!", "replace", "delete", "delete_if", "reject!", "keep_if", "select!", "filter!", "shift", "clear"]
+            let span = c.span
+            if c.kind is .Index && c.assignment is .Some(rhs) {
+                span.end = rhs.end
+            } else if !writes.contains(sel.to_owned()) { continue }
+            rakeandthread_report(ctx, mut out, "ThreadSafety/EnvMutation", "Avoid mutating `ENV` due to its process-wide effect.", span)
+        }
+    }
+}
+
+priv fn check_rakeandthread(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if ctx.enabled("Rake/Desc") || ctx.enabled("Rake/DuplicateNamespace") || ctx.enabled("Rake/DuplicateTask") ||
+            ctx.enabled("Rake/ClassDefinitionInTask") || ctx.enabled("Rake/MethodDefinitionInTask") { rakeandthread_rake(ctx, mut out) }
+    let ivars = ctx.enabled("ThreadSafety/ClassInstanceVariable") || ctx.enabled("ThreadSafety/RackMiddlewareInstanceVariable")
+    if ivars || ctx.enabled("ThreadSafety/ClassAndModuleAttributes") || ctx.enabled("ThreadSafety/MethodRedefinition") ||
+            ctx.enabled("ThreadSafety/ActiveSupportCallbacks") || ctx.enabled("ThreadSafety/NewThread") ||
+            ctx.enabled("ThreadSafety/DirChdir") || ctx.enabled("ThreadSafety/EnvMutation") {
+        rakeandthread_calls(ctx, mut out)
+    }
+    if ivars || ctx.enabled("ThreadSafety/MutableClassInstanceVariable") || ctx.enabled("ThreadSafety/LazySynchronizationPrimitive") {
+        rakeandthread_variables(ctx, mut out)
+    }
+}

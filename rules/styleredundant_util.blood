@@ -1,0 +1,680 @@
+namespace sweep
+
+// Shared helpers for the Style/Redundant* group. Everything reads Mainspring's
+// lossless tokens, call sites, bodies, definitions, ternaries and keys.
+
+priv const SR_NONE: u64 = 18446744073709551615
+
+priv const SR_KERNEL_METHODS: str = " Array Complex Float Hash Integer Rational String __callee__ __dir__ __method__ ` abort at_exit autoload autoload? binding block_given? caller caller_locations catch eval exec exit exit! fail fork format gets global_variables iterator? lambda load local_variables loop open p print printf proc putc puts raise rand readline readlines require require_relative select set_trace_func sleep spawn sprintf srand syscall system test throw trace_var trap untrace_var warn "
+
+priv struct SrEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+priv struct SrLines {
+    starts: Vec<u64>
+}
+
+@derive(Copy)
+priv struct SrRegexParts {
+    token_start: u64
+    token_end: u64
+    content_start: u64
+    content_end: u64
+    close_start: u64
+    close_end: u64
+    open_delim: u8
+    close_delim: u8
+    slash: bool
+}
+
+priv fn sr_is_trivia(kind: sweep.mainspring.TokenKind) -> bool {
+    match kind {
+        .Whitespace | .Newline | .Comment | .Data | .Eof => true,
+        _ => false,
+    }
+}
+
+priv fn sr_lines(source: str) -> SrLines {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    SrLines { starts }
+}
+
+priv fn sr_line_of(lines: SrLines, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = lines.starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if lines.starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn sr_line_start(lines: SrLines, line: u64) -> u64 {
+    if line == 0 || line > lines.starts.len() { return 0 }
+    lines.starts[line - 1]
+}
+
+priv fn sr_line_end(lines: SrLines, line: u64, source_len: u64) -> u64 {
+    if line == 0 || line > lines.starts.len() { return source_len }
+    if line < lines.starts.len() {
+        let next = lines.starts[line]
+        if next > 0 { return next - 1 }
+        return 0
+    }
+    source_len
+}
+
+priv fn sr_line_text(source: str, lines: SrLines, line: u64) -> view str {
+    let start = sr_line_start(lines, line)
+    let end = sr_line_end(lines, line, source.len())
+    if end < start { return source[0..0] }
+    if end > start && source.byte(end - 1) == '\r' { return source[start..end - 1] }
+    source[start..end]
+}
+
+// Previous/next non-trivia raw token; SR_NONE when none exists.
+priv fn sr_prev_sig(tokens: [sweep.mainspring.Token], index: u64) -> u64 {
+    let i = std.num.min(index, tokens.len())
+    while i > 0 {
+        i -= 1
+        if !sr_is_trivia(tokens[i].kind) { return i }
+    }
+    SR_NONE
+}
+
+priv fn sr_next_sig(tokens: [sweep.mainspring.Token], index: u64) -> u64 {
+    let n = tokens.len()
+    let i = std.num.min(index, n)
+    if i < n { i += 1 }
+    while i < n && sr_is_trivia(tokens[i].kind) { i += 1 }
+    if i >= n { SR_NONE } else { i }
+}
+
+priv fn sr_last_token_in(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let i = ctx.syntax.token_at(span.end)
+    let j = i
+    while j > 0 {
+        j -= 1
+        let t = tokens[j]
+        if t.span.start < span.end && t.span.end > span.start {
+            return .Some(j)
+        }
+    }
+    .None
+}
+
+priv fn sr_trim_span(ctx: RuleContext, span: sweep.mainspring.Span) -> sweep.mainspring.Span {
+    let start = std.num.min(span.start, ctx.source.len())
+    let end = std.num.min(span.end, ctx.source.len())
+    while start < end {
+        let b = ctx.source.byte(start)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { start += 1 } else { break }
+    }
+    while end > start {
+        let b = ctx.source.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { end -= 1 } else { break }
+    }
+    sweep.mainspring.Span { start, end }
+}
+
+priv fn sr_key_part(mut out: str, kind: str, value: str) {
+    out.push(kind)
+    std.text.push_u64(mut out, value.len())
+    out.push(":")
+    out.push(value)
+}
+
+priv fn sr_span_key(ctx: RuleContext, span: sweep.mainspring.Span) -> str {
+    let out = ""
+    let tokens = ctx.syntax.tokens
+    let i = ctx.syntax.token_at(span.start)
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= span.end { break }
+        if !sr_is_trivia(t.kind) && t.span.end > span.start {
+            let kindmark = "o"
+            let val = "o"
+            match t.kind {
+                .String => {
+                    if t.dynamic {
+                        kindmark = "s"
+                        val = t.text.clone()
+                    } else {
+                        kindmark = "s"
+                        val = t.value.clone()
+                    }
+                },
+                .Symbol => {
+                    kindmark = "y"
+                    val = t.value.clone()
+                },
+                .Number => {
+                    kindmark = "n"
+                    val = t.value.clone()
+                },
+                .Identifier => {
+                    kindmark = "i"
+                    val = t.text.clone()
+                },
+                .Keyword => {
+                    kindmark = "k"
+                    val = t.text.clone()
+                },
+                .Punct => {
+                    kindmark = "p"
+                    val = t.text.clone()
+                },
+                _ => (),
+            }
+            sr_key_part(mut out, kindmark, val)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sr_span_equal(ctx: RuleContext, a: sweep.mainspring.Span, b: sweep.mainspring.Span) -> bool {
+    sr_span_key(ctx, sr_trim_span(ctx, a)) == sr_span_key(ctx, sr_trim_span(ctx, b))
+}
+
+priv fn sr_single_ident(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<str> {
+    let trimmed = sr_trim_span(ctx, span)
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(trimmed.start)
+    let found = false
+    let name = ""
+    let i = first
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= trimmed.end { break }
+        if sr_is_trivia(t.kind) {
+            i += 1
+            continue
+        }
+        if t.span.start < trimmed.start || t.span.end > trimmed.end { return .None }
+        if found { return .None }
+        if !(t.kind is .Identifier) { return .None }
+        if t.text.is_empty() || t.text.contains("@") || t.text.contains("$") { return .None }
+        if std.text.is_ascii_upper(t.text.byte(0)) { return .None }
+        name = t.text.clone()
+        found = true
+        i += 1
+    }
+    if found { .Some(name) } else { .None }
+}
+
+priv fn sr_int_zero_or_neg_one(ctx: RuleContext, span: sweep.mainspring.Span) -> i64 {
+    let trimmed = sr_trim_span(ctx, span)
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(trimmed.start)
+    let count: u64 = 0
+    let negative = false
+    let value = ""
+    let valid = true
+    let i = first
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= trimmed.end { break }
+        if sr_is_trivia(t.kind) {
+            i += 1
+            continue
+        }
+        if t.span.start < trimmed.start || t.span.end > trimmed.end {
+            valid = false
+            break
+        }
+        if count == 0 && t.text == "-" {
+            negative = true
+            count += 1
+            i += 1
+            continue
+        }
+        if count == 0 || (negative && count == 1) {
+            if !(t.kind is .Number) || t.floating {
+                valid = false
+                break
+            }
+            value = t.value.clone()
+            count += 1
+            i += 1
+            continue
+        }
+        valid = false
+        break
+    }
+    if !valid || value.is_empty() { return 99 }
+    if !negative && value == "0" { return 0 }
+    if negative && value == "1" { return -1 }
+    99
+}
+
+priv fn sr_edit(start: u64, end: u64, replacement: str) -> SrEdit {
+    SrEdit { start, end, replacement: replacement.clone() }
+}
+
+priv fn sr_edits_sorted(edits: Vec<SrEdit>) -> Vec<SrEdit> {
+    let out: Vec<SrEdit> = []
+    for e in edits { out.push(SrEdit { start: e.start, end: e.end, replacement: e.replacement.clone() }) }
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = SrEdit { start: out[i].start, end: out[i].end, replacement: out[i].replacement.clone() }
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let swap = prev.start > cur.start || (prev.start == cur.start && prev.end > cur.end)
+            if swap {
+                out[j] = SrEdit { start: prev.start, end: prev.end, replacement: prev.replacement.clone() }
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+priv fn sr_combined_edit(source: str, edits: Vec<SrEdit>) -> (u64, u64, str, bool) {
+    if edits.is_empty() { return (0, 0, "", false) }
+    let sorted = sr_edits_sorted(edits)
+    let min_start = sorted[0].start
+    let max_end = sorted[0].end
+    let text = ""
+    let cursor = min_start
+    let any = false
+    for e in sorted {
+        if e.start > cursor { text.push(source[cursor..e.start]) }
+        text.push(e.replacement)
+        if e.end > cursor { cursor = e.end }
+        if cursor > max_end { max_end = cursor }
+        any = true
+    }
+    if max_end > cursor { text.push(source[cursor..max_end]) }
+    if !any { return (0, 0, "", false) }
+    (min_start, max_end, text, true)
+}
+
+priv fn sr_apply_edits(source: str, edits: Vec<SrEdit>) -> str {
+    let combined = sr_combined_edit(source, edits)
+    if !combined.3 { return source.clone() }
+    let out = source[..combined.0].clone()
+    out.push(combined.2)
+    out.push(source[combined.1..].clone())
+    out
+}
+
+priv fn sr_diag_edits(code: str, message: str, off_start: u64, off_end: u64,
+                      source: str, edits: Vec<SrEdit>, safe: bool) -> Diagnostic {
+    let combined = sr_combined_edit(source, edits)
+    if !combined.3 { return Diagnostic.new(code, message, off_start, off_end) }
+    let d = Diagnostic.edit(code, message, off_start, off_end, combined.0, combined.1, combined.2)
+    // Keep independent changes separate. Removing begin and end leaves
+    // the body available for indentation and other edits in the same pass.
+    if edits.len() > 1 {
+        for e in sr_edits_sorted(edits) {
+            d.parts.push(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe })
+        }
+    }
+    if !safe {
+        d.edit = .Some(Edit { start: combined.0, end: combined.1, replacement: combined.2.clone(), safe: false })
+    }
+    d
+}
+
+priv fn sr_diag_fix(code: str, message: str, off_start: u64, off_end: u64,
+                    es: u64, ee: u64, replacement: str, safe: bool) -> Diagnostic {
+    let d = Diagnostic.edit(code, message, off_start, off_end, es, ee, replacement)
+    if !safe {
+        d.edit = .Some(Edit { start: es, end: ee, replacement: replacement.clone(), safe: false })
+    }
+    d
+}
+
+priv fn sr_call_full_end(call: sweep.mainspring.CallSite) -> u64 {
+    if call.block is .Some(b) { b.end } else { call.span.end }
+}
+
+priv fn sr_call_full_text(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    ctx.source[call.span.start..sr_call_full_end(call)].clone()
+}
+
+priv fn sr_regex_parts(src: str, t: sweep.mainspring.Token) -> Option<SrRegexParts> {
+    if !(t.kind is .String) { return .None }
+    let text = t.text
+    let base = t.span.start
+    if text.len() >= 2 && text.byte(0) == '/' {
+        let at = base + 1
+        while at < t.span.end {
+            let b = src.byte(at)
+            if b == '\\' {
+                at += 2
+                continue
+            }
+            if b == '/' { break }
+            at += 1
+        }
+        if at >= t.span.end { return .None }
+        return .Some(SrRegexParts {
+            token_start: base, token_end: t.span.end,
+            content_start: base + 1, content_end: at,
+            close_start: at, close_end: at + 1,
+            open_delim: '/', close_delim: '/', slash: true,
+        })
+    }
+    if text.len() >= 4 && text.byte(0) == '%' && text.byte(1) == 'r' {
+        let open = src.byte(base + 2)
+        let close = match open {
+            '(' => ')', '[' => ']', '{' => '}', '<' => '>', _ => open,
+        }
+        let paired = open != close
+        let at = base + 3
+        let nesting: u64 = 1
+        while at < t.span.end {
+            let b = src.byte(at)
+            if b == '\\' {
+                at += 2
+                continue
+            }
+            if paired && b == open {
+                nesting += 1
+                at += 1
+                continue
+            }
+            if b == close {
+                if paired {
+                    nesting -= 1
+                    if nesting == 0 { break }
+                    at += 1
+                    continue
+                }
+                break
+            }
+            at += 1
+        }
+        if at >= t.span.end { return .None }
+        return .Some(SrRegexParts {
+            token_start: base, token_end: t.span.end,
+            content_start: base + 3, content_end: at,
+            close_start: at, close_end: at + 1,
+            open_delim: open, close_delim: close, slash: false,
+        })
+    }
+    .None
+}
+
+priv fn sr_frozen_string_literals_enabled(ctx: RuleContext) -> bool {
+    let src = ctx.source
+    let at: u64 = 0
+    while at < src.len() {
+        let end = src.find_from("\n", at) ?? src.len()
+        let line = src[at..end].trim()
+        if line.is_empty() {
+            at = if end < src.len() { end + 1 } else { src.len() }
+            continue
+        }
+        if !line.starts_with("#") { return false }
+        let lower = std.text.ascii_lower_str(line)
+        if lower.contains("frozen_string_literal") {
+            if lower.contains("false") { return false }
+            if lower.contains("true") { return true }
+            return false
+        }
+        at = if end < src.len() { end + 1 } else { src.len() }
+    }
+    false
+}
+
+priv fn sr_version_tuple(ctx: RuleContext) -> (u64, u64) {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "3.4")
+    let parts = raw.trim().split(".")
+    if parts.len() < 2 { return (3, 4) }
+    let major = std.num.parse_u64(parts[0].trim()) ?? 3
+    let minor = std.num.parse_u64(parts[1].trim()) ?? 0
+    (major, minor)
+}
+
+// Find the body table entry for a construct keyword span (the first branch).
+priv fn sr_find_primary_body(ctx: RuleContext, opener: sweep.mainspring.Span) -> Option<u64> {
+    let bodies = ctx.syntax.bodies
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        if b.opener.start == opener.start && b.opener.end == opener.end && b.primary == i {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sr_branch_chain(ctx: RuleContext, primary: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if primary >= ctx.syntax.bodies.len() { return out }
+    out.push(primary)
+    let cur = primary
+    while ctx.syntax.bodies[cur].next_branch is .Some(next) {
+        out.push(next)
+        cur = next
+    }
+    out
+}
+
+priv fn sr_body_has_clauses(ctx: RuleContext, primary: u64) -> bool {
+    if primary >= ctx.syntax.bodies.len() { return false }
+    ctx.syntax.bodies[primary].next_branch is .Some(_)
+}
+
+priv fn sr_body_end_span(ctx: RuleContext, primary: u64) -> sweep.mainspring.Span {
+    ctx.syntax.body_end(primary)
+}
+
+// Find body introduced by a block call site, if any.
+priv fn sr_block_body_id(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Option<u64> {
+    let .Some(block) = call.block else { return .None }
+    let bodies = ctx.syntax.bodies
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        if b.opener.start == block.start && b.block_call is .Some(_) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Identity block: 0 explicit |var| var, 1 numbered _1, 2 it.
+priv fn sr_block_identity(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Option<(u8, str)> {
+    let .Some(body_id) = sr_block_body_id(ctx, call) else { return .None }
+    let body = ctx.syntax.bodies[body_id]
+    if body.lambda { return .None }
+    if body.next_branch is .Some(_) { return .None }
+    if body.statements.len() != 1 { return .None }
+    let st = body.statements[0]
+    if st.repeated || st.span.start != st.expression.start || st.span.end != st.expression.end { return .None }
+    let .Some(body_ident) = sr_single_ident(ctx, st.expression) else { return .None }
+    let tokens = ctx.syntax.tokens
+    let open_idx = ctx.syntax.single_token(body.opener) ?? return .None
+    let next = sr_next_sig(tokens, open_idx)
+    if next == SR_NONE { return .None }
+    if tokens[next].text == "|" {
+        let close = sr_next_sig(tokens, next)
+        if close == SR_NONE || close >= tokens.len() { return .None }
+        let j = close
+        while j < tokens.len() && tokens[j].text != "|" { j += 1 }
+        if j >= tokens.len() { return .None }
+        let first = sr_next_sig(tokens, next)
+        if first == SR_NONE || first >= j { return .None }
+        if !(tokens[first].kind is .Identifier) || tokens[first].text != body_ident { return .None }
+        let after = sr_next_sig(tokens, first)
+        if after != j && (after == SR_NONE || tokens[after].text != "," || sr_next_sig(tokens, after) != j) { return .None }
+        if tokens[first].text.contains("@") || tokens[first].text.contains("$") { return .None }
+        if std.text.is_ascii_upper(tokens[first].text.byte(0)) { return .None }
+        return .Some((0, body_ident.clone()))
+    }
+    if tokens[next].text == "||" {
+        // Explicit empty params; numbered/it still possible.
+    }
+    if body_ident == "_1" { return .Some((1, body_ident.clone())) }
+    if body_ident == "it" { return .Some((2, body_ident.clone())) }
+    .None
+}
+
+priv fn sr_match_delim(open: u8) -> u8 {
+    match open {
+        '(' => ')', '[' => ']', '{' => '}', '<' => '>', _ => open,
+    }
+}
+
+priv fn sr_scope_params(ctx: RuleContext, def_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = ctx.syntax.definitions[def_id]
+    let .Some(params) = d.parameters else { return out }
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(params.start)
+    let depth: u64 = 0
+    let expect_name = true
+    let skip_default = false
+    let i = first
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= params.end { break }
+        if sr_is_trivia(t.kind) { i += 1; continue }
+        let text = t.text
+        if text == "(" || text == "[" || text == "{" {
+            depth += 1
+            i += 1
+            continue
+        }
+        if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if text == "," && depth <= 1 {
+            expect_name = true
+            skip_default = false
+            i += 1
+            continue
+        }
+        if text == "=" || text == ":" {
+            skip_default = true
+            i += 1
+            continue
+        }
+        if skip_default { i += 1; continue }
+        if expect_name {
+            if text == "*" || text == "**" || text == "&" || text == "..." {
+                i += 1
+                continue
+            }
+            if t.kind is .Identifier && !text.contains("@") && !text.contains("$") {
+                if !std.text.is_ascii_upper(text.byte(0)) {
+                    out.push(text.clone())
+                }
+            }
+            expect_name = false
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sr_has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn sr_enclosing_def(ctx: RuleContext, pos: u64) -> Option<u64> {
+    let defs = ctx.syntax.definitions
+    let best: Option<u64> = .None
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if d.kind is .Method && d.span.start <= pos && pos <= d.span.end {
+            if best is .None {
+                best = .Some(i)
+            } else {
+                let .Some(old) = best else { continue }
+                let od = defs[old]
+                if d.span.start >= od.span.start && d.span.end <= od.span.end {
+                    best = .Some(i)
+                }
+            }
+        }
+    }
+    best
+}
+
+// Local variables visible at a position: nearest method parameters plus simple
+// local assignments and block parameters inside that method scope.
+priv fn sr_local_variables(ctx: RuleContext, pos: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let range = sweep.mainspring.Span { start: 0, end: ctx.source.len() }
+    if sr_enclosing_def(ctx, pos) is .Some(id) {
+        let d = ctx.syntax.definitions[id]
+        range = d.span
+        for n in sr_scope_params(ctx, id) { out.push(n.clone()) }
+    }
+    sr_collect_locals(ctx, range, mut out)
+    out
+}
+
+priv fn sr_collect_locals(ctx: RuleContext, range: sweep.mainspring.Span, mut out: Vec<str>) {
+    let tokens = ctx.syntax.tokens
+    // Block parameters inside the scope.
+    for b in ctx.syntax.bodies {
+        if b.block_call is .Some(_) && b.opener.start >= range.start && b.opener.end <= range.end {
+            if b.lambda { continue }
+            let .Some(open_idx) = ctx.syntax.single_token(b.opener) else { continue }
+            let next = sr_next_sig(tokens, open_idx)
+            if next == SR_NONE { continue }
+            if tokens[next].text == "|" {
+                let at = next + 1
+                while at < tokens.len() && tokens[at].text != "|" {
+                    let t = tokens[at]
+                    if t.kind is .Identifier && !t.text.contains("@") && !t.text.contains("$") {
+                        if !std.text.is_ascii_upper(t.text.byte(0)) { out.push(t.text.clone()) }
+                    }
+                    at += 1
+                }
+            }
+        }
+    }
+    // Simple assignments `name = ...` (including ||= etc, excluding method
+    // setters and indexed writes).
+    let first = ctx.syntax.token_at(range.start)
+    let i = first
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.span.start >= range.end { break }
+        if sr_is_trivia(t.kind) {
+            i += 1
+            continue
+        }
+        let is_assign = t.text == "=" || (t.text.ends_with("=") && t.text != "==" && t.text != "!=" && t.text != "<=" && t.text != ">=" && t.text != "===" && t.text != "=>" && t.text != "=~" && t.text != "!~")
+        if is_assign {
+            let p = sr_prev_sig(tokens, i)
+            if p != SR_NONE {
+                let prev = tokens[p]
+                if prev.kind is .Identifier && !prev.text.contains("@") && !prev.text.contains("$") {
+                    if !std.text.is_ascii_upper(prev.text.byte(0)) && !prev.text.ends_with("?") && !prev.text.ends_with("!") {
+                        let pp = sr_prev_sig(tokens, p)
+                        let setter = false
+                        if pp != SR_NONE {
+                            let pt = tokens[pp].text
+                            if pt == "." || pt == "&." || pt == "::" || pt == "]" { setter = true }
+                        }
+                        if !setter { out.push(prev.text.clone()) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

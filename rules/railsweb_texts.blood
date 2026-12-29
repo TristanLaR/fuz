@@ -1,0 +1,129 @@
+namespace sweep
+
+priv fn railsweb_inside(outer: sweep.mainspring.Span, inner: sweep.mainspring.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn railsweb_output(ctx: RuleContext, mut out: Vec<Diagnostic>, c: sweep.mainspring.CallSite, name: str) {
+    if !ctx.enabled("Rails/OutputSafety") { return }
+    if name == "html_safe" {
+        if c.receiver.is_none() || !c.arguments.is_empty() { return }
+    } else if c.arguments.len() != 1 || (name == "raw" && c.receiver.is_some()) { return }
+    if c.receiver is .Some(r) {
+        let t = ctx.syntax.tokens[ctx.syntax.token_at(r.start)]
+        if t.span == r && t.kind is .String && !t.dynamic { return }
+        for doc in ctx.syntax.heredocs {
+            if doc.opener == r && !doc.interpolated { return }
+        }
+    }
+    for inner in ctx.syntax.calls {
+        if !railsweb_inside(c.span, inner.span) { continue }
+        if (inner.receiver.is_none() || railsweb_root(ctx.receiver(inner).to_owned()) == "I18n") && railsweb_in(ctx.selector(inner).to_owned(), "t translate l localize") { return }
+    }
+    railsweb_add(ctx, mut out, "OutputSafety", c.selector, "Tagging a string as html safe may be a security risk.", "")
+}
+
+priv fn railsweb_locale(ctx: RuleContext, mut out: Vec<Diagnostic>, c: sweep.mainspring.CallSite, name: str) {
+    if !ctx.enabled("Rails/I18nLocaleTexts") { return }
+    let msg = "Move locale texts to the locale files in the `config/locales` directory."
+    let last: Option<sweep.mainspring.Span> = .None
+    if c.kind is .Index && railsweb_in(ctx.receiver(c).to_owned(), "flash flash.now") && c.assignment is .Some(rhs) {
+        let t = ctx.syntax.tokens[ctx.syntax.token_at(rhs.start)]
+        if t.span == rhs && t.kind is .String && !t.dynamic { last = .Some(rhs) }
+    } else {
+        let keys = match name {
+            "validates" => "message",
+            "mail" => "subject",
+            "redirect_back" | "redirect_to" | "redirect_back_or_to" => "notice alert",
+            _ => return,
+        }
+        for key in ctx.syntax.keys {
+            if !(key.kind is .Symbol) || !railsweb_inside(c.span, key.span) || !railsweb_in(key.value, keys) { continue }
+            let i = ctx.after(ctx.after(ctx.syntax.token_at(key.span.start)))
+            if i >= ctx.syntax.tokens.len() { continue }
+            let t = ctx.syntax.tokens[i]
+            if !(t.kind is .String) || t.dynamic { continue }
+            if name == "validates" { railsweb_add(ctx, mut out, "I18nLocaleTexts", t.span, msg, "") }
+            else { last = .Some(t.span) }
+        }
+    }
+    if last is .Some(span) { railsweb_add(ctx, mut out, "I18nLocaleTexts", span, msg, "") }
+}
+
+priv fn railsweb_flash(ctx: RuleContext, mut out: Vec<Diagnostic>, c: sweep.mainspring.CallSite) {
+    if !ctx.enabled("Rails/ActionControllerFlashBeforeRender") || !(c.kind is .Index) || c.assignment.is_none() || ctx.receiver(c) != "flash" { return }
+    let controller = false
+    let scope: Option<sweep.mainspring.Span> = .None
+    for d in ctx.syntax.definitions {
+        if !railsweb_inside(d.span, c.span) { continue }
+        if d.kind is .Class && d.superclass is .Some(base) { controller = railsweb_in(railsweb_root(ctx.text(base).to_owned()), "ApplicationController ActionController::Base") }
+        if d.kind is .Method && d.receiver.is_none() { scope = .Some(d.span) }
+    }
+    if !controller { return }
+    for other in ctx.syntax.calls {
+        if other.block is .Some(block) && railsweb_inside(block, c.span) { scope = .Some(block) }
+    }
+    let .Some(body) = scope else { return }
+    // A render in a sibling branch cannot consume this flash assignment.
+    let after = c.span.end
+    if c.body < ctx.syntax.bodies.len() {
+        let branch = ctx.syntax.bodies[c.body]
+        if railsweb_in(ctx.text(branch.opener).to_owned(), "if unless") || ctx.text(branch.header) == "rescue" {
+            for other in ctx.syntax.calls {
+                if other.body == c.body && other.span.start >= after && other.receiver.is_none() && ctx.selector(other) == "redirect_to" { return }
+            }
+            after = ctx.syntax.body_end(branch.primary).end
+        }
+    }
+    let rendered = false
+    let following = after != c.span.end
+    for other in ctx.syntax.calls {
+        if other.span.start < after || !railsweb_inside(body, other.span) { continue }
+        following = true
+        if other.receiver.is_none() && ctx.selector(other) == "render" { rendered = true }
+    }
+    if (!following || rendered) && c.receiver is .Some(r) {
+        railsweb_add(ctx, mut out, "ActionControllerFlashBeforeRender", r, "Use `flash.now` before `render`.", "flash.now")
+    }
+}
+
+priv fn railsweb_items(ctx: RuleContext, value: sweep.mainspring.Span) -> Vec<str> {
+    let items: Vec<str> = []
+    let raw = ctx.text(value).to_owned()
+    if (raw.starts_with("%i[") || raw.starts_with("%w[")) && raw.ends_with("]") && raw.len() >= 4 {
+        for word in raw[3..raw.len()-1].clone().split(" ") { if !word.is_empty() { items.push(word.clone()) } }
+        return items
+    }
+    for t in ctx.tokens_in(value) {
+        if (t.kind is .Symbol | .String) && !t.dynamic { items.push(t.value.clone()) }
+        else if !(t.kind is .Whitespace | .Newline | .Comment) && !railsweb_in(t.text, "[ ] ,") { return [] }
+    }
+    items
+}
+
+priv fn railsweb_scope(ctx: RuleContext, mut out: Vec<Diagnostic>, c: sweep.mainspring.CallSite) {
+    let code = "Rails/DotSeparatedKeys"
+    if !ctx.enabled(code) || c.arguments.len() < 2 { return }
+    let .Some(pair) = railsweb_pair(ctx, c, "scope") else { return }
+    let key = c.arguments[0]
+    let suffix = railsweb_literal(ctx, key)
+    let value = railsweb_value(ctx, pair)
+    if suffix.is_empty() || pair.start <= key.end || ctx.syntax.tokens[ctx.syntax.token_at(value.start)].kind is .String && !ctx.text(value).starts_with("%") { return }
+    let items = railsweb_items(ctx, value)
+    if items.is_empty() { return }
+    let path = ""
+    for item in items { path.push("$item.") }
+    let prev = ctx.before(ctx.syntax.token_at(pair.start))
+    if prev >= ctx.syntax.tokens.len() || ctx.syntax.tokens[prev].text != "," { return }
+    let rest = ctx.source[key.end..ctx.syntax.tokens[prev].span.start]
+    let fixed = "'$path$suffix'".replace("..", ".")
+    out.push(Diagnostic.edit(code, "Use the dot-separated keys instead of specifying the `:scope` option.", pair.start, pair.end, key.start, pair.end, "$fixed$rest"))
+}
+
+priv fn railsweb_texts(ctx: RuleContext, mut out: Vec<Diagnostic>, c: sweep.mainspring.CallSite) {
+    let name = ctx.selector(c).to_owned()
+    if railsweb_in(name, "html_safe safe_concat raw") { railsweb_output(ctx, mut out, c, name) }
+    if c.kind is .Index { railsweb_flash(ctx, mut out, c) }
+    railsweb_locale(ctx, mut out, c, name)
+    if railsweb_in(name, "t translate") && (c.receiver.is_none() || railsweb_root(ctx.receiver(c).to_owned()) == "I18n") { railsweb_scope(ctx, mut out, c) }
+}

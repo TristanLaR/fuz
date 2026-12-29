@@ -1,0 +1,401 @@
+namespace sweep
+
+@derive(Copy)
+priv struct PackagesSpecBlock {
+    start_sig: u64
+    end_sig: u64
+    node_start: u64
+    node_end: u64
+    close_start: u64
+    var_sig: u64
+}
+
+priv struct PackagesAssignment {
+    indexed: bool
+    method_sig: u64
+    node_start: u64
+    node_end: u64
+    key_start: u64
+    key_end: u64
+    key_start_sig: u64
+    key_end_sig: u64
+    block_id: u64
+}
+
+priv fn packages_is_const_name(tokens: [sweep.mainspring.Token], sig: [u64], k: u64) -> bool {
+    if k >= sig.len() { return false }
+    let t = tokens[sig[k]]
+    if !(t.kind is .Identifier) || t.text.is_empty() { return false }
+    let b = t.text.byte(0)
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn packages_var_receiver_at(tokens: [sweep.mainspring.Token], sig: [u64], k: u64, var_name: str) -> bool {
+    // A plain local variable receiver: not preceded by a receiver chain.
+    if k >= sig.len() { return false }
+    let t = tokens[sig[k]]
+    if !(t.kind is .Identifier) || t.text != var_name { return false }
+    if k > 0 {
+        let p = tokens[sig[k - 1]].text
+        if p == "." || p == "&." || p == "::" || p == "def" || p == "class" || p == "module" {
+            return false
+        }
+    }
+    true
+}
+
+// Finds Gem::Specification.new blocks with a single named block variable.
+priv fn packages_spec_blocks(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], implicit: bool, target: str) -> Vec<PackagesSpecBlock> {
+    let out: Vec<PackagesSpecBlock> = []
+    let k: u64 = 0
+    while k < sig.len() {
+        if !packages_ident_is(tokens, sig, k, "Specification") { k += 1; continue }
+        // Walk back to Gem, allowing a root `::`.
+        let mut_start = k
+        if !(k >= 2 && tokens[sig[k - 1]].text == "::" && tokens[sig[k - 2]].text == "Gem"
+            && tokens[sig[k - 2]].kind is .Identifier) {
+            k += 1
+            continue
+        }
+        mut_start = k - 2
+        if mut_start > 0 && tokens[sig[mut_start - 1]].text == "::" {
+            let before_ok = if mut_start <= 1 { true } else {
+                let bk = tokens[sig[mut_start - 2]].kind
+                !(bk is .Identifier | .Keyword | .Number | .String | .Symbol)
+            }
+            if before_ok { mut_start -= 1 }
+        }
+        // .new with no arguments
+        let new_sig = k + 2
+        if new_sig >= sig.len() { k += 1; continue }
+        if tokens[sig[k + 1]].text != "." || !packages_ident_is(tokens, sig, new_sig, "new") {
+            k += 1
+            continue
+        }
+        let after_new = new_sig + 1
+        if after_new >= sig.len() { k += 1; continue }
+        let open_sig: u64 = if tokens[sig[after_new]].text == "("
+            && tokens[sig[after_new]].span.start == tokens[sig[new_sig]].span.end {
+            let close = if after_new < pairs.len() { pairs[after_new] } else { sig.len() }
+            if close != after_new + 1 || close >= sig.len() { k += 1; continue }
+            close + 1
+        } else {
+            after_new
+        }
+        if open_sig >= sig.len() { k += 1; continue }
+        let op = tokens[sig[open_sig]]
+        let is_do = op.kind is .Keyword && op.text == "do"
+        let is_brace = op.kind is .Punct && op.text == "{"
+        if !is_do && !is_brace { k += 1; continue }
+        let close = if open_sig < pairs.len() { pairs[open_sig] } else { sig.len() }
+        if close <= open_sig || close >= sig.len() { k += 1; continue }
+        let first = open_sig + 1
+        if first >= close { k += 1; continue }
+        let var_sig = first + 1
+        if tokens[sig[first]].text == "|" {
+            if first + 2 >= close || tokens[sig[var_sig]].kind != .Identifier
+                || tokens[sig[first + 2]].text != "|" { k += 1; continue }
+        } else {
+            if !implicit { k += 1; continue }
+            let mm = packages_major_minor(target)
+            let numbered = mm.0 > 2 || (mm.0 == 2 && mm.1 >= 7)
+            let it_param = mm.0 > 3 || (mm.0 == 3 && mm.1 >= 4)
+            var_sig = first
+            while var_sig + 1 < close {
+                let name = tokens[sig[var_sig]].text
+                if ((numbered && name == "_1") || (it_param && name == "it"))
+                    && tokens[sig[var_sig + 1]].text == "." { break }
+                if var_sig < pairs.len() && pairs[var_sig] > var_sig && pairs[var_sig] < close
+                    && (tokens[sig[var_sig]].text == "do" || tokens[sig[var_sig]].text == "{") {
+                    var_sig = pairs[var_sig]
+                }
+                var_sig += 1
+            }
+            if var_sig + 1 >= close { k += 1; continue }
+        }
+        out.push(PackagesSpecBlock {
+            start_sig: mut_start,
+            end_sig: close,
+            node_start: tokens[sig[mut_start]].span.start,
+            node_end: tokens[sig[close]].span.end,
+            close_start: tokens[sig[close]].span.start,
+            var_sig: var_sig,
+        })
+        k += 1
+    }
+    out
+}
+
+priv fn packages_first_spec_var(tokens: [sweep.mainspring.Token], sig: [u64], blocks: [PackagesSpecBlock]) -> str {
+    if blocks.is_empty() { return "" }
+    let v = blocks[0].var_sig
+    if v >= sig.len() { return "" }
+    tokens[sig[v]].text.clone()
+}
+
+priv fn packages_enclosing_spec_id(blocks: [PackagesSpecBlock], pos: u64) -> u64 {
+    let best: u64 = 0
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.node_start <= pos && pos <= b.node_end {
+            if best == 0 || (b.node_start >= best_start && b.node_end <= best_end) {
+                best = i + 1
+                best_start = b.node_start
+                best_end = b.node_end
+            }
+        }
+    }
+    best
+}
+
+priv fn packages_rhs_end_sig(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], start: u64) -> u64 {
+    let first = packages_expr_end(tokens, sig, pairs, lines, start, sig.len())
+    if first <= start { return start }
+    let at = first
+    while at < sig.len() {
+        if tokens[sig[at]].text != "," { break }
+        let next = at + 1
+        if next >= sig.len() { break }
+        let e = packages_expr_end(tokens, sig, pairs, lines, next, sig.len())
+        if e <= next { break }
+        at = e
+    }
+    at
+}
+
+priv fn packages_lvar_dot(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                          k: u64, var_name: str) -> Option<u64> {
+    // For a method token at k, return the receiver lvar sig index when the call
+    // is `var.method` or `var::method` with a plain local variable receiver.
+    if k < 2 { return .None }
+    let dot = k - 1
+    let d = tokens[sig[dot]].text
+    if d != "." && d != "::" { return .None }
+    let recv = k - 2
+    if !packages_var_receiver_at(tokens, sig, recv, var_name) { return .None }
+    if !packages_lvar_at(tokens, sig, pairs, lines, recv) { return .None }
+    .Some(recv)
+}
+
+priv fn packages_compound_assignment_op(text: str) -> bool {
+    match text {
+        "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|=" | "&=" | "^=" | ">>="
+        | "<<=" => true,
+        _ => false,
+    }
+}
+
+priv fn packages_collect_assignments(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                      blocks: [PackagesSpecBlock], var_name: str) -> Vec<PackagesAssignment> {
+    let out: Vec<PackagesAssignment> = []
+    if blocks.is_empty() { return out }
+    let k: u64 = 0
+    while k + 3 < sig.len() {
+        let matches_receiver = if var_name.is_empty() {
+            let id = packages_enclosing_spec_id(blocks, tokens[sig[k]].span.start)
+            if id == 0 { k += 1; continue }
+            packages_var_receiver_at(tokens, sig, k, tokens[sig[blocks[id - 1].var_sig]].text)
+        } else { packages_var_receiver_at(tokens, sig, k, var_name) }
+        if !matches_receiver { k += 1; continue }
+        if !packages_lvar_at(tokens, sig, pairs, lines, k) { k += 1; continue }
+        let d = tokens[sig[k + 1]].text
+        if d != "." && d != "::" { k += 1; continue }
+        let attr_sig = k + 2
+        if tokens[sig[attr_sig]].kind != .Identifier { k += 1; continue }
+        let after_attr = attr_sig + 1
+        // Normal assignment: receiver.attr = rhs
+        if after_attr < sig.len() && tokens[sig[after_attr]].text == "=" {
+            let rhs_start = after_attr + 1
+            if rhs_start >= sig.len() { k += 1; continue }
+            let rhs_end_sig = packages_rhs_end_sig(tokens, sig, pairs, lines, rhs_start)
+            if rhs_end_sig > rhs_start {
+                let node_start = tokens[sig[k]].span.start
+                let node_end = tokens[sig[rhs_end_sig - 1]].span.end
+                out.push(PackagesAssignment {
+                    indexed: false,
+                    method_sig: attr_sig,
+                    node_start: node_start,
+                    node_end: node_end,
+                    key_start: 0,
+                    key_end: 0,
+                    key_start_sig: 0,
+                    key_end_sig: 0,
+                    block_id: packages_enclosing_spec_id(blocks, node_start),
+                })
+            }
+            k += 1
+            continue
+        }
+        // Indexed assignment: receiver.attr[literal] = rhs
+        if after_attr < sig.len() && tokens[sig[after_attr]].text == "[" {
+            let open_sig = after_attr
+            let close = if open_sig < pairs.len() { pairs[open_sig] } else { sig.len() }
+            if close > open_sig && close < sig.len() && tokens[sig[close]].text == "]"
+                && close + 1 < sig.len() && tokens[sig[close + 1]].text == "=" {
+                let key_start_sig = open_sig + 1
+                let key_end_sig = close
+                let literal_ok = packages_index_key_literal(tokens, sig, pairs, key_start_sig, key_end_sig)
+                if literal_ok {
+                    let rhs_start = close + 2
+                    if rhs_start < sig.len() {
+                        let rhs_end_sig = packages_rhs_end_sig(tokens, sig, pairs, lines, rhs_start)
+                        if rhs_end_sig > rhs_start {
+                            let node_start = tokens[sig[k]].span.start
+                            let node_end = tokens[sig[rhs_end_sig - 1]].span.end
+                            out.push(PackagesAssignment {
+                                indexed: true,
+                                method_sig: attr_sig,
+                                node_start: node_start,
+                                node_end: node_end,
+                                key_start: tokens[sig[key_start_sig]].span.start,
+                                key_end: tokens[sig[key_end_sig - 1]].span.end,
+                                key_start_sig: key_start_sig,
+                                key_end_sig: key_end_sig,
+                                block_id: packages_enclosing_spec_id(blocks, node_start),
+                            })
+                        }
+                    }
+                }
+            }
+            k += 1
+            continue
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn packages_index_key_literal(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], start: u64, end: u64) -> bool {
+    if start >= end || start >= sig.len() { return false }
+    let count = end - start
+    let t = tokens[sig[start]]
+    if t.kind is .String | .Symbol | .Number {
+        if t.dynamic { return false }
+        return count == 1
+    }
+    if t.kind is .Keyword && (t.text == "true" || t.text == "false" || t.text == "nil") { return count == 1 }
+    if count == 2 && (t.text == "-" || t.text == "+") && tokens[sig[start + 1]].kind is .Number {
+        return !tokens[sig[start + 1]].dynamic
+    }
+    if count >= 2 && (t.text == "[" || t.text == "{") {
+        if start < pairs.len() && pairs[start] == end - 1 { return true }
+    }
+    false
+}
+
+priv fn packages_index_key_identity(tokens: [sweep.mainspring.Token], sig: [u64], asg: PackagesAssignment) -> str {
+    let count = asg.key_end_sig - asg.key_start_sig
+    let t = tokens[sig[asg.key_start_sig]]
+    if count == 1 && !t.dynamic {
+        if t.kind is .String { return "str:${t.value}" }
+        if t.kind is .Symbol { return "sym:${t.value}" }
+        if t.kind is .Number {
+            let kind = if t.floating { "float" } else { "int" }
+            return "$kind:${t.value}"
+        }
+        if t.kind is .Keyword { return "kw:${t.text}" }
+    }
+    if count == 2 && (t.text == "-" || t.text == "+") {
+        let n = tokens[sig[asg.key_start_sig + 1]]
+        if n.kind is .Number {
+            let kind = if n.floating { "float" } else { "int" }
+            let sign = if t.text == "-" { "-" } else { "" }
+            return "$kind:${sign}${n.value}"
+        }
+    }
+    "lit:${packages_structural_form(tokens, sig, asg.key_start_sig, asg.key_end_sig)}"
+}
+
+priv fn packages_receiver_start_sig(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], dot_sig: u64) -> u64 {
+    if dot_sig == 0 || dot_sig >= sig.len() { return 0 }
+    let p = dot_sig - 1
+    let guard: u64 = 0
+    while guard < 512 {
+        let t = tokens[sig[p]].text
+        if (t == ")" || t == "]" || t == "}") && p < pairs.len() && pairs[p] < p {
+            let opener = pairs[p]
+            p = opener
+            if t == ")" && p > 0 && (tokens[sig[p - 1]].kind is .Identifier | .Keyword) {
+                p -= 1
+            }
+        }
+        if p >= 2 && (tokens[sig[p - 1]].text == "." || tokens[sig[p - 1]].text == "&."
+            || tokens[sig[p - 1]].text == "::") {
+            // Continue through a receiver chain on the same line.
+            if packages_newline_between(tokens, sig, lines, p - 2, p - 1) { break }
+            p -= 2
+            continue
+        }
+        break
+    }
+    p
+}
+
+priv fn packages_send_range(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                            method_sig: u64, has_receiver: bool) -> PackagesRange {
+    let start_sig = if has_receiver && method_sig >= 2 {
+        packages_receiver_start_sig(tokens, sig, pairs, lines, method_sig - 1)
+    } else {
+        method_sig
+    }
+    let call = packages_call_args(tokens, sig, pairs, lines, method_sig)
+    PackagesRange {
+        start: tokens[sig[start_sig]].span.start,
+        end: if call.end_sig > method_sig + 1 || call.has_parens { call.end } else { tokens[sig[method_sig]].span.end },
+    }
+}
+
+priv fn packages_split_commas(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], start: u64, end: u64) -> Vec<PackagesRange> {
+    let out: Vec<PackagesRange> = []
+    let cap = std.num.min(end, sig.len())
+    let part_start = start
+    let pos = start
+    while pos < cap {
+        let t = tokens[sig[pos]]
+        if t.kind is .Punct && (t.text == "(" || t.text == "[" || t.text == "{") {
+            if pos < pairs.len() && pairs[pos] < cap && pairs[pos] >= pos {
+                pos = pairs[pos] + 1
+                continue
+            }
+        }
+        if t.kind is .Punct && t.text == "," {
+            if pos > part_start {
+                out.push(packages_span_range(tokens, sig, part_start, pos))
+                // Return ranges only; callers needing sig indices re-scan spans.
+            }
+            // Continue with the remaining comma-separated segments.
+            return packages_split_commas_from(tokens, sig, pairs, start, cap, pos)
+        }
+        pos += 1
+    }
+    if cap > part_start { out.push(packages_span_range(tokens, sig, part_start, cap)) }
+    out
+}
+
+priv fn packages_split_commas_from(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64],
+                                   start: u64, end: u64, first_comma: u64) -> Vec<PackagesRange> {
+    let out: Vec<PackagesRange> = []
+    let cap = std.num.min(end, sig.len())
+    let part_start = start
+    let pos = first_comma
+    while pos < cap {
+        if tokens[sig[pos]].text == "," {
+            if pos > part_start { out.push(packages_span_range(tokens, sig, part_start, pos)) }
+            part_start = pos + 1
+            pos += 1
+            continue
+        }
+        let t = tokens[sig[pos]]
+        if t.kind is .Punct && (t.text == "(" || t.text == "[" || t.text == "{") {
+            if pos < pairs.len() && pairs[pos] < cap && pairs[pos] >= pos {
+                pos = pairs[pos] + 1
+                continue
+            }
+        }
+        pos += 1
+    }
+    if cap > part_start { out.push(packages_span_range(tokens, sig, part_start, cap)) }
+    out
+}

@@ -1,0 +1,199 @@
+namespace sweep.mainspring
+
+// These ranges refer directly to the original UTF-8 source. A call's span
+// ends before the attached block. Each argument has its own span, including
+// each pair of an implicit keyword hash. An index write also records its RHS.
+@derive(Copy, Eq)
+pub enum CallKind { Bare, Send, SafeSend, Invoke, Index }
+
+pub struct CallSite {
+    pub scope: u64 = 0
+    pub body: u64 = 0
+    // A bare identifier with a binding is a local read, not a method call.
+    pub local: Option<u64> = .None
+    pub kind: CallKind
+    pub span: Span
+    pub selector: Span
+    pub receiver: Option<Span> = .None
+    pub operator: Option<Span> = .None
+    pub arguments: Vec<Span> = []
+    pub parenthesized: bool = false
+    pub block: Option<Span> = .None
+    pub assignment: Option<Span> = .None
+}
+
+@derive(Copy, Eq)
+pub enum DefinitionKind { Class, Module, SingletonClass, Method }
+
+@derive(Copy)
+pub struct DefinitionSite {
+    pub scope: u64 = 0
+    pub kind: DefinitionKind
+    pub span: Span
+    pub name: Span
+    pub receiver: Option<Span> = .None
+    pub parameters: Option<Span> = .None
+    pub superclass: Option<Span> = .None
+    pub endless: bool = false
+}
+
+priv fn record_call(mut st: ParseState, origin: u64, kind: CallKind, selector: Span,
+                    receiver: Option<Span>, operator: Option<Span>) -> u64 {
+    let index = st.calls.len()
+    st.calls.push(CallSite { scope: st.scope, body: st.body ?? 0, kind, span: Span { start: origin, end: selector.end }, selector, receiver, operator })
+    index
+}
+
+priv fn capture_arguments(tokens: [Token], mut st: ParseState, closer: str, index: u64) fails { ParseIssue } {
+    // A do/end attaches to the outer command, while braces attach to
+    // the closest eligible call. A return or break is not a command.
+    let saved_do = st.suppress_do
+    st.suppress_do = closer.is_empty()
+    defer { st.suppress_do = saved_do }
+    let arguments = parse_arguments(tokens, mut st, closer, true)?
+    st.calls[index].arguments = move arguments
+    st.calls[index].parenthesized = closer == ")"
+    st.calls[index].span.end = st.last_end
+    if st.calls[index].kind is .Bare { st.calls[index].kind = .Send }
+}
+
+priv fn token_lower_bound(tokens: [Token], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = tokens.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        if tokens[m].span.start < offset { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+
+priv fn call_passes_block(tokens: [Token], call: CallSite) -> bool {
+    if call.arguments.is_empty() { return false }
+    let last = call.arguments[call.arguments.len() - 1]
+    let index = token_lower_bound(tokens, last.start)
+    if index >= tokens.len() { return false }
+    tokens[index].text == "&" || (tokens[index].text == "..." && tokens[index].span.end == last.end)
+}
+
+pub fn RubySyntax.token_at(syntax: RubySyntax, offset: u64) -> u64 {
+    token_lower_bound(syntax.tokens, offset)
+}
+
+pub fn RubySyntax.single_token(syntax: RubySyntax, span: Span) -> Option<u64> {
+    let index = syntax.token_at(span.start)
+    if index < syntax.tokens.len() && syntax.tokens[index].span == span { return .Some(index) }
+    .None
+}
+
+// Smallest statement enclosing the requested source range. The statement
+// table is ordered by start, with each parent inserted before its children.
+pub fn RubySyntax.statement_containing(syntax: RubySyntax, span: Span) -> Option<Span> {
+    let lo: u64 = 0
+    let hi = syntax.statements.len()
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2
+        if syntax.statements[middle].start <= span.start { lo = middle + 1 }
+        else { hi = middle }
+    }
+    while lo > 0 {
+        lo -= 1
+        if syntax.statements[lo].end >= span.end { return .Some(syntax.statements[lo]) }
+    }
+    .None
+}
+
+// A direct child call covers its entire expression. An array index, block,
+// hash value or parenthesized subexpression can also contain calls, which
+// must not be mistaken for direct arguments. Selectors are recorded in
+// source order, including those inside receiver and argument expressions.
+pub fn RubySyntax.call_for(syntax: RubySyntax, span: Span) -> Option<u64> {
+    let low: u64 = 0
+    let high = syntax.calls.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if syntax.calls[middle].selector.start < span.start { low = middle + 1 }
+        else { high = middle }
+    }
+    while low < syntax.calls.len() {
+        let call = syntax.calls[low]
+        if call.selector.start >= span.end { break }
+        if call.span == span && call.local.is_none() { return .Some(low) }
+        low += 1
+    }
+    .None
+}
+
+// Ruby keywords can be used as method names and labels. Only after parsing
+// can token consumers safely tell range.end and { end: 1 } from a closing end.
+priv fn resolve_keyword_names(mut syntax: RubySyntax) {
+    let positions: Vec<u64> = []
+    for call in syntax.calls {
+        if call.receiver.is_some() { positions.push(call.selector.start) }
+    }
+    for d in syntax.definitions {
+        if d.kind is .Method { positions.push(d.name.start) }
+    }
+    for key in syntax.keys {
+        if key.kind is .Symbol { positions.push(key.span.start) }
+    }
+    for pos in positions {
+        let index = syntax.token_at(pos)
+        if index < syntax.tokens.len() && syntax.tokens[index].kind is .Keyword {
+            syntax.tokens[index].kind = .Identifier
+        }
+    }
+}
+
+test "contextual keyword names do not open or close Ruby bodies" {
+    let tree = parse_ruby("def end; obj.begin; obj.end; { if: 4, else: 5 }; end")
+    assert tree.issues.is_empty()
+    let keywords: Vec<str> = []
+    for t in tree.tokens { if t.kind is .Keyword { keywords.push(t.text.clone()) } }
+    assert keywords.len() == 2 && keywords[0] == "def" && keywords[1] == "end"
+    let scope = tree.definitions[0].scope
+    assert tree.scopes[scope].kind is .Method && tree.scopes[scope].definition == .Some(0)
+}
+
+pub fn CallSite.expression(site: CallSite) -> Span {
+    if site.block is .Some(block) { return Span { start: site.span.start, end: block.end } }
+    site.span
+}
+
+// Resolve the whole range, so Foo::Bar.call and Foo() are distinct from
+// a constant read. The same code handles a leading :: and internal trivia.
+pub fn RubySyntax.constant_path(syntax: RubySyntax, span: Span) -> bool {
+    let i = syntax.token_at(span.start)
+    if i >= syntax.tokens.len() || syntax.tokens[i].span.start != span.start { return false }
+    let name = true
+    if syntax.tokens[i].text == "::" { i += 1 }
+    while i < syntax.tokens.len() && syntax.tokens[i].span.start < span.end {
+        let t = syntax.tokens[i]
+        i += 1
+        if t.kind is .Comment | .Whitespace | .Newline | .Data { continue }
+        if name {
+            if !constant_name(t) { return false }
+            if t.span.end == span.end { return true }
+        } else if t.text != "::" { return false }
+        name = !name
+    }
+    false
+}
+
+test "constant path ranges distinguish a call and its attached block" {
+    let source = "::Foo::\n  Bar\nFoo.call { :v }\nFoo()"
+    let tree = parse_ruby(source)
+    assert tree.issues.is_empty()
+    let items = tree.bodies[0].statements
+    assert items.len() == 3
+    assert tree.constant_path(items[0].span)
+    assert !tree.constant_path(items[1].span)
+    assert !tree.constant_path(items[2].span)
+    let found = false
+    for call in tree.calls {
+        if call.block.is_some() {
+            assert call.expression() == items[1].span
+            found = true
+        }
+    }
+    assert found
+}

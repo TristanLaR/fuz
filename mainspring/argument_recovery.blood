@@ -1,0 +1,226 @@
+namespace sweep.mainspring
+
+// The same operator can start a splat or block pass, or be a binary
+// operation. A declared local is a value even without parentheses.
+priv fn spaced_prefix(tokens: [Token], st: ParseState, start: u64) -> bool {
+    let op = tokens[st.pos]
+    if op.text != "*" && op.text != "**" && op.text != "&" && op.text != "+" && op.text != "-" { return false }
+    if op.span.start <= st.last_end || st.pos + 1 >= tokens.len() { return false }
+    let next = tokens[st.pos + 1]
+    if next.span.start != op.span.end || !can_start_expression(next) { return false }
+    let head = tokens[token_lower_bound(tokens, start)]
+    head.span.end != st.last_end || resolve_local(st, head.text).is_none()
+}
+
+priv fn argument_lookahead(tokens: [Token], i: u64) -> (Span, str) {
+    let t = tokens[i]
+    if label_at(tokens, i) {
+        return (Span { start: t.span.start, end: tokens[i + 1].span.end }, "unexpected label")
+    }
+    if t.text == "*" || t.text == "**" { return (t.span, "unexpected ${t.text}") }
+    if t.text == "+" && tokens[i + 1].kind is .Number {
+        return (Span { start: t.span.start, end: tokens[i + 1].span.end }, unexpected_token(tokens[i + 1]))
+    }
+    if t.kind is .Identifier {
+        if t.text.starts_with("@@") { return (t.span, "unexpected class variable") }
+        if t.text.starts_with("@") { return (t.span, "unexpected instance variable") }
+        if t.text.starts_with("$") { return (t.span, "unexpected global variable") }
+        if t.text.ends_with("!") || t.text.ends_with("?") { return (t.span, "unexpected method name") }
+    }
+    if t.kind is .Keyword { return (t.span, "unexpected '${t.text}'") }
+    if t.kind is .String || t.kind is .Symbol {
+        let desc = if t.kind is .Symbol { "unexpected ':'" } else if t.text.starts_with("/") {
+            "unexpected regular expression beginning"
+        } else { "unexpected string literal" }
+        return (Span { start: t.span.start, end: t.span.start + 1 }, desc)
+    }
+    (t.span, unexpected_token(t))
+}
+
+// Skip nested groups only on the recovery path. Do not consume a closing
+// token from a different statement or enclosing list.
+priv fn stray_list_closer(tokens: [Token], start: u64, closer: str) -> Option<Span> {
+    let depth: u64 = 0
+    for i in start..tokens.len() {
+        let t = tokens[i]
+        if depth == 0 && t.text == closer { return .Some(t.span) }
+        if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+        if t.text == ")" || t.text == "]" || t.text == "}" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if depth == 0 && (separator(t) || t.text == "end") { break }
+    }
+    .None
+}
+
+priv fn stray_splat(tokens: [Token], mut st: ParseState) {
+    let i = st.pos
+    let op = tokens[i]
+    if (op.text != "*" && op.text != "**") || i + 2 >= tokens.len() { return }
+    let value = tokens[i + 1]
+    if !(value.kind is .Identifier) { return }
+    if op.text == "*" {
+        let target = Span { start: op.span.start, end: value.span.end }
+        st.related_issues.push(malformed(target, "unexpected write target"))
+        return
+    }
+    let comma = next_significant(tokens, i + 2)
+    if tokens[comma].text != "," { return }
+    let arg = tokens[next_significant(tokens, comma + 1)]
+    if arg.text == "&" {
+        let target = Span { start: value.span.start, end: tokens[comma].span.end }
+        st.related_issues.push(malformed(target, "unexpected write target"))
+        st.related_issues.push(malformed(arg.span, "unexpected '&', expecting end-of-input"))
+    }
+}
+
+priv fn missing_argument_separator(tokens: [Token], mut st: ParseState, open: Span,
+                                   closer: str, call: bool) -> ParseIssue {
+    let i = st.pos
+    let token = tokens[i]
+    let (span, what) = argument_lookahead(tokens, i)
+    if closer.is_empty() {
+        if token.kind is .Identifier { recover_labeled_target(tokens, mut st, i) }
+        return malformed(span, "$what, expecting end-of-input")
+    }
+    if closer == "]" && !call {
+        let pos = if st.last_end < span.start { point_at(st.last_end) } else { span }
+        if token.text == "&" {
+            st.related_issues.push(malformed(span, "$what; expected a `]` to close the array"))
+            if stray_list_closer(tokens, i, closer) is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected ']', expecting end-of-input"))
+            }
+        }
+        if (token.text is "}" | ")" | "end") && pos != span {
+            let count = st.related_issues.len()
+            let inner = st.enclosure
+            st.enclosure = .Body
+            closing_context(tokens, mut st, "")
+            st.enclosure = inner
+            if st.related_issues.len() == count {
+                st.related_issues.push(malformed(span, "$what; expected a `]` to close the array"))
+            }
+        }
+        return malformed(pos, "$what; expected a `,` separator for the array elements")
+    }
+    if closer == "]" {
+        let at = if token.text == "end" { span.start } else { st.last_end }
+        // A mismatched parenthesis abandons the index. A subsequent
+        // range or operator has lost its left operand as well.
+        let first = if token.text == ")" { next_significant(tokens, i + 1) } else { i }
+        if stray_list_closer(tokens, first, closer) is .Some(close) {
+            let after = tokens[first]
+            if after.text == "..." || after.text == ".." || (first != i && binary_op(after.text)) {
+                st.related_issues.push(malformed(after.span, "unexpected token ${after.text}"))
+            } else if first == i { st.related_issues.push(malformed(span, "$what, expecting end-of-input")) }
+            st.related_issues.push(malformed(close, "unexpected ']', expecting end-of-input"))
+            recover_after_closer(tokens, mut st, token_lower_bound(tokens, close.start), "")
+        }
+        return malformed(point_at(at), "expected a matching `]`")
+    }
+    if closer == "}" {
+        if token.text == "=>" && st.version.at_least(3, 3) {
+            if !recover_pattern_capture(tokens, mut st, i) {
+                pattern_expression_tail(tokens, mut st, i + 1, false)
+            }
+            return malformed(open, "expected a `}` to close the hash literal")
+        }
+        st.related_issues.push(malformed(span, "$what, expecting end-of-input"))
+        if token.kind is .String || label_at(tokens, i) {
+            recover_hash_tail(tokens, mut st, if label_at(tokens, i) { i + 2 } else { i })
+        }
+        if stray_list_closer(tokens, i, closer) is .Some(close) {
+            st.related_issues.push(malformed(close, "unexpected '}', expecting end-of-input"))
+        }
+        return malformed(open, "expected a `}` to close the hash literal")
+    }
+    stray_splat(tokens, mut st)
+    if stray_list_closer(tokens, i, closer) is .Some(close) {
+        st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+        let index = token_lower_bound(tokens, close.start)
+        recover_after_closer(tokens, mut st, index, "")
+    }
+    if token.text == "rescue" && previous_code(tokens, i) is .Some(prior) {
+        let newline = for k in prior + 1..i {
+            if tokens[k].kind is .Newline { break true }
+        } else { false }
+        if !newline { return malformed(span, "$what modifier; expected a `)` to close the arguments") }
+    }
+    malformed(span, "$what; expected a `)` to close the arguments")
+}
+
+// Recover where an expression should begin, before consuming a delimiter
+// belonging to the surrounding call or block. An array literal attributes
+// the missing element to its opener or the preceding comma.
+priv fn missing_argument(tokens: [Token], mut st: ParseState, open: Span,
+                         closer: str, call: bool) -> ParseIssue {
+    let token = tokens[st.pos]
+    let what = unexpected_boundary(token)
+    let boundary = token.text == ")" || token.text == "]" || token.text == "}"
+    if boundary {
+        let next = tokens[next_significant(tokens, st.pos + 1)]
+        if next.text == closer {
+            st.related_issues.push(malformed(next.span, "unexpected token $closer"))
+            recover_after_closer(tokens, mut st, token_lower_bound(tokens, next.span.start), "")
+        }
+    } else if stray_list_closer(tokens, st.pos, closer) is .Some(close) {
+        st.related_issues.push(malformed(close, "unexpected '$closer', expecting end-of-input"))
+        if call && (closer == "]" || closer == ")") {
+            let index = token_lower_bound(tokens, close.start)
+            recover_after_closer(tokens, mut st, index, "")
+        }
+    }
+    if !call {
+        let mark = if previous_code(tokens, st.pos) is .Some(index) { tokens[index].span } else { open }
+        if mark == open && token.text == "." && previous_code(tokens, token_lower_bound(tokens, open.start)) is .Some(i) &&
+            (tokens[i].text == "{" || tokens[i].text == ";") {
+            if trailing_target_list(tokens, next_significant(tokens, st.pos + 1)) is .Some(span) {
+                st.related_issues.push(malformed(Span { start: open.start, end: span.end }, "unexpected write target"))
+            }
+        }
+        st.related_issues.push(malformed(token.span, "$what; expected a `]` to close the array"))
+        return malformed(mark, "expected an expression for the array element")
+    }
+    malformed(token.span, "$what; expected an argument")
+}
+
+// An index call that loses its first argument can be mistaken for a
+// write target. Its target span excludes the unmatched closing bracket.
+priv fn empty_index_argument(tokens: [Token], mut st: ParseState, open: Span, first: bool) -> ParseIssue {
+    let comma = tokens[st.pos].span
+    if stray_list_closer(tokens, st.pos + 1, "]") is .Some(close) {
+        let index = token_lower_bound(tokens, close.start)
+        if !st.calls.is_empty() && previous_code(tokens, index) is .Some(last) {
+            let call = st.calls[st.calls.len() - 1]
+            let target = Span { start: call.span.start, end: tokens[last].span.end }
+            if call.selector == open { st.related_issues.push(malformed(target, "unexpected write target")) }
+        }
+        st.related_issues.push(malformed(close, "unexpected ']', expecting end-of-input"))
+        recover_after_closer(tokens, mut st, index, "")
+    }
+    let message = if first { "unexpected ','; expected an argument" }
+                  else { "unexpected ','; expected a `]` to close the array" }
+    malformed(comma, message)
+}
+
+// Outside the abandoned call, a label is stray and its operand can
+// become the start of a target list before a keyword splat.
+priv fn abandoned_keyword(tokens: [Token], mut st: ParseState, label: u64, bare: bool) {
+    let (span, _) = argument_lookahead(tokens, label)
+    let message = if bare { "unexpected label, expecting end-of-input" } else { "unexpected token ${tokens[label].text}:" }
+    st.related_issues.push(malformed(span, message))
+    let value = next_significant(tokens, label + 2)
+    if !(tokens[value].kind is .Identifier) { return }
+    let comma = next_significant(tokens, value + 1)
+    if tokens[comma].text != "," { return }
+    let splat = next_significant(tokens, comma + 1)
+    if tokens[splat].text != "**" { return }
+    let target = Span { start: tokens[value].span.start, end: tokens[comma].span.end }
+    st.related_issues.push(malformed(target, "unexpected write target"))
+    st.related_issues.push(malformed(tokens[splat].span, "unexpected **, expecting end-of-input"))
+    let saved = st.pos
+    st.pos = splat
+    stray_splat(tokens, mut st)
+    st.pos = saved
+}

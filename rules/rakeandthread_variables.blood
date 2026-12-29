@@ -1,0 +1,197 @@
+namespace sweep
+
+priv fn rakeandthread_inside(outer: sweep.mainspring.Span, inner: sweep.mainspring.Span) -> bool {
+    outer.start < inner.start && outer.end >= inner.end
+}
+
+priv fn rakeandthread_method(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    let result: Option<u64> = .None
+    for i in 0..ctx.syntax.definitions.len() {
+        let d = ctx.syntax.definitions[i]
+        if d.kind is .Method && rakeandthread_inside(d.span, span) { result = .Some(i) }
+    }
+    result
+}
+
+priv fn rakeandthread_locked(ctx: RuleContext, span: sweep.mainspring.Span, lazy: bool) -> bool {
+    for c in ctx.syntax.calls {
+        if c.block is .Some(b) && rakeandthread_inside(b, span) && ctx.selector(c) == "synchronize" &&
+                (lazy || (c.arguments.is_empty() && !(c.kind is .SafeSend))) { return true }
+    }
+    false
+}
+
+priv fn rakeandthread_class_method(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    if rakeandthread_locked(ctx, span, false) { return false }
+    let method = rakeandthread_method(ctx, span)
+    let start: u64 = 0
+    let shared = false
+    if method is .Some(i) {
+        let d = ctx.syntax.definitions[i]
+        start = d.span.start
+        shared = d.receiver.is_some()
+        let class_methods = false
+        for parent in ctx.syntax.definitions {
+            if !rakeandthread_inside(parent.span, d.span) { continue }
+            if parent.kind is .SingletonClass { shared = true }
+            if parent.kind is .Class | .Module {
+                let name = ctx.text(parent.name)
+                class_methods = parent.kind is .Module && (name == "ClassMethods" || name.ends_with("::ClassMethods"))
+            }
+        }
+        if class_methods { shared = true }
+        for c in ctx.syntax.calls {
+            if ctx.selector(c) != "module_function" || c.receiver.is_some() { continue }
+            let sibling = false
+            for item in ctx.syntax.bodies[c.body].statements {
+                if item.span == d.span { sibling = true }
+            }
+            if !sibling { continue }
+            if c.span.start < start && c.arguments.is_empty() { shared = true }
+            if c.span.start > start && c.arguments.len() == 1 && rakeandthread_literal(ctx, c) == ctx.text(d.name) { shared = true }
+        }
+    }
+    // A method defined directly in a class factory starts a new lexical
+    // scope. Surrounding define_method blocks belong to the outer class.
+    let boundary: u64 = 0
+    if method is .Some(index) {
+        for body in ctx.syntax.bodies {
+            let .Some(id) = body.block_call else { continue }
+            if body.statements.len() != 1 || body.statements[0].span != ctx.syntax.definitions[index].span { continue }
+            let factory = ctx.syntax.calls[id]
+            if !(factory.kind is .Send) { continue }
+            let recv = ctx.receiver(factory)
+            let name = ctx.selector(factory)
+            if ((recv == "Class" || recv == "Struct") && name == "new") || (recv == "Data" && name == "define") {
+                boundary = body.opener.start
+                break
+            }
+        }
+    }
+    let eval = false
+    for c in ctx.syntax.calls {
+        let .Some(b) = c.block else { continue }
+        if b.start < boundary || !rakeandthread_inside(b, span) { continue }
+        let sel = ctx.selector(c)
+        if c.receiver.is_none() {
+            if sel == "define_method" { return false }
+            if sel == "class_methods" || sel == "define_singleton_method" { shared = true }
+            if c.arguments.is_empty() && (sel == "prepend_around_action" || sel == "prepend_before_action" || sel == "before_action" || sel == "append_before_action" || sel == "around_action" || sel == "append_around_action" || sel == "append_after_action" || sel == "after_action" || sel == "prepend_after_action") { return false }
+        }
+        if b.start > start {
+            let recv = rakeandthread_root(ctx.receiver(c))
+            eval = (sel == "class_eval" || sel == "class_exec") && !recv.contains("::") && rakeandthread_constant(ctx, c.receiver ?? c.selector)
+        }
+    }
+    shared || eval
+}
+
+priv fn rakeandthread_allowed(ctx: RuleContext, name: str) -> bool {
+    ctx.values("ThreadSafety/RackMiddlewareInstanceVariable", "AllowedIdentifiers").contains(name.replace("@", "").replace("$$", ""))
+}
+
+priv fn rakeandthread_safe(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    for c in ctx.syntax.calls {
+        if c.expression() != span || ctx.selector(c) != "new" || c.kind is .SafeSend { continue }
+        let recv = rakeandthread_root(ctx.receiver(c))
+        if recv == "Queue" && c.block.is_none() { return true }
+        if recv == "ThreadSafe::Hash" || recv == "ThreadSafe::Array" { return true }
+        if recv.starts_with("Concurrent::") && recv.to_owned().split("::").len() <= 4 && ctx.syntax.constant_path(c.receiver ?? c.selector) { return true }
+    }
+    false
+}
+
+priv fn rakeandthread_params(ctx: RuleContext, d: sweep.mainspring.DefinitionSite) -> Vec<str> {
+    let args: Vec<str> = []
+    let .Some(p) = d.parameters else { return [] }
+    for t in ctx.tokens_in(p) {
+        if t.kind is .Identifier { args.push(t.text.clone()) }
+        else if !(t.kind is .Whitespace | .Newline | .Comment) && t.text != "(" && t.text != ")" && t.text != "," { return [] }
+    }
+    args
+}
+
+priv fn rakeandthread_rack(ctx: RuleContext, class: sweep.mainspring.DefinitionSite, mut out: Vec<Diagnostic>) {
+    if class.superclass.is_some() || ctx.text(class.name).contains("::") { return }
+    let constructor: Option<sweep.mainspring.Span> = .None
+    let callable = false
+    for d in ctx.syntax.definitions {
+        if !(d.kind is .Method) || d.receiver.is_some() || !rakeandthread_inside(class.span, d.span) { continue }
+        if ctx.syntax.scopes[d.scope].parent != .Some(class.scope) { continue }
+        let args = rakeandthread_params(ctx, d)
+        if ctx.text(d.name) == "initialize" && !args.is_empty() { constructor = .Some(d.span) }
+        if ctx.text(d.name) == "call" && args.len() == 1 { callable = true }
+    }
+    let .Some(init) = constructor else { return }
+    if !callable { return }
+    let safe: Vec<str> = []
+    let app = false
+    for a in ctx.syntax.assignments {
+        if !rakeandthread_inside(init, a.target) || !ctx.text(a.target).starts_with("@") || ctx.text(a.operator) != "=" { continue }
+        let value = ctx.text(a.value)
+        if !app && ctx.syntax.single_token(a.value).is_some() {
+            for binding in ctx.syntax.locals {
+                if binding.name == value && rakeandthread_inside(init, binding.declaration) {
+                    safe.push(ctx.text(a.target).to_owned())
+                    app = true
+                    break
+                }
+            }
+        }
+        if rakeandthread_safe(ctx, a.value) { safe.push(ctx.text(a.target).to_owned()) }
+    }
+    if !app { return }
+    for t in ctx.tokens_in(class.span) {
+        if !(t.kind is .Identifier) || !t.text.starts_with("@") || t.text.starts_with("@@") || safe.contains(t.text) || rakeandthread_allowed(ctx, t.text) { continue }
+        if rakeandthread_method(ctx, t.span).is_none() { continue }
+        let span = t.span
+        for a in ctx.syntax.assignments {
+            if t.span == a.target && ctx.text(a.operator) == "=" { span.end = a.value.end }
+        }
+        rakeandthread_report(ctx, mut out, "ThreadSafety/RackMiddlewareInstanceVariable", "Avoid instance variables in Rack middleware.", span)
+    }
+}
+
+priv fn rakeandthread_variables(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if ctx.enabled("ThreadSafety/RackMiddlewareInstanceVariable") {
+        for d in ctx.syntax.definitions { if d.kind is .Class { rakeandthread_rack(ctx, d, mut out) } }
+    }
+    if ctx.enabled("ThreadSafety/ClassInstanceVariable") {
+        for fragment in ctx.fragments {
+            for t in fragment.syntax.tokens {
+                if !(t.kind is .Identifier) || !t.text.starts_with("@") || t.text.starts_with("@@") { continue }
+                let span = sweep.mainspring.Span { start: fragment.span.start + t.span.start, end: fragment.span.start + t.span.end }
+                if rakeandthread_class_method(ctx, span) {
+                    out.push(Diagnostic.new("ThreadSafety/ClassInstanceVariable", "Avoid class instance variables.", span.start, span.end))
+                }
+            }
+        }
+        for t in ctx.syntax.tokens {
+            if t.kind is .Identifier && t.text.starts_with("@") && !t.text.starts_with("@@") && rakeandthread_class_method(ctx, t.span) {
+                out.push(Diagnostic.new("ThreadSafety/ClassInstanceVariable", "Avoid class instance variables.", t.span.start, t.span.end))
+            }
+        }
+    }
+    if !ctx.enabled("ThreadSafety/LazySynchronizationPrimitive") && !ctx.enabled("ThreadSafety/MutableClassInstanceVariable") { return }
+    for a in ctx.syntax.assignments {
+        if a.multiple {
+            if ctx.enabled("ThreadSafety/MutableClassInstanceVariable") { rakeandthread_multiple(ctx, a, mut out) }
+            continue
+        }
+        if !ctx.text(a.target).starts_with("@") || ctx.syntax.single_token(a.target).is_none() { continue }
+        let op = ctx.text(a.operator)
+        if op == "||=" && ctx.enabled("ThreadSafety/LazySynchronizationPrimitive") {
+            if ctx.syntax.call_for(a.value) is .Some(i) {
+                let c = ctx.syntax.calls[i]
+                let recv = ctx.receiver(c)
+                if ctx.selector(c) == "new" && !(c.kind is .SafeSend) && (recv == "Mutex" || recv == "::Mutex" || recv == "Monitor" || recv == "::Monitor" || recv == "Thread::Mutex") &&
+                        rakeandthread_method(ctx, a.target).is_some() && !rakeandthread_locked(ctx, a.target, true) {
+                    out.push(Diagnostic.new("ThreadSafety/LazySynchronizationPrimitive", "Do not lazily initialize synchronization primitives with `||=`.", a.target.start, a.value.end))
+                }
+            }
+        }
+        if ctx.enabled("ThreadSafety/MutableClassInstanceVariable") && !ctx.text(a.target).starts_with("@@") && (op == "=" || op == "||=") {
+            rakeandthread_mutable(ctx, a.value, mut out)
+        }
+    }
+}

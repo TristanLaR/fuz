@@ -1,0 +1,170 @@
+namespace sweep
+
+priv fn todo_start(s: str, pos: u64) -> u64 {
+    s.rskip_bytes(pos) { b => b != '\n' }
+}
+
+priv fn todo_end(s: str, pos: u64) -> u64 {
+    s.skip_bytes(pos) { b => b != '\n' }
+}
+
+// Grow both boundaries to a fixed point. Several heredocs may share an
+// opener line, and a closing quote may itself be followed by a continuation.
+priv fn todo_edit(ctx: RuleContext, start: u64, end: u64, names: str) -> Edit {
+    let s = ctx.source
+    let first = todo_start(s, start)
+    let last = todo_end(s, start)
+    let eol = if last > first && s.byte(last - 1) == '\r' { last - 1 } else { last }
+    let nl = if eol < last { "\r\n" } else { "\n" }
+    let suffix = " # rubocop:todo $names"
+    let wrap = !configured_off(ctx, "Layout/LineLength") &&
+        std.text.char_count(s[first..eol]) + suffix.len() > ctx.number("Layout/LineLength", "Max", 120)
+    if s[first..eol].contains("rubocop:") { wrap = true }
+    if wrap { last = todo_end(s, end) }
+    loop {
+        let left = first
+        let right = last
+        for h in ctx.syntax.heredocs {
+            if h.opener.start < last && h.body.end > first && h.body.end > h.opener.start {
+                first = std.num.min(first, todo_start(s, h.opener.start))
+                last = std.num.max(last, todo_end(s, h.body.end - 1))
+                wrap = true
+            }
+        }
+        // token_at is a lower bound on starts. Include the token spanning
+        // the left edge when a finding begins inside a multiline literal.
+        let index = ctx.syntax.token_at(first)
+        if index > 0 { index -= 1 }
+        for t in ctx.syntax.tokens[index..] {
+            if t.span.start >= last { break }
+            if t.span.end > last || (wrap && t.span.start < first && t.span.end > first) {
+                first = std.num.min(first, todo_start(s, t.span.start))
+                last = std.num.max(last, todo_end(s, t.span.end - 1))
+                wrap = true
+            }
+        }
+        if last < s.len() && s[first..last].trim_end_view().ends_with("\\") {
+            last = todo_end(s, last + 1)
+            wrap = true
+        }
+        if wrap && first > 0 {
+            let prev = todo_start(s, first - 1)
+            if s[prev..first].trim_end_view().ends_with("\\") { first = prev }
+        }
+        if left == first && right == last { break }
+    }
+    if !wrap { return Edit { start: eol, end: eol, replacement: suffix } }
+    let indent = s[first..s.skip_bytes(first, is_directive_space)]
+    let after = if last < s.len() { last + 1 } else { last }
+    let gap = if after == last { nl } else { "" }
+    let body = s[first..after]
+    Edit { start: first, end: after,
+           replacement: "${indent}# rubocop:todo $names${nl}${body}${gap}${indent}# rubocop:enable $names${nl}" }
+}
+
+priv fn propose_todos(ctx: RuleContext, registry: Registry, safe_only: bool, mut findings: Vec<Diagnostic>) {
+    let lines: Map<u64, Vec<str>> = Map.new()
+    let owners: Vec<u64> = []
+    let by_line: Map<u64, u64> = Map.new()
+    let shared: Vec<(u64, u64)> = []
+    let ends: Map<u64, u64> = Map.new()
+    for i in 0..findings.len() {
+        let d = findings[i]
+        if d.suppressed || d.make_executable || is_error_diagnostic(d) { continue }
+        if d.edit is .Some(e) { if e.safe || !safe_only { continue } }
+        let .Some(info) = registry.cops.get_view(d.code) else { continue }
+        let setting = ctx.option(d.code, "AutoCorrect", info.autocorrect)
+        if setting == "disabled" || setting == "false" ||
+           (setting == "contextual" && ctx.flag("Sweep", "Editing", false)) { continue }
+        let line = todo_start(ctx.source, d.start)
+        let names = lines.get_cloned(line) ?? []
+        if by_line.get_cloned(line) is .Some(owner) {
+            shared.push((owner, i))
+        } else {
+            owners.push(i)
+            by_line.insert(line, i)
+        }
+        if !names.contains(d.code) { names.push(d.code.clone()) }
+        ends.insert(line, std.num.max(ends.get_cloned(line) ?? 0, d.end))
+        lines.insert(line, move names)
+        let proposal = d.edit.clone()
+        findings[i].annotated = true
+        findings[i].proposed = move proposal
+        findings[i].parts = []
+        findings[i].edit = .None
+    }
+    for i in owners {
+        let d = findings[i]
+        let line = todo_start(ctx.source, d.start)
+        let names = lines.get_cloned(line) ?? []
+        let edit = todo_edit(ctx, d.start, ends.get_cloned(line) ?? d.end, std.text.join(names, ", "))
+        findings[i].edit = .Some(move edit)
+    }
+    // All findings on this line are resolved by the same annotation.
+    // The scheduler applies a coincident insertion only once.
+    for (owner, index) in shared {
+        let edit = findings[owner].edit.clone()
+        findings[index].edit = move edit
+    }
+}
+
+priv fn annotation_id(source: str, d: Diagnostic) -> str {
+    let cursor = Cursor {}
+    let pos = scan_to(source, mut cursor, d.start)
+    "${pos.line}:${pos.column}:${d.code}:${d.message}"
+}
+
+priv fn apply_directive_pass(registry: Registry, source: str, findings: Vec<Diagnostic>,
+                             move choices: Vec<Candidate>) -> str {
+    let edits = schedule_corrections(registry, source, findings, move choices)
+    let done: Vec<Diagnostic> = []
+    let history: Vec<Vec<Revision>> = []
+    rewrite_pass(source, findings, edits, mut done, mut history)
+}
+
+// RuboCop deduplicates each inspection loop by location and cop before
+// checking whether a directive is still needed. After earlier edits shift a
+// suppressed finding onto a corrected one, it no longer counts as a use.
+priv fn corrected_locations(original: str, report: CorrectionReport, annotations: bool) -> Vec<str> {
+    let locations: Vec<str> = []
+    let edition: u64 = 0
+    let cursor = Cursor {}
+    for d in report.completed {
+        if d.annotated != annotations || d.edition > report.snapshots.len() { continue }
+        if d.edition != edition {
+            cursor = Cursor {}
+            edition = d.edition
+        }
+        let pos = if edition == 0 { scan_to(original, mut cursor, d.start) }
+            else { scan_to(report.snapshots[edition - 1], mut cursor, d.start) }
+        locations.push("${pos.line}:${pos.column}:${d.code}:${d.message}")
+    }
+    locations
+}
+
+// RuboCop runs the unused-disable cop after merging the correction passes.
+// A TODO can hide an offense with the same position as an earlier correction.
+// The duplicate is absent from that merged list. Removing the directive then
+// running the regular cops can put the same TODO right back. Report this
+// extra pass only when it reproduces the already validated source exactly.
+priv fn recheck_annotations(file: str, original: str, current: str, registry: Registry, policy: FilePolicy,
+                            mode: FixMode, mut report: CorrectionReport) {
+    if !policy.selected.contains(UNUSED_DISABLE) || !policy.options.contains("Sweep.DisableUncorrectable") { return }
+    let annotated = corrected_locations(original, report, true)
+    if annotated.is_empty() { return }
+    let redundant = analyze_with_annotations(file, current, registry, policy, true, move annotated)
+    if redundant.any(is_error_diagnostic) { return }
+    let removals = correction_envelopes(current, redundant, mode)
+    if removals.is_empty() { return }
+    for c in removals { if redundant[c.index].code != UNUSED_DISABLE { return } }
+    let removed = apply_directive_pass(registry, current, redundant, removals.clone())
+    let again = analyze(file, removed, registry, policy, true)
+    if again.any(is_error_diagnostic) { return }
+    let additions = correction_envelopes(removed, again, mode)
+    if additions.is_empty() { return }
+    for c in additions { if !again[c.index].annotated { return } }
+    if apply_directive_pass(registry, removed, again, additions) != current { return }
+    let edition = report.snapshots.len() + 1
+    record_corrections(current, redundant, removals, edition, mut report)
+    report.snapshots.push(current.clone())
+}

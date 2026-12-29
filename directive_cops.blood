@@ -1,0 +1,292 @@
+namespace sweep
+
+priv fn known_selector(registry: Registry, name: str) -> bool {
+    if name == "all" || name == "ALL" || registry.cops.contains(name) { return true }
+    if name.contains("/") { return false }
+    for code in registry.cops.keys_view() {
+        if matches_selector(code, name) { return true }
+    }
+    false
+}
+
+priv fn is_department(registry: Registry, name: str) -> bool {
+    if name.contains("/") { return false }
+    let prefix = "$name/"
+    for code in registry.cops.keys_view() {
+        if code.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn first_suggestion(name: str, mut candidates: Vec<str>, same_basename: bool) -> Option<str> {
+    candidates.sort()
+    if same_basename {
+        let slash = name.find("/") ?? name.len()
+        let suffix = if slash == name.len() { "/$name" } else { name[slash..].clone() }
+        for code in candidates {
+            if code.ends_with(suffix) { return .Some(code.clone()) }
+        }
+    }
+    let guesses = spelling_suggestions(name, candidates)
+    if guesses.is_empty() { .None } else { .Some(guesses[0].clone()) }
+}
+
+priv fn similar_name(registry: Registry, name: str) -> Option<str> {
+    let candidates: Vec<str> = []
+    for code in registry.cops.keys_view() { candidates.push(code.clone()) }
+    first_suggestion(name, mut candidates, true)
+}
+
+priv fn suggest_directive(ctx: RuleContext, registry: Registry, name: str, same_basename: bool) -> Option<str> {
+    let candidates: Vec<str> = []
+    for code in registry.cops.keys_view() {
+        if directive_loaded(ctx, registry, code) { candidates.push(code.clone()) }
+    }
+    first_suggestion(name, mut candidates, same_basename)
+}
+
+priv fn switch_message(ctx: RuleContext, registry: Registry, d: Switch) -> str {
+    if !d.problem.is_empty() { return d.problem.clone() }
+    for t in d.targets {
+        if directive_known(ctx, registry, t.name) { continue }
+        if suggest_directive(ctx, registry, t.name, false) is .Some(guess) {
+            return "Unknown cop name `${t.name}` (did you mean `$guess`?)."
+        }
+        return "Unknown cop name `${t.name}`."
+    }
+    ""
+}
+
+// Only remove a comment when the entire directive is redundant. Keep any
+// preceding code and use a single contiguous edit for a standalone line.
+priv fn remove_switch(source: str, d: Switch, code: str, message: str,
+                      start: u64, end: u64) -> Diagnostic {
+    let left = source.rskip_bytes(d.marker, is_directive_space)
+    let right = d.end
+    if !d.inline {
+        let previous = if d.line_start > 0 { d.line_start - 1 } else { 0 }
+        let before = source.rskip_bytes(previous) { b => b != '\n' }
+        if source[before..previous].trim_view().is_empty() {
+            // Keep the preceding blank line. Consume the directive and
+            // following newline, leaving indentation for the layout pass.
+            left = d.marker
+            right = source.skip_bytes(right) { b => b == '\n' || b == '\r' }
+        } else {
+            left = source.rskip_bytes(left) { b => b == '\n' || b == '\r' }
+        }
+    }
+    Diagnostic.edit(code, message, start, end, left, right, "")
+}
+
+priv fn directive_description(ctx: RuleContext, registry: Registry, name: str) -> str {
+    if name == "all" { return "all cops" }
+    if !directive_known(ctx, registry, name) {
+        if suggest_directive(ctx, registry, name, true) is .Some(guess) {
+            if directive_loaded(ctx, registry, guess) && guess != name {
+                return "`$name` (did you mean `$guess`?)"
+            }
+        }
+        return "`$name` (unknown cop)"
+    }
+    if is_department(registry, name) { return "`$name` department" }
+    "`$name`"
+}
+
+// Remove one name and a single separator. Use the preceding separator for
+// a trailing run, so the edits of adjacent redundant names never overlap.
+priv fn remove_switch_target(source: str, d: Switch, index: u64, code: str, message: str,
+                             trailing: bool) -> Diagnostic {
+    let t = d.targets[index]
+    let left = t.start
+    let right = t.end
+    if trailing && index > 0 {
+        let comma = source.rskip_bytes(left, is_directive_space)
+        if comma > d.marker && source.byte(comma - 1) == ',' {
+            left = source.rskip_bytes(comma - 1, is_directive_space)
+        }
+    } else {
+        let comma = source.skip_bytes(right, is_directive_space)
+        if comma < d.stop && source.byte(comma) == ',' {
+            right = source.skip_bytes(comma + 1, is_directive_space)
+        }
+    }
+    Diagnostic.edit(code, message, t.start, t.end, left, right, "")
+}
+
+priv fn redundant_disable(ctx: RuleContext, registry: Registry, d: Switch, used: Set<u64>,
+                          mut out: Vec<Diagnostic>) {
+    if d.mode is .Push | .Pop | .Enable | .Ignore { return }
+    let detached = d.mode is .OneStatement && d.attached.is_none()
+    let names: Vec<str> = []
+    let indices: Vec<u64> = []
+    let unknown = false
+    let last_kept: u64 = 0
+    for i in 0..d.targets.len() {
+        let t = d.targets[i]
+        if !detached && (t.enable || used.contains(t.start) || t.name == UNUSED_DISABLE ||
+                excluded_directive(ctx, registry, t.name)) {
+            last_kept = i + 1
+            continue
+        }
+        if names.contains(t.name) { continue }
+        if !directive_known(ctx, registry, t.name) { unknown = true }
+        names.push(t.name.clone())
+        indices.push(i)
+    }
+    if names.is_empty() { return }
+    if names.len() == d.targets.len() {
+        names.sort()
+        let labels: Vec<str> = []
+        for name in names { labels.push(directive_description(ctx, registry, name)) }
+        let label = std.text.join(labels, ", ")
+        let action = if detached && d.targets[0].enable { "enabling" } else { "disabling" }
+        let message = "Unnecessary $action of $label."
+        if unknown || !d.problem.is_empty() {
+            out.push(Diagnostic.new(UNUSED_DISABLE, message, d.marker, d.stop))
+        } else {
+            out.push(remove_switch(ctx.source, d, UNUSED_DISABLE, message, d.marker, d.stop))
+        }
+    } else {
+        for i in indices {
+            let t = d.targets[i]
+            let label = directive_description(ctx, registry, t.name)
+            let message = "Unnecessary disabling of $label."
+            if !directive_known(ctx, registry, t.name) {
+                out.push(Diagnostic.new(UNUSED_DISABLE, message, t.start, t.end))
+            } else {
+                out.push(remove_switch_target(ctx.source, d, i, UNUSED_DISABLE, message, i >= last_kept))
+            }
+        }
+    }
+}
+
+priv fn check_switches(ctx: RuleContext, registry: Registry, switches: [Switch],
+                       mut out: Vec<Diagnostic>) {
+    let stack: Vec<u64> = []
+    let balances: Map<str, u64> = Map.new()
+    let max_range = ctx.number(MISSING_ENABLE, "MaxRangeSize", std.u64.MAX)
+    for i in 0..switches.len() {
+        let d = switches[i]
+        if ctx.enabled(DIRECTIVE_SYNTAX) && d.marker == d.start {
+            let message = switch_message(ctx, registry, d)
+            if !message.is_empty() {
+                if merge_switches(ctx.source, d) is .Some(replacement) {
+                    out.push(Diagnostic.fix(DIRECTIVE_SYNTAX, message, d.start, d.end, replacement))
+                } else { out.push(Diagnostic.new(DIRECTIVE_SYNTAX, message, d.start, d.end)) }
+            }
+        }
+        if d.mode is .Push { stack.push(i) }
+        if d.mode is .Pop {
+            if stack.is_empty() && ctx.enabled(UNUSED_ENABLE) {
+                let message = "Unnecessary `rubocop:pop` without a matching `rubocop:push`."
+                out.push(remove_enable(ctx.source, d, message, d.marker, d.stop))
+            }
+            let _ = stack.try_pop()
+            continue
+        }
+        if d.inline || d.mode is .OneStatement { continue }
+        if ctx.enabled(UNUSED_ENABLE) && d.mode is .Disable | .Enable {
+            balance_directive(ctx, registry, d, mut balances, mut out)
+        }
+        for t in d.targets {
+            if !t.enable && ctx.enabled(MISSING_ENABLE) && t.name != "all" && directive_known(ctx, registry, t.name) {
+                let stop = matching_enable(switches, i, t.name)
+                if stop.is_none() && configured_off(ctx, t.name) { continue }
+                let bounded = max_range != std.u64.MAX
+                if stop is .Some(at) {
+                    if !bounded || ctx.source[d.start..at].count("\n") <= max_range + 1 { continue }
+                }
+                let kind = if is_department(registry, t.name) { "department" } else { "cop" }
+                let directive = if d.mode is .Push { "# rubocop:pop" } else { "# rubocop:enable" }
+                let suffix = if bounded { "within $max_range lines" } else { "with `$directive`" }
+                let message = "Re-enable ${t.name} $kind $suffix after disabling it."
+                out.push(Diagnostic.new(MISSING_ENABLE, message, d.start, d.end))
+            }
+        }
+    }
+}
+
+priv fn matching_enable(switches: [Switch], from: u64, name: str) -> Option<u64> {
+    let nested: u64 = 0
+    for i in from + 1..switches.len() {
+        let d = switches[i]
+        if d.inline || d.mode is .OneStatement { continue }
+        if d.mode is .Push { nested += 1; continue }
+        if d.mode is .Pop {
+            if nested == 0 { return .Some(d.start) }
+            nested -= 1
+            continue
+        }
+        if nested > 0 { continue }
+        for t in d.targets {
+            if t.enable && matches_selector(name, t.name) { return .Some(d.start) }
+        }
+    }
+    .None
+}
+
+// A near-miss is only a problem when the comment also has a valid mode.
+// This keeps ordinary prose containing "disable" out of the rule.
+priv fn directive_typo(source: str, start: u64, end: u64) -> str {
+    if !source[start..end].contains(":") { return "" }
+    let at = source.skip_bytes(start) { b => b == '#' }
+    at = source.skip_bytes(at, is_directive_space)
+    if at >= end || !std.text.is_ascii_alpha(source.byte(at)) { return "" }
+    let stop = source.skip_bytes(at) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+    if stop - at < 5 || stop - at > 9 { return "" }
+    let word = source[at..stop].clone()
+    if word == "rubocop" { return "" }
+    let colon = source.skip_bytes(stop, is_directive_space)
+    if colon >= end || source.byte(colon) != ':' { return "" }
+    let first = source.skip_bytes(colon + 1, is_directive_space)
+    let last = source.skip_bytes(first) { b => std.text.is_ascii_alpha(b) || b == '-' }
+    match source[first..last] {
+        "disable" | "enable" | "todo" | "disable-next" | "enable-next" | "todo-next"
+        | "push" | "pop" | "next" => (),
+        _ => return "",
+    }
+    if std.text.damerau_levenshtein(std.text.ascii_lower_str(word), "rubocop", 2).is_none() { return "" }
+    "Malformed directive comment detected. The directive keyword must be `rubocop`, not `$word`."
+}
+
+// Only adjacent directives of the same scope can be joined safely. Drop
+// neither a justification nor a change in meaning to make an edit possible.
+priv fn merge_switches(source: str, d: Switch) -> Option<str> {
+    if d.start != d.marker || !d.problem.contains("Only the first directive") { return .None }
+    let at = d.start
+    let mode = ""
+    let names: Vec<str> = []
+    while at < d.end {
+        if source.byte(at) != '#' { return .None }
+        let stop = source.find_from("#", at + 1) ?? d.end
+        if stop > d.end { stop = d.end }
+        let part = parse_switch(source, sweep.mainspring.Span { start: at, end: stop }, false)
+        if part.targets.is_empty() || !part.problem.is_empty() || !source[part.stop..stop].trim_view().is_empty() {
+            return .None
+        }
+        let colon = source.find_from(":", at) ?? return .None
+        let first = source.skip_bytes(colon + 1, is_directive_space)
+        let last = source.skip_bytes(first) { b => std.text.is_ascii_alpha(b) || b == '-' }
+        let current = source[first..last].clone()
+        if current == "push" || current == "next" || current == "pop" { return .None }
+        if mode.is_empty() { mode = current.clone() }
+        if mode != current && !((mode == "disable" || mode == "todo") &&
+            (current == "disable" || current == "todo")) { return .None }
+        for target in part.targets {
+            if target.name == "all" { return .None }
+            if !names.contains(target.name) { names.push(target.name.clone()) }
+        }
+        at = stop
+    }
+    .Some("# rubocop:$mode ${std.text.join(names, ", ")}")
+}
+
+priv fn configured_off(ctx: RuleContext, name: str) -> bool {
+    if ctx.flag("Sweep.OptIn", name, false) { return true }
+    if ctx.enabled(name) { return false }
+    let state = ctx.option(name, "Enabled", "")
+    if !state.is_empty() { return state == "false" }
+    let dept = department(name)
+    if ctx.option(dept, "Enabled", "") == "false" { return true }
+    ctx.flag("AllCops", "DisabledByDefault", false) && !ctx.flag(dept, "Enabled", false)
+}

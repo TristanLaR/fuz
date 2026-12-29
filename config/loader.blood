@@ -1,0 +1,722 @@
+namespace sweep.config
+
+// Effective configuration loading: parse each local file, resolve local
+// inherit_from relations, apply inherit_mode and flatten settings into Entry
+// records that retain their originating file and line.
+
+priv struct Setting {
+    key: str
+    values: Vec<str>
+    file: str
+    line: u64
+    list: bool
+    mapping: bool = false
+    nested: bool = false
+}
+
+priv struct InheritMode {
+    merge: Vec<str>
+    override: Vec<str>
+    defined: bool = false
+    has_merge: bool = false
+    has_override: bool = false
+}
+
+priv struct Section {
+    name: str
+    settings: Vec<Setting>
+    mode: InheritMode
+}
+
+priv struct InheritRef {
+    path: str
+    line: u64
+    gem: str = ""
+}
+
+priv struct ParsedConfig {
+    sections: Vec<Section>
+    top_entries: Vec<Entry>
+    inherit_from: Vec<InheritRef>
+    inherit_gem: Vec<InheritRef> = []
+    mode: InheritMode
+}
+
+priv struct LoadedConfig {
+    mode: InheritMode
+    sections: Vec<Section>
+    top_entries: Vec<Entry>
+}
+
+priv struct LoadState {
+    files: Vec<str>
+    issues: Vec<Issue>
+    stack: Vec<str>
+    cwd: str = "."
+    expansions: u64 = 0
+    omitted: str = ""
+}
+
+priv struct Extracted {
+    values: Vec<str>
+    list: bool
+    ok: bool
+}
+
+priv fn empty_mode() -> InheritMode {
+    InheritMode { merge: [], override: [], defined: false }
+}
+
+priv fn empty_loaded() -> LoadedConfig {
+    let sections: Vec<Section> = []
+    let tops: Vec<Entry> = []
+    LoadedConfig { mode: empty_mode(), sections, top_entries: tops }
+}
+
+priv fn push_issue(mut state: LoadState, file: str, line: u64, message: str) {
+    state.issues.push(Issue { file: file.clone(), line, message: message.clone() })
+}
+
+priv fn vec_has(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn top_has(entries: [Entry], file: str, key: str) -> bool {
+    for entry in entries {
+        if entry.file == file && entry.key == key { return true }
+    }
+    false
+}
+
+priv fn dir_of(file: str) -> str {
+    std.path.parent(file) ?? ""
+}
+
+priv fn dir_or_dot(file: str) -> str {
+    let dir = dir_of(file)
+    if dir.is_empty() { return "." }
+    dir
+}
+
+priv fn is_abs_path(path: str) -> bool { path.starts_with("/") }
+
+priv fn is_remote_ref(path: str) -> bool {
+    path.contains("://") || path.starts_with("http:") || path.starts_with("https:")
+}
+
+priv fn is_dynamic_ref(path: str) -> bool {
+    path.contains("*") || path.contains("?") || path.contains("[") || path.contains("{")
+        || path.starts_with("~")
+}
+
+priv fn extract_values(
+    file: str, label: str, node: YamlNode, allow_null: bool, mut state: LoadState
+) -> Extracted {
+    let values: Vec<str> = []
+    match node.kind {
+        YamlKind.Null => {
+            return Extracted { values, list: false, ok: allow_null }
+        },
+        YamlKind.Scalar(value) => {
+            values.push(value.clone())
+            return Extracted { values, list: false, ok: true }
+        },
+        YamlKind.Seq(items) => {
+            let ok = true
+            for item in items {
+                match item.kind {
+                    YamlKind.Scalar(value) => values.push(value.clone()),
+                    YamlKind.Null => {
+                        push_issue(
+                            mut state, file, item.line,
+                            "Null values inside YAML sequences are unsupported for $label.",
+                        )
+                        ok = false
+                    },
+                    YamlKind.Seq(_) => {
+                        push_issue(
+                            mut state, file, item.line,
+                            "Nested YAML collections are unsupported for $label.",
+                        )
+                        ok = false
+                    },
+                    YamlKind.Map(_) => {
+                        push_issue(
+                            mut state, file, item.line,
+                            "Nested YAML collections are unsupported for $label.",
+                        )
+                        ok = false
+                    },
+                }
+            }
+            return Extracted { values, list: true, ok }
+        },
+        YamlKind.Map(_) => {
+            push_issue(mut state, file, node.line, "Expected a scalar or sequence for $label, found a mapping.")
+            return Extracted { values, list: false, ok: false }
+        },
+    }
+}
+
+priv fn parse_inherit_mode(
+    file: str, node: YamlNode, mut state: LoadState
+) -> InheritMode {
+    let mode = InheritMode { merge: [], override: [], defined: true }
+    match node.kind {
+        YamlKind.Map(pairs) => {
+            for pair in pairs {
+                let key = pair.key.clone()
+                if key == "merge" || key == "override" {
+                    let extracted = extract_values(
+                        file, "inherit_mode.$key", pair.value, true, mut state,
+                    )
+                    if extracted.ok {
+                        if key == "merge" {
+                            mode.has_merge = true
+                            for value in extracted.values { mode.merge.push(value.clone()) }
+                        } else {
+                            mode.has_override = true
+                            for value in extracted.values { mode.override.push(value.clone()) }
+                        }
+                    }
+                } else {
+                    push_issue(
+                        mut state, file, pair.line,
+                        "Unsupported inherit_mode key '$key' (expected merge or override).",
+                    )
+                }
+            }
+            mode
+        },
+        _ => {
+            push_issue(
+                mut state, file, node.line,
+                "inherit_mode must be a mapping with merge and/or override lists.",
+            )
+            mode
+        },
+    }
+}
+
+priv fn handle_inherit_from(
+    file: str, value: YamlNode, mut cfg: ParsedConfig, mut state: LoadState
+) {
+    let raw_paths: Vec<str> = []
+    let path_lines: Vec<u64> = []
+    match value.kind {
+        YamlKind.Null => return,
+        YamlKind.Scalar(path) => {
+            raw_paths.push(path.clone())
+            path_lines.push(value.line)
+        },
+        YamlKind.Seq(items) => {
+            for item in items {
+                match item.kind {
+                    YamlKind.Scalar(path) => {
+                        raw_paths.push(path.clone())
+                        path_lines.push(item.line)
+                    },
+                    YamlKind.Null => {
+                        push_issue(mut state, file, item.line, "inherit_from entries must be file paths.")
+                    },
+                    YamlKind.Seq(_) => {
+                        push_issue(mut state, file, item.line, "inherit_from entries must be file paths.")
+                    },
+                    YamlKind.Map(_) => {
+                        push_issue(mut state, file, item.line, "inherit_from entries must be file paths.")
+                    },
+                }
+            }
+        },
+        YamlKind.Map(_) => {
+            push_issue(mut state, file, value.line, "inherit_from must be a path or a list of paths.")
+            return
+        },
+    }
+    let base_dir = dir_of(file)
+    let i: u64 = 0
+    while i < raw_paths.len() {
+        let raw = raw_paths[i].clone()
+        let line = path_lines[i]
+        i += 1
+        if raw.is_empty() {
+            push_issue(mut state, file, line, "inherit_from path must not be empty.")
+            continue
+        }
+        if is_remote_ref(raw) {
+            push_issue(mut state, file, line, "Remote inherit_from is unsupported: $raw")
+            continue
+        }
+        if raw.starts_with("~") {
+            push_issue(mut state, file, line, "Home-relative inherit_from is unsupported: $raw")
+            continue
+        }
+        let resolved = if is_abs_path(raw) {
+            std.path.normalize(raw)
+        } else {
+            std.path.normalize(std.path.join(base_dir, raw))
+        }
+        cfg.inherit_from.push(InheritRef { path: resolved, line })
+    }
+}
+
+// Store an ordered list of keys on each map and flatten its children into
+// separate paths. This preserves per-leaf origins and allows inherited maps
+// to merge without converting nested arrays into a single string.
+priv fn read_setting(file: str, path: str, line: u64, node: YamlNode,
+                     mut section: Section, mut state: LoadState, depth: u64) {
+    if depth > 32 {
+        push_issue(mut state, file, line, "Configuration mapping exceeds 32 levels.")
+        return
+    }
+    // SingleLineBlockParams stores each method and its parameter names as
+    // a separate map in an ordered sequence. Keep both dimensions so the
+    // rule can look up the method and --show-cops can restore the sequence.
+    if path == "Methods" && (section.name == "Style/SingleLineBlockParams" ||
+        section.name == "SingleLineBlockParams") && node.kind is .Seq(items) {
+        let names: Vec<str> = []
+        for item in items {
+            let .Map(pair) = item.kind else {
+                push_issue(mut state, file, item.line, "Expected a method and its parameter names.")
+                continue
+            }
+            if pair.len() != 1 || !(pair[0].value.kind is .Seq(_)) {
+                push_issue(mut state, file, item.line, "Expected one method with a list of parameter names.")
+                continue
+            }
+            let method = pair[0].key
+            if names.contains(method) {
+                push_issue(mut state, file, item.line, "Duplicate method `$method` in Methods.")
+                continue
+            }
+            names.push(method.clone())
+            read_setting(file, "$path.$method", pair[0].line, pair[0].value, mut section, mut state, depth + 1)
+        }
+        section.settings.push(Setting { key: path.clone(), values: names, file: file.clone(), line,
+                                        list: true, mapping: true })
+        return
+    }
+    if node.kind is .Map(pairs) {
+        if depth == 0 && (path == "Include" || path == "Exclude" || path == "Enabled" ||
+            path == "Severity" || path == "AutoCorrect" || path == "Max") {
+            push_issue(mut state, file, line, "Expected a scalar or sequence for ${section.name}.$path, found a mapping.")
+            return
+        }
+        let names: Vec<str> = []
+        for child in pairs { names.push(child.key.clone()) }
+        section.settings.push(Setting { key: path.clone(), values: names, file: file.clone(), line,
+                                        list: false, mapping: true, nested: depth > 0 })
+        for child in pairs {
+            let child_path = "$path.${child.key}"
+            read_setting(file, child_path, child.line, child.value, mut section, mut state, depth + 1)
+        }
+        return
+    }
+    let extracted = extract_values(file, "${section.name}.$path", node, true, mut state)
+    if extracted.ok {
+        // Consumers resolve patterns relative to their source file. RuboCop
+        // anchors ordinary YAML patterns at the invocation directory instead.
+        // Rebase before union so mixed-origin arrays keep both anchors.
+        let name = std.path.file_name(file) ?? ""
+        if depth == 0 && is_file_glob_key(path) && !name.starts_with(".rubocop") {
+            extracted.values = rebase_patterns(extracted.values, state.cwd, dir_or_dot(file))
+        }
+        section.settings.push(Setting { key: path.clone(), values: extracted.values, file: file.clone(),
+                                        line, list: extracted.list, nested: depth > 0 })
+    }
+}
+
+priv fn handle_top_section(
+    file: str, name: str, line: u64, value: YamlNode,
+    mut cfg: ParsedConfig, mut state: LoadState,
+) {
+    match value.kind {
+        YamlKind.Map(pairs) => {
+            let section = Section { name: name.clone(), settings: [], mode: empty_mode() }
+            for pair in pairs {
+                let key = pair.key.clone()
+                if key == "inherit_mode" {
+                    section.mode = parse_inherit_mode(file, pair.value, mut state)
+                    continue
+                }
+                read_setting(file, key, pair.line, pair.value, mut section, mut state, 0)
+            }
+            cfg.sections.push(section)
+        },
+        _ => {
+            push_issue(mut state, file, line, "Top-level configuration entry '$name' must be a mapping.")
+        },
+    }
+}
+
+priv fn parse_document(
+    file: str, root: YamlNode, mut state: LoadState
+) -> ParsedConfig {
+    let cfg = ParsedConfig {
+        sections: [], top_entries: [], inherit_from: [], mode: empty_mode(),
+    }
+    match root.kind {
+        YamlKind.Map(pairs) => {
+            for pair in pairs {
+                let key = pair.key.clone()
+                if key == "inherit_from" {
+                    handle_inherit_from(file, pair.value, mut cfg, mut state)
+                } else if key == "inherit_gem" {
+                    handle_inherit_gem(file, pair.value, mut cfg, mut state)
+                } else if key == "inherit_mode" {
+                    cfg.mode = parse_inherit_mode(file, pair.value, mut state)
+                } else if key == "plugins" || key == "require" {
+                    let extracted = extract_values(
+                        file, "top-level $key", pair.value, true, mut state,
+                    )
+                    if extracted.ok {
+                        cfg.top_entries.push(Entry {
+                            section: "", key, values: extracted.values,
+                            file: file.clone(), line: pair.line, list: extracted.list,
+                        })
+                    }
+                } else {
+                    handle_top_section(
+                        file, key, pair.line, pair.value, mut cfg, mut state,
+                    )
+                }
+            }
+        },
+        _ => {
+            push_issue(mut state, file, root.line, "RuboCop configuration must be a mapping.")
+        },
+    }
+    cfg
+}
+
+priv fn should_union(
+    key: str, base_list: bool, derived_list: bool,
+    derived_section_mode: InheritMode, base_section_mode: InheritMode,
+    root_mode: InheritMode,
+) -> bool {
+    if !base_list && !derived_list { return false }
+    if derived_section_mode.defined {
+        if vec_has(derived_section_mode.override, key) { return false }
+        if vec_has(derived_section_mode.merge, key) { return true }
+    }
+    if base_section_mode.defined {
+        if vec_has(base_section_mode.override, key) { return false }
+        if vec_has(base_section_mode.merge, key) { return true }
+    }
+    if derived_section_mode.defined { return false }
+    if vec_has(root_mode.override, key) { return false }
+    if vec_has(root_mode.merge, key) { return true }
+    false
+}
+
+priv fn union_values(base: [str], derived: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in base {
+        if !vec_has(out, value) { out.push(value.clone()) }
+    }
+    for value in derived {
+        if !vec_has(out, value) { out.push(value.clone()) }
+    }
+    out
+}
+
+priv fn is_file_glob_key(key: str) -> bool {
+    key == "Include" || key == "Exclude"
+}
+
+priv fn rebase_patterns(values: [str], from_dir: str, to_dir: str) -> Vec<str> {
+    if from_dir == to_dir {
+        let same: Vec<str> = []
+        for value in values { same.push(value.clone()) }
+        return same
+    }
+    let out: Vec<str> = []
+    for value in values {
+        if value.is_empty() || is_abs_path(value) || value.starts_with("~") {
+            out.push(value.clone())
+        } else {
+            let joined = std.path.normalize(std.path.join(from_dir, value))
+            out.push(std.path.relative(to_dir, joined))
+        }
+    }
+    out
+}
+
+priv fn merge_setting(
+    base: Setting, derived: Setting, derived_section_mode: InheritMode,
+    base_section_mode: InheritMode, root_mode: InheritMode,
+) -> Setting {
+    if base.mapping && derived.mapping && !derived.list {
+        let names = union_values(base.values, derived.values)
+        return Setting { key: derived.key.clone(), values: names, file: derived.file.clone(),
+                         line: derived.line, list: false, mapping: true, nested: derived.nested }
+    }
+    if should_union(
+        derived.key, base.list, derived.list,
+        derived_section_mode, base_section_mode, root_mode,
+    ) {
+        let base_values = if is_file_glob_key(derived.key) && base.file != derived.file {
+            rebase_patterns(base.values, dir_or_dot(base.file), dir_or_dot(derived.file))
+        } else {
+            let copied: Vec<str> = []
+            for value in base.values { copied.push(value.clone()) }
+            copied
+        }
+        let merged = union_values(base_values, derived.values)
+        Setting {
+            key: derived.key.clone(), values: merged, file: derived.file.clone(),
+            line: derived.line, list: true, mapping: derived.mapping, nested: derived.nested,
+        }
+    } else {
+        let copied: Vec<str> = []
+        for value in derived.values { copied.push(value.clone()) }
+        Setting {
+            key: derived.key.clone(), values: copied, file: derived.file.clone(),
+            line: derived.line, list: derived.list, mapping: derived.mapping, nested: derived.nested,
+        }
+    }
+}
+
+priv fn find_setting_index(settings: [Setting], key: str) -> Option<u64> {
+    let index: u64 = 0
+    for setting in settings {
+        if setting.key == key { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn find_section_index(sections: [Section], name: str) -> Option<u64> {
+    let index: u64 = 0
+    for section in sections {
+        if section.name == name { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+// RuboCop recursively merges the mode mapping. An explicit empty list
+// replaces the inherited list, while an absent key keeps it.
+priv fn inherit_modes(base: InheritMode, derived: InheritMode) -> InheritMode {
+    InheritMode {
+        defined: base.defined || derived.defined,
+        has_merge: base.has_merge || derived.has_merge,
+        has_override: base.has_override || derived.has_override,
+        merge: if derived.has_merge { derived.merge.clone() } else { base.merge.clone() },
+        override: if derived.has_override { derived.override.clone() } else { base.override.clone() },
+    }
+}
+
+priv fn merge_section(base: Section, derived: Section, root_mode: InheritMode) -> Section {
+    let settings: Vec<Setting> = []
+    let derived_used: Vec<bool> = []
+    for _ in 0..derived.settings.len() { derived_used.push(false) }
+    for base_setting in base.settings {
+        match find_setting_index(derived.settings, base_setting.key) {
+            .Some(index) => {
+                let merged = merge_setting(
+                    base_setting, derived.settings[index],
+                    derived.mode, base.mode, root_mode,
+                )
+                settings.push(merged)
+                derived_used[index] = true
+            },
+            .None => settings.push(base_setting.clone()),
+        }
+    }
+    for index in 0..derived.settings.len() {
+        if !derived_used[index] { settings.push(derived.settings[index].clone()) }
+    }
+    let mode = inherit_modes(base.mode, derived.mode)
+    Section { name: derived.name.clone(), settings, mode }
+}
+
+// A derived department disable supersedes an inherited cop opt-in. Apply
+// this before merging local cop settings so an explicit local opt-in wins.
+priv fn inherited_section(base: Section, derived: [Section]) -> Section {
+    let slash = base.name.find("/") ?? return base.clone()
+    let .Some(dept) = find_section_index(derived, base.name[0..slash]) else { return base.clone() }
+    let .Some(flag) = find_setting_index(derived[dept].settings, "Enabled") else { return base.clone() }
+    let disabled = derived[dept].settings[flag]
+    if disabled.list || disabled.values.len() != 1 || disabled.values[0] != "false" { return base.clone() }
+    let .Some(index) = find_setting_index(base.settings, "Enabled") else { return base.clone() }
+    let enabled = base.settings[index]
+    let result = base.clone()
+    if !enabled.list && enabled.values.len() == 1 && enabled.values[0] == "true" {
+        result.settings[index] = disabled.clone()
+    }
+    result
+}
+
+priv fn merge_sections(
+    base: [Section], derived: [Section], root_mode: InheritMode
+) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let derived_used: Vec<bool> = []
+    for _ in 0..derived.len() { derived_used.push(false) }
+    for original in base {
+        let base_section = inherited_section(original, derived)
+        match find_section_index(derived, base_section.name) {
+            .Some(index) => {
+                out.push(merge_section(base_section, derived[index], root_mode))
+                derived_used[index] = true
+            },
+            .None => out.push(base_section),
+        }
+    }
+    for index in 0..derived.len() {
+        if !derived_used[index] { out.push(derived[index].clone()) }
+    }
+    out
+}
+
+priv fn load_file(
+    path: str, parent_file: str, parent_line: u64, mut state: LoadState
+) -> LoadedConfig needs { std.sys.Fs } {
+    if state.stack.len() >= 64 || state.expansions >= 4096 {
+        push_issue(mut state, parent_file, parent_line, "Configuration inheritance limit exceeded.")
+        return empty_loaded()
+    }
+    state.expansions += 1
+    let source = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = std.sys.IoKind.message(kind)
+            if parent_file.is_empty() {
+                push_issue(mut state, path, 1, "cannot read configuration file: $path ($reason)")
+            } else {
+                push_issue(
+                    mut state, parent_file, parent_line,
+                    "cannot read inherited configuration file '$path': $reason",
+                )
+            }
+            return empty_loaded()
+        },
+        std.Malformed { .. } => {
+            if parent_file.is_empty() {
+                push_issue(mut state, path, 1, "configuration file is not valid UTF-8: $path")
+            } else {
+                push_issue(
+                    mut state, parent_file, parent_line,
+                    "inherited configuration file '$path' is not valid UTF-8.",
+                )
+            }
+            return empty_loaded()
+        },
+    }
+    if !vec_has(state.files, path) { state.files.push(path.clone()) }
+    let doc = parse_yaml(source)
+    if !doc.issues.is_empty() {
+        for problem in doc.issues {
+            push_issue(mut state, path, problem.line, problem.message)
+        }
+        return empty_loaded()
+    }
+    let before = state.issues.len()
+    let parsed = parse_document(path, doc.root, mut state)
+    if state.issues.len() > before { return empty_loaded() }
+
+    if parsed.inherit_from.is_empty() && parsed.inherit_gem.is_empty() {
+        return LoadedConfig {
+            mode: parsed.mode, sections: parsed.sections, top_entries: parsed.top_entries,
+        }
+    }
+
+    let stack_index = state.stack.len()
+    state.stack.push(path.clone())
+    let bases: Vec<LoadedConfig> = []
+    let references = resolve_inheritance(path, parsed, mut state)
+    for reference in references {
+        if !state.omitted.is_empty() && state.omitted == reference.path { continue }
+        if vec_has(state.stack, reference.path) {
+            push_issue(
+                mut state, path, reference.line,
+                "cyclic configuration inheritance: '${reference.path}' is already being loaded.",
+            )
+            continue
+        }
+        let base = load_file(reference.path, path, reference.line, mut state)
+        bases.push(base)
+    }
+    state.stack.truncate(stack_index)
+
+    let mode = parsed.mode
+    let merged_sections = parsed.sections
+    let i: u64 = 0
+    while i < bases.len() {
+        let index = bases.len() - 1 - i
+        let base = bases[index].clone()
+        let current = merge_sections(
+            base.sections, merged_sections,
+            mode,
+        )
+        mode = inherit_modes(base.mode, mode)
+        merged_sections = current
+        i += 1
+    }
+    let tops: Vec<Entry> = []
+    for entry in parsed.top_entries {
+        if !top_has(tops, entry.file, entry.key) { tops.push(entry.clone()) }
+    }
+    for base in bases {
+        for entry in base.top_entries {
+            if !top_has(tops, entry.file, entry.key) { tops.push(entry.clone()) }
+        }
+    }
+    LoadedConfig { mode, sections: merged_sections, top_entries: tops }
+}
+
+/// Load an explicit configuration file and all of its local inheritance.
+///
+/// The returned entries are flattened effective settings. Base files are
+/// merged with RuboCop's precedence (later inherit_from entries over earlier
+/// ones, and the explicit file over all bases). `plugins` and `require` are
+/// exposed as entries with an empty section so callers can activate them.
+priv fn absolute_input(path: str) -> str needs { std.sys.Fs } {
+    let normalized = std.path.normalize(path)
+    if is_abs_path(normalized) { return normalized }
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => "."
+    }
+    std.path.normalize(std.path.join(cwd, normalized))
+}
+
+pub fn load(path: str) -> Settings needs { std.sys.Fs } {
+    load_without(path, "")
+}
+
+// Regeneration inspects the project as if its previous TODO were absent.
+// Skip it before merging so shadowed settings from other bases reappear.
+pub fn load_without(path: str, omitted: str) -> Settings needs { std.sys.Fs } {
+    let state = LoadState { files: [], issues: [], stack: [], cwd: absolute_input("."), omitted: omitted.clone() }
+    let normalized = absolute_input(path)
+    let loaded = load_file(normalized, "", 0, mut state)
+    let entries: Vec<Entry> = []
+    for section in loaded.sections {
+        for setting in section.settings {
+            entries.push(Entry {
+                section: section.name.clone(), key: setting.key.clone(),
+                // During the final merge with bundled defaults, a section
+                // mode only supersedes the root for keys it names.
+                merge_defaults: section.name == "AllCops"
+                    && (setting.key == "Include" || setting.key == "Exclude")
+                    && !vec_has(section.mode.override, setting.key)
+                    && (vec_has(section.mode.merge, setting.key) || vec_has(loaded.mode.merge, setting.key)),
+                values: setting.values.clone(), file: setting.file.clone(),
+                line: setting.line, list: setting.list, mapping: setting.mapping, nested: setting.nested,
+            })
+        }
+    }
+    for entry in loaded.top_entries { entries.push(entry.clone()) }
+    let issues: Vec<Issue> = []
+    for issue in state.issues { issues.push(issue.clone()) }
+    let files: Vec<str> = []
+    for file in state.files { files.push(file.clone()) }
+    Settings { entries, issues, files }
+}

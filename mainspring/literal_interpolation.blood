@@ -1,0 +1,106 @@
+namespace sweep.mainspring
+
+// Scan one `#{ ... }` interpolation starting at the `#`. Returns the byte just
+// past the closing `}`. Nested braces, strings, regexps, percent literals and
+// comments are understood so a brace in any of them cannot close the
+// interpolation. Embedded expressions inside nested literals are discovered
+// again when the parser recursively lexes this exact source range.
+priv fn scan_interpolation(
+    source: str, hash_at: u64, depth: u64,
+    mut literals: LiteralScan, collect: bool, mut pending: Vec<HeredocOpen>
+) -> u64 fails { ParseIssue } {
+    let expr_start = hash_at + 2
+    let at = expr_start
+    let nesting: u64 = 0
+    let bad_escape: Option<Span> = .None
+    let state = LexState.Beg
+    let names = NameContext.None
+    let prev_kind = TokenKind.Newline
+    let had_space = true
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '}' && nesting == 0 {
+            if bad_escape is .Some(span) {
+                if depth == 1 { literals.failed_expression = .Some(Span { start: expr_start, end: at }) }
+                fail malformed(span, "unexpected token \\")
+            }
+            if collect { literals.interpolations.push(Span { start: expr_start, end: at }) }
+            return at + 1
+        }
+        if b == '{' {
+            nesting += 1
+            at += 1
+            state = .Beg
+            prev_kind = .Punct
+            had_space = false
+            continue
+        }
+        if b == '}' {
+            nesting -= 1
+            at += 1
+            state = .End
+            prev_kind = .Punct
+            had_space = false
+            continue
+        }
+        let raw = scan_token(
+            source, at, prev_kind, state, had_space, mut names,
+            mut literals, depth, false, mut pending
+        ) catch {
+            ParseIssue { span, message, unsupported } => {
+                if depth == 1 && message == "unterminated string meets end of file" {
+                    literals.failed_expression = .Some(Span { start: expr_start, end: at })
+                }
+                fail ParseIssue { span, message, unsupported }
+            },
+        }
+        if raw.kind is .Other && bad_escape.is_none() { bad_escape = .Some(Span { start: at, end: raw.end }) }
+        prev_kind = raw.kind
+        at = raw.end
+        if !pending.is_empty() && source.byte(at - 1) == '\n' {
+            // Expressions within this span will be visited by the fragment parser.
+            at = nested_heredocs(source, at, mut literals, depth, false, mut pending)?
+        }
+        if raw.kind is .Newline {
+            state = .Beg
+            had_space = true
+        } else if raw.kind is .Whitespace {
+            state = raw.next_state
+            had_space = true
+        } else if raw.kind is .Comment {
+            state = raw.next_state
+            had_space = true
+        } else {
+            state = raw.next_state
+            had_space = false
+        }
+    }
+    if depth == 1 { literals.failed_expression = .Some(Span { start: expr_start, end: at }) }
+    fail malformed(Span { start: hash_at, end: hash_at + 2 }, "Unterminated string interpolation.")
+}
+
+// Recover the opening delimiter at the token boundary when an embedded
+// expression consumes the rest of its literal. Heredocs have their own
+// terminator handling and don't enter this branch.
+priv fn interpolation_container(source: str, start: u64) -> Option<ParseIssue> {
+    let opener = source.byte(start)
+    let end = start + 1
+    let command = opener == '`'
+    let symbol = opener == ':'
+    if symbol && end < source.len() && source.byte(end) == '"' {
+        end += 1
+    } else if opener == '%' && end < source.len() {
+        let mode = source.byte(end)
+        if std.text.is_ascii_alpha(mode) {
+            if mode != 'Q' && mode != 'x' && mode != 'r' { return .None }
+            command = mode == 'x'
+            end += 1
+        }
+        if end >= source.len() || source.byte(end) >= 128 { return .None }
+        end += 1
+        if mode == 'r' { return .Some(unterminated_regexp(Span { start, end })) }
+    } else if opener == '/' {
+        return .Some(unterminated_regexp(Span { start, end }))
+    } else if opener != '"' && !command { return .None }
+    .Some(unclosed_literal(source, Span { start, end }, false, symbol, command, true))
+}

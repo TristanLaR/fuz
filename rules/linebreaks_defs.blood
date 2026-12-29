@@ -1,0 +1,447 @@
+namespace sweep
+
+@derive(Copy)
+priv struct LBScopeBounds {
+    start: u64
+    end: u64
+    valid: bool
+}
+
+priv fn linebreaks_skip_header_to_sep(tokens: [sweep.mainspring.Token], model: LBModel,
+                                      open_idx: u64, end_idx: u64) -> u64 {
+    let last = open_idx
+    let i = linebreaks_next_code(tokens, open_idx + 1)
+    while i < end_idx {
+        let token = tokens[i]
+        if token.kind is .Newline {
+            if last != open_idx && linebreaks_expr_continues_after(tokens[last]) {
+                i += 1
+                continue
+            }
+            break
+        }
+        if token.text == ";" { break }
+        if linebreaks_kind_trivia(token.kind) { i += 1; continue }
+        if token.kind is .Keyword && token.text == "then" { last = i; break }
+        if (token.text == "(" || token.text == "[" || token.text == "{")
+            && model.pairs.open_to_close.lookup(i) is .Some(close) {
+            if close < end_idx {
+                last = close
+                i = close + 1
+                continue
+            }
+        }
+        if model.kw_open_to_end.lookup(i) is .Some(close) {
+            if close < end_idx {
+                last = close
+                i = close + 1
+                continue
+            }
+        }
+        last = i
+        i += 1
+    }
+    last
+}
+
+priv fn linebreaks_block_scope_bounds(tokens: [sweep.mainspring.Token], model: LBModel,
+                                      block: LBBlock) -> LBScopeBounds {
+    if block.open_idx >= tokens.len() || block.end_idx >= tokens.len() {
+        return LBScopeBounds { start: 0, end: 0, valid: false }
+    }
+    if block.kind == .DoBlock {
+        let info = linebreaks_block_info(tokens, model, block)
+        if !info.valid { return LBScopeBounds { start: 0, end: 0, valid: false } }
+        let start = if info.has_params_delim {
+            linebreaks_skip_separators(tokens, info.params_last + 1, info.end_tok)
+        } else {
+            linebreaks_skip_separators(tokens, info.open_tok + 1, info.end_tok)
+        }
+        return LBScopeBounds { start, end: info.end_tok, valid: true }
+    }
+    let header_end = linebreaks_skip_header_to_sep(tokens, model, block.open_idx, block.end_idx)
+    let start = linebreaks_skip_separators(tokens, header_end + 1, block.end_idx)
+    LBScopeBounds { start, end: block.end_idx, valid: true }
+}
+
+priv fn linebreaks_collect_scopes(tokens: [sweep.mainspring.Token], model: LBModel) -> Vec<Vec<LBStatement>> {
+    let scopes: Vec<Vec<LBStatement>> = []
+    if !tokens.is_empty() {
+        let first = linebreaks_next_code(tokens, 0)
+        if first < tokens.len() {
+            let stmts = linebreaks_body_statements(tokens, model, first, tokens.len())
+            if !stmts.is_empty() { scopes.push(stmts) }
+        }
+    }
+    for block in model.blocks {
+        let bounds = linebreaks_block_scope_bounds(tokens, model, block)
+        if bounds.valid && bounds.start < bounds.end {
+            let stmts = linebreaks_body_statements(tokens, model, bounds.start, bounds.end)
+            if !stmts.is_empty() { scopes.push(stmts) }
+        }
+    }
+    scopes
+}
+
+priv fn linebreaks_statement_is_marker(tokens: [sweep.mainspring.Token], st: LBStatement) -> bool {
+    if st.start_tok >= tokens.len() { return false }
+    let t = tokens[st.start_tok]
+    t.kind is .Keyword && (t.text == "else" || t.text == "elsif" || t.text == "rescue"
+        || t.text == "ensure" || t.text == "when" || t.text == "in")
+}
+
+// Use parser body boundaries so rescue/else branches and multiline
+// conditions cannot be mistaken for following siblings.
+priv fn linebreaks_guard_branch(ctx: RuleContext, branch: sweep.mainspring.Span,
+                                sibling: bool) -> bool {
+    let tokens = ctx.syntax.tokens
+    let first = ctx.syntax.token_at(branch.start)
+    if first >= tokens.len() { return false }
+    // A command call can be followed by a low-precedence guard, e.g.
+    // render :error and return. The RHS alone determines guard status.
+    let last = linebreaks_prev_code(tokens, ctx.syntax.token_at(branch.end)) ?? return false
+    let depth: u64 = 0
+    for i in first..last {
+        match tokens[i].text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            "and" | "or" if depth == 0 => first = linebreaks_next_code(tokens, i + 1),
+            _ => (),
+        }
+    }
+    if first >= tokens.len() || tokens[first].span.start >= branch.end { return false }
+    let word = tokens[first].text
+    if word != "return" && word != "next" && word != "break" && word != "raise" && word != "fail" {
+        return false
+    }
+    sibling || !ctx.source[tokens[first].span.start..branch.end].contains("\n")
+}
+
+priv fn linebreaks_next_line_allowed_directive(source: str, model: LBModel,
+                                               comments: [sweep.mainspring.Span],
+                                               line_num_1based: u64) -> bool {
+    if linebreaks_comment_text_on_line(source, model, comments, line_num_1based) is .Some(cs) {
+        let text = source[cs.start..cs.end].clone()
+        let lower = linebreaks_lower(text)
+        if linebreaks_directive_enabled(text) { return true }
+        // SimpleCov directives.
+        let hash = lower.find("#") ?? return false
+        let at = linebreaks_skip_hspace(lower, hash + 1)
+        if lower[at..].starts_with(":nocov:") { return true }
+        if lower[at..].starts_with("simplecov") { return true }
+    }
+    false
+}
+
+priv fn linebreaks_guard_next_line_ok(source: str, model: LBModel,
+                                      comments: [sweep.mainspring.Span],
+                                      last_line_num: u64) -> bool {
+    let next_idx = last_line_num
+    if next_idx >= model.lines.len() { return true }
+    if linebreaks_line_blank(source, model.lines, next_idx) { return true }
+    let next_num = last_line_num + 1
+    if linebreaks_next_line_allowed_directive(source, model, comments, next_num) {
+        let after_idx = next_num
+        if after_idx >= model.lines.len() || linebreaks_line_blank(source, model.lines, after_idx) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn linebreaks_empty_line_after_guard_clause(ctx: RuleContext, source: str, model: LBModel,
+                                                 mut out: Vec<Diagnostic>) {
+    let code = "Layout/EmptyLineAfterGuardClause"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let branches: Map<u64, sweep.mainspring.Span> = Map.new()
+    for body in ctx.syntax.bodies {
+        if body.header != body.opener || body.statements.len() != 1 { continue }
+        let keyword = source[body.opener.start..body.opener.end]
+        if keyword == "if" || keyword == "unless" {
+            let child = body.statements[0]
+            if child.span == child.expression { branches.insert(body.opener.start, child.span) }
+        }
+    }
+    for ternary in ctx.syntax.ternaries { branches.insert(ternary.span.start, ternary.positive) }
+    for body in ctx.syntax.bodies {
+        for st in body.statements {
+            if st.span.end <= st.expression.end { continue }
+            let idx = linebreaks_next_code(tokens, ctx.syntax.token_at(st.expression.end))
+            if idx < tokens.len() && (tokens[idx].text == "if" || tokens[idx].text == "unless") {
+                // A trailing rescue wraps the modified guard, so the
+                // conditional itself is no longer a sibling statement.
+                let rescued = false
+                let depth: u64 = 0
+                let at = idx + 1
+                while at < tokens.len() && tokens[at].span.start < st.span.end {
+                    match tokens[at].text {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                        "rescue" if depth == 0 => rescued = true,
+                        _ => (),
+                    }
+                    at += 1
+                }
+                if !rescued { branches.insert(st.span.start, st.expression) }
+            }
+        }
+    }
+    for body in ctx.syntax.bodies {
+        let i: u64 = 0
+        while i + 1 < body.statements.len() {
+            let st = body.statements[i].span
+            let next = body.statements[i + 1].span
+            i += 1
+            let branch = branches.lookup(st.start) ?? continue
+            if !linebreaks_guard_branch(ctx, branch, false) { continue }
+            if branches.lookup(next.start) is .Some(other) && linebreaks_guard_branch(ctx, other, true) { continue }
+            let last = linebreaks_prev_code(tokens, ctx.syntax.token_at(st.end)) ?? continue
+            let line = linebreaks_line_of_offset(model.lines, st.end.saturating_sub(1))
+            if line == linebreaks_line_of_offset(model.lines, next.start) { continue }
+            // The offense can be just the final keyword. RuboCop attaches
+            // the newline to the whole guard, including its indentation.
+            let anchor = model.lines[linebreaks_line_of_offset(model.lines, st.start)].start
+            let start = st.start
+            let end = st.end
+            // A modifier condition can end in a do block. Its end
+            // belongs to the block, not the conditional.
+            let first = ctx.syntax.token_at(st.start)
+            if tokens[last].text == "end" && (tokens[first].text == "if" || tokens[first].text == "unless") {
+                start = tokens[last].span.start
+            } else if linebreaks_statement_heredoc_data(tokens, first, last) is .Some(data) {
+                anchor = tokens[data].span.start
+                end = linebreaks_trim_line_end(source, tokens[data].span.end)
+                line = linebreaks_line_of_offset(model.lines, end.saturating_sub(1))
+                start = model.lines[line].start
+            }
+            if linebreaks_guard_next_line_ok(source, model, ctx.syntax.comments, line + 1) { continue }
+            let pos = model.lines[line].end
+            if linebreaks_next_line_allowed_directive(source, model, ctx.syntax.comments, line + 2)
+                && linebreaks_comment_text_on_line(source, model, ctx.syntax.comments, line + 2) is .Some(cs) {
+                anchor = cs.start
+                pos = cs.end
+            }
+            let finding = Diagnostic.edit(code, "Add empty line after guard clause.", start, end, pos, pos, "\n")
+            finding.append_anchor_length = pos - anchor
+            out.push(move finding)
+        }
+    }
+}
+
+// Empty line between defs ----------------------------------------------------
+
+priv fn linebreaks_def_like_kind(tokens: [sweep.mainspring.Token], model: LBModel,
+                                 ctx: RuleContext, st: LBStatement) -> u8 {
+    let code = "Layout/EmptyLineBetweenDefs"
+    if st.start_tok >= tokens.len() { return 0 }
+    if st.kind == 1 {
+        if ctx.flag(code, "EmptyLineBetweenMethodDefs", true) { return 1 }
+        return 0
+    }
+    if st.kind == 2 {
+        let target = linebreaks_next_code(tokens, st.start_tok + 1)
+        if target < tokens.len() && tokens[target].text == "<<" { return 0 }
+        if ctx.flag(code, "EmptyLineBetweenClassDefs", true) { return 2 }
+        return 0
+    }
+    if st.kind == 3 {
+        if ctx.flag(code, "EmptyLineBetweenModuleDefs", true) { return 3 }
+        return 0
+    }
+    let macros = ctx.values(code, "DefLikeMacros")
+    if !macros.is_empty() && tokens[st.start_tok].kind is .Identifier
+        && !linebreaks_block_contains_def_ancestor(model, st.start_tok) {
+        for m in macros {
+            if tokens[st.start_tok].text == m {
+                // A macro candidate has an implicit receiver.
+                if linebreaks_statement_start_tok(tokens, st.start_tok) == st.start_tok {
+                    return 5
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn linebreaks_def_keyword_end_tok(tokens: [sweep.mainspring.Token], model: LBModel,
+                                       st: LBStatement, kind: u8) -> u64 {
+    let start = st.start_tok
+    let last = start
+    let i = start + 1
+    while i <= st.end_tok && i < tokens.len() {
+        let token = tokens[i]
+        if token.kind is .Newline || token.text == ";" { break }
+        if token.kind is .Whitespace || token.kind is .Comment || token.kind is .Data { i += 1; continue }
+        if kind == 1 {
+            if token.text == "(" || token.text == "=" { break }
+            if token.kind is .Identifier || token.text == "." || token.text == "self"
+                || token.text == "[" || token.text == "]" || token.text == "+" || token.text == "-"
+                || token.text == "*" || token.text == "/" || token.text == "==" || token.text == "!="
+                || token.text == "<=>" || token.text == "===" || token.text == "<" || token.text == ">"
+                || token.text == "<=>=" || token.text == "!" || token.text == "~" || token.text == "[]=" {
+                last = i
+            } else {
+                break
+            }
+        } else {
+            if token.text == "<" { break }
+            if token.kind is .Identifier || token.text == "::" { last = i } else { break }
+        }
+        i += 1
+    }
+    last
+}
+
+priv fn linebreaks_def_location(ctx: RuleContext, model: LBModel,
+                                st: LBStatement, kind: u8) -> LBRange {
+    let tokens = ctx.syntax.tokens
+    if kind == 1 {
+        let start = tokens[st.start_tok].span.start
+        // The definition already owns its receiver and method name. A
+        // setter's trailing '=' belongs to the name, unlike an endless
+        // definition's '=', and a bare parameter is never part of it.
+        for definition in ctx.syntax.definitions {
+            if definition.span.start > start { break }
+            if definition.span.start != start { continue }
+            return LBRange { start, end: definition.name.end, first_tok: st.start_tok,
+                             last_tok: ctx.before(ctx.syntax.token_at(definition.name.end)), valid: true }
+        }
+    }
+    if kind == 5 {
+        return LBRange { start: tokens[st.start_tok].span.start,
+                         end: tokens[st.end_tok].span.end,
+                         first_tok: st.start_tok, last_tok: st.end_tok, valid: true }
+    }
+    let end_tok = linebreaks_def_keyword_end_tok(tokens, model, st, kind)
+    LBRange { start: tokens[st.start_tok].span.start,
+              end: tokens[end_tok].span.end,
+              first_tok: st.start_tok, last_tok: end_tok, valid: true }
+}
+
+priv fn linebreaks_empty_line_between_defs(ctx: RuleContext, source: str, model: LBModel,
+                                           mut out: Vec<Diagnostic>) {
+    let code = "Layout/EmptyLineBetweenDefs"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let raw_values = ctx.values(code, "NumberOfEmptyLines")
+    let min_lines: u64 = if raw_values.is_empty() {
+        1
+    } else if raw_values.len() == 1 {
+        std.num.parse_u64(raw_values[0].trim()) ?? 1
+    } else {
+        std.num.parse_u64(raw_values[0].trim()) ?? 1
+    }
+    let max_lines: u64 = if raw_values.is_empty() {
+        1
+    } else if raw_values.len() == 1 {
+        std.num.parse_u64(raw_values[0].trim()) ?? 1
+    } else {
+        std.num.parse_u64(raw_values[raw_values.len() - 1].trim()) ?? 1
+    }
+    let allow_one_line = ctx.flag(code, "AllowAdjacentOneLineDefs", true)
+    let pair_scopes = linebreaks_collect_scopes(tokens, model)
+    for scope in pair_scopes {
+        let i: u64 = 0
+        while i + 1 < scope.len() {
+            let prev = scope[i]
+            let next = scope[i + 1]
+            if linebreaks_statement_is_marker(tokens, prev) || linebreaks_statement_is_marker(tokens, next) {
+                i += 1
+                continue
+            }
+            let pk = linebreaks_def_like_kind(tokens, model, ctx, prev)
+            let nk = linebreaks_def_like_kind(tokens, model, ctx, next)
+            if pk != 0 && nk != 0 {
+                let lo = prev.last_line
+                let hi_field = if next.first_line >= 2 { next.first_line - 2 } else { 0 }
+                let count: u64 = 0
+                let blank_start: Option<u64> = .None
+                let non_blank_end: Option<u64> = .None
+                if next.first_line >= 2 && lo <= hi_field {
+                    let scan = lo
+                    while scan <= hi_field {
+                        let blank = scan < model.lines.len()
+                            && linebreaks_line_blank(source, model.lines, scan)
+                        if blank {
+                            count += 1
+                            blank_start = .Some(scan)
+                        } else {
+                            if non_blank_end is .None { non_blank_end = .Some(scan) }
+                        }
+                        scan += 1
+                    }
+                }
+                if blank_start is .Some(bs) && non_blank_end is .Some(nb) && bs > nb {
+                    // multiple blank groups; skip
+                } else {
+                    if count < min_lines || count > max_lines {
+                        let both_one_line = prev.first_line == prev.last_line
+                            && next.first_line == next.last_line
+                        if !(both_one_line && allow_one_line) {
+                            let loc = linebreaks_def_location(ctx, model, next, nk)
+                            let type_name = if nk == 1 {
+                                "method"
+                            } else if nk == 2 {
+                                "class"
+                            } else if nk == 3 {
+                                "module"
+                            } else if nk == 5 {
+                                let has_block = false
+                                for block in model.blocks {
+                                    if block.open_idx >= next.start_tok
+                                        && block.end_idx == next.end_tok
+                                        && block.open_idx <= next.end_tok {
+                                        has_block = true
+                                    }
+                                }
+                                if has_block { "block" } else { "send" }
+                            } else if next.kind == 0 {
+                                "send"
+                            } else {
+                                "block"
+                            }
+                            let expected = if min_lines != max_lines {
+                                "$min_lines..$max_lines empty lines"
+                            } else {
+                                let word = if max_lines == 1 { "line" } else { "lines" }
+                                "$max_lines empty $word"
+                            }
+                            let message = "Expected $expected between $type_name definitions; found $count."
+                            let prev_end_byte = tokens[prev.end_tok].span.end
+                            if linebreaks_statement_heredoc_data(tokens, prev.start_tok,
+                                                                 prev.end_tok) is .Some(di) {
+                                let heredoc_end = linebreaks_trim_line_end(
+                                    source, tokens[di].span.end)
+                                if heredoc_end > prev_end_byte { prev_end_byte = heredoc_end }
+                            }
+                            let newline_pos = source.len()
+                            let scan = prev_end_byte
+                            while scan < source.len() {
+                                if source.byte(scan) == '\n' { newline_pos = scan; break }
+                                scan += 1
+                            }
+                            let next_byte = tokens[next.start_tok].span.start
+                            if newline_pos > next_byte && next_byte > 0 { newline_pos = next_byte - 1 }
+                            if count > max_lines {
+                                let diff = count - max_lines
+                                let edit_end = std.num.min(newline_pos + diff, source.len())
+                                out.push(Diagnostic.edit(code, message, loc.start, loc.end,
+                                                         newline_pos, edit_end, ""))
+                            } else {
+                                let diff = min_lines - count
+                                let ins = ""
+                                let k: u64 = 0
+                                while k < diff { ins.push("\n"); k += 1 }
+                                let pos = std.num.min(newline_pos + 1, source.len())
+                                out.push(Diagnostic.edit(code, message, loc.start, loc.end,
+                                                         pos, pos, ins))
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}

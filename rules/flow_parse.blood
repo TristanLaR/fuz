@@ -1,0 +1,365 @@
+namespace sweep
+
+// Token-based structural view of Ruby source used by the flow cops. The
+// mainspring parser only produces a subset AST and hash keys, so this file
+// builds an arena of source ranges and control-flow structure from the
+// lossless token stream. Unsupported syntax is left opaque; rules only report
+// matches whose structure was established.
+
+@derive(Copy, Eq)
+priv enum FK {
+    NilLit,
+    TrueLit,
+    FalseLit,
+    SelfLit,
+    NumberLit,
+    StringLit,
+    SymbolLit,
+    ArrayLit,
+    HashLit,
+    Pair,
+    RangeLit,
+    Var,
+    Const,
+    Call,
+    Block,
+    Def,
+    Class,
+    SClass,
+    Module,
+    If,
+    While,
+    Until,
+    WhilePost,
+    UntilPost,
+    For,
+    Case,
+    CaseMatch,
+    When,
+    InPattern,
+    Return,
+    Next,
+    Break,
+    Redo,
+    Retry,
+    Yield,
+    Super,
+    Assign,
+    OpAssign,
+    Masgn,
+    Mlhs,
+    Begin,
+    Kwbegin,
+    Rescue,
+    Resbody,
+    Ensure,
+    Splat,
+    And,
+    Or,
+    Defined,
+    Alias,
+    Undef,
+    Opaque,
+}
+
+priv const FLOW_NONE: u64 = std.u64.MAX
+
+priv const FLOW_F_TERNARY: u64 = 1
+priv const FLOW_F_MODIFIER: u64 = 2
+priv const FLOW_F_BRACE: u64 = 4
+priv const FLOW_F_DO: u64 = 8
+priv const FLOW_F_PAREN: u64 = 16
+priv const FLOW_F_CMD: u64 = 32
+priv const FLOW_F_UNARY: u64 = 64
+priv const FLOW_F_BINARY: u64 = 128
+priv const FLOW_F_SAFE_NAV: u64 = 256
+priv const FLOW_F_SETTER: u64 = 512
+priv const FLOW_F_ARGS: u64 = 1024
+priv const FLOW_F_ENDLESS: u64 = 2048
+priv const FLOW_F_SINGLETON: u64 = 4096
+priv const FLOW_F_ARROW: u64 = 8192
+priv const FLOW_F_HAS_SUPER: u64 = 16384
+priv const FLOW_F_POST: u64 = 32768
+priv const FLOW_F_INDEX: u64 = 65536
+priv const FLOW_F_BARE_ARRAY: u64 = 131072
+priv const FLOW_F_BARE_HASH: u64 = 262144
+priv const FLOW_F_SPECIAL: u64 = 524288
+priv const FLOW_F_BLOCK_LOCAL: u64 = 1048576
+priv const FLOW_F_EXPLICIT_ARGS: u64 = 2097152
+priv const FLOW_F_DYNAMIC: u64 = 4194304
+priv const FLOW_F_DOT_CALL: u64 = 8388608
+
+priv struct FTok {
+    kind: sweep.mainspring.TokenKind
+    text: str
+    value: str
+    floating: bool
+    dynamic: bool
+    start: u64
+    end: u64
+}
+
+priv struct FNode {
+    kind: FK
+    b0: u64
+    b1: u64
+    kids: Vec<u64>
+    body: u64 = FLOW_NONE
+    recv: u64 = FLOW_NONE
+    t0: u64 = FLOW_NONE
+    t1: u64 = FLOW_NONE
+    t2: u64 = FLOW_NONE
+    t3: u64 = FLOW_NONE
+    flags: u64 = 0
+    parent: u64 = FLOW_NONE
+}
+
+priv struct FModel {
+    src: str
+    toks: Vec<FTok>
+    comments: Vec<sweep.mainspring.Span>
+    line_starts: Vec<u64>
+    nodes: Vec<FNode>
+    scopes: Vec<Vec<str>>
+    p: u64 = 0
+    depth: u64 = 0
+    param_pipe: u64 = FLOW_NONE
+    loop_header: bool = false
+    ok: bool = true
+    root: u64 = FLOW_NONE
+    last_end: u64 = 0
+    last_tok: u64 = FLOW_NONE
+}
+
+priv fn flow_build_model(ctx: RuleContext) -> FModel {
+    let m = FModel {
+        src: ctx.source.clone(),
+        toks: [],
+        comments: ctx.syntax.comments.clone(),
+        line_starts: [],
+        nodes: [],
+        scopes: [],
+    }
+    // Line starts for line-based comments and same-line tests.
+    m.line_starts.push(0)
+    let pos: u64 = 0
+    while pos < m.src.len() {
+        if m.src.byte(pos) == '\n' { m.line_starts.push(pos + 1) }
+        pos += 1
+    }
+    for tok in ctx.syntax.tokens {
+        if tok.kind is .Whitespace | .Comment | .Data { continue }
+        m.toks.push(FTok {
+            kind: tok.kind,
+            text: tok.text.clone(),
+            value: tok.value.clone(),
+            floating: tok.floating,
+            dynamic: tok.dynamic,
+            start: tok.span.start,
+            end: tok.span.end,
+        })
+    }
+    m.scopes.push([])
+    m
+}
+
+priv fn flow_new_node(mut m: FModel, kind: FK, b0: u64, b1: u64) -> u64 {
+    m.nodes.push(FNode { kind, b0, b1, kids: [] })
+    m.nodes.len() - 1
+}
+
+priv fn flow_kid(m: FModel, id: u64, index: u64) -> u64 {
+    if id == FLOW_NONE || id >= m.nodes.len() { return FLOW_NONE }
+    if index >= m.nodes[id].kids.len() { return FLOW_NONE }
+    m.nodes[id].kids[index]
+}
+
+priv fn flow_kids_len(m: FModel, id: u64) -> u64 {
+    if id == FLOW_NONE || id >= m.nodes.len() { return 0 }
+    m.nodes[id].kids.len()
+}
+
+priv fn flow_set_parent(mut m: FModel, child: u64, parent: u64) {
+    if child != FLOW_NONE && child < m.nodes.len() {
+        m.nodes[child].parent = parent
+    }
+}
+
+priv fn flow_attach(mut m: FModel, parent: u64, child: u64) {
+    flow_set_parent(mut m, child, parent)
+}
+
+priv fn flow_push_child(mut m: FModel, parent: u64, child: u64) {
+    if parent == FLOW_NONE || parent >= m.nodes.len() { return }
+    m.nodes[parent].kids.push(child)
+    flow_set_parent(mut m, child, parent)
+}
+
+priv fn flow_push_slot(mut m: FModel, parent: u64, child: u64) {
+    if parent == FLOW_NONE || parent >= m.nodes.len() { return }
+    m.nodes[parent].kids.push(child)
+    flow_set_parent(mut m, child, parent)
+}
+
+priv fn flow_replace_kid(mut m: FModel, parent: u64, index: u64, child: u64) {
+    if parent == FLOW_NONE || parent >= m.nodes.len() { return }
+    if index < m.nodes[parent].kids.len() {
+        m.nodes[parent].kids[index] = child
+        flow_set_parent(mut m, child, parent)
+    }
+}
+
+priv fn flow_tok_count(m: FModel) -> u64 { m.toks.len() }
+
+priv fn flow_at_end(m: FModel) -> bool { m.p >= m.toks.len() }
+
+priv fn flow_is(m: FModel, i: u64, text: str) -> bool {
+    i < m.toks.len() && m.toks[i].text == text
+}
+
+priv fn flow_is_kind(m: FModel, i: u64, kind: sweep.mainspring.TokenKind) -> bool {
+    i < m.toks.len() && m.toks[i].kind == kind
+}
+
+priv fn flow_text(m: FModel, i: u64) -> str {
+    if i < m.toks.len() { m.toks[i].text.clone() } else { "" }
+}
+
+priv fn flow_slice(m: FModel, start: u64, end: u64) -> str {
+    if start >= end || end > m.src.len() { return "" }
+    if !m.src.is_char_boundary(start) || !m.src.is_char_boundary(end) { return "" }
+    m.src[start..end].clone()
+}
+
+priv fn flow_node_text(m: FModel, id: u64) -> str {
+    if id == FLOW_NONE || id >= m.nodes.len() { return "" }
+    flow_slice(m, m.nodes[id].b0, m.nodes[id].b1)
+}
+
+priv fn flow_advance(mut m: FModel) -> u64 {
+    if m.p >= m.toks.len() { return FLOW_NONE }
+    let i = m.p
+    m.last_tok = i
+    m.last_end = m.toks[i].end
+    m.p += 1
+    i
+}
+
+priv fn flow_is_newline(m: FModel, i: u64) -> bool {
+    i < m.toks.len() && m.toks[i].kind is .Newline
+}
+
+priv fn flow_skip_newlines(mut m: FModel) {
+    while m.p < m.toks.len() && m.toks[m.p].kind is .Newline { m.p += 1 }
+}
+
+priv fn flow_skip_separators(mut m: FModel) {
+    while m.p < m.toks.len() {
+        if m.toks[m.p].kind is .Newline || m.toks[m.p].text == ";" {
+            m.p += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn flow_skip_separators_after_kw(mut m: FModel) {
+    // Optional then/do followed by a statement separator.
+    if m.p < m.toks.len() {
+        let t = m.toks[m.p].text
+        if t == "then" || t == "do" {
+            m.p += 1
+        }
+    }
+    flow_skip_separators(mut m)
+}
+
+priv fn flow_separator_at(m: FModel, i: u64) -> bool {
+    i < m.toks.len() && (m.toks[i].kind is .Newline || m.toks[i].text == ";")
+}
+
+priv fn flow_stop_keyword(m: FModel, i: u64) -> bool {
+    if i >= m.toks.len() { return false }
+    if !(m.toks[i].kind is .Keyword) { return false }
+    match m.toks[i].text {
+        "end" | "else" | "elsif" | "when" | "in" | "rescue" | "ensure" | "}" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_stop_for(m: FModel, i: u64, closer: str) -> bool {
+    if i >= m.toks.len() { return true }
+    if closer == "}" && m.toks[i].text == "}" { return true }
+    flow_stop_keyword(m, i)
+}
+
+priv fn flow_enter_scope(mut m: FModel) {
+    m.scopes.push([])
+}
+
+priv fn flow_leave_scope(mut m: FModel) {
+    if m.scopes.len() > 1 { let _ = m.scopes.pop() ?? [] }
+}
+
+priv fn flow_define_local(mut m: FModel, name: str) {
+    if name.is_empty() || m.scopes.is_empty() { return }
+    let top = m.scopes.len() - 1
+    if !m.scopes[top].contains(name) {
+        m.scopes[top].push(name.clone())
+    }
+}
+
+priv fn flow_is_local(m: FModel, name: str) -> bool {
+    if name.is_empty() { return false }
+    let i = m.scopes.len()
+    while i > 0 {
+        i -= 1
+        if m.scopes[i].contains(name) { return true }
+    }
+    false
+}
+
+priv fn flow_is_numbered_ident(name: str) -> bool {
+    name.len() == 2 && name.byte(0) == '_' && name.byte(1) >= '1' && name.byte(1) <= '9'
+}
+
+priv fn flow_line_of(m: FModel, offset: u64) -> u64 {
+    // Zero-based line index for a byte offset.
+    let lo: u64 = 0
+    let hi: u64 = m.line_starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if m.line_starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn flow_line_end(m: FModel, line: u64) -> u64 {
+    if line + 1 < m.line_starts.len() { m.line_starts[line + 1] - 1 }
+    else { m.src.len() }
+}
+
+priv fn flow_has_comment_in_lines(m: FModel, start_line: u64, end_line: u64) -> bool {
+    for span in m.comments {
+        let line = flow_line_of(m, span.start)
+        if line >= start_line && line < end_line { return true }
+    }
+    false
+}
+
+priv fn flow_contains_comment_range(m: FModel, b0: u64, b1: u64) -> bool {
+    if b1 < b0 { return false }
+    let sl = flow_line_of(m, b0)
+    let el = flow_line_of(m, b1)
+    let end_line = if el > sl && flow_line_end(m, el) == b1 { el } else { el + 1 }
+    flow_has_comment_in_lines(m, sl, end_line)
+}
+
+priv fn flow_label_at(m: FModel, i: u64) -> bool {
+    if i + 1 >= m.toks.len() { return false }
+    let k = m.toks[i]
+    let colon = m.toks[i + 1]
+    if colon.text != ":" { return false }
+    if k.kind is .Identifier | .Keyword | .String { return k.end == colon.start }
+    false
+}

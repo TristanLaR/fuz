@@ -1,0 +1,220 @@
+namespace sweep
+
+priv fn lintapi_one_io(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<str> {
+    let t = ctx.tokens_in(span)
+    if t.len() < 3 || t[0].text != "[" || t[t.len() - 1].text != "]" { return .None }
+    let depth: u64 = 0
+    let first = t.len()
+    let last: u64 = 0
+    let comma = false
+    for i in 1..t.len() - 1 {
+        if t[i].kind is .Whitespace | .Comment | .Newline { continue }
+        if comma { return .None }
+        if first == t.len() {
+            first = i
+            if t[i].text == "*" { return .None }
+        }
+        match t[i].text {
+            "[" | "{" | "(" => depth += 1,
+            "]" | "}" | ")" => { if depth == 0 { return .None }; depth -= 1 },
+            "," => { if depth == 0 { comma = true; continue } },
+            _ => (),
+        }
+        last = i
+    }
+    if last < first || depth != 0 { return .None }
+    .Some(ctx.source[t[first].span.start..t[last].span.end].clone())
+}
+
+priv fn lintapi_io(ctx: RuleContext, call: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    let code = "Lint/IncompatibleIoSelectWithFiberScheduler"
+    if !ctx.enabled(code) || call.arguments.is_empty() { return }
+    let excepts = ctx.argument(call, 2)
+    if !excepts.is_empty() && excepts != "nil" && excepts != "[]" { return }
+    let read = ctx.argument(call, 0)
+    let write = ctx.argument(call, 1)
+    let read_empty = read == "nil" || read == "[]"
+    let write_empty = write.is_empty() || write == "nil" || write == "[]"
+    if read_empty == write_empty { return }
+    let index = if read_empty { 1u64 } else { 0u64 }
+    let io = lintapi_one_io(ctx, call.arguments[index]) ?? return
+    let method = if read_empty { "wait_writable" } else { "wait_readable" }
+    let preferred = "$io.$method"
+    if call.arguments.len() > 3 { preferred.push("(${ctx.argument(call, 3)})") }
+    let original = ctx.text(call.span)
+    let message = "Use `$preferred` instead of `$original`."
+    let prev = ctx.before(ctx.syntax.token_at(call.span.start))
+    if prev < ctx.syntax.tokens.len() && ctx.syntax.tokens[prev].text == "=" {
+        out.push(Diagnostic.new(code, message, call.span.start, call.span.end))
+    } else {
+        out.push(Diagnostic.unsafe_fix(code, message, call.span.start, call.span.end, preferred))
+    }
+}
+
+priv fn lintapi_algorithm(ctx: RuleContext, call: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    let code = "Lint/DeprecatedOpenSSLConstant"
+    if !ctx.enabled(code) { return }
+    let receiver = ctx.receiver(call).to_owned()
+    let pieces = lintapi_root(receiver).to_owned().split("::")
+    if pieces.len() != 3 || pieces[0] != "OpenSSL" || pieces[2] == "Digest" { return }
+    if pieces[1] != "Cipher" && pieces[1] != "Digest" { return }
+    let algorithm = pieces[2]
+    if algorithm.contains(".") { return }
+    let parent = receiver[..receiver.len() - algorithm.len() - 2]
+    let cipher = parent == "OpenSSL::Cipher"
+    let parts: Vec<str> = []
+    if cipher {
+        let simple: Vec<str> = ["BF", "DES", "IDEA", "RC4"]
+        if simple.contains(algorithm) {
+            parts.push(std.text.ascii_lower_str(algorithm))
+        } else {
+            let at: u64 = 0
+            while at + 3 <= algorithm.len() {
+                if !algorithm.is_char_boundary(at + 3) { return }
+                parts.push(std.text.ascii_lower_str(algorithm[at..at + 3].clone()))
+                at += 3
+            }
+            if call.arguments.is_empty() { parts.push("cbc") }
+        }
+    } else {
+        parts.push("'$algorithm'")
+    }
+    for argument in call.arguments {
+        let idx = ctx.syntax.single_token(argument) ?? return
+        let t = ctx.syntax.tokens[idx]
+        if t.kind is .Identifier || t.dynamic { return }
+        if cipher {
+            let arg = if t.kind is .Symbol | .String { t.value.clone() } else { t.text.clone() }
+            for piece in arg.split("-") {
+                if parts.len() < 3 { parts.push(std.text.ascii_lower_str(piece)) }
+            }
+        } else { parts.push(t.text.clone()) }
+    }
+    let args = if receiver == "OpenSSL::Cipher::Cipher" { ctx.argument(call, 0).to_owned() }
+               else if cipher { "'${std.text.join(parts, "-")}'" }
+               else { std.text.join(parts, ", ") }
+    if args.is_empty() { return }
+    let preferred = "$parent.${ctx.selector(call)}($args)"
+    let message = "Use `$preferred` instead of `${ctx.text(call.span)}`."
+    out.push(Diagnostic.fix(code, message, call.span.start, call.span.end, preferred))
+}
+
+priv fn lintapi_atomic_method(name: str) -> str {
+    match name {
+        "mkdir" => "mkdir_p",
+        "remove" | "delete" | "unlink" | "remove_file" | "rm" | "rmdir" | "safe_unlink" => "rm_f",
+        "remove_dir" | "remove_entry" | "remove_entry_secure" => "rm_rf",
+        "makedirs" | "mkdir_p" | "mkpath" | "rm_f" | "rm_rf" => name.clone(),
+        _ => "",
+    }
+}
+
+priv fn lintapi_atomic(ctx: RuleContext, call: sweep.mainspring.CallSite, checks: Vec<u64>,
+                       mut out: Vec<Diagnostic>) {
+    let code = "Lint/NonAtomicFileOperation"
+    if checks.is_empty() || call.receiver.is_none() || call.arguments.is_empty() { return }
+    let method = ctx.selector(call).to_owned()
+    let replace = lintapi_atomic_method(method)
+    let base = lintapi_root(ctx.receiver(call)).to_owned()
+    if replace.is_empty() || base.is_empty() || !std.text.is_ascii_upper(base.byte(0)) { return }
+    let forced = replace == method
+    for arg in call.arguments {
+        let text = ctx.text(arg).to_owned().replace(" ", "")
+        if text == "force:false" || text == ":force=>false" { return }
+        if text == "force:true" || text == ":force=>true" { forced = true }
+    }
+    for id in checks {
+        let check = ctx.syntax.calls[id]
+        if ctx.argument(check, 0) != ctx.argument(call, 0) { continue }
+        let tokens = ctx.syntax.tokens
+        let before = ctx.before(ctx.syntax.token_at(check.span.start))
+        let condition_end = check.span.end
+        if before < tokens.len() && tokens[before].text == "(" {
+            let close = ctx.after(ctx.syntax.token_at(condition_end) - 1)
+            if close >= tokens.len() || tokens[close].text != ")" { continue }
+            condition_end = tokens[close].span.end
+            before = ctx.before(before)
+        }
+        if before < tokens.len() && (tokens[before].text == "!" || tokens[before].text == "not") {
+            before = ctx.before(before)
+        }
+        if before >= tokens.len() { continue }
+        let branch = tokens[before].text == "elsif"
+        if !branch && tokens[before].text != "if" && tokens[before].text != "unless" { continue }
+        let keyword = tokens[before].span
+        let modifier = call.span.end <= keyword.start
+        let edit_start = call.span.start
+        let edit_end = condition_end
+        let correctable = !branch
+        let suffix = ""
+        if modifier {
+            let statement = ctx.syntax.statement_containing(keyword) ?? continue
+            if statement.start != call.span.start || statement.end != condition_end ||
+                !ctx.source[call.span.end..keyword.start].trim().is_empty() { continue }
+        } else {
+            if condition_end > call.span.start { continue }
+            let between = ctx.source[condition_end..call.span.start].trim()
+            if !between.is_empty() && between != "then" && between != ";" { continue }
+            let previous = ctx.before(before)
+            if previous < tokens.len() && !branch && tokens[previous].text != "(" &&
+                tokens[previous].text != "," && tokens[previous].text != "=" &&
+                tokens[previous].text != ";" &&
+                !ctx.source[tokens[previous].span.end..keyword.start].contains("\n") { continue }
+            // Only a single operation may precede the closing keyword.
+            let first = ctx.syntax.token_at(call.span.end)
+            let last = ctx.after(first - 1)
+            if last < tokens.len() && tokens[last].text == ";" { last = ctx.after(last) }
+            if last >= tokens.len() || tokens[last].text != "end" { continue }
+            edit_start = keyword.start
+            edit_end = tokens[last].span.end
+            let comment = false
+            let body_end = call.span.end
+            for j in first..last {
+                if tokens[j].kind is .Comment { comment = true }
+                if tokens[j].kind is .Data { body_end = tokens[j].span.end }
+            }
+            let tail = ctx.source[edit_end..]
+            let rest = tail[..tail.find("\n") ?? tail.len()].trim()
+            if !rest.is_empty() && !rest.starts_with("#") &&
+                (comment || body_end > call.span.end || !call.parenthesized) {
+                correctable = false
+            }
+            if comment {
+                suffix = ctx.source[call.span.end..tokens[last].span.start].clone()
+            } else if body_end > call.span.end {
+                while body_end > call.span.end && (ctx.source.byte(body_end - 1) == '\n' ||
+                    ctx.source.byte(body_end - 1) == '\r') { body_end -= 1 }
+                suffix = ctx.source[call.span.end..body_end].clone()
+            }
+        }
+        let message = "Remove unnecessary existence check `${lintapi_root(ctx.receiver(check))}.${ctx.selector(check)}`."
+        let change = ctx.text(call.span).to_owned()
+        if !forced {
+            let note = "Use atomic file operation method `FileUtils.$replace`."
+            out.push(Diagnostic.new(code, note, call.span.start, call.span.end))
+            let prefix = if ctx.receiver(call).starts_with("::") { "::" } else { "" }
+            change = "${prefix}FileUtils.$replace"
+            if base == "Dir" && method == "mkdir" && call.arguments.len() == 2 {
+                let start = call.arguments[1].start
+                change.push(ctx.source[call.selector.end..start])
+                change.push("mode: ")
+                change.push(ctx.source[start..call.span.end])
+            } else {
+                change.push(ctx.source[call.selector.end..call.span.end])
+            }
+        }
+        // RuboCop removes the condition and end keyword but preserves the
+        // intervening newline and indentation for the layout cops to handle.
+        if !modifier {
+            let gap = ctx.source[condition_end..call.span.start]
+            let left = if gap.trim().is_empty() { gap.clone() } else { std.text.trim_start(gap).replace("then", "").replace(";", "") }
+            change = "$left$change$suffix"
+        }
+        if correctable {
+            out.push(Diagnostic.edit(code, message, keyword.start, condition_end, edit_start, edit_end, change))
+        } else {
+            out.push(Diagnostic.new(code, message, keyword.start, condition_end))
+        }
+        break
+    }
+}

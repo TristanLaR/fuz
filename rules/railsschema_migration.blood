@@ -1,0 +1,135 @@
+namespace sweep
+
+priv fn railsschema_migration(ctx: RuleContext,d: sweep.mainspring.DefinitionSite) -> bool {
+    let .Some(base) = d.superclass else { return false }
+    let s = ctx.text(base)
+    d.kind is .Class && (s.starts_with("ActiveRecord::Migration[") || s.starts_with("::ActiveRecord::Migration[")) && s.ends_with("]") && s.contains(".")
+}
+
+priv fn railsschema_classes(ctx: RuleContext,mut out: Vec<Diagnostic>) {
+    for d in ctx.syntax.definitions {
+        if !railsschema_migration(ctx,d) { continue }
+        if ctx.enabled("Rails/MigrationClassName") {
+            let path = ctx.file.split("/")
+            let parts = path[path.len()-1].split(".")
+            let expected = ""
+            for word in parts[0].split("_") {
+                if word.is_empty() || expected.is_empty() && (std.num.parse_u64(word) ?? 0) > 0 { continue }
+                let end = rule_char_end(word,0)
+                expected.push(std.text.ascii_upper_str(word[..end].clone()))
+                expected.push(std.text.ascii_lower_str(word[end..].clone()))
+            }
+            if !expected.is_empty() && !std.text.eq_ignore_ascii_case(expected,ctx.text(d.name)) {
+                out.push(Diagnostic.fix("Rails/MigrationClassName","Replace with `$expected` that matches the file name.",d.name.start,d.name.end,expected))
+            }
+        }
+        let up = false
+        let down = false
+        let change = false
+        for m in ctx.syntax.definitions {
+            if !(m.kind is .Method) || m.span.start < d.span.start || m.span.end > d.span.end || m.receiver is .Some(_) { continue }
+            if m.parameters is .Some(param) {
+                if !ctx.text(param).is_empty() && ctx.text(param) != "()" { continue }
+            }
+            match ctx.text(m.name) {
+                "change" => change = true,
+                "up" => up = true,
+                "down" => down = true,
+                _ => ()
+            }
+        }
+        if !change && !(up && down) {
+            railsschema_emit(ctx,mut out,"Rails/ReversibleMigrationMethodDefinition","Migrations must contain either a `change` method, or both an `up` and a `down` method.",d.span)
+        }
+    }
+    if ctx.enabled("Rails/BulkChangeTable") { railsschema_bulk(ctx,mut out) }
+}
+
+priv fn railsschema_bulk(ctx: RuleContext,mut out: Vec<Diagnostic>) {
+    let code = "Rails/BulkChangeTable"
+    let db = ctx.option(code,"Database","")
+    let mysql = db == "mysql"
+    if !mysql && !(db == "postgresql" && railsschema_version(ctx,5,2)) { return }
+    let modern = railsschema_version(ctx,6,1)
+    for c in ctx.syntax.calls {
+        if ctx.selector(c) != "change_table" || c.receiver is .Some(_) || railsschema_pair(ctx,c,"bulk") is .Some(_) { continue }
+        let .Some(block) = c.block else { continue }
+        let count: u64 = 0
+        for child in ctx.syntax.calls {
+            if child.span.start < block.start || child.span.end > block.end { continue }
+            let method = ctx.selector(child)
+            if method == "remove" {
+                for a in child.arguments {
+                    if !ctx.text(a).contains(": ") { count += 1 }
+                }
+            } else if railsschema_types(method) || method == "column" || method == "timestamp" || method == "json" || method == "virtual" || method == "change" || method == "timestamps" || method == "remove_timestamps" ||
+                mysql && (method == "rename" || method == "index" || method == "remove_index") ||
+                !mysql && (method == "change_default" || modern && method == "change_null") { count += 1 }
+        }
+        if count > 1 { railsschema_emit(ctx,mut out,code,"You can combine alter queries using `bulk: true` options.",c.span) }
+    }
+    for d in ctx.syntax.definitions {
+        let method = ctx.text(d.name)
+        if !(d.kind is .Method) || (method != "change" && method != "up" && method != "down") { continue }
+        let table = ""
+        let first = d.span
+        let reported = false
+        for c in ctx.syntax.calls {
+            if c.span.start < d.span.start || c.span.end > d.span.end || c.local is .Some(_) { continue }
+            let m = ctx.selector(c)
+            let combine = match m {
+                "add_column" | "remove_column" | "remove_columns" | "change_column" | "add_timestamps" | "remove_timestamps" => true,
+                "rename_column" | "add_index" | "remove_index" => mysql,
+                "change_column_default" => !mysql,
+                "change_column_null" => !mysql && modern,
+                _ => false
+            }
+            let name = if combine { railsschema_value(ctx.argument(c,0)) } else { "" }
+            if name.is_empty() || table != name {
+                table = name.clone()
+                first = c.span
+                reported = false
+            } else if !reported {
+                railsschema_emit(ctx,mut out,code,"You can use `change_table :$name, bulk: true` to combine alter queries.",first)
+                reported = true
+            }
+        }
+    }
+}
+
+priv fn railsschema_reverse(ctx: RuleContext,c: sweep.mainspring.CallSite,inside: bool,mut out: Vec<Diagnostic>) {
+    let m = ctx.selector(c)
+    let modern = railsschema_version(ctx,6,1)
+    let action = match m {
+        "change_column" | "execute" => m.to_owned(),
+        "drop_table" => if c.block is .None && !c.arguments.is_empty() && !ctx.argument(c,c.arguments.len()-1).starts_with("&") { "drop_table(without block)" } else { "" },
+        "remove_column" => if c.arguments.len() < 3 { "remove_column(without type)" } else { "" },
+        "remove_columns" => if !modern { "remove_columns" } else if railsschema_pair(ctx,c,"type") is .None { "remove_columns(without type)" } else { "" },
+        "remove_foreign_key" => if ctx.argument(c,1).contains(": ") && railsschema_pair(ctx,c,"to_table") is .None { "remove_foreign_key(without table)" } else { "" },
+        "remove_index" => if ctx.argument(c,if inside { 0 } else { 1 }).contains(": ") && railsschema_pair(ctx,c,"column") is .None { "remove_index(without column)" } else { "" },
+        "remove" => if !modern { "t.remove" } else if railsschema_pair(ctx,c,"type") is .None { "t.remove (without type)" } else { "" },
+        "change" => "change_table(with change)",
+        "change_default" | "change_column_default" | "change_table_comment" | "change_column_comment" =>
+            if railsschema_pair(ctx,c,"from") is .None || railsschema_pair(ctx,c,"to") is .None { "$m(without :from and :to)" } else { "" },
+        _ => ""
+    }
+    if action.is_empty() { return }
+    let migration = false
+    let change = false
+    for d in ctx.syntax.definitions {
+        if c.span.start < d.span.start || c.span.end > d.span.end { continue }
+        if railsschema_migration(ctx,d) { migration = true }
+        if d.kind is .Method && ctx.text(d.name) == "change" { change = true }
+    }
+    if !migration || !change { return }
+    for parent in ctx.syntax.calls {
+        if parent.block is .Some(b) {
+            if b.start <= c.span.start && b.end >= c.span.end && (ctx.selector(parent) == "reversible" || ctx.selector(parent) == "up_only") { return }
+        }
+    }
+    railsschema_emit(ctx,mut out,"Rails/ReversibleMigration","$action is not reversible.",c.span)
+    if inside && (m == "change" || m == "remove" || m == "change_default" || m == "remove_index") {
+        let msg = if m == "remove" { action.clone() } else { "change_table(with $m)" }
+        if msg != action { railsschema_emit(ctx,mut out,"Rails/ReversibleMigration","$msg is not reversible.",c.span) }
+    }
+}

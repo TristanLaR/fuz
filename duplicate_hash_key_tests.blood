@@ -1,0 +1,173 @@
+namespace sweep
+
+priv fn flagged_keys(source: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for diagnostic in check_source(source) {
+        if diagnostic.code != DUPLICATE_HASH_KEY { return [diagnostic.code.clone()] }
+        keys.push(source[diagnostic.start..diagnostic.end].clone())
+    }
+    keys
+}
+
+test "flags the whole second label without its colon" {
+    let rows = check_source("{ timeout: 5, timeout: 30 }")
+    assert rows.len() == 1
+    assert rows[0].code == DUPLICATE_HASH_KEY
+    assert rows[0].message == "Duplicated key in hash literal."
+    assert rows[0].start == 14
+    assert rows[0].end == 21
+}
+
+test "key equality follows Ruby value and kind, ranges keep the original spelling" {
+    assert flagged_keys(r#"{ 'foo' => 1, foo: 2 }"#).is_empty()
+    assert flagged_keys(r#"{ :foo => 1, foo: 2, "foo": 3, :'foo' => 4 }"#) == ["foo", "\"foo\"", ":'foo'"]
+    assert flagged_keys(r#"{ "foo" => 1, 'foo' => 2, "foo" => 3 }"#) == ["'foo'", "\"foo\""]
+}
+
+test "keys are local to each hash, every repeat is flagged in source order" {
+    assert flagged_keys("{ a: 1, b: { a: 1 } }\n{ a: 1 }").is_empty()
+    let source = "{ a: 1, b: { x: 1, x: 2 }, a: 3, b: 4, a: 5 }"
+    assert flagged_keys(source) == ["x", "a", "b", "a"]
+}
+
+test "comments and string contents cannot create keys or turn the rule off" {
+    let source = r##"{ msg: '# rubocop:disable all', # x: 1, x: 2
+  other: "{ y: 1, y: 2 }", msg: 'real' }"##
+    assert flagged_keys(source) == ["msg"]
+}
+
+test "inline disables affect only the line of the reported key" {
+    let source = r#"{ a: 1, a: 2 } # rubocop:disable Lint/DuplicateHashKey
+{ b: 1, b: 2 }
+{ c: 1, # rubocop:disable Lint
+  c: 2,
+  c: 3, # rubocop:todo Lint/DuplicateHashKey
+  c: 4 }
+{ d: 1, d: 2 } # rubocop:disable Style/StringLiterals
+"#
+    assert flagged_keys(source) == ["b", "c", "c", "d"]
+}
+
+test "standalone disables span lines and a matching enable restores checks" {
+    let source = r#"# rubocop:disable Lint/DuplicateHashKey
+{ a: 1, a: 2 }
+# rubocop:enable Style/StringLiterals
+{ b: 1, b: 2 }
+# rubocop:enable Lint
+{ c: 1, c: 2 }
+# rubocop:disable all
+{ d: 1, d: 2 }
+"#
+    assert flagged_keys(source) == ["c"]
+}
+
+test "partial input or malformed scope cannot produce a clean check" {
+    for source in ["{ a: 1,", "opts = { a: 1, a: 2", "{ a: 1 ]", "# rubocop:push -Lint\n{"] {
+        let rows = check_source(source)
+        assert !rows.is_empty()
+        assert rows[0].code != DUPLICATE_HASH_KEY
+    }
+}
+
+test "all equivalent symbol spellings retain the duplicate source range" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let forms = ["name:", ":name =>", ":'name' =>", "\"name\":", ":\"name\" =>", "'name':"]
+    let first = forms[rng.below(forms.len())]
+    let second = forms[rng.below(forms.len())]
+    let prefix = "{ $first 'é', nest: { name: 1 }, "
+    let source = "$prefix$second 2 }"
+    let rows = check_source(source)
+    assert rows.len() == 1
+    assert rows[0].code == DUPLICATE_HASH_KEY
+    assert rows[0].start == prefix.len()
+    let separator: u64 = if second.ends_with(":") { 1 } else { 3 }
+    assert rows[0].end == prefix.len() + second.len() - separator
+}
+
+test "diagnostics on partial edits never split a Unicode character" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let pieces = ["{", "}", "x", "1", "=>", ":", " ", "#", "(", ")", "[", "]", ",",
+                  "\n", "\t", "'", "\"", "\\", "é", "名", "🕰"]
+    let source = "{ x: 1, "
+    for _ in 0..24 {
+        source.push(pieces[rng.below(pieces.len())])
+        for row in check_source(source) {
+            assert row.start <= row.end && row.end <= source.len()
+            assert source.is_char_boundary(row.start)
+            assert source.is_char_boundary(row.end)
+        }
+    }
+}
+
+test "next-statement directives attach across comments but not blank lines" {
+    let source = r#"# rubocop:disable-next Lint/DuplicateHashKey
+# reason
+config = {
+  a: 1,
+  a: 2
+}
+{ b: 1, b: 2 }
+# rubocop:todo-next Lint
+
+{ c: 1, c: 2 }
+{ d: 1, d: 2 } # rubocop:disable-next Lint
+{ e: 1, e: 2 }
+"#
+    assert flagged_keys(source) == ["b", "c", "d", "e"]
+}
+
+test "escaped non-UTF-8 keys are compared by bytes, without colliding with ordinary text" {
+    let source = r###"{ "\xFF" => 1, "ff" => 2, "\377" => 3 }"###
+    let findings = check_source(source)
+    assert findings.len() == 1 && findings[0].code == DUPLICATE_HASH_KEY
+    assert source[findings[0].start..findings[0].end] == r###""\377""###
+}
+
+test "composite literal keys compare decoded children and original spans" {
+    let source = "{ [1] => 1, [ 0x1, ] => 2, [A] => 1, [A] => 2, { a: 1 } => 2, { :a => 1 } => 3 }"
+    assert flagged_keys(source) == ["[ 0x1, ]", "{ :a => 1 }"]
+    assert flagged_keys("{ {a:1,b:2} => 1, {b:2,a:1} => 2 }").is_empty()
+    assert flagged_keys("{ [x] => 1, [x] => 1, [call()] => 2, [call()] => 2 }").is_empty()
+    assert flagged_keys("{ 1 + 2 => 1, 1 + 2 => 1, - 1 => 1, -1 => 2 }").is_empty()
+    assert flagged_keys("{ (1) => 1, 1 => 2, (1) => 3, (A) => 1, (A) => 2 }") == ["(1)"]
+    assert flagged_keys("{ 1..2 => nil, 1..2 => false, 1...2 => nil, ..1 => 2, ..1 => 1 }") == ["1..2", "..1"]
+}
+
+test "composite percent arrays, regular expressions and nested literal interpolations" {
+    assert flagged_keys(r#"{ %w[one two] => 2, ["one","two"] => 3, %i[x y] => 1, [:x, :y] => 2 }"#) ==
+           [r#"["one","two"]"#, "[:x, :y]"]
+    assert flagged_keys(r#"{ %w[é\ té 🕰] => 3, ['é té', '🕰'] => 4 }"#) == ["['é té', '🕰']"]
+    assert flagged_keys("{ /x/ => 1, %r{x} => 2, /x/i => 1, /x/i => 4, /x/im => 5, /x/mi => 6 }") ==
+           ["%r{x}", "/x/i", "/x/mi"]
+    assert flagged_keys(r###"{ "x#{1}" => 1, "x#{1}" => 4, /#{x}/ => 1, /#{x}/ => 2 }"###) ==
+           [r###""x#{1}""###]
+    assert flagged_keys(r###"{ :"" => nil, :"#{1}" => 1, :"#{1}" => 2 }"###) == [r###":"#{1}""###]
+    assert flagged_keys("{ 0r => 4, -0r => 3, 2i => 1, 2.0i => 2, 2ri => 3, 1.0r => 1, 1r => 2, 1 => 3 }") ==
+           ["-0r", "1r"]
+}
+
+test "constant lookup keys distinguish receivers from ordinary calls" {
+    assert flagged_keys("{ self::A => 1, self::A => 2, @x::A => 3, @x::A => 4 }") == ["self::A", "@x::A"]
+    assert flagged_keys("{ foo::A => 1, foo()::A => 2, bar::A => 3 }") == ["foo()::A"]
+    assert flagged_keys("{ A.foo::B => 1, A.foo::B => 2, a.b::C => 3, a.b::C => 4 }") == ["A.foo::B", "a.b::C"]
+    assert flagged_keys("foo = nil\n{ foo::A => 1, foo()::A => 2 }").is_empty()
+    assert flagged_keys("{ A.foo => 1, A.foo => 2, foo() => 1, foo() => 2 }").is_empty()
+}
+
+test "file and encoding literals repeat across lines but line literals do not" {
+    let source = "{ __FILE__ => 1, __ENCODING__ => 2, __LINE__ => 3,\n __FILE__ => 4, __ENCODING__ => 5, __LINE__ => 6, __LINE__ => 7 }"
+    assert flagged_keys(source) == ["__FILE__", "__ENCODING__", "__LINE__"]
+    assert flagged_keys("{ __FILE__: 1, __FILE__ => 2, '__FILE__' => 3 }").is_empty()
+}
+
+test "word arrays preserve literal interpolation boundaries and element kinds" {
+    assert flagged_keys(r#"{ %W[a #{1}] => 1, %W(a #{1}) => 2 }"#) == [r#"%W(a #{1})"#]
+    assert flagged_keys(r#"{ %I[a b#{[1, 2]}c] => 1, %I[a b#{[1,2]}c] => 2 }"#) == [r#"%I[a b#{[1,2]}c]"#]
+    assert flagged_keys(r#"{ %W[#{foo}] => 1, %W[#{foo}] => 2, %I[#{1}] => 3, %W[#{1}] => 4 }"#).is_empty()
+}
+
+test "array trailing pairs form one implicit hash" {
+    assert flagged_keys("{ [0, a: 1, b: 2] => 1, [0, {a: 1, b: 2}] => 2 }") == ["[0, {a: 1, b: 2}]"]
+    assert flagged_keys("{ [[1] => 2] => 1, [{[1] => 2}] => 2 }") == ["[{[1] => 2}]"]
+    assert flagged_keys("{ [a: 1, b: 2] => 1, [{a: 1}, {b: 2}] => 2 }").is_empty()
+}

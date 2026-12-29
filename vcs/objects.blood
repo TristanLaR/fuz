@@ -1,0 +1,740 @@
+namespace sweep.vcs
+
+// Native Git object storage for Sweep --changed. Loose objects are deflated
+// files under the common object directory; packed objects live in v2 indexes
+// and pack files read with bounded positional reads. Object names are rendered
+// lowercase hex at repo.width bytes (20 for SHA1, 32 for SHA256).
+
+priv const OBJECTS_MAX_OBJECT_BYTES: u64 = 67108864
+priv const OBJECTS_MAX_COMPRESSED_BYTES: u64 = 68157440
+priv const OBJECTS_MAX_IDX_BYTES: u64 = 1073741824
+priv const OBJECTS_MAX_DEPTH: u64 = 64
+priv const OBJECTS_MAX_CHAIN_BYTES: u64 = 268435456
+
+priv struct ObjectsState {
+    visiting: Set<str>
+    budget: u64 = OBJECTS_MAX_CHAIN_BYTES
+}
+
+priv struct ObjectsPackHit {
+    pack_path: str = ""
+    offset: u64 = 0
+    ordinal: u64 = 0
+    problem: str = ""
+}
+
+priv struct ObjectsIdxLookup {
+    found: bool = false
+    offset: u64 = 0
+    ordinal: u64 = 0
+    problem: str = ""
+}
+
+priv struct ObjectsIdxPrefix {
+    found: bool = false
+    oid: str = ""
+    problem: str = ""
+}
+
+priv struct ObjectsIdxMeta {
+    count: u64 = 0
+    names_off: u64 = 0
+    offsets_off: u64 = 0
+    table_end: u64 = 0
+    size: u64 = 0
+    problem: str = ""
+}
+
+priv struct ObjectsIdxName {
+    oid: str = ""
+    problem: str = ""
+}
+
+priv struct ObjectsInflated {
+    data: Vec<u8> = []
+    problem: str = ""
+}
+
+priv struct ObjectsDeltaVarint {
+    ok: bool = false
+    value: u64 = 0
+    next: u64 = 0
+    problem: str = ""
+}
+
+priv fn objects_valid_width(width: u64) -> bool {
+    width == 20 || width == 32
+}
+
+priv fn objects_valid_oid(repo: Repo, oid: str) -> bool {
+    if !objects_valid_width(repo.width) { return false }
+    if oid.len() != repo.width * 2 { return false }
+    std.enc.is_lower_hex(oid)
+}
+
+priv fn objects_type_kind(t: u64) -> str {
+    match t {
+        1 => "commit",
+        2 => "tree",
+        3 => "blob",
+        4 => "tag",
+        _ => "",
+    }
+}
+
+priv fn objects_u32_be(b: [u8], at: u64) -> u64 {
+    if at > b.len() || b.len() - at < 4 { return 0 }
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) |
+        (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+priv fn objects_u64_be(b: [u8], at: u64) -> u64 {
+    if at > b.len() || b.len() - at < 8 { return 0 }
+    (objects_u32_be(b, at) << 32) | objects_u32_be(b, at + 4)
+}
+
+priv fn objects_prefix_order(oid: str, prefix: str) -> Ordering {
+    let i: u64 = 0
+    while i < prefix.len() {
+        let a = oid.byte(i)
+        let b = prefix.byte(i)
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        i += 1
+    }
+    .Equal
+}
+
+priv fn objects_parse_loose(raw: Vec<u8>) -> Object {
+    let limit = std.num.min(raw.len(), 64)
+    let nul = std.bytes.find_byte(raw, 0, limit, 0)
+    if nul >= limit { return Object { problem: "malformed loose object header" } }
+    let space = std.bytes.find_byte(raw, 0, nul, ' ')
+    if space == 0 || space >= nul { return Object { problem: "malformed loose object header" } }
+    let kind = std.text.from_utf8_slice(raw[..space]) ?? return Object { problem: "malformed loose object type" }
+    if kind != "blob" && kind != "tree" && kind != "commit" && kind != "tag" {
+        return Object { problem: "unsupported object type" }
+    }
+    if space + 1 >= nul { return Object { problem: "malformed loose object size" } }
+    let size: u64 = 0
+    let i: u64 = space + 1
+    while i < nul {
+        let c = raw[i]
+        if c < '0' || c > '9' { return Object { problem: "malformed loose object size" } }
+        let d = (c - '0').to_u64()
+        if size > (std.u64.MAX - d) / 10 { return Object { problem: "loose object size overflow" } }
+        size = size * 10 + d
+        i += 1
+    }
+    let data_len = raw.len() - (nul + 1)
+    if size != data_len { return Object { problem: "loose object size mismatch" } }
+    if size > OBJECTS_MAX_OBJECT_BYTES { return Object { problem: "loose object too large" } }
+    Object { kind: kind, data: raw.slice(nul + 1, raw.len()) }
+}
+
+priv fn objects_read_loose(repo: Repo, oid: str) -> Option<Object> needs { std.sys.Fs } {
+    if oid.len() < 2 { return .None }
+    let path = "${repo.common_dir}/objects/${oid[0..2]}/${oid[2..]}"
+    let compressed = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, OBJECTS_MAX_COMPRESSED_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            return .Some(Object { problem: "cannot read loose object $oid: ${std.sys.IoKind.message(kind)}" })
+        },
+    }
+    let raw = try {
+        std.compress.deflate.inflate_zlib(
+            compressed.view_of(),
+            std.compress.deflate.Options { max_out: OBJECTS_MAX_OBJECT_BYTES },
+        )?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated |
+            std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch |
+            std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+            return .Some(Object { problem: "corrupt loose object $oid" })
+        },
+    }
+    .Some(objects_parse_loose(raw))
+}
+
+priv fn objects_idx_meta(fd: std.os.Fd, size: u64, width: u64) -> ObjectsIdxMeta needs { std.sys.Fs } {
+    if !objects_valid_width(width) { return ObjectsIdxMeta { problem: "unsupported object width" } }
+    if size < 8 + 1024 + 2 * width {
+        return ObjectsIdxMeta { problem: "truncated pack index" }
+    }
+    if size > OBJECTS_MAX_IDX_BYTES {
+        return ObjectsIdxMeta { problem: "pack index too large" }
+    }
+    let head = try {
+        std.sys.Fs.read_exact_at(fd, 0, 8)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxMeta { problem: "cannot read pack index: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if head.len() != 8 { return ObjectsIdxMeta { problem: "truncated pack index header" } }
+    if head[0] != 0xff || head[1] != 't' || head[2] != 'O' || head[3] != 'c' {
+        return ObjectsIdxMeta { problem: "unsupported pack index magic" }
+    }
+    if objects_u32_be(head, 4) != 2 {
+        return ObjectsIdxMeta { problem: "unsupported pack index version" }
+    }
+    let fan = try {
+        std.sys.Fs.read_exact_at(fd, 8, 1024)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxMeta { problem: "cannot read pack index fanout: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if fan.len() != 1024 { return ObjectsIdxMeta { problem: "truncated pack index fanout" } }
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < 256 {
+        let cur = objects_u32_be(fan, i * 4)
+        if cur < prev { return ObjectsIdxMeta { problem: "unsorted pack index fanout" } }
+        prev = cur
+        i += 1
+    }
+    let count = objects_u32_be(fan, 255 * 4)
+    let names_off = 8 + 1024
+    let names_len = count * width
+    let crc_off = names_off + names_len
+    let offsets_off = crc_off + count * 4
+    let table_end = offsets_off + count * 4
+    if table_end > size || size - table_end < 2 * width {
+        return ObjectsIdxMeta { problem: "truncated pack index tables" }
+    }
+    if (size - table_end - 2 * width) % 8 != 0 {
+        return ObjectsIdxMeta { problem: "misaligned pack index large offsets" }
+    }
+    ObjectsIdxMeta {
+        count: count,
+        names_off: names_off,
+        offsets_off: offsets_off,
+        table_end: table_end,
+        size: size,
+    }
+}
+
+priv fn objects_idx_read_oid(fd: std.os.Fd, meta: ObjectsIdxMeta, index: u64, width: u64) -> ObjectsIdxName needs { std.sys.Fs } {
+    if index >= meta.count { return ObjectsIdxName { problem: "pack index entry out of range" } }
+    let at = meta.names_off + index * width
+    let bytes = try {
+        std.sys.Fs.read_exact_at(fd, at, width)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxName { problem: "cannot read pack index name: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if bytes.len() != width { return ObjectsIdxName { problem: "truncated pack index name" } }
+    ObjectsIdxName { oid: std.enc.hex_str(bytes) }
+}
+
+priv fn objects_idx_find_oid(idx_path: str, width: u64, oid: str) -> ObjectsIdxLookup needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(idx_path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxLookup { problem: "cannot open pack index: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxLookup { problem: "cannot state pack index: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if !(stat.kind is .File) { return ObjectsIdxLookup { problem: "pack index is not a regular file" } }
+    let meta = objects_idx_meta(fd, stat.len, width)
+    if !meta.problem.is_empty() { return ObjectsIdxLookup { problem: meta.problem } }
+    let lo: u64 = 0
+    let hi: u64 = meta.count
+    let found: u64 = 0
+    let hit = false
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let name = objects_idx_read_oid(fd, meta, mid, width)
+        if !name.problem.is_empty() { return ObjectsIdxLookup { problem: name.problem } }
+        let ord = std.text.cmp(name.oid, oid)
+        if ord is .Less {
+            lo = mid + 1
+        } else if ord is .Greater {
+            hi = mid
+        } else {
+            found = mid
+            hit = true
+            break
+        }
+    }
+    if !hit { return ObjectsIdxLookup {} }
+    let raw_bytes = try {
+        std.sys.Fs.read_exact_at(fd, meta.offsets_off + found * 4, 4)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxLookup { problem: "cannot read pack index offset: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if raw_bytes.len() != 4 { return ObjectsIdxLookup { problem: "truncated pack index offset" } }
+    let raw_off = objects_u32_be(raw_bytes, 0)
+    let offset = raw_off
+    if (raw_off & 0x80000000) != 0 {
+        let large_index = raw_off & 0x7fffffff
+        let large_at = meta.table_end + large_index * 8
+        if large_at > meta.size || meta.size - large_at < 8 + 2 * width {
+            return ObjectsIdxLookup { problem: "pack index large offset out of range" }
+        }
+        let large = try {
+            std.sys.Fs.read_exact_at(fd, large_at, 8)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                return ObjectsIdxLookup { problem: "cannot read pack index large offset: ${std.sys.IoKind.message(kind)}" }
+            },
+        }
+        if large.len() != 8 { return ObjectsIdxLookup { problem: "truncated pack index large offset" } }
+        offset = objects_u64_be(large, 0)
+    }
+    ObjectsIdxLookup { found: true, offset: offset, ordinal: found }
+}
+
+priv fn objects_idx_prefix(idx_path: str, width: u64, prefix: str) -> ObjectsIdxPrefix needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(idx_path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxPrefix { problem: "cannot open pack index: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ObjectsIdxPrefix { problem: "cannot state pack index: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if !(stat.kind is .File) { return ObjectsIdxPrefix { problem: "pack index is not a regular file" } }
+    let meta = objects_idx_meta(fd, stat.len, width)
+    if !meta.problem.is_empty() { return ObjectsIdxPrefix { problem: meta.problem } }
+    let plen = prefix.len()
+    let lo: u64 = 0
+    let hi: u64 = meta.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let name = objects_idx_read_oid(fd, meta, mid, width)
+        if !name.problem.is_empty() { return ObjectsIdxPrefix { problem: name.problem } }
+        let ord = objects_prefix_order(name.oid, prefix)
+        if ord is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= meta.count { return ObjectsIdxPrefix {} }
+    let first = objects_idx_read_oid(fd, meta, lo, width)
+    if !first.problem.is_empty() { return ObjectsIdxPrefix { problem: first.problem } }
+    if first.oid.len() < plen || !first.oid.starts_with(prefix) { return ObjectsIdxPrefix {} }
+    if lo + 1 < meta.count {
+        let next = objects_idx_read_oid(fd, meta, lo + 1, width)
+        if !next.problem.is_empty() { return ObjectsIdxPrefix { problem: next.problem } }
+        if next.oid != first.oid && next.oid.starts_with(prefix) {
+            return ObjectsIdxPrefix { problem: "ambiguous pack index prefix" }
+        }
+    }
+    ObjectsIdxPrefix { found: true, oid: first.oid }
+}
+
+priv fn objects_locate_packed(repo: Repo, oid: str) -> ObjectsPackHit needs { std.sys.Fs } {
+    let pack_dir = "${repo.common_dir}/objects/pack"
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(pack_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir { return ObjectsPackHit {} }
+            return ObjectsPackHit { problem: "cannot list pack directory: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".idx") { continue }
+        let stem = entry.name[0..entry.name.len() - 4].clone()
+        let idx_path = "$pack_dir/$stem.idx"
+        let pack_path = "$pack_dir/$stem.pack"
+        let lookup = objects_idx_find_oid(idx_path, repo.width, oid)
+        if !lookup.problem.is_empty() { return ObjectsPackHit { problem: "$idx_path: ${lookup.problem}" } }
+        if lookup.found {
+            return ObjectsPackHit {
+                pack_path: pack_path,
+                offset: lookup.offset,
+                ordinal: lookup.ordinal,
+            }
+        }
+    }
+    ObjectsPackHit {}
+}
+
+priv fn objects_consider_match(mut found: str, candidate: str) -> bool {
+    if found.is_empty() {
+        found = candidate.clone()
+        return true
+    }
+    found == candidate
+}
+
+priv fn resolve_prefix(repo: Repo, prefix: str) -> Option<str> needs { std.sys.Fs } {
+    if !objects_valid_width(repo.width) { return .None }
+    let max_len = repo.width * 2
+    if prefix.is_empty() || prefix.len() > max_len { return .None }
+    if !std.enc.is_lower_hex(prefix) { return .None }
+    let found = ""
+    let objects_dir = "${repo.common_dir}/objects"
+    let objects_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(objects_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir { [] } else { return .None }
+        },
+    }
+    for entry in objects_entries {
+        if !(entry.kind is .Dir) { continue }
+        let name = entry.name.clone()
+        if name.len() != 2 || !std.enc.is_lower_hex(name) { continue }
+        let matches_dir = if prefix.len() >= 2 {
+            name.byte(0) == prefix.byte(0) && name.byte(1) == prefix.byte(1)
+        } else {
+            name.byte(0) == prefix.byte(0)
+        }
+        if !matches_dir { continue }
+        let sub = "$objects_dir/$name"
+        let files: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(sub)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound || kind is .NotDir { continue } else { return .None }
+            },
+        }
+        for file in files {
+            if !(file.kind is .File) { continue }
+            let leaf = file.name.clone()
+            if leaf.len() != max_len - 2 || !std.enc.is_lower_hex(leaf) { continue }
+            let candidate = "$name$leaf"
+            if !candidate.starts_with(prefix) { continue }
+            if !objects_consider_match(mut found, candidate) { return .None }
+        }
+    }
+    let pack_dir = "$objects_dir/pack"
+    let pack_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(pack_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .NotDir { [] } else { return .None }
+        },
+    }
+    for entry in pack_entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".idx") { continue }
+        let stem = entry.name[0..entry.name.len() - 4].clone()
+        let idx_path = "$pack_dir/$stem.idx"
+        let pack_path = "$pack_dir/$stem.pack"
+        let pack_stat = try {
+            std.sys.Fs.lstat(pack_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue } else { return .None }
+            },
+        }
+        if !(pack_stat.kind is .File) { continue }
+        let result = objects_idx_prefix(idx_path, repo.width, prefix)
+        if !result.problem.is_empty() { return .None }
+        if result.found {
+            if !objects_consider_match(mut found, result.oid) { return .None }
+        }
+    }
+    if found.is_empty() { return .None }
+    .Some(found)
+}
+
+priv fn objects_verify(repo: Repo, oid: str, move obj: Object) -> Object {
+    if object_id(repo, obj.kind, obj.data) != oid {
+        return Object { problem: "object hash mismatch for $oid" }
+    }
+    obj
+}
+
+priv fn objects_read_ctx(repo: Repo, oid: str, depth: u64, mut state: ObjectsState) -> Object needs { std.sys.Fs } {
+    if depth >= OBJECTS_MAX_DEPTH { return Object { problem: "delta chain too deep" } }
+    if state.visiting.contains(oid) { return Object { problem: "delta cycle at $oid" } }
+    let _ = state.visiting.insert(oid.clone())
+    if objects_read_loose(repo, oid) is .Some(result) {
+        if !result.problem.is_empty() { return result }
+        return objects_verify(repo, oid, move result)
+    }
+    let hit = objects_locate_packed(repo, oid)
+    if !hit.problem.is_empty() { return Object { problem: hit.problem } }
+    if hit.pack_path.is_empty() { return Object { problem: "object not found: $oid" } }
+    let result = objects_read_packed(repo, hit, depth, mut state)
+    if !result.problem.is_empty() { return result }
+    objects_verify(repo, oid, move result)
+}
+
+priv fn objects_read_packed(repo: Repo, hit: ObjectsPackHit, depth: u64, mut state: ObjectsState) -> Object needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(hit.pack_path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return Object { problem: "cannot open pack ${hit.pack_path}: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return Object { problem: "cannot state pack ${hit.pack_path}: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if !(stat.kind is .File) { return Object { problem: "pack is not a regular file: ${hit.pack_path}" } }
+    let width = repo.width
+    if stat.len < 12 + width { return Object { problem: "truncated pack file: ${hit.pack_path}" } }
+    let header = try {
+        std.sys.Fs.read_exact_at(fd, 0, 12)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return Object { problem: "cannot read pack header: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if header.len() != 12 { return Object { problem: "truncated pack header" } }
+    if header[0] != 'P' || header[1] != 'A' || header[2] != 'C' || header[3] != 'K' {
+        return Object { problem: "invalid pack signature" }
+    }
+    let version = objects_u32_be(header, 4)
+    if version != 2 && version != 3 { return Object { problem: "unsupported pack version" } }
+    let pack_count = objects_u32_be(header, 8)
+    if hit.ordinal >= pack_count { return Object { problem: "pack index entry out of range" } }
+    objects_read_pack_at(repo, fd, stat.len, width, hit.offset, depth, mut state)
+}
+
+priv fn objects_inflate_at(fd: std.os.Fd, start: u64, end: u64, expected: u64) -> ObjectsInflated needs { std.sys.Fs } {
+    if start >= end { return ObjectsInflated { problem: "missing compressed object data" } }
+    if expected > OBJECTS_MAX_OBJECT_BYTES { return ObjectsInflated { problem: "pack object too large" } }
+    let max_compressed = std.num.min(end - start, OBJECTS_MAX_COMPRESSED_BYTES)
+    if max_compressed == 0 { return ObjectsInflated { problem: "missing compressed object data" } }
+    let opts = std.compress.deflate.Options { max_out: expected }
+    let first_want = std.num.min(8192, max_compressed)
+    loop (want: u64 = first_want) {
+        let input = try {
+            std.sys.Fs.read_exact_at(fd, start, want)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                return ObjectsInflated { problem: "cannot read pack object: ${std.sys.IoKind.message(kind)}" }
+            },
+        }
+        if input.len() != want { return ObjectsInflated { problem: "truncated pack object data" } }
+        let out: Vec<u8> = Vec.new()
+        let outcome = try {
+            std.compress.deflate.inflate_zlib_prefix_into(input.view_of(), opts, mut out)?
+        } catch {
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated |
+                std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch |
+                std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => {
+                return ObjectsInflated { problem: "corrupt compressed pack object" }
+            },
+        }
+        match outcome {
+            .Complete { written, .. } => {
+                if written != expected { return ObjectsInflated { problem: "pack object size mismatch" } }
+                break ObjectsInflated { data: out }
+            },
+            .PrefixReached { .. } => {
+                if expected == 0 { return ObjectsInflated { problem: "pack object exceeds declared size" } }
+            },
+            .NeedInput { .. } => {},
+        }
+        if want >= max_compressed { return ObjectsInflated { problem: "truncated compressed pack object" } }
+        continue(std.num.min(want * 2, max_compressed))
+    }
+}
+
+priv fn objects_delta_varint(buf: [u8], at: u64) -> ObjectsDeltaVarint {
+    let pos = at
+    let value: u64 = 0
+    let shift: u64 = 0
+    while pos < buf.len() {
+        let b = buf[pos]
+        pos += 1
+        if shift >= 64 { return ObjectsDeltaVarint { problem: "delta varint overflow" } }
+        let part = (b & 0x7f).to_u64()
+        if part > (std.u64.MAX >> shift) { return ObjectsDeltaVarint { problem: "delta varint overflow" } }
+        value = value | (part << shift)
+        if (b & 0x80) == 0 {
+            return ObjectsDeltaVarint { ok: true, value: value, next: pos }
+        }
+        shift += 7
+    }
+    ObjectsDeltaVarint { problem: "truncated delta varint" }
+}
+
+priv fn objects_apply_delta(base: Object, delta: Vec<u8>, mut state: ObjectsState) -> Object {
+    if delta.is_empty() { return Object { problem: "empty delta" } }
+    let vsrc = objects_delta_varint(delta, 0)
+    if !vsrc.ok { return Object { problem: vsrc.problem } }
+    if vsrc.value != base.data.len() { return Object { problem: "delta source size mismatch" } }
+    let vtgt = objects_delta_varint(delta, vsrc.next)
+    if !vtgt.ok { return Object { problem: vtgt.problem } }
+    let target_size = vtgt.value
+    if target_size > OBJECTS_MAX_OBJECT_BYTES { return Object { problem: "delta target too large" } }
+    if target_size > state.budget { return Object { problem: "delta chain exceeds size budget" } }
+    state.budget -= target_size
+    let out = std.bytes.Bytes.with_capacity(target_size)
+    let pos = vtgt.next
+    while pos < delta.len() {
+        let cmd = delta[pos]
+        pos += 1
+        if (cmd & 0x80) != 0 {
+            let cu = cmd.to_u64()
+            let offset: u64 = 0
+            if (cu & 0x01) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                offset = offset | delta[pos].to_u64()
+                pos += 1
+            }
+            if (cu & 0x02) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                offset = offset | (delta[pos].to_u64() << 8)
+                pos += 1
+            }
+            if (cu & 0x04) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                offset = offset | (delta[pos].to_u64() << 16)
+                pos += 1
+            }
+            if (cu & 0x08) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                offset = offset | (delta[pos].to_u64() << 24)
+                pos += 1
+            }
+            let size: u64 = 0
+            if (cu & 0x10) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                size = size | delta[pos].to_u64()
+                pos += 1
+            }
+            if (cu & 0x20) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                size = size | (delta[pos].to_u64() << 8)
+                pos += 1
+            }
+            if (cu & 0x40) != 0 {
+                if pos >= delta.len() { return Object { problem: "truncated delta copy instruction" } }
+                size = size | (delta[pos].to_u64() << 16)
+                pos += 1
+            }
+            if size == 0 { size = 0x10000 }
+            if offset > base.data.len() || size > base.data.len() - offset {
+                return Object { problem: "delta copy out of range" }
+            }
+            if out.len() > target_size || size > target_size - out.len() {
+                return Object { problem: "delta output exceeds target size" }
+            }
+            out.push_bytes(base.data[offset..offset + size])
+        } else {
+            let count = cmd.to_u64()
+            if count == 0 { return Object { problem: "invalid delta instruction" } }
+            if count > delta.len() - pos { return Object { problem: "truncated delta insert" } }
+            if out.len() > target_size || count > target_size - out.len() {
+                return Object { problem: "delta output exceeds target size" }
+            }
+            out.push_bytes(delta[pos..pos + count])
+            pos += count
+        }
+    }
+    if out.len() != target_size { return Object { problem: "delta target size mismatch" } }
+    Object { kind: base.kind.clone(), data: out.into_vec() }
+}
+
+priv fn objects_read_pack_at(repo: Repo, fd: std.os.Fd, pack_size: u64, width: u64, offset: u64, depth: u64, mut state: ObjectsState) -> Object needs { std.sys.Fs } {
+    if depth >= OBJECTS_MAX_DEPTH { return Object { problem: "delta chain too deep" } }
+    if !objects_valid_width(width) { return Object { problem: "unsupported object width" } }
+    if pack_size < 12 + width { return Object { problem: "truncated pack file" } }
+    let trailer_start = pack_size - width
+    if offset < 12 || offset >= trailer_start { return Object { problem: "pack object offset out of range" } }
+    let avail = trailer_start - offset
+    let hdr_len = std.num.min(avail, 64)
+    if hdr_len == 0 { return Object { problem: "truncated pack object header" } }
+    let hdr = try {
+        std.sys.Fs.read_exact_at(fd, offset, hdr_len)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return Object { problem: "cannot read pack object header: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    if hdr.len() != hdr_len { return Object { problem: "truncated pack object header" } }
+    let c0 = hdr[0]
+    let obj_type = ((c0 >> 4) & 7).to_u64()
+    let size: u64 = (c0 & 0x0f).to_u64()
+    let pos: u64 = 1
+    let shift: u64 = 4
+    let more = (c0 & 0x80) != 0
+    while more {
+        if pos >= hdr.len() { return Object { problem: "truncated pack object header" } }
+        if shift >= 64 { return Object { problem: "pack object size overflow" } }
+        let b = hdr[pos]
+        pos += 1
+        let part = (b & 0x7f).to_u64()
+        if part > (std.u64.MAX >> shift) { return Object { problem: "pack object size overflow" } }
+        size = size | (part << shift)
+        shift += 7
+        more = (b & 0x80) != 0
+    }
+    let known_type = obj_type == 1 || obj_type == 2 || obj_type == 3 || obj_type == 4
+    if !known_type && obj_type != 6 && obj_type != 7 {
+        return Object { problem: "unsupported pack object type" }
+    }
+    if size > OBJECTS_MAX_OBJECT_BYTES { return Object { problem: "pack object too large" } }
+    let base_offset: u64 = 0
+    let base_oid = ""
+    if obj_type == 6 {
+        if pos >= hdr.len() { return Object { problem: "truncated ofs-delta header" } }
+        let c = hdr[pos]
+        pos += 1
+        let diff: u64 = (c & 0x7f).to_u64()
+        let cont = (c & 0x80) != 0
+        let b = c
+        while cont {
+            if pos >= hdr.len() { return Object { problem: "truncated ofs-delta header" } }
+            if diff >= (std.u64.MAX >> 7) { return Object { problem: "ofs-delta offset overflow" } }
+            let nb = hdr[pos]
+            pos += 1
+            diff = (((diff + 1) << 7) | (nb & 0x7f).to_u64())
+            b = nb
+            cont = (b & 0x80) != 0
+        }
+        if diff == 0 || diff > offset - 12 { return Object { problem: "invalid ofs-delta base offset" } }
+        base_offset = offset - diff
+    } else if obj_type == 7 {
+        if pos + width > hdr.len() { return Object { problem: "truncated ref-delta base" } }
+        base_oid = std.enc.hex_str(hdr[pos..pos + width])
+        pos += width
+    }
+    if pos >= trailer_start - offset { return Object { problem: "missing compressed object data" } }
+    let data_start = offset + pos
+    if data_start >= trailer_start { return Object { problem: "missing compressed object data" } }
+    if size > state.budget { return Object { problem: "delta chain exceeds size budget" } }
+    state.budget -= size
+    let inflated = objects_inflate_at(fd, data_start, trailer_start, size)
+    if !inflated.problem.is_empty() { return Object { problem: inflated.problem } }
+    if known_type {
+        return Object { kind: objects_type_kind(obj_type), data: inflated.data }
+    }
+    let base = if obj_type == 6 {
+        objects_read_pack_at(repo, fd, pack_size, width, base_offset, depth + 1, mut state)
+    } else {
+        objects_read_ctx(repo, base_oid, depth + 1, mut state)
+    }
+    if !base.problem.is_empty() { return base }
+    objects_apply_delta(base, inflated.data, mut state)
+}
+
+priv fn read_object(repo: Repo, oid: str) -> Object needs { std.sys.Fs } {
+    if !objects_valid_oid(repo, oid) {
+        return Object { problem: "invalid object id" }
+    }
+    let state = ObjectsState { visiting: Set.new() }
+    objects_read_ctx(repo, oid, 0, mut state)
+}

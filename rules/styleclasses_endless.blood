@@ -1,0 +1,320 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Style/EndlessMethod
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_endless_use_heredoc(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> bool {
+    let mut_i: u64 = 0
+    while mut_i < model.sig.len() {
+        let t = ctx.syntax.tokens[model.sig[mut_i]]
+        if t.span.start >= d.span.start && t.span.end <= d.span.end {
+            if t.kind is .String && t.text.starts_with("<<") { return true }
+        }
+        if t.span.start >= d.span.end { break }
+        mut_i += 1
+    }
+    // Also inspect the body source for a heredoc marker.
+    if d.has_body {
+        let body = ctx.source[d.body_start..d.body_end].clone()
+        if body.starts_with("<<") { return true }
+    }
+    false
+}
+
+priv fn styleclasses_endless_comment_in_discarded(
+    ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo
+) -> bool {
+    let mut_sig_end: u64 = d.name.end
+    if d.has_params {
+        if d.params is .Some(p) {
+            let last_param = styleclasses_end_byte(ctx, model, d.param_sig_end)
+            mut_sig_end = if d.has_parens {
+                // For parenthesized parameters the closing paren ends the header.
+                let close = styleclasses_sig_after(ctx, model, last_param)
+                if close < model.sig.len() && styleclasses_text(ctx, model, close) == ")" {
+                    styleclasses_end_byte(ctx, model, close)
+                } else { last_param }
+            } else { last_param }
+            let _ = p
+        }
+    }
+    for c in ctx.syntax.comments {
+        if c.start < d.body_start && c.end > mut_sig_end { return true }
+        if c.start < d.span.end && c.end > d.body_end { return true }
+    }
+    false
+}
+
+priv fn styleclasses_endless_body_ok(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> bool {
+    if !d.has_body { return false }
+    let from = d.body_sig_start
+    let to = d.body_sig_end
+    if from > to || to >= model.sig.len() { return false }
+    let first = styleclasses_text(ctx, model, from)
+    let line = styleclasses_line_of(model, d.span.start)
+    let prefix = ctx.source[styleclasses_line_start(model, line)..d.span.start].trim()
+    let nested = false
+    for parent in ctx.syntax.definitions {
+        if parent.kind is .Method && parent.span.start < d.span.start && d.span.end <= parent.span.end {
+            nested = true
+            break
+        }
+    }
+    let statement = !nested && (prefix.is_empty() || prefix == "(" || (prefix.ends_with("=") && !prefix.contains(",")))
+    if first == "def" {
+        for inner in ctx.syntax.definitions {
+            if inner.span.start == d.body_start && inner.span.end == d.body_end { return !inner.endless }
+        }
+        return false
+    }
+    if first == "return" && from != to && !statement { return false }
+    if first == "begin" || first == "class" || first == "module"
+        || first == "case" || first == "break" || first == "next"
+        || first == "redo" || first == "retry" || first == "raise" || first == "fail"
+        || first == "if" || first == "unless" || first == "while" || first == "until" {
+        return false
+    }
+    let assigned = false
+    let comma = false
+    let block = false
+    let mut_i = from
+    let mut_depth: u64 = 0
+    let mut_do_depth: u64 = 0
+    while mut_i <= to {
+        let tok = ctx.syntax.tokens[model.sig[mut_i]]
+        let t = tok.text
+        if t == "(" || t == "[" || t == "{" { mut_depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && mut_depth > 0 { mut_depth -= 1 }
+        if tok.kind is .Keyword && t == "do" {
+            block = true
+            if !prefix.is_empty() && !prefix.ends_with("(") && first != "->" && !statement { return false }
+            mut_do_depth += 1
+        }
+        if tok.kind is .Keyword && t == "end" && mut_do_depth > 0 { mut_do_depth -= 1 }
+        if mut_depth == 0 && mut_do_depth == 0 {
+            if t == "=>" { return false }
+            if t == "," { comma = true }
+            if styleclasses_is_assign_op(t) {
+                assigned = true
+                if mut_i < to && styleclasses_text(ctx, model, mut_i + 1) == "*" { return false }
+            }
+            if t == ";" || t == "rescue" || t == "ensure" || t == "else" || t == "elsif"
+                || t == "when" || t == "in" || t == "masgn" {
+                return false
+            }
+            if mut_i > from {
+                if t == "and" || t == "or" || t == "if" || t == "unless" || t == "while"
+                    || t == "until" || t == "rescue" {
+                    return false
+                }
+            }
+        }
+        mut_i += 1
+    }
+    if assigned && comma { return false }
+    for stmt in ctx.syntax.statements {
+        if stmt.start == d.body_start && stmt.end < d.body_end && !block { return false }
+    }
+    for c in ctx.syntax.calls {
+        if c.span.start < d.body_start || c.span.end > d.body_end { continue }
+        let sel = ctx.text(c.selector)
+        if c.parenthesized || c.arguments.is_empty() || styleclasses_is_operator_name(sel)
+            || styleclasses_is_setter_name(sel) { continue }
+        if c.span.start == d.body_start && (!statement || block) { return false }
+        if assigned || first == "!" { return false }
+    }
+    if assigned && styleclasses_expr_has_top_op(ctx, model, from, to, ["yield", "super"]) != "" {
+        return false
+    }
+    // Label/omitted hash value at the end.
+    let last_tok = ctx.syntax.tokens[model.sig[to]]
+    if last_tok.text == ":" || last_tok.text == "*" || last_tok.text == "**" || last_tok.text == "&" { return false }
+    true
+}
+
+priv fn styleclasses_endless_ambiguous(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> bool {
+    let after = styleclasses_sig_at_or_after(ctx, model, d.span.end)
+    if after < model.sig.len() {
+        let t = styleclasses_text(ctx, model, after)
+        if t == "if" || t == "unless" || t == "while" || t == "until" || t == "and" || t == "or" || t == "&&" || t == "||" {
+            let line_d = styleclasses_line_of(model, d.span.end)
+            let line_a = styleclasses_line_of(model, styleclasses_start_byte(ctx, model, after))
+            if line_d == line_a { return true }
+        }
+    }
+    let before = styleclasses_sig_before(ctx, model, d.span.start)
+    if before > 0 {
+        let idx = before - 1
+        let t = styleclasses_text(ctx, model, idx)
+        if t == "and" || t == "or" {
+            let line_d = styleclasses_line_of(model, d.span.start)
+            let line_b = styleclasses_line_of(model, styleclasses_end_byte(ctx, model, idx))
+            if line_d == line_b { return true }
+        }
+    }
+    false
+}
+
+priv fn styleclasses_endless_arguments(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> str {
+    if !d.has_params { return "" }
+    if d.params is .Some(p) {
+        return ctx.source[p.start..p.end].clone()
+    }
+    ""
+}
+
+priv fn styleclasses_endless_receiver(ctx: RuleContext, d: StyleclassesDefInfo) -> str {
+    if d.kind != .Method { return "" }
+    if d.receiver.is_none() { return "" }
+    let raw = ctx.source[d.keyword_end..d.name.start].clone()
+    // lstrip
+    let mut_i: u64 = 0
+    while mut_i < raw.len() && (raw.byte(mut_i) == ' ' || raw.byte(mut_i) == '\t') { mut_i += 1 }
+    raw[mut_i..].clone()
+}
+
+priv fn styleclasses_endless_arguments_for_replacement(
+    ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo
+) -> str {
+    if !d.has_params { return "" }
+    if d.has_parens { return styleclasses_endless_arguments(ctx, model, d) }
+    if d.params is .Some(p) {
+        let inner = ctx.source[p.start..p.end].clone()
+        return "($inner)"
+    }
+    ""
+}
+
+priv fn styleclasses_endless_replacement(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> str {
+    let receiver = styleclasses_endless_receiver(ctx, d)
+    let name = ctx.text(d.name).to_owned()
+    let args = styleclasses_endless_arguments_for_replacement(ctx, model, d)
+    let body = ctx.source[d.body_start..d.body_end].clone()
+    "def $receiver$name$args = $body"
+}
+
+priv fn styleclasses_endless_can_be_made(
+    ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo
+) -> bool {
+    if d.endless { return false }
+    if !styleclasses_endless_body_ok(ctx, model, d) { return false }
+    if styleclasses_endless_comment_in_discarded(ctx, model, d) { return false }
+    if styleclasses_endless_ambiguous(ctx, model, d) { return false }
+    if ctx.enabled("Layout/LineLength") {
+        let replacement = styleclasses_endless_replacement(ctx, model, d)
+        if replacement.contains("\n") { return false }
+        let line = styleclasses_line_of(model, d.span.start)
+        let mut_prefix_len = d.span.start - styleclasses_line_start(model, line)
+        let line_end = styleclasses_line_end(ctx.source, model, line)
+        let code_after = if d.span.end < line_end { ctx.source[d.span.end..line_end].clone() } else { "" }
+        let line_len = mut_prefix_len + replacement.len() + code_after.len()
+        let max_len = ctx.number("Layout/LineLength", "Max", 120)
+        if line_len > max_len { return false }
+    }
+    true
+}
+
+priv fn styleclasses_check_endless_method(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/EndlessMethod"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "allow_single_line")
+    let defs = model.defs
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if d.kind != .Method { mut_i += 1; continue }
+        let method_name = ctx.text(d.name).to_owned()
+        if styleclasses_is_setter_name(method_name) { mut_i += 1; continue }
+        if styleclasses_endless_use_heredoc(ctx, model, d) { mut_i += 1; continue }
+        let line_start = styleclasses_line_of(model, d.span.start);
+        let line_end = styleclasses_line_of(model, d.span.end);
+        let multiline = line_start != line_end;
+        if style == "allow_always" { mut_i += 1; continue }
+        if style == "allow_single_line" {
+            if d.endless && multiline {
+                let indent = styleclasses_endless_indent(ctx, model, d)
+                let receiver = styleclasses_endless_receiver(ctx, d)
+                let args = styleclasses_endless_arguments(ctx, model, d)
+                let body = ctx.source[d.body_start..d.body_end].clone()
+                let replacement = "def $receiver$method_name$args\n${indent}  $body\n${indent}end"
+                out.push(styleclasses_diag(code, "Avoid endless method definitions with multiple lines.",
+                    d.span.start, d.span.end, ctx.source,
+                    [styleclasses_edit(d.span.start, d.span.end, replacement)], true))
+            }
+            mut_i += 1; continue
+        }
+        if style == "disallow" {
+            if d.endless {
+                let indent = styleclasses_endless_indent(ctx, model, d)
+                let receiver = styleclasses_endless_receiver(ctx, d)
+                let args = styleclasses_endless_arguments(ctx, model, d)
+                let body = ctx.source[d.body_start..d.body_end].clone()
+                let replacement = "def $receiver$method_name$args\n${indent}  $body\n${indent}end"
+                out.push(styleclasses_diag(code, "Avoid endless method definitions.",
+                    d.span.start, d.span.end, ctx.source,
+                    [styleclasses_edit(d.span.start, d.span.end, replacement)], true))
+            }
+            mut_i += 1; continue
+        }
+        if style == "require_single_line" || style == "require_always" {
+            if style == "require_single_line" && d.endless && multiline {
+                // Contract a nested definition first when doing so also makes the outer method single-line.
+                let inner_first = false
+                for inner in defs {
+                    if inner.kind is .Method && inner.span.start == d.body_start && inner.span.end == d.body_end
+                        && !inner.endless && styleclasses_endless_can_be_made(ctx, model, inner)
+                        && !styleclasses_endless_replacement(ctx, model, inner).contains("\n") {
+                        inner_first = true
+                    }
+                }
+                if inner_first {
+                    out.push(Diagnostic.new(code, "Avoid endless method definitions with multiple lines.", d.span.start, d.span.end))
+                    mut_i += 1; continue
+                }
+                let indent = styleclasses_endless_indent(ctx, model, d)
+                let receiver = styleclasses_endless_receiver(ctx, d)
+                let args = styleclasses_endless_arguments(ctx, model, d)
+                let body = ctx.source[d.body_start..d.body_end].clone()
+                let replacement = "def $receiver$method_name$args\n${indent}  $body\n${indent}end"
+                out.push(styleclasses_diag(code, "Avoid endless method definitions with multiple lines.",
+                    d.span.start, d.span.end, ctx.source,
+                    [styleclasses_edit(d.span.start, d.span.end, replacement)], true))
+            } else if !d.endless && styleclasses_endless_can_be_made(ctx, model, d) {
+                let replacement = styleclasses_endless_replacement(ctx, model, d)
+                if style == "require_always" || !replacement.contains("\n") {
+                    let message = if style == "require_always" {
+                        "Use endless method definitions."
+                    } else { "Use endless method definitions for single line methods." }
+                    let mut_edits: Vec<StyleclassesEdit> = []
+                    if d.has_params && !d.has_parens {
+                        if d.params is .Some(p) {
+                            let first_param_start = p.start
+                            // Bare parameter list starts at the first parameter token.
+                            mut_edits.push(styleclasses_edit(d.name.end, first_param_start, "("))
+                            let last_param_end = styleclasses_end_byte(ctx, model, d.param_sig_end)
+                            mut_edits.push(styleclasses_edit(last_param_end, d.body_start, ") = "))
+                        }
+                    } else {
+                        let mut_sig_end = d.name.end
+                        if d.has_params {
+                            if d.params is .Some(p) { mut_sig_end = p.end }
+                        }
+                        mut_edits.push(styleclasses_edit(mut_sig_end, d.body_start, " = "))
+                    }
+                    mut_edits.push(styleclasses_edit(d.body_end, d.span.end, ""))
+                    out.push(styleclasses_diag(code, message, d.span.start, d.span.end,
+                        ctx.source, mut_edits, true))
+                }
+            }
+        }
+        mut_i += 1
+    }
+}
+
+priv fn styleclasses_endless_indent(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> str {
+    let start = styleclasses_line_start(model, styleclasses_line_of(model, d.span.start))
+    let indent = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+    while indent.len() < d.span.start - start { indent.push(" ") }
+    indent
+}

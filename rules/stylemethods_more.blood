@@ -1,0 +1,458 @@
+namespace sweep
+
+// Additional Style method/block rules.
+
+priv fn stylemethods_in_list(values: [str], needle: str) -> bool {
+    for v in values {
+        if v == needle { return true }
+    }
+    false
+}
+
+// --- OptionHash ------------------------------------------------------------
+
+priv fn check_stylemethods_option_hash(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/OptionHash"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let suspicious_fallback: Vec<str> = ["options", "opts", "args", "params", "parameters"]
+    let suspicious = stylemethods_list_option(ctx, code, "SuspiciousParamNames", suspicious_fallback)
+    let allowlist = stylemethods_list_option(ctx, code, "Allowlist", [])
+    let msg = "Prefer keyword arguments to options hashes."
+    for idx in stylemethods_regions_of(scan, .Def) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX { continue }
+        if stylemethods_in_list(allowlist, r.name) { continue }
+        // super or zsuper anywhere in the method body disables the cop.
+        let has_super = false
+        let j = r.body_start
+        while j < r.close {
+            let t = tokens[scan.sig[j]]
+            if t.text == "super" && t.kind is .Keyword && !stylemethods_member_before(tokens, scan.sig, j)
+                && !stylemethods_label_before_colon(tokens, scan.sig, j) {
+                has_super = true
+                break
+            }
+            j += 1
+        }
+        if has_super { continue }
+        let params = stylemethods_def_params(scan, tokens, idx)
+        for p in params {
+            if !(p.kind == .OptArg) { continue }
+            if !stylemethods_in_list(suspicious, p.name) { continue }
+            // Default must be an empty hash literal `{}`.
+            let k = p.sig_start
+            let eq = std.u64.MAX
+            while k <= p.sig_end && k < scan.sig.len() {
+                if tokens[scan.sig[k]].text == "=" { eq = k; break }
+                k += 1
+            }
+            if eq == std.u64.MAX || p.sig_end != eq + 2 { continue }
+            if tokens[scan.sig[eq + 1]].text != "{" || tokens[scan.sig[eq + 2]].text != "}" { continue }
+            out.push(Diagnostic.new(code, msg, p.start, p.end))
+        }
+    }
+}
+
+// --- SendWithLiteralMethodName ---------------------------------------------
+
+priv fn stylemethods_valid_literal_method_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let n = name.len()
+    let last_q = false
+    if name.byte(n - 1) == '!' || name.byte(n - 1) == '?' { last_q = true }
+    let limit = if last_q { n - 1 } else { n }
+    if limit == 0 { return false }
+    let b0 = name.byte(0)
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') { return false }
+    let i: u64 = 1
+    while i < limit {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+        i += 1
+    }
+    if stylemethods_keyword_name(name) { return false }
+    true
+}
+
+priv fn check_stylemethods_send_with_literal_method_name(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/SendWithLiteralMethodName"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let sig = scan.sig
+    let allow_send = ctx.flag(code, "AllowSend", true)
+    let i: u64 = 0
+    while i < sig.len() {
+        let tok = tokens[sig[i]]
+        if !(tok.kind is .Identifier) { i += 1; continue }
+        let sel = tok.text
+        if sel != "public_send" && sel != "send" && sel != "__send__" { i += 1; continue }
+        if allow_send && sel != "public_send" { i += 1; continue }
+        if stylemethods_def_header_contains(scan, i) { i += 1; continue }
+        if stylemethods_label_before_colon(tokens, sig, i) { i += 1; continue }
+        // Must be a method call selector: preceding `.`/`&.`/`::` or starts an expression.
+        let arg_begin_sig = std.u64.MAX
+        let call_end_sig = std.u64.MAX
+        if i + 1 < sig.len() && tokens[sig[i + 1]].text == "(" && tokens[sig[i + 1]].span.start == tok.span.end {
+            let open = i + 1
+            let close = stylemethods_matching_close_sig(tokens, sig, open)
+            if close >= sig.len() || close <= open { i += 1; continue }
+            arg_begin_sig = open + 1
+            call_end_sig = close
+        } else if i + 1 < sig.len() {
+            let nxt = tokens[sig[i + 1]]
+            let same_line = scan.lines[i + 1] == scan.lines[i]
+            if !same_line { i += 1; continue }
+            if nxt.kind is .Keyword || nxt.text == "." || nxt.text == "&." || nxt.text == "::" { i += 1; continue }
+            arg_begin_sig = i + 1
+            // Command call: runs to the end of the statement.
+            let j = i + 1
+            let depth: u64 = 0
+            let last = i
+            while j < sig.len() {
+                if j > i + 1 && scan.lines[j] != scan.lines[j - 1] && depth == 0 { break }
+                let t = tokens[sig[j]].text
+                if depth == 0 && (t == ";" || t == "do" || t == "{") { break }
+                if t == "(" || t == "[" || t == "{" { depth += 1 }
+                if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                last = j
+                j += 1
+            }
+            call_end_sig = last
+        }
+        if arg_begin_sig == std.u64.MAX || call_end_sig == std.u64.MAX { i += 1; continue }
+        // First argument must be a single static symbol/string literal.
+        let arg_last_sig = if tokens[sig[call_end_sig]].text == ")" { call_end_sig - 1 } else { call_end_sig }
+        let first_sig = arg_begin_sig
+        if first_sig > arg_last_sig { i += 1; continue }
+        let first_tok = tokens[sig[first_sig]]
+        if !(first_tok.kind is .Symbol || first_tok.kind is .String) || first_tok.dynamic || first_tok.binary { i += 1; continue }
+        let has_comma = first_sig + 1 <= arg_last_sig && tokens[sig[first_sig + 1]].text == ","
+        let single_arg = first_sig == arg_last_sig
+        if !single_arg && !has_comma { i += 1; continue }
+        let name = if first_tok.kind is .Symbol {
+            if first_tok.value.is_empty() && first_tok.text.len() > 1 {
+                first_tok.text[1..].clone()
+            } else { first_tok.value.clone() }
+        } else { first_tok.value.clone() }
+        if !stylemethods_valid_literal_method_name(name) { i += 1; continue }
+        let sel_start = tok.span.start
+        let call_end_byte = tokens[sig[call_end_sig]].span.end
+        let msg = "Use `${name}` method call directly instead."
+        if single_arg {
+            out.push(Diagnostic.unsafe_fix(code, msg, sel_start, call_end_byte, name))
+        } else {
+            // Replace the selector and remove the first argument and its comma.
+            let second_start = tokens[sig[first_sig + 2]].span.start
+            let edits: Vec<(u64, u64, str)> = []
+            edits.push((sel_start, tok.span.end, name))
+            edits.push((first_tok.span.start, second_start, ""))
+            out.push(stylemethods_replace_all_edits(source, edits, sel_start, call_end_byte, code, msg, false))
+        }
+        i += 1
+    }
+}
+
+// --- StabbyLambdaParentheses -----------------------------------------------
+
+priv fn stylemethods_stabby_params_span(
+    tokens: [sweep.mainspring.Token], sig: [u64], r: StyleMethodsRegion
+) -> (u64, u64, bool, bool) {
+    // Returns (start_byte, end_byte, has_parens, non_empty)
+    let arrow = r.call_start
+    if arrow >= sig.len() || tokens[sig[arrow]].text != "->" { return (0, 0, false, false) }
+    if arrow + 1 >= r.open { return (0, 0, false, false) }
+    let first = arrow + 1
+    if tokens[sig[first]].text == "(" {
+        let close = stylemethods_matching_close_sig(tokens, sig, first)
+        if close >= sig.len() || close >= r.open { return (0, 0, false, false) }
+        let start = tokens[sig[first]].span.start
+        let end = tokens[sig[close]].span.end
+        (start, end, true, close > first + 1)
+    } else {
+        let last = r.open - 1
+        if last < first { return (0, 0, false, false) }
+        (tokens[sig[first]].span.start, tokens[sig[last]].span.end, false, true)
+    }
+}
+
+priv fn check_stylemethods_stabby_lambda_parentheses(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/StabbyLambdaParentheses"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let style = ctx.option(code, "EnforcedStyle", "require_parentheses")
+    for idx in stylemethods_block_regions(scan) {
+        let r = scan.regions[idx]
+        if !r.lambda_literal || r.close == std.u64.MAX { continue }
+        let (pstart, pend, has_parens, non_empty) = stylemethods_stabby_params_span(tokens, scan.sig, r)
+        if !non_empty { continue }
+        if style == "require_parentheses" {
+            if has_parens { continue }
+            let src = source[pstart..pend].clone()
+            let replacement = "(${src})"
+            let d = Diagnostic.fix(code, "Wrap stabby lambda arguments with parentheses.",
+                                   pstart, pend, replacement)
+            d.parts = [Edit { start: pstart, end: pstart, replacement: "(" },
+                       Edit { start: pend, end: pend, replacement: ")" }]
+            out.push(d)
+        } else if style == "require_no_parentheses" {
+            if !has_parens { continue }
+            // Parentheses are required for destructuring, shadow args, nested blocks/hashes,
+            // or padding comments.
+            let inner_start = pstart + 1
+            let inner_end = pend - 1
+            let inner = source[inner_start..inner_end].clone()
+            if inner.contains(";") || inner.trim().starts_with("(") || inner.contains("{")
+                || inner.contains(" do ") || inner.contains("#") { continue }
+            let args = inner.trim()
+            let first = inner_start + (inner.find(args) ?? 0)
+            let d = Diagnostic.fix(code, "Do not wrap stabby lambda arguments with parentheses.",
+                                   pstart, pend, args)
+            d.parts = [Edit { start: pstart, end: first, replacement: "" },
+                       Edit { start: first + args.len(), end: pend, replacement: "" }]
+            out.push(d)
+        }
+    }
+}
+
+// --- TrailingUnderscoreVariable --------------------------------------------
+
+priv fn check_stylemethods_trailing_underscore_variable(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrailingUnderscoreVariable"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let sig = scan.sig
+    let allow_named = ctx.flag(code, "AllowNamedUnderscoreVariables", true)
+    if sig.len() < 3 { return }
+    for eq in 1..sig.len() {
+        if tokens[sig[eq]].text != "=" || eq + 1 >= sig.len() { continue }
+        let lhs = eq
+        let comma = false
+        while lhs > 0 && scan.lines[lhs - 1] == scan.lines[eq] {
+            let t = tokens[sig[lhs - 1]]
+            if t.text == "," { comma = true }
+            else if t.text != "*" && t.text != "(" && t.text != ")" && !(t.kind is .Identifier) { break }
+            lhs -= 1
+        }
+        if !comma || lhs == eq { continue }
+        if lhs > 0 && scan.lines[lhs - 1] == scan.lines[eq] &&
+            !stylemethods_in_list(["{", ";", "do", "|"], tokens[sig[lhs - 1]].text) { continue }
+        let rhs = eq + 1
+        let finish = rhs
+        let array = tokens[sig[rhs]].text == "*"
+        while finish < sig.len() {
+            if finish > rhs && scan.lines[finish - 1] != scan.lines[finish] { break }
+            let t = tokens[sig[finish]].text
+            if t == ";" || t == "}" || t == "end" { break }
+            if t == "," { array = true }
+            if t == "do" {
+                let block = stylemethods_region_containing(scan, finish, .DoBlock)
+                if block < scan.regions.len() && scan.regions[block].open == finish && scan.regions[block].close < sig.len() {
+                    finish = scan.regions[block].close
+                }
+            }
+            if (t == "(" || t == "[" || t == "{") && scan.pair[finish] < sig.len() && scan.pair[finish] > finish {
+                finish = scan.pair[finish]
+            }
+            finish += 1
+        }
+        if finish == rhs { continue }
+        let node_start = tokens[sig[lhs]].span.start
+        let node_end = tokens[sig[finish - 1]].span.end
+        // Inspect each destructuring list separately, skipping child lists.
+        let groups: Vec<(u64, u64)> = [(lhs, eq)]
+        if tokens[sig[lhs]].text == "(" && scan.pair[lhs] == eq - 1 { groups.clear() }
+        for pos in lhs..eq {
+            if tokens[sig[pos]].text == "(" && pos < scan.pair[pos] && scan.pair[pos] < eq {
+                groups.push((pos + 1, scan.pair[pos]))
+            }
+        }
+        for group in groups {
+            let first = group.0
+            let last = group.1
+            let nested = last != eq
+            let main = !nested || (first == lhs + 1 && last == eq - 1)
+            let trailing = last
+            let splat = false
+            let valid = true
+            let k = first
+            while k < last {
+                let begin = k
+                let star = tokens[sig[k]].text == "*"
+                if star { k += 1 }
+                if k >= last { valid = false; break }
+                let tok = tokens[sig[k]]
+                if tok.text == "(" && scan.pair[k] < last && scan.pair[k] > k {
+                    k = scan.pair[k]
+                    trailing = last
+                } else if tok.kind is .Identifier {
+                    if tok.text == "_" || (!allow_named && tok.text.starts_with("_")) {
+                        if trailing == last { trailing = begin }
+                    } else { trailing = last }
+                } else { valid = false; break }
+                if star && trailing == last { splat = true }
+                k += 1
+                if k < last && tokens[sig[k]].text != "," { valid = false; break }
+                k += 1
+            }
+            if !valid || splat || trailing == last { continue }
+            let start = tokens[sig[trailing]].span.start
+            let end = tokens[sig[last]].span.start
+            let replacement = ""
+            let closing = ""
+            if trailing == first {
+                if main {
+                    start = node_start
+                    end = tokens[sig[rhs]].span.start
+                    if array { replacement = "["; closing = "]" }
+                } else {
+                    start = tokens[sig[first - 1]].span.start
+                    end = tokens[sig[last]].span.end
+                    replacement = "_"
+                }
+            } else if nested && start > 0 && source.byte(start - 1) == ' ' { start -= 1 }
+            let good = "${source[node_start..start]}${replacement}${source[end..node_end]}${closing}"
+            let message = "Do not use trailing `_`s in parallel assignment. Prefer `${good}`."
+            if closing.is_empty() {
+                out.push(Diagnostic.fix(code, message, start, end, replacement))
+            } else {
+                out.push(Diagnostic.edit(code, message, start, end, start, node_end, good))
+            }
+        }
+    }
+}
+
+// --- MultilineMethodSignature ----------------------------------------------
+
+priv fn stylemethods_collapse_space(text: str) -> str {
+    let out = ""
+    let in_space = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            in_space = true
+        } else {
+            if in_space { out.push(" "); in_space = false }
+            let width = std.text.decode_char(text, i).len
+            out.push(text[i..i + width])
+            i += width - 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn check_stylemethods_multiline_method_signature(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/MultilineMethodSignature"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let max_len = ctx.number("Layout/LineLength", "Max", 120)
+    for idx in stylemethods_regions_of(scan, .Def) {
+        let r = scan.regions[idx]
+        if !r.has_parens || r.param_open == std.u64.MAX || r.param_close == std.u64.MAX { continue }
+        if r.close == std.u64.MAX { continue }
+        if scan.lines[r.param_open] == scan.lines[r.param_close] { continue }
+        let params = stylemethods_def_params(scan, tokens, idx)
+        if params.is_empty() { continue }
+        let any_multiline = false
+        let joined = ""
+        let first = true
+        for p in params {
+            if scan.lines[stylemethods_sig_of_byte(scan, tokens, p.start)]
+                != scan.lines[stylemethods_sig_of_byte(scan, tokens, p.end - 1)] {
+                any_multiline = true
+            }
+            if !first { joined.push(", ") }
+            joined.push(source[p.start..p.end])
+            first = false
+        }
+        if any_multiline { continue }
+        let def_start = tokens[scan.sig[r.open]].span.start
+        let def_end = tokens[scan.sig[r.close]].span.end
+        let open_end = tokens[scan.sig[r.param_open]].span.end
+        let close_start = tokens[scan.sig[r.param_close]].span.start
+        // Collapsed signature width check (Layout/LineLength).
+        if max_len > 0 {
+            let collapsed = stylemethods_collapse_space(source[def_start..close_start].clone())
+            let width = stylemethods_char_len(collapsed) + 1
+            let col = stylemethods_column(source, scan.line_starts, def_start)
+            if col + width > max_len { continue }
+        }
+        let msg = "Avoid multi-line method signatures."
+        let close_end = tokens[scan.sig[r.param_close]].span.end
+        let edits: Vec<(u64, u64, str)> = []
+        let last = params[params.len() - 1].end
+        let tail = source[last..close_start]
+        if source[open_end..last].contains("#") {
+            out.push(Diagnostic.new(code, msg, def_start, def_end))
+            continue
+        }
+        if tail.contains("#") || source[open_end..last].contains("<<") {
+            let split = tail.find("\n") ?? tail.len()
+            let suffix = tail[split..tail.len()]
+            let move_end = if scan.lines[r.close] == scan.lines[r.param_close] { def_end } else { close_end }
+            let replacement = joined
+            replacement.push(source[close_start..move_end])
+            replacement.push(tail[0..split])
+            if !suffix.trim().is_empty() {
+                let right = suffix.len()
+                while right > 0 && stylemethods_is_space_byte(suffix.byte(right - 1)) { right -= 1 }
+                replacement.push(suffix[0..right])
+            }
+            edits.push((open_end, move_end, replacement))
+        } else {
+            edits.push((open_end, close_start, joined))
+        }
+        if scan.lines[r.open] != scan.lines[r.open + 1] {
+            edits.push((tokens[scan.sig[r.open]].span.end, tokens[scan.sig[r.open + 1]].span.start, " "))
+        }
+        out.push(stylemethods_replace_all_edits(source, edits, def_start, def_end, code, msg, true))
+    }
+}
+
+// --- SingleLineMethods -----------------------------------------------------
+
+priv fn check_stylemethods_single_line_methods(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/SingleLineMethods"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let allow_empty = ctx.flag(code, "AllowIfMethodIsEmpty", true)
+    let msg = "Avoid single-line method definitions."
+    for site in ctx.syntax.definitions {
+        if !(site.kind is .Method) || site.endless { continue }
+        let def_start = site.span.start
+        let def_end = site.span.end
+        if def_start >= def_end { continue }
+        let line_start = stylemethods_line_of(scan.line_starts, def_start)
+        let line_end = stylemethods_line_of(scan.line_starts, def_end - 1)
+        if line_start != line_end { continue }
+        let body = stylemethods_slm_body_id(ctx, def_start)
+        let .Some(bi) = body else { continue }
+        let count = ctx.syntax.bodies[bi].statements.len()
+        let has_body = count > 0 || ctx.syntax.bodies[bi].next_branch.is_some()
+        if allow_empty && !has_body { continue }
+        let def_name = source[site.name.start..site.name.end].clone()
+        if stylemethods_slm_maybe_endless(ctx, source, tokens, scan,
+            def_start, def_end, def_name, bi) {
+            let replacement = stylemethods_slm_endless_replacement(
+                ctx, source, tokens, scan, site, bi)
+            out.push(Diagnostic.fix(code, msg, def_start, def_end, replacement))
+        } else {
+            out.push(stylemethods_slm_multiline_diag(
+                ctx, source, tokens, scan, def_start, def_end, bi, code, msg))
+        }
+    }
+}

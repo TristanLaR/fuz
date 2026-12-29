@@ -1,0 +1,186 @@
+namespace sweep
+
+// Read only static metadata. A gemspec is Ruby source, never a program to
+// load. If its requirement is dynamic, try the next version source.
+priv fn ruby_line_version(value: str) -> Option<str> {
+    let pos: u64 = 0
+    while pos < value.len() && std.text.is_ascii_digit(value.byte(pos)) { pos += 1 }
+    if pos == 0 || pos >= value.len() || value.byte(pos) != '.' { return .None }
+    pos += 1
+    let minor = pos
+    while pos < value.len() && std.text.is_ascii_digit(value.byte(pos)) { pos += 1 }
+    if pos == minor { return .None }
+    .Some(value[..pos].clone())
+}
+
+priv fn ruby_file_version(file: str, source: str) -> Option<str> {
+    if file == ".ruby-version" {
+        if source.starts_with("ruby-") { return ruby_line_version(source[5..]) }
+        return ruby_line_version(source)
+    }
+    let section = false
+    for line in source.lines() {
+        if file == ".tool-versions" {
+            if line.starts_with("ruby ") { return ruby_line_version(line[5..]) }
+        } else if file == "mise.toml" {
+            if line.starts_with("ruby = '") || line.starts_with("ruby = \"") {
+                return ruby_line_version(line[8..])
+            }
+        } else {
+            let parts = line.split_whitespace()
+            if parts.len() != 2 { continue }
+            if parts[0] == "RUBY" && parts[1] == "VERSION" { section = true; continue }
+            if section && parts[0] == "ruby" { return ruby_line_version(parts[1]) }
+        }
+    }
+    .None
+}
+
+priv fn ruby_satisfies(candidate: u64, value: str) -> bool {
+    let text = value.trim()
+    let split: u64 = 0
+    while split < text.len() && !std.text.is_ascii_digit(text.byte(split)) { split += 1 }
+    if split == text.len() { return false }
+    let op = text[..split].trim()
+    let number = text[split..].clone()
+    let parts = number.split(".")
+    if parts.is_empty() || parts.len() > 3 { return false }
+    let version: u64 = 0
+    for i in 0..3 {
+        version *= 10000
+        if i < parts.len() {
+            let n = std.num.parse_u64(parts[i]) ?? return false
+            if n >= 10000 { return false }
+            version += n
+        }
+    }
+    // The reference tests patch level 99 for each supported major/minor.
+    let current = candidate * 10000 + 99
+    match op {
+        ">=" => current >= version,
+        ">" => current > version,
+        "<=" => current <= version,
+        "<" => current < version,
+        "=" | "" => current == version,
+        "!=" => current != version,
+        "~>" => {
+            let unit: u64 = if parts.len() <= 2 { 100000000 } else { 10000 }
+            current >= version && current / unit == version / unit
+        },
+        _ => false,
+    }
+}
+
+priv fn ruby_minimum(versions: Vec<str>) -> Option<str> {
+    if versions.is_empty() { return .None }
+    for raw in ["2.0", "2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7",
+                "3.0", "3.1", "3.2", "3.3", "3.4", "4.0", "4.1"] {
+        let candidate = version_value(raw) ?? continue
+        let matches = true
+        for requirement in versions {
+            if !ruby_satisfies(candidate, requirement) { matches = false; break }
+        }
+        if matches { return .Some(raw.clone()) }
+    }
+    .None
+}
+
+priv fn ruby_gemspec_version(source: str) -> Option<str> {
+    let syntax = sweep.mainspring.parse_ruby(source)
+    if !syntax.issues.is_empty() { return .None }
+    for call in syntax.calls {
+        let .Some(rhs) = call.assignment else { continue }
+        if source[call.selector.start..call.selector.end] != "required_ruby_version" { continue }
+        let selected = source[rhs.start..rhs.end]
+        let constructor = selected.starts_with("Gem::Requirement.new") || selected.starts_with("::Gem::Requirement.new")
+        let values: Vec<str> = []
+        let need_string = true
+        let array = false
+        let closed = false
+        let tokens = syntax.tokens
+        let index = syntax.token_at(rhs.start)
+        let stop = syntax.token_at(rhs.end)
+        if constructor {
+            while index < stop && tokens[index].text != "new" { index += 1 }
+            index += 1
+        }
+        while index < stop {
+            let token = tokens[index]
+            index += 1
+            if token.kind is .Whitespace | .Comment | .Newline { continue }
+            if token.kind is .String && !token.dynamic && need_string && !closed {
+                values.push(token.value.clone())
+                need_string = false
+            } else if token.text == "[" && values.is_empty() && !array { array = true }
+            else if token.text == "]" && array && !closed { closed = true }
+            else if token.text == "," && !need_string && !closed && (array || constructor) { need_string = true }
+            else if token.text == "." && !need_string && index < stop && tokens[index].text == "freeze" {
+                index += 1
+            } else if constructor && (token.text == "(" || token.text == ")") { continue }
+            else { return .None }
+        }
+        return ruby_minimum(values)
+    }
+    .None
+}
+
+priv fn ruby_gemspec_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    let file: Option<str> = .None
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".gemspec") || entry.name.starts_with(".") {
+            continue
+        }
+        if file.is_some() { return .None }
+        file = .Some(std.path.join(dir, entry.name))
+    }
+    file
+}
+
+priv fn ruby_version_source(path: str) -> Option<str> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return .None
+    if !(info.kind is .File) || info.len > 16777216 { return .None }
+    let content = std.sys.Fs.read_text(path) ?? return .None
+    .Some(content)
+}
+
+priv fn at_version_root(dir: str) -> bool needs { std.sys.Fs } {
+    if dir == "/" || dir == "." { return true }
+    try {
+        let _ = std.sys.Fs.lstat(std.path.join(dir, ".git"))?
+        true
+    } catch { std.sys.IoError { .. } => false, }
+}
+
+priv fn infer_ruby_version(mut project: Project) needs { std.sys.Fs } {
+    if project.options.contains("AllCops.TargetRubyVersion") { return }
+    let dirs: Vec<str> = []
+    let here = project.base.clone()
+    while here != "/" && here != "." && dirs.len() < 128 {
+        dirs.push(here.clone())
+        if at_version_root(here) { break }
+        let up = parent_directory(here)
+        if up == here { break }
+        here = up
+    }
+    for dir in dirs {
+        let .Some(path) = ruby_gemspec_file(dir) else { continue }
+        let .Some(source) = ruby_version_source(path) else { continue }
+        if ruby_gemspec_version(source) is .Some(version) {
+            project.options.insert("AllCops.TargetRubyVersion", [version])
+            return
+        }
+        break
+    }
+    for file in [".ruby-version", "mise.toml", ".tool-versions", "Gemfile.lock", "gems.locked"] {
+        for dir in dirs {
+            let path = std.path.join(dir, file)
+            let .Some(source) = ruby_version_source(path) else { continue }
+            if ruby_file_version(file, source) is .Some(version) {
+                project.options.insert("AllCops.TargetRubyVersion", [version])
+                return
+            }
+            break
+        }
+    }
+}

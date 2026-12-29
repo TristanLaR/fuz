@@ -1,0 +1,390 @@
+namespace sweep
+
+// CLI reports have access to per-file selections and configured metadata.
+// Direct formatter calls have only the findings and explicit selectors.
+priv fn ci_empty_workspace() -> Workspace {
+    Workspace { cwd: "", projects: Map.new(), directories: Map.new() }
+}
+
+priv fn format_ci_report(opts: CheckOptions, ws: Workspace, files: Vec<CheckedFile>) -> str {
+    let configs: Map<str, str> = Map.new()
+    for target in ws.targets { configs.insert(target.file.clone(), target.config.clone()) }
+    if opts.format is .Junit { return ci_junit(opts, files, ws, configs) }
+    ci_sarif(opts, files, ws, configs)
+}
+
+priv fn ci_path(cwd: str, file: str) -> str {
+    if cwd.is_empty() { return file.clone() }
+    let path = absolute_path(cwd, file)
+    if path.starts_with("$cwd/") { return std.path.relative(cwd, path) }
+    path
+}
+
+priv fn format_xml_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 34 {
+            out.push("&quot;")
+        } else if c == 39 {
+            out.push("&apos;")
+        } else if c == 60 {
+            out.push("&lt;")
+        } else if c == 62 {
+            out.push("&gt;")
+        } else if c == 38 {
+            out.push("&amp;")
+        } else if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xFFFE || c == 0xFFFF {
+            // XML 1.0 forbids most C0 controls; replace them rather than
+            // emitting an invalid document.
+            std.text.push_scalar(mut out, 0xFFFD)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn format_junit_classname(file: str) -> str {
+    let base = file.clone()
+    if base.ends_with(".rb") { base = base[..base.len() - 3].clone() }
+    let out = ""
+    for c in base.chars() {
+        if c == '/' {
+            out.push(".")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn format_junit_codes(opts: CheckOptions, spots: Vec<FormatSpot>) -> Vec<str> {
+    let codes: Vec<str> = []
+    for spot in spots {
+        if !codes.contains(spot.code) { codes.push(spot.code.clone()) }
+    }
+    for rule in opts.rules {
+        if !rule.contains("/") || rule.contains("*") || rule.contains("?") { continue }
+        if !codes.contains(rule) && !selected_by(rule, opts.except) { codes.push(rule.clone()) }
+    }
+    codes.sort()
+    codes
+}
+
+priv fn format_junit_report(opts: CheckOptions, files: Vec<CheckedFile>) -> str {
+    ci_junit(opts, files, ci_empty_workspace(), Map.new())
+}
+
+priv fn ci_junit(opts: CheckOptions, files: Vec<CheckedFile>, ws: Workspace, configs: Map<str, str>) -> str {
+    let total_offenses: u64 = 0
+    for result in files {
+        total_offenses += result.diagnostics.len() + result.corrected.len()
+    }
+    let out = ""
+    out.push("<?xml version='1.0'?>\n")
+    out.push("<testsuites>\n")
+    out.push("  <testsuite name='rubocop' tests='")
+    std.text.push_u64(mut out, files.len())
+    out.push("' failures='")
+    std.text.push_u64(mut out, total_offenses)
+    out.push("'>\n")
+    for result in files {
+        let spots = format_spots(result)
+        let config = configs.get_cloned(result.file) ?? ""
+        let codes = if ws.projects.get_view(config) is .Some(project) {
+            let selected = project.codes.clone()
+            if !opts.rules.is_empty() && !selected.contains("Lint/Syntax") { selected.push("Lint/Syntax"); selected.sort() }
+            selected
+        } else { format_junit_codes(opts, spots) }
+        let classname = format_junit_classname(ci_path(ws.cwd, result.file))
+        let path = if ws.cwd.is_empty() { result.file.clone() } else { absolute_path(ws.cwd, result.file) }
+        for code in codes {
+            // RuboCop's JUnit formatter filters by the original badge strings.
+            // A short name is not a full badge, even if the runner resolved it.
+            // Keep the count and exit status independent of this display filter.
+            if opts.rubocop && !opts.rules.is_empty() && code != "Lint/Syntax" &&
+                !opts.rules.contains(code) && !opts.rules.contains(department(code)) { continue }
+            let count: u64 = 0
+            for spot in spots {
+                if spot.code == code { count += 1 }
+            }
+            if opts.display_only_failed && count == 0 { continue }
+            out.push("    <testcase classname='")
+            out.push(format_xml_escape(classname))
+            out.push("' name='")
+            out.push(format_xml_escape(code))
+            out.push("'")
+            if count == 0 {
+                out.push("/>\n")
+                continue
+            }
+            out.push(">\n")
+            for spot in spots {
+                if spot.code != code { continue }
+                out.push("      <failure type='")
+                out.push(format_xml_escape(code))
+                out.push("' message='")
+                let message = format_annotated_message(opts, spot)
+                out.push(format_xml_escape(message))
+                out.push("'>\n        ")
+                let location = ""
+                location.push(path)
+                location.push(":")
+                std.text.push_u64(mut location, spot.line)
+                location.push(":")
+                std.text.push_u64(mut location, spot.column)
+                out.push(format_xml_escape(location))
+                out.push("\n      </failure>\n")
+            }
+            out.push("    </testcase>\n")
+        }
+    }
+    out.push("  </testsuite>\n")
+    out.push("</testsuites>\n")
+    out
+}
+
+priv fn format_sarif_level(level: str) -> str {
+    if std.text.eq_ignore_ascii_case(level, "info")
+        || std.text.eq_ignore_ascii_case(level, "refactor")
+        || std.text.eq_ignore_ascii_case(level, "convention") {
+        return "note"
+    }
+    if std.text.eq_ignore_ascii_case(level, "warning") { return "warning" }
+    if std.text.eq_ignore_ascii_case(level, "error")
+        || std.text.eq_ignore_ascii_case(level, "fatal") {
+        return "error"
+    }
+    "warning"
+}
+
+priv fn format_sarif_department(code: str) -> str {
+    let slash = code.find("/") ?? code.len()
+    code[..slash].clone()
+}
+
+priv fn format_sarif_uri(file: str) -> str {
+    let out = ""
+    for c in file.chars() {
+        if c == 92 {
+            out.push("/")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv struct FormatSarifRule {
+    id: str
+    level: str
+    description: str
+    url: str
+}
+
+priv struct FormatSarifResult {
+    rule_id: str
+    rule_index: u64
+    level: str
+    message: str
+    uri: str
+    start_line: u64
+    start_column: u64
+    end_line: u64
+    end_column: u64
+    suppressed: bool
+    justification: Option<str>
+    fingerprint: str
+}
+
+priv fn format_sarif_rule_index(mut rules: Vec<FormatSarifRule>, code: str, level: str, registry: Registry, ws: Workspace, config: str) -> u64 {
+    for i in 0..rules.len() {
+        if rules[i].id == code { return i }
+    }
+    let index = rules.len()
+    let description = code.clone()
+    let url = ""
+    let default_level = level.clone()
+    if ws.projects.get_view(config) is .Some(project) {
+        if registry.cops.get_view(code) is .Some(cop) {
+            description = setting(project.options, "$code.Description", cop.description)
+            url = configured_docs_url(code, project)
+            default_level = format_sarif_level(setting(project.options, "$code.Severity", cop.severity))
+        }
+    }
+    rules.push(FormatSarifRule { id: code.clone(), level: default_level, description, url })
+    index
+}
+
+priv fn format_bump_hash(mut hashes: Vec<str>, mut counts: Vec<u64>, hash: str) -> u64 {
+    let i: u64 = 0
+    while i < hashes.len() {
+        if hashes[i] == hash {
+            counts[i] += 1
+            return counts[i]
+        }
+        i += 1
+    }
+    hashes.push(hash.clone())
+    counts.push(1)
+    1
+}
+
+priv fn format_push_hex_nibble(mut out: str, value: u64) {
+    let digits = "0123456789abcdef"
+    let at = value % 16
+    out.push(digits[at..at + 1])
+}
+
+priv fn format_push_json_string(mut out: str, text: str) {
+    out.push("\"")
+    for c in text.chars() {
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 8 {
+            out.push("\\b")
+        } else if c == 12 {
+            out.push("\\f")
+        } else if c < 32 {
+            out.push("\\u00")
+            let value = c.to_u64()
+            format_push_hex_nibble(mut out, value / 16)
+            format_push_hex_nibble(mut out, value % 16)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+}
+
+priv fn format_sarif_report(opts: CheckOptions, files: Vec<CheckedFile>) -> str {
+    ci_sarif(opts, files, ci_empty_workspace(), Map.new())
+}
+
+priv fn ci_justification(result: CheckedFile, spot: FormatSpot) -> Option<str> {
+    if spot.suppressed {
+        for d in result.diagnostics {
+            if d.suppressed && d.start == spot.start && d.end == spot.end && d.code == spot.code {
+                return d.justification.clone()
+            }
+        }
+    }
+    .None
+}
+
+priv fn ci_sarif(opts: CheckOptions, files: Vec<CheckedFile>, ws: Workspace, configs: Map<str, str>) -> str {
+    let registry = build_registry()
+    let rules: Vec<FormatSarifRule> = []
+    let results: Vec<FormatSarifResult> = []
+    for result in files {
+        let spots = format_spots(result)
+        let hashes: Vec<str> = []
+        let counts: Vec<u64> = []
+        let uri = format_sarif_uri(ci_path(ws.cwd, result.file))
+        let config = configs.get_cloned(result.file) ?? ""
+        for spot in spots {
+            let rule_level = format_sarif_level(spot.severity)
+            let rule_index = format_sarif_rule_index(mut rules, spot.code, rule_level, registry, ws, config)
+            let source_line = format_spot_line_text(result, spot)
+            let input = ""
+            input.push(spot.code)
+            input.push(source_line)
+            let digest = std.crypto.sha256(std.bytes.of_str(input))
+            let hash = std.enc.hex_32(digest)
+            let count = format_bump_hash(mut hashes, mut counts, hash)
+            let fingerprint = if count == 1 { hash.clone() } else { "$hash:$count" }
+            let message = format_annotated_message(opts, spot)
+            let end_column = if spot.end_column == 1 { 2 } else { spot.end_column }
+            results.push(FormatSarifResult {
+                rule_id: spot.code.clone(),
+                rule_index,
+                level: rule_level,
+                message,
+                uri: uri.clone(),
+                start_line: spot.line,
+                start_column: spot.column,
+                end_line: spot.end_line,
+                end_column,
+                suppressed: spot.suppressed,
+                justification: ci_justification(result, spot),
+                fingerprint,
+            })
+        }
+    }
+    let out = ""
+    out.push("{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"Sweep\",\"version\":\"0.1.0\",\"semanticVersion\":\"0.1.0\",\"rules\":[")
+    for i in 0..rules.len() {
+        if i > 0 { out.push(",") }
+        let rule = rules[i]
+        out.push("{\"id\":")
+        format_push_json_string(mut out, rule.id)
+        out.push(",\"name\":")
+        format_push_json_string(mut out, rule.id)
+        out.push(",\"shortDescription\":{\"text\":")
+        format_push_json_string(mut out, rule.description)
+        out.push("},\"fullDescription\":{\"text\":")
+        format_push_json_string(mut out, rule.description)
+        out.push("},\"help\":{\"text\":")
+        format_push_json_string(mut out, rule.description)
+        if !rule.url.is_empty() {
+            out.push(",\"markdown\":")
+            format_push_json_string(mut out, "${rule.description}\n\n[Documentation](${rule.url})")
+        }
+        out.push("},\"defaultConfiguration\":{\"level\":")
+        format_push_json_string(mut out, rule.level)
+        out.push("},\"properties\":{\"tags\":[")
+        let department = format_sarif_department(rule.id)
+        format_push_json_string(mut out, department)
+        out.push("]}")
+        if !rule.url.is_empty() {
+            out.push(",\"helpUri\":")
+            format_push_json_string(mut out, rule.url)
+        }
+        out.push("}")
+    }
+    out.push("]}},\"results\":[")
+    for i in 0..results.len() {
+        if i > 0 { out.push(",") }
+        let item = results[i]
+        out.push("{\"ruleId\":")
+        format_push_json_string(mut out, item.rule_id)
+        out.push(",\"ruleIndex\":")
+        std.text.push_u64(mut out, item.rule_index)
+        out.push(",\"level\":")
+        format_push_json_string(mut out, item.level)
+        out.push(",\"message\":{\"text\":")
+        format_push_json_string(mut out, item.message)
+        out.push("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+        format_push_json_string(mut out, item.uri)
+        out.push("},\"region\":{\"startLine\":")
+        std.text.push_u64(mut out, item.start_line)
+        out.push(",\"startColumn\":")
+        std.text.push_u64(mut out, item.start_column)
+        out.push(",\"endLine\":")
+        std.text.push_u64(mut out, item.end_line)
+        out.push(",\"endColumn\":")
+        std.text.push_u64(mut out, item.end_column)
+        out.push("}}}],\"partialFingerprints\":{\"primaryLocationLineHash\":")
+        format_push_json_string(mut out, item.fingerprint)
+        out.push("}")
+        if item.suppressed {
+            out.push(",\"suppressions\":[{\"kind\":\"inSource\"")
+            if item.justification is .Some(reason) {
+                out.push(",\"justification\":")
+                format_push_json_string(mut out, reason)
+            }
+            out.push("}]")
+        }
+        out.push("}")
+    }
+    out.push("]}]}")
+    out
+}

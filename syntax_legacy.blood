@@ -1,0 +1,202 @@
+namespace sweep
+
+// Earlier versions of the Ruby grammar report token names rather than
+// recovery hints. Render the lookahead retained by Mainspring without
+// changing the parser's diagnostic location for editor clients.
+priv fn legacy_token_name(ctx: RuleContext, span: sweep.mainspring.Span) -> str {
+    let raw = ctx.text(span)
+    match raw {
+        "=" => "tEQL", ")" => "tRPAREN", "}" => "tRCURLY", "]" => "tRBRACK",
+        "..." => "tDOT3", ".." => "tDOT2", "=>" => "tASSOC", "," => "tCOMMA",
+        "in" => "kIN", "&." => "error", "end" => "kEND", ";" => "tSEMI",
+        "*" => "tSTAR", "(" => "tLPAREN", "?" => "tEH", ":" => "tCOLON",
+        "then" => "kTHEN", "do" => "kDO_COND", "else" => "kELSE", "elsif" => "kELSIF",
+        "when" => "kWHEN", "rescue" => "kRESCUE", "ensure" => "kENSURE",
+        "if" => "kIF", "unless" => "kUNLESS", "class" => "kCLASS", "def" => "kDEF",
+        "module" => "kMODULE", "begin" => "kBEGIN", "return" => "kRETURN",
+        "\n" | "\r\n" | "" => "$$end",
+        _ => {
+            let index = ctx.syntax.token_at(span.start)
+            if index >= ctx.syntax.tokens.len() { return "error" }
+            let item = ctx.syntax.tokens[index]
+            match item.kind {
+                .Number => if item.floating { "tFLOAT" } else { "tINTEGER" },
+                .Symbol => "tSYMBOL",
+                .String => "tSTRING",
+                .Identifier => if !raw.is_empty() && std.text.is_ascii_upper(raw.byte(0)) { "tCONSTANT" } else { "tIDENTIFIER" },
+                _ => "error",
+            }
+        },
+    }
+}
+
+priv fn legacy_token(ctx: RuleContext, span: sweep.mainspring.Span) -> Diagnostic {
+    syntax_finding(ctx, "unexpected token ${legacy_token_name(ctx, span)}", span.start, span.end)
+}
+
+priv fn legacy_prior(ctx: RuleContext, start: u64) -> Option<u64> {
+    let i = ctx.syntax.token_at(start)
+    while i > 0 {
+        i -= 1
+        if !(ctx.syntax.tokens[i].kind is .Whitespace | .Newline | .Comment | .Data) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn legacy_syntax(ctx: RuleContext) -> Option<Vec<Diagnostic>> {
+    let issue = ctx.syntax.issues[0]
+    let msg = issue.message
+    let span = issue.span
+    let tokens = ctx.syntax.tokens
+    if legacy_splat_syntax(ctx) is .Some(rows) { return .Some(rows) }
+    if msg == "unexpected write target" && legacy_group_target(ctx, span) is .Some(row) {
+        return .Some([row])
+    }
+    if msg.starts_with("invalid argument being passed to ") || msg == "unexpected numbered back-reference" ||
+        msg == "unexpected special back-reference" {
+        return .Some([legacy_alias_error(ctx)])
+    }
+    if msg.starts_with("unexpected 'rescue' modifier;") {
+        return .Some([syntax_finding(ctx, "unexpected token kRESCUE_MOD", span.start, span.end)])
+    }
+    if msg == "expected an expression after `defined?`" {
+        let next = ctx.after(ctx.syntax.token_at(span.start))
+        if next < tokens.len() {
+            let kind = match tokens[next].text {
+                "if" => "kIF_MOD", "unless" => "kUNLESS_MOD",
+                "while" => "kWHILE_MOD", "until" => "kUNTIL_MOD",
+                "rescue" => "kRESCUE_MOD", _ => "",
+            }
+            if !kind.is_empty() {
+                let target = tokens[next].span
+                let rows: Vec<Diagnostic> = [syntax_finding(ctx, "unexpected token $kind", target.start, target.end)]
+                if legacy_unmatched(ctx, next, "end", 2) is .Some(stop) { rows.push(legacy_token(ctx, stop)) }
+                return .Some(rows)
+            }
+        }
+    }
+    if msg == "expected a delimiter to close the parameters" && rule_starts_at(ctx.source, span.start, ".") {
+        let rows: Vec<Diagnostic> = [syntax_finding(ctx, "unexpected token tDOT", span.start, span.start + 1)]
+        if legacy_unmatched(ctx, ctx.syntax.token_at(span.start), "end", 2) is .Some(stop) {
+            rows.push(legacy_token(ctx, stop))
+        }
+        return .Some(rows)
+    }
+    if msg == "unexpected '.', expecting end-of-input" {
+        return .Some([syntax_finding(ctx, "unexpected token tDOT", span.start, span.end)])
+    }
+    if (msg.contains("without identifiers") || msg.ends_with("is not allowed as a global variable name")) &&
+        ctx.text(span).starts_with("$$-") {
+        return .Some([syntax_finding(ctx, "unexpected `$$'", span.start, span.start + 1)])
+    }
+    if msg == "unexpected '.'; expected an argument" {
+        for problem in ctx.syntax.issues {
+            if ctx.text(problem.span) == "." {
+                return .Some([syntax_finding(ctx, "unexpected token tDOT", problem.span.start, problem.span.end)])
+            }
+        }
+    }
+    if msg == "unexpected '('; expected a method name" && legacy_prior(ctx, span.start) is .Some(p) &&
+        (tokens[p].text == "." || tokens[p].text == "::") {
+        return .Some([syntax_finding(ctx, "unexpected token tLPAREN2", span.start, span.end)])
+    }
+    if msg == "expected a constant after the `::` operator" && legacy_prior(ctx, span.start) is .Some(p) {
+        let next = ctx.after(p)
+        if next < tokens.len() && tokens[next].text == "end" {
+            return .Some([legacy_token(ctx, tokens[next].span)])
+        }
+    }
+    if msg.contains("true expression of a ternary operator") {
+        let colon = ctx.syntax.stopped_at ?? span
+        let next = ctx.syntax.token_at(colon.end)
+        if ctx.text(colon) == ":" && next < tokens.len() && tokens[next].kind is .Identifier &&
+            tokens[next].span.start == colon.end {
+            return .Some([syntax_finding(ctx, "unexpected token tSYMBOL", colon.start, tokens[next].span.end)])
+        }
+    }
+    if msg == "dynamic constant assignment" {
+        let rows: Vec<Diagnostic> = [syntax_finding(ctx, msg, span.start, span.end)]
+        legacy_recover(ctx, span, mut rows)
+        return .Some(rows)
+    }
+    if msg.contains("non-associative operator") && ctx.text(span) == "." && span.end < ctx.source.len() {
+        let stop = ctx.source.skip_bytes(span.end, std.text.is_ascii_digit)
+        if stop > span.end {
+            let reason = "no .<digit> floating literal anymore; put 0 before dot"
+            return .Some([syntax_finding(ctx, reason, span.start, stop)])
+        }
+        return .Some([syntax_finding(ctx, "unexpected token tDOT", span.start, span.end)])
+    }
+    // These reports diagnose the declaration itself and can surface
+    // after the parser has already consumed the surrounding statement.
+    for problem in ctx.syntax.issues {
+        if problem.message == "class or module name must be a constant literal" {
+            let next = ctx.after(ctx.syntax.token_at(problem.span.start))
+            if next < tokens.len() && tokens[next].text == "<" {
+                return .Some([syntax_finding(ctx, "unexpected token tLT", tokens[next].span.start, tokens[next].span.end)])
+            }
+            return .Some([syntax_finding(ctx, problem.message, problem.span.start, problem.span.end)])
+        }
+    }
+    if msg == "duplicated argument name" {
+        return .Some([syntax_finding(ctx, "duplicate argument name", span.start, span.end)])
+    }
+    if msg.starts_with("Can't set variable ") {
+        return .Some([syntax_finding(ctx, "cannot assign to a back-reference variable", span.start, span.end)])
+    }
+    if msg.starts_with("Can't assign to ") || msg == "Can't change the value of self" {
+        let i = legacy_prior(ctx, span.start) ?? return .None
+        let target = tokens[i].span
+        return .Some([syntax_finding(ctx, "cannot assign to a keyword", target.start, target.end)])
+    }
+    if msg == "Invalid return in class/module body" {
+        let i = ctx.syntax.token_at(span.start)
+        if i < tokens.len() && tokens[i].text == "return" {
+            return .Some([syntax_finding(ctx, msg, span.start, tokens[i].span.end)])
+        }
+    }
+    if msg.ends_with(": no such local variable") {
+        return .Some([syntax_finding(ctx, "no such local variable: `${ctx.text(span)}'", span.start, span.end)])
+    }
+    if msg == "both block argument and literal block are passed" {
+        for call in ctx.syntax.calls {
+            if call.arguments.is_empty() || call.span.end > span.start { continue }
+            let arg = call.arguments[call.arguments.len() - 1]
+            if ctx.text(arg).starts_with("&") {
+                return .Some([syntax_finding(ctx, msg, arg.start, arg.end)])
+            }
+        }
+    }
+    if msg == "unexpected ... when the parent method is not forwarding" {
+        return .Some([syntax_finding(ctx, "unexpected token tBDOT3", span.start, span.end)])
+    }
+    if msg == "unexpected parameter order" {
+        if legacy_prior(ctx, span.start) is .Some(i) && tokens[i].text == "," {
+            return .Some([legacy_token(ctx, tokens[i].span)])
+        }
+    }
+    if msg == "unexpected write target" || msg.contains("target cannot be written") ||
+            msg.starts_with("unexpected token ") || msg.contains("non-associative operator") {
+        if legacy_token_name(ctx, span) != "error" {
+            let rows: Vec<Diagnostic> = [legacy_token(ctx, span)]
+            legacy_recover(ctx, span, mut rows)
+            return .Some(rows)
+        }
+    }
+    if msg.starts_with("expected a lambda block") || msg.starts_with("expected a `.` or `::`") {
+        let at = ctx.syntax.stopped_at ?? span
+        if ctx.text(at) == "\n" || ctx.text(at) == "\r\n" {
+            return .Some([syntax_finding(ctx, "unexpected token tNL", at.start, at.end)])
+        }
+    }
+    // Keep semantic errors such as duplicate captures, forbidden
+    // assignments and invalid retries independent of the parser cursor.
+    if !msg.starts_with("expected ") && !msg.starts_with("unexpected ") &&
+        !msg.starts_with("could not parse ") { return .None }
+    let at = ctx.syntax.stopped_at ?? return .None
+    let kind = legacy_token_name(ctx, at)
+    if kind == "error" { return .None }
+    let rows: Vec<Diagnostic> = [legacy_token(ctx, at)]
+    legacy_recover(ctx, at, mut rows)
+    .Some(rows)
+}

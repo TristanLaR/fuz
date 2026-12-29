@@ -1,0 +1,175 @@
+namespace sweep.discovery
+
+pub struct Discovery {
+    pub files: Vec<str>
+    pub errors: Vec<str>
+}
+
+// Metadata and tool state that should never be walked as project source.
+// RuboCop's configurable Exclude/Include defaults remain the CLI's job.
+priv fn walk_pruned(name: str) -> bool {
+    match name {
+        ".git" | ".hg" | ".svn" | ".bzr" | ".jj" | ".darcs" | ".blood" => true,
+        _ => false,
+    }
+}
+
+priv fn walk_join(dir: str, name: str) -> str {
+    if dir == "." || dir.is_empty() { return name.clone() }
+    std.path.join(dir, name)
+}
+
+priv fn walk_normalize(path: str) -> str {
+    if path.is_empty() { return "" }
+    std.path.normalize(path)
+}
+
+pub fn ruby_file(path: str) -> bool {
+    let name = walk_basename(path)
+    if name.is_empty() { return false }
+    walk_ruby_extension_name(name) || walk_ruby_filename(name)
+}
+
+priv fn walk_basename(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' && path.byte(start - 1) != '\\' { start -= 1 }
+    if start == end { return "" }
+    path[start..end].clone()
+}
+
+priv fn walk_ruby_extension_name(name: str) -> bool {
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    let .Some(at) = dot else { return false }
+    if at == 0 { return false }
+    // Ruby's File.extname treats names made only of dots as having no extension.
+    let all_dots = true
+    let k: u64 = 0
+    while k < name.len() {
+        if name.byte(k) != '.' { all_dots = false }
+        k += 1
+    }
+    if all_dots { return false }
+    let ext: view str = name[at..name.len()]
+    match ext {
+        ".rb" | ".arb" | ".axlsx" | ".builder" | ".gemfile" | ".gemspec" | ".jb"
+        | ".jbuilder" | ".mspec" | ".opal" | ".pluginspec" | ".podspec" | ".rabl"
+        | ".rake" | ".rbw" | ".ru" | ".ruby" | ".schema" | ".spec" | ".thor" => true,
+        _ => false,
+    }
+}
+
+priv fn walk_ruby_filename(name: str) -> bool {
+    // `**/*Fastfile` matches any basename ending in Fastfile, including Fastfile.
+    if name.ends_with("Fastfile") { return true }
+    match name {
+        ".irbrc" | ".pryrc" | ".simplecov" | "buildfile" | "Appraisals"
+        | "Berksfile" | "Brewfile" | "Buildfile" | "Capfile" | "Dangerfile"
+        | "Deliverfile" | "Fastfile" | "Gemfile" | "Guardfile" | "Jarfile"
+        | "Mavenfile" | "Podfile" | "Puppetfile" | "Rakefile" | "rakefile"
+        | "Schemafile" | "Snapfile" | "Steepfile" | "Thorfile" | "Vagrantfile" => true,
+        _ => false,
+    }
+}
+
+priv fn walk_lstat(path: str, mut errors: Vec<str>) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            errors.push("cannot access $path: ${std.sys.IoKind.message(kind)}")
+            .None
+        },
+    }
+}
+
+priv fn walk_list(dir: str, mut errors: Vec<str>) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            errors.push("cannot read directory $dir: ${std.sys.IoKind.message(kind)}")
+            .None
+        },
+    }
+}
+
+// Follow a symlink only far enough to learn whether its target is a regular
+// file. Directory links are never descended, so link cycles cannot recurse.
+priv fn walk_symlink_target(
+    path: str, report_error: bool, mut errors: Vec<str>
+) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(stat.kind)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if report_error {
+                errors.push("cannot access $path: ${std.sys.IoKind.message(kind)}")
+            }
+            .None
+        },
+    }
+}
+
+/// Walk the given files and directories recursively and return every regular
+/// file found. Symlinks to regular files are included by path, symlinked
+/// directories are never followed, and VCS/Blood metadata directories are
+/// pruned. Results are sorted and deduplicated; unreachable paths and
+/// unreadable directories are reported in `errors` without aborting the walk.
+pub fn walk(paths: Vec<str>) -> Discovery needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let errors: Vec<str> = []
+    let stack: Vec<str> = []
+
+    for raw in paths {
+        if raw.is_empty() {
+            errors.push("empty path")
+            continue
+        }
+        let root = walk_normalize(raw)
+        let lstat = walk_lstat(root, mut errors)
+        let .Some(stat) = lstat else { continue }
+        match stat.kind {
+            std.sys.FileKind.File => files.push(root.clone()),
+            std.sys.FileKind.Dir => stack.push(root.clone()),
+            std.sys.FileKind.Symlink => {
+                let target = walk_symlink_target(root, true, mut errors)
+                if target is .Some(std.sys.FileKind.File) { files.push(root.clone()) }
+            },
+            std.sys.FileKind.Other => (),
+        }
+    }
+
+    while !stack.is_empty() {
+        let dir = stack.pop() ?? "."
+        let listing = walk_list(dir, mut errors)
+        let .Some(entries) = listing else { continue }
+        for entry in entries {
+            let child = walk_join(dir, entry.name)
+            match entry.kind {
+                std.sys.FileKind.File => files.push(child.clone()),
+                std.sys.FileKind.Dir => {
+                    if !walk_pruned(entry.name) { stack.push(child.clone()) }
+                },
+                std.sys.FileKind.Symlink => {
+                    let target = walk_symlink_target(child, false, mut errors)
+                    if target is .Some(std.sys.FileKind.File) { files.push(child.clone()) }
+                },
+                std.sys.FileKind.Other => (),
+            }
+        }
+    }
+
+    files.sort()
+    files.dedup()
+    errors.sort()
+    errors.dedup()
+    Discovery { files, errors }
+}

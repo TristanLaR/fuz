@@ -1,0 +1,986 @@
+namespace sweep
+
+// --- Shared expression helpers for operator cops ----------------------------
+
+priv fn smo_sig_range(ctx: RuleContext, model: SmModel, start: u64, end: u64) -> (u64, u64) {
+    let from = sm_pos_at_or_after(ctx, model, start)
+    let to = sm_pos_at_or_after(ctx, model, end)
+    let f = from
+    while f < to && sm_start(ctx, model, f) < start { f += 1 }
+    let t = to
+    while t > f && sm_end(ctx, model, t - 1) > end { t -= 1 }
+    (f, t)
+}
+
+priv fn smo_is_unary_at(ctx: RuleContext, model: SmModel, pos: u64) -> bool {
+    let t = sm_text(ctx, model, pos)
+    if t == "!" || t == "~" { return true }
+    if t != "+" && t != "-" && t != "*" && t != "&" && t != "::" { return false }
+    if pos == 0 { return true }
+    let prev = sm_text(ctx, model, pos - 1)
+    if sm_is_binary_op(prev) || sm_is_assign_op(prev) { return true }
+    match prev {
+        "(" | "[" | "{" | "," | ";" | "?" | ":" | "=>" | "then" | "do" | "else" | "elsif"
+        | "when" | "in" | "return" | "next" | "break" | "and" | "or" | "not" | "if"
+        | "unless" | "while" | "until" | "rescue" | "ensure" | "begin" | "yield" => true,
+        _ => false,
+    }
+}
+
+// Root binary operator (lowest precedence, rightmost among ties) in a token range.
+priv fn smo_root_op(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let best = SM_NONE
+    let best_prec: u64 = 0
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && sm_is_binary_op(t) {
+            if t == "and" || t == "or" || !smo_is_unary_at(ctx, model, i) {
+                let p = sm_binary_prec(t)
+                if best == SM_NONE || p < best_prec || (p == best_prec) {
+                    best = i
+                    best_prec = p
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn smo_op_method_token_set(t: str) -> bool {
+    match t {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<" | ">>"
+        | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+priv fn smo_is_operator_expr(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    // Whole range wrapped in matching parentheses => begin node.
+    if sm_text(ctx, model, from) == "(" {
+        let close = sm_match_close_pos(ctx, model, from)
+        if close == to - 1 { return false }
+    }
+    // Top-level binary operator?
+    if smo_root_op(ctx, model, from, to) != SM_NONE { return true }
+    // Prefix unary operator.
+    let first = sm_text(ctx, model, from)
+    if (first == "!" || first == "~" || first == "+" || first == "-") && from + 1 < to { return true }
+    // Index expression (method :[]).
+    let last = sm_text(ctx, model, to - 1)
+    if last == "]" {
+        if sm_match_open_pos(ctx, model, to - 1) != SM_NONE {
+            // Must not be preceded by a dot member call like foo.bar[0]? Index still operator method.
+            return true
+        }
+    }
+    // Dot-called operator method.
+    let i = from
+    while i + 1 < to {
+        let t = sm_text(ctx, model, i)
+        if (t == "." || t == "&.") && smo_op_method_token_set(sm_text(ctx, model, i + 1)) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn smo_target_at_least(ctx: RuleContext, need_major: u64, need_minor: u64) -> bool {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "2.7")
+    let dot = raw.find(".") ?? SM_NONE
+    if dot == SM_NONE {
+        let major = std.num.parse_u64(raw) ?? 0
+        return major > need_major
+    }
+    let major = std.num.parse_u64(raw[0..dot]) ?? 0
+    let rest = raw[dot + 1..raw.len()]
+    let mut_e: u64 = 0
+    while mut_e < rest.len() && sm_is_ascii_digit(rest.byte(mut_e)) { mut_e += 1 }
+    let minor = std.num.parse_u64(rest[0..mut_e]) ?? 0
+    major > need_major || (major == need_major && minor >= need_minor)
+}
+
+priv fn smo_trim_sig(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> (u64, u64) {
+    (from, to)
+}
+
+// --- EvenOdd ---------------------------------------------------------------
+
+priv fn smo_int_literal_text(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
+    if to != from + 1 { return "" }
+    let tok = ctx.syntax.tokens[model.sig[from]]
+    if !(tok.kind is .Number) { return "" }
+    if !tok.dynamic { return tok.text.clone() }
+    ""
+}
+
+priv fn check_stylemeta_even_odd(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/EvenOdd"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    let i: u64 = 0
+    while i < model.sig.len() {
+        let t = sm_text(ctx, model, i)
+        if t != "==" && t != "!=" { i += 1; continue }
+        if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+        let prec = sm_binary_prec(t)
+        let left_start = sm_binary_left_start(ctx, model, i, prec)
+        let right_end = sm_binary_right_end(ctx, model, i, prec)
+        if left_start == SM_NONE || right_end == SM_NONE || right_end < i + 1 || left_start >= i { i += 1; continue }
+        let arg_text = smo_int_literal_text(ctx, model, i + 1, right_end + 1)
+        if arg_text != "0" && arg_text != "1" { i += 1; continue }
+        // Left operand must be `base % 2` possibly wrapped in one begin.
+        let mut_lf = left_start
+        let mut_lt = i
+        if mut_lf < mut_lt && sm_text(ctx, model, mut_lf) == "(" {
+            let close = sm_match_close_pos(ctx, model, mut_lf)
+            if close == mut_lt - 1 { mut_lf += 1; mut_lt -= 1 }
+        }
+        if mut_lt <= mut_lf { i += 1; continue }
+        let root = smo_root_op(ctx, model, mut_lf, mut_lt)
+        if root == SM_NONE || sm_text(ctx, model, root) != "%" { i += 1; continue }
+        let mod_rhs_text = smo_int_literal_text(ctx, model, root + 1, mut_lt)
+        if mod_rhs_text != "2" { i += 1; continue }
+        let base_from = mut_lf
+        let base_to = root
+        if base_to <= base_from { i += 1; continue }
+        let base_src = sm_slice(ctx, model, base_from, base_to)
+        let mut_method = ""
+        if arg_text == "0" {
+            mut_method = if t == "==" { "even" } else { "odd" }
+        } else {
+            mut_method = if t == "==" { "odd" } else { "even" }
+        }
+        let index_receiver = base_src.ends_with("]") && smo_root_op(ctx, model, base_from, base_to) == SM_NONE &&
+            !smo_is_unary_at(ctx, model, base_from)
+        let needs_parens = !index_receiver && smo_is_operator_expr(ctx, model, base_from, base_to)
+        let recv = if needs_parens { "(${base_src})" } else { base_src.clone() }
+        let replacement = "${recv}.${mut_method}?"
+        let message = "Replace with `Integer#${mut_method}?`."
+        let ns = sm_start(ctx, model, left_start)
+        let ne = sm_end(ctx, model, right_end)
+        out.push(Diagnostic.fix(code, message, ns, ne, replacement))
+        i += 1
+    }
+}
+
+// --- BitwisePredicate ------------------------------------------------------
+
+@derive(Copy)
+priv struct SmoBitParts {
+    ok: bool = false
+    lhs_s: u64 = 0
+    lhs_e: u64 = 0
+    rhs_s: u64 = 0
+    rhs_e: u64 = 0
+}
+
+priv fn smo_bitwise_parts(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> SmoBitParts {
+    let bad = SmoBitParts { ok: false }
+    if from >= to { return bad }
+    // Strip one begin wrapper.
+    let mut_f = from
+    let mut_t = to
+    if sm_text(ctx, model, mut_f) == "(" {
+        let close = sm_match_close_pos(ctx, model, mut_f)
+        if close != mut_t - 1 { return bad }
+        mut_f += 1
+        mut_t -= 1
+    }
+    if mut_f >= mut_t { return bad }
+    let root = smo_root_op(ctx, model, mut_f, mut_t)
+    if root == SM_NONE || sm_text(ctx, model, root) != "&" { return bad }
+    if root <= mut_f || root + 1 >= mut_t { return bad }
+    SmoBitParts { ok: true, lhs_s: mut_f, lhs_e: root, rhs_s: root + 1, rhs_e: mut_t }
+}
+
+priv fn smo_bitwise_candidate_span(ctx: RuleContext, model: SmModel, start: u64, end: u64) -> bool {
+    let (from, to) = smo_sig_range(ctx, model, start, end)
+    if from >= to { return false }
+    // Method predicate on parenthesized bit operation.
+    let last = to - 1
+    let last_t = sm_text(ctx, model, last)
+    if last_t == "positive?" || last_t == "zero?" {
+        if last == from { return false }
+        let dot = last - 1
+        if sm_text(ctx, model, dot) != "." && sm_text(ctx, model, dot) != "&." { return false }
+        let parts = smo_bitwise_parts(ctx, model, from, dot)
+        return parts.ok
+    }
+    // Comparison bit operation ==/ > 0 or == flags.
+    if to == from + 2 { return false }
+    // Find comparison operator token at top level.
+    let i = from
+    let depth: u64 = 0
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && (t == "==" || t == ">") {
+            let parts = smo_bitwise_parts(ctx, model, from, i)
+            if parts.ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_stylemeta_bitwise_predicate(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/BitwisePredicate"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    // Method forms.
+    for call in ctx.syntax.calls {
+        if call.kind != .Send && call.kind != .SafeSend { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel != "positive?" && sel != "zero?" { continue }
+        if !call.arguments.is_empty() || call.block.is_some() { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let (from, to) = smo_sig_range(ctx, model, recv.start, recv.end)
+        let parts = smo_bitwise_parts(ctx, model, from, to)
+        if !parts.ok { continue }
+        let lhs = sm_slice(ctx, model, parts.lhs_s, parts.lhs_e)
+        let rhs = sm_slice(ctx, model, parts.rhs_s, parts.rhs_e)
+        let preferred_method = if sel == "positive?" { "anybits?" } else { "nobits?" }
+        let preferred = "${lhs}.${preferred_method}(${rhs})"
+        let message = "Replace with `$preferred` for comparison with bit flags."
+        out.push(sm_unsafe_edit(code, message, call.span.start, call.span.end,
+                                call.span.start, call.span.end, preferred))
+    }
+    // Comparison forms.
+    let i: u64 = 0
+    while i < model.sig.len() {
+        let t = sm_text(ctx, model, i)
+        if t != "==" && t != "!=" && t != ">" && t != ">=" { i += 1; continue }
+        if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+        let prec = sm_binary_prec(t)
+        let left_start = sm_binary_left_start(ctx, model, i, prec)
+        let right_end = sm_binary_right_end(ctx, model, i, prec)
+        if left_start == SM_NONE || right_end == SM_NONE || left_start >= i { i += 1; continue }
+        let (lf, lt) = (left_start, i)
+        let (rf, rt) = (i + 1, right_end + 1)
+        let parts = smo_bitwise_parts(ctx, model, lf, lt)
+        if !parts.ok { i += 1; continue }
+        let lhs = sm_slice(ctx, model, parts.lhs_s, parts.lhs_e)
+        let rhs = sm_slice(ctx, model, parts.rhs_s, parts.rhs_e)
+        let arg_src = sm_slice(ctx, model, rf, rt)
+        let arg_text = smo_int_literal_text(ctx, model, rf, rt)
+        let wrapped_begin = sm_text(ctx, model, lf) == "("
+        let mut_preferred = ""
+        if t == "==" && arg_text == "0" {
+            mut_preferred = "${lhs}.nobits?(${rhs})"
+        } else if t == "==" && wrapped_begin && (arg_src == lhs || arg_src == rhs) {
+            if arg_src == lhs { mut_preferred = "${rhs}.allbits?(${lhs})" }
+            else { mut_preferred = "${lhs}.allbits?(${rhs})" }
+        } else if t == "!=" && arg_text == "0" {
+            mut_preferred = "${lhs}.anybits?(${rhs})"
+        } else if t == ">" && arg_text == "0" {
+            mut_preferred = "${lhs}.anybits?(${rhs})"
+        } else if t == ">=" && arg_text == "1" {
+            mut_preferred = "${lhs}.anybits?(${rhs})"
+        } else {
+            i += 1
+            continue
+        }
+        let message = "Replace with `$mut_preferred` for comparison with bit flags."
+        let ns = sm_start(ctx, model, lf)
+        let ne = sm_end(ctx, model, right_end)
+        out.push(sm_unsafe_edit(code, message, ns, ne, ns, ne, mut_preferred))
+        i += 1
+    }
+}
+
+// --- ComparableBetween -----------------------------------------------------
+
+@derive(Copy)
+priv struct SmoCmpSide {
+    ok: bool = false
+    kind: u64 = 0 // 0 = lower bound, 1 = upper bound
+    value_s: u64 = 0
+    value_e: u64 = 0
+    bound_s: u64 = 0
+    bound_e: u64 = 0
+}
+
+priv fn smo_cmp_side(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> SmoCmpSide {
+    let bad = SmoCmpSide { ok: false }
+    if from >= to { return bad }
+    let root = smo_root_op(ctx, model, from, to)
+    if root == SM_NONE { return bad }
+    let op = sm_text(ctx, model, root)
+    if op != ">=" && op != "<=" { return bad }
+    if root <= from || root + 1 >= to { return bad }
+    if op == ">=" {
+        return SmoCmpSide { ok: true, kind: 0, value_s: from, value_e: root, bound_s: root + 1, bound_e: to }
+    }
+    return SmoCmpSide { ok: true, kind: 1, value_s: from, value_e: root, bound_s: root + 1, bound_e: to }
+}
+
+priv fn smo_cmp_other(side: SmoCmpSide) -> SmoCmpSide {
+    if !side.ok { return side }
+    if side.kind == 0 {
+        return SmoCmpSide { ok: true, kind: 1, value_s: side.bound_s, value_e: side.bound_e,
+                            bound_s: side.value_s, bound_e: side.value_e }
+    }
+    SmoCmpSide { ok: true, kind: 0, value_s: side.bound_s, value_e: side.bound_e,
+                 bound_s: side.value_s, bound_e: side.value_e }
+}
+
+priv fn check_stylemeta_comparable_between(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/ComparableBetween"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    let i: u64 = 0
+    while i < model.sig.len() {
+        let t = sm_text(ctx, model, i)
+        if t != "&&" && t != "and" { i += 1; continue }
+        if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+        let prec = sm_binary_prec(t)
+        let left_start = sm_binary_left_start(ctx, model, i, prec)
+        let right_end = sm_binary_right_end(ctx, model, i, prec)
+        if left_start == SM_NONE || right_end == SM_NONE || left_start >= i || right_end <= i { i += 1; continue }
+        let left = smo_cmp_side(ctx, model, left_start, i)
+        let right = smo_cmp_side(ctx, model, i + 1, right_end + 1)
+        if !left.ok || !right.ok { i += 1; continue }
+        let left_alt = smo_cmp_other(left)
+        let right_alt = smo_cmp_other(right)
+        let mut_ok = false
+        let mut_value = SmoCmpSide { ok: false }
+        // min_first: left lower + right upper
+        let l_lower = if left.kind == 0 { left } else { left_alt }
+        let r_upper = if right.kind == 1 { right } else { right_alt }
+        let l_upper = if left.kind == 1 { left } else { left_alt }
+        let r_lower = if right.kind == 0 { right } else { right_alt }
+        if sm_slice(ctx, model, l_lower.value_s, l_lower.value_e) == sm_slice(ctx, model, r_upper.value_s, r_upper.value_e) {
+            mut_ok = true
+            mut_value = l_lower
+            // min/max needed below
+        } else if sm_slice(ctx, model, l_upper.value_s, l_upper.value_e) == sm_slice(ctx, model, r_lower.value_s, r_lower.value_e) {
+            mut_ok = true
+            mut_value = l_upper
+        }
+        if !mut_ok { i += 1; continue }
+        let mut_value_src = sm_slice(ctx, model, mut_value.value_s, mut_value.value_e)
+        let mut_min = ""
+        let mut_max = ""
+        if sm_slice(ctx, model, l_lower.value_s, l_lower.value_e) == mut_value_src
+            && sm_slice(ctx, model, r_upper.value_s, r_upper.value_e) == mut_value_src {
+            mut_min = sm_slice(ctx, model, l_lower.bound_s, l_lower.bound_e)
+            mut_max = sm_slice(ctx, model, r_upper.bound_s, r_upper.bound_e)
+        } else {
+            mut_min = sm_slice(ctx, model, r_lower.bound_s, r_lower.bound_e)
+            mut_max = sm_slice(ctx, model, l_upper.bound_s, l_upper.bound_e)
+        }
+        let prefer = "${mut_value_src}.between?(${mut_min}, ${mut_max})"
+        let message = "Prefer `$prefer` over logical comparison."
+        let ns = sm_start(ctx, model, left_start)
+        let ne = sm_end(ctx, model, right_end)
+        out.push(sm_unsafe_edit(code, message, ns, ne, ns, ne, prefer))
+        i += 1
+    }
+}
+
+// --- SelfAssignment --------------------------------------------------------
+
+priv fn smo_target_text_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    if b == '@' {
+        if s.len() > 1 && s.byte(1) == '@' { return s.len() > 2 }
+        return s.len() > 1
+    }
+    if b == '$' { return false }
+    if sm_is_ascii_lower(b) || b == '_' { return !s.ends_with("?") && !s.ends_with("!") }
+    false
+}
+
+priv fn smo_rhs_op_root(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    smo_root_op(ctx, model, from, to)
+}
+
+priv fn check_stylemeta_self_assignment(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/SelfAssignment"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    for body in ctx.syntax.bodies {
+        for stmt in body.statements {
+        let (from, to) = smo_sig_range(ctx, model, stmt.expression.start, stmt.expression.end)
+        if from + 2 >= to { continue }
+        if sm_text(ctx, model, from + 1) != "=" { continue }
+        let target = sm_slice(ctx, model, from, from + 1)
+        if !smo_target_text_ok(target) { continue }
+        // Ensure only one token before '='.
+        if from + 1 >= to { continue }
+        let rhs_from = from + 2
+        let rhs_to = to
+        if rhs_from >= rhs_to { continue }
+        // Unwrap single parenthesized expressions.
+        let mut_uf = rhs_from
+        let mut_ut = rhs_to
+        loop {
+            if mut_uf < mut_ut && sm_text(ctx, model, mut_uf) == "(" {
+                let close = sm_match_close_pos(ctx, model, mut_uf)
+                if close == mut_ut - 1 {
+                    mut_uf += 1
+                    mut_ut -= 1
+                    continue
+                }
+            }
+            break
+        }
+        if mut_uf >= mut_ut { continue }
+        if smm_find_ternary(ctx, sm_start(ctx, model, mut_uf), sm_end(ctx, model, mut_ut - 1)).0 { continue }
+        let rhs_root = smo_rhs_op_root(ctx, model, mut_uf, mut_ut)
+        let mut_hit = false
+        let mut_operator = ""
+        let mut_new_rhs = ""
+        if rhs_root != SM_NONE {
+            let op = sm_text(ctx, model, rhs_root)
+            if sm_is_binary_op(op) && op != "&&" && op != "||" && op != "and" && op != "or" && op != "**" || op == "**" {
+                // OPS set: + - * ** / % ^ << >> | &
+                if op == "+" || op == "-" || op == "*" || op == "**" || op == "/" || op == "%"
+                    || op == "^" || op == "<<" || op == ">>" || op == "|" || op == "&" {
+                    if rhs_root > mut_uf && rhs_root + 1 < mut_ut {
+                        let recv_src = sm_slice(ctx, model, mut_uf, rhs_root)
+                        if recv_src == target {
+                            mut_hit = true
+                            mut_operator = op.to_owned()
+                            mut_new_rhs = sm_slice(ctx, model, rhs_root + 1, mut_ut)
+                        }
+                    }
+                }
+            } else if op == "&&" || op == "||" {
+                if rhs_root > mut_uf && rhs_root + 1 < mut_ut {
+                    let recv_src = sm_slice(ctx, model, mut_uf, rhs_root)
+                    if recv_src == target && (op == "&&" || op == "||" || op == "and" || op == "or") {
+                        mut_hit = true
+                        mut_operator = op.to_owned()
+                        mut_new_rhs = sm_slice(ctx, model, rhs_root + 1, mut_ut)
+                    }
+                }
+            }
+        }
+        if !mut_hit { continue }
+        let message = "Use self-assignment shorthand `${mut_operator}=`."
+        let eq_start = sm_start(ctx, model, from + 1)
+        let expr_start = sm_start(ctx, model, rhs_from)
+        let expr_end = sm_end(ctx, model, rhs_to - 1)
+        let edits: Vec<SmEdit> = []
+        edits.push(SmEdit { start: eq_start, end: eq_start, replacement: mut_operator })
+        edits.push(SmEdit { start: expr_start, end: expr_end, replacement: mut_new_rhs })
+        let node_start = sm_start(ctx, model, from)
+        let node_end = expr_end
+        out.push(sm_combined_diag(code, message, node_start, node_end, ctx.source, edits, true))
+        }
+    }
+}
+
+// --- ZeroLengthPredicate ---------------------------------------------------
+
+@derive(Copy)
+priv struct SmoLengthCall {
+    ok: bool = false
+    recv_s: u64 = 0
+    recv_e: u64 = 0
+    sel_s: u64 = 0
+    sel_e: u64 = 0
+    dot_s: u64 = 0
+    dot_e: u64 = 0
+    safe: bool = false
+}
+
+priv fn smo_find_length_call(ctx: RuleContext, start: u64, end: u64) -> SmoLengthCall {
+    let bad = SmoLengthCall { ok: false }
+    for call in ctx.syntax.calls {
+        if call.span.start != start || call.span.end != end { continue }
+        if call.kind != .Send && call.kind != .SafeSend { continue }
+        if !call.arguments.is_empty() || call.block.is_some() { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel != "length" && sel != "size" { continue }
+        let .Some(r) = call.receiver else { continue }
+        return SmoLengthCall { ok: true, recv_s: r.start, recv_e: r.end,
+            sel_s: call.selector.start, sel_e: call.selector.end,
+            dot_s: r.end, dot_e: call.selector.start, safe: call.kind == .SafeSend }
+    }
+    bad
+}
+
+priv fn smo_non_polymorphic(ctx: RuleContext, recv_s: u64, recv_e: u64) -> bool {
+    let text = ctx.source[recv_s..recv_e].trim()
+    let prefixes: Vec<str> = []
+    prefixes.push("File.stat(")
+    prefixes.push("::File.stat(")
+    prefixes.push("File.new(")
+    prefixes.push("::File.new(")
+    prefixes.push("File.open(")
+    prefixes.push("::File.open(")
+    prefixes.push("Tempfile.new(")
+    prefixes.push("::Tempfile.new(")
+    prefixes.push("Tempfile.open(")
+    prefixes.push("::Tempfile.open(")
+    prefixes.push("StringIO.new(")
+    prefixes.push("::StringIO.new(")
+    prefixes.push("StringIO.open(")
+    prefixes.push("::StringIO.open(")
+    prefixes.push("File::Stat.new(")
+    prefixes.push("::File::Stat.new(")
+    for p in prefixes {
+        if text.starts_with(p) || text == p[0..p.len() - 1] { return true }
+    }
+    false
+}
+
+priv fn smo_zero_length_predicate(ctx: RuleContext, model: SmModel, code: str,
+                                  length: SmoLengthCall, parent_start: u64, parent_end: u64,
+                                  mut out: Vec<Diagnostic>) {
+    if smo_non_polymorphic(ctx, length.recv_s, length.recv_e) { return }
+    let offense_start = length.sel_s
+    let offense_end = parent_end
+    let current = ctx.source[offense_start..offense_end].clone()
+    let message = "Use `empty?` instead of `$current`."
+    out.push(sm_unsafe_edit(code, message, offense_start, offense_end,
+                            offense_start, offense_end, "empty?"))
+}
+
+priv fn smo_zero_len_match_len_call(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> Option<SmoLengthCall> {
+    if from >= to { return .None }
+    let s = sm_start(ctx, model, from)
+    let e = sm_end(ctx, model, to - 1)
+    let lc = smo_find_length_call(ctx, s, e)
+    if lc.ok { return .Some(lc) }
+    .None
+}
+
+priv fn smo_cmp_literal(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
+    return smo_int_literal_text(ctx, model, from, to)
+}
+
+priv fn smo_zero_length_comparison_emit(ctx: RuleContext, model: SmModel, code: str,
+                                        from: u64, to: u64, op_pos: u64,
+                                        mut out: Vec<Diagnostic>) {
+    let op = sm_text(ctx, model, op_pos)
+    let lf = from
+    let lt = op_pos
+    let rf = op_pos + 1
+    let rt = to
+    if lf >= lt || rf >= rt { return }
+    let left_lit = smo_cmp_literal(ctx, model, lf, lt)
+    let right_lit = smo_cmp_literal(ctx, model, rf, rt)
+    let left_lc = smo_find_length_call(ctx, sm_start(ctx, model, lf), sm_end(ctx, model, lt - 1))
+    let right_lc = smo_find_length_call(ctx, sm_start(ctx, model, rf), sm_end(ctx, model, rt - 1))
+    let mut_kind: i64 = -1 // 0 zero, 1 nonzero
+    let mut_lc = SmoLengthCall { ok: false }
+    let mut_lhs = ""
+    let mut_rhs = ""
+    // Match the capture order of RuboCop node patterns.
+    if left_lc.ok && right_lit == "0" && op == "==" {
+        mut_kind = 0; mut_lc = left_lc; mut_lhs = ctx.source[left_lc.sel_s..left_lc.sel_e].clone(); mut_rhs = "0"
+    } else if left_lit == "0" && right_lc.ok && op == "==" {
+        mut_kind = 0; mut_lc = right_lc; mut_lhs = "0"; mut_rhs = ctx.source[right_lc.sel_s..right_lc.sel_e].clone()
+    } else if left_lc.ok && right_lit == "1" && op == "<" {
+        mut_kind = 0; mut_lc = left_lc; mut_lhs = ctx.source[left_lc.sel_s..left_lc.sel_e].clone(); mut_rhs = "1"
+    } else if left_lit == "1" && right_lc.ok && op == ">" {
+        mut_kind = 0; mut_lc = right_lc; mut_lhs = "1"; mut_rhs = ctx.source[right_lc.sel_s..right_lc.sel_e].clone()
+    } else if left_lc.ok && right_lit == "0" && (op == ">" || op == "!=") {
+        if left_lc.safe { return }
+        mut_kind = 1; mut_lc = left_lc; mut_lhs = ctx.source[left_lc.sel_s..left_lc.sel_e].clone(); mut_rhs = "0"
+    } else if left_lit == "0" && right_lc.ok && (op == "<" || op == "!=") {
+        if right_lc.safe { return }
+        mut_kind = 1; mut_lc = right_lc; mut_lhs = "0"; mut_rhs = ctx.source[right_lc.sel_s..right_lc.sel_e].clone()
+    } else {
+        return
+    }
+    if smo_non_polymorphic(ctx, mut_lc.recv_s, mut_lc.recv_e) { return }
+    let node_s = sm_start(ctx, model, from)
+    let node_e = sm_end(ctx, model, to - 1)
+    let recv_src = ctx.source[mut_lc.recv_s..mut_lc.recv_e]
+    let dot_src = ctx.source[mut_lc.dot_s..mut_lc.dot_e]
+    let current = "${mut_lhs} ${op} ${mut_rhs}"
+    let replacement = if mut_kind == 0 {
+        "${recv_src}${dot_src}empty?"
+    } else {
+        "!${recv_src}${dot_src}empty?"
+    }
+    let message = if mut_kind == 0 {
+        "Use `empty?` instead of `$current`."
+    } else {
+        "Use `!empty?` instead of `$current`."
+    }
+    out.push(sm_unsafe_edit(code, message, node_s, node_e, node_s, node_e, replacement))
+}
+
+priv fn check_stylemeta_zero_length_predicate(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/ZeroLengthPredicate"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    // `.zero?` on a length/size call.
+    for call in ctx.syntax.calls {
+        if call.kind != .Send && call.kind != .SafeSend { continue }
+        if ctx.selector(call) != "zero?" { continue }
+        if !call.arguments.is_empty() || call.block.is_some() { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let lc = smo_find_length_call(ctx, recv.start, recv.end)
+        if !lc.ok { continue }
+        smo_zero_length_predicate(ctx, model, code, lc, call.span.start, call.span.end, mut out)
+    }
+    // Comparison forms.
+    let i: u64 = 0
+    while i < model.sig.len() {
+        let t = sm_text(ctx, model, i)
+        if t != "==" && t != "<" && t != ">" && t != "!=" { i += 1; continue }
+        if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+        let prec = sm_binary_prec(t)
+        let left_start = sm_binary_left_start(ctx, model, i, prec)
+        let right_end = sm_binary_right_end(ctx, model, i, prec)
+        if left_start == SM_NONE || right_end == SM_NONE || left_start >= i || right_end < i + 1 { i += 1; continue }
+        smo_zero_length_comparison_emit(ctx, model, code, left_start, right_end + 1, i, mut out)
+        i += 1
+    }
+}
+
+// --- FloatDivision ---------------------------------------------------------
+
+@derive(Copy)
+priv struct SmoToF {
+    ok: bool = false
+    recv_s: u64 = 0
+    recv_e: u64 = 0
+    sel_s: u64 = 0
+    sel_e: u64 = 0
+}
+
+priv fn smo_to_f_call(ctx: RuleContext, start: u64, end: u64) -> SmoToF {
+    let bad = SmoToF { ok: false }
+    for call in ctx.syntax.calls {
+        if call.span.start != start || call.span.end != end { continue }
+        if call.kind != .Send { continue }
+        if ctx.selector(call) != "to_f" { continue }
+        if !call.arguments.is_empty() || call.block.is_some() { continue }
+        let .Some(r) = call.receiver else { continue }
+        return SmoToF { ok: true, recv_s: r.start, recv_e: r.end,
+                        sel_s: call.selector.start, sel_e: call.selector.end }
+    }
+    bad
+}
+
+priv fn smo_regexp_last_match(ctx: RuleContext, start: u64, end: u64) -> bool {
+    let text = ctx.source[start..end].trim()
+    if text.is_empty() { return false }
+    if text.byte(0) == '$' && text.len() > 1 {
+        let mut_digits = true
+        let i: u64 = 1
+        while i < text.len() {
+            if !sm_is_ascii_digit(text.byte(i)) { mut_digits = false }
+            i += 1
+        }
+        if mut_digits { return true }
+    }
+    // Regexp.last_match(int) / ::Regexp.last_match(int)
+    let model = sm_build(ctx)
+    let (from, to) = smo_sig_range(ctx, model, start, end)
+    let mut_p = from
+    if mut_p < to && sm_text(ctx, model, mut_p) == "::" { mut_p += 1 }
+    if mut_p >= to || sm_text(ctx, model, mut_p) != "Regexp" { return false }
+    mut_p += 1
+    if mut_p + 1 < to && sm_text(ctx, model, mut_p) == "." && sm_text(ctx, model, mut_p + 1) == "last_match" {
+        mut_p += 2
+    } else { return false }
+    if mut_p < to && sm_text(ctx, model, mut_p) == "(" {
+        let close = sm_match_close_pos(ctx, model, mut_p)
+        if close == to - 1 && close == mut_p + 2 {
+            let tok = ctx.syntax.tokens[model.sig[mut_p + 1]]
+            if tok.kind is .Number { return true }
+        }
+        return false
+    }
+    if mut_p + 1 == to {
+        let tok = ctx.syntax.tokens[model.sig[mut_p]]
+        if tok.kind is .Number { return true }
+    }
+    false
+}
+
+priv fn smo_comment_in_range(ctx: RuleContext, start: u64, end: u64) -> bool {
+    for c in ctx.syntax.comments {
+        if c.start >= start && c.end <= end { return true }
+    }
+    false
+}
+
+priv fn smo_paren_whole(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    if sm_text(ctx, model, from) != "(" { return false }
+    return sm_match_close_pos(ctx, model, from) == to - 1
+}
+
+priv fn check_stylemeta_float_division(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/FloatDivision"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "single_coerce")
+    let model = sm_build(ctx)
+    let i: u64 = 0
+    while i < model.sig.len() {
+        if sm_text(ctx, model, i) != "/" { i += 1; continue }
+        if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+        let prec = sm_binary_prec("/")
+        let left_start = sm_binary_left_start(ctx, model, i, prec)
+        let right_end = sm_binary_right_end(ctx, model, i, prec)
+        if left_start == SM_NONE || right_end == SM_NONE || left_start >= i || right_end < i + 1 { i += 1; continue }
+        let lf = left_start
+        let lt = i
+        let rf = i + 1
+        let rt = right_end + 1
+        let left_s = sm_start(ctx, model, lf)
+        let left_e = sm_end(ctx, model, lt - 1)
+        let right_s = sm_start(ctx, model, rf)
+        let right_e = sm_end(ctx, model, rt - 1)
+        let ltof = smo_to_f_call(ctx, left_s, left_e)
+        let rtof = smo_to_f_call(ctx, right_s, right_e)
+        // Regexp.last_match exceptions.
+        if ltof.ok && smo_regexp_last_match(ctx, ltof.recv_s, ltof.recv_e) { i += 1; continue }
+        if rtof.ok && smo_regexp_last_match(ctx, rtof.recv_s, rtof.recv_e) { i += 1; continue }
+        let left_tof = ltof.ok
+        let right_tof = rtof.ok
+        let mut_hit = false
+        if style == "left_coerce" { mut_hit = right_tof }
+        else if style == "right_coerce" { mut_hit = left_tof }
+        else if style == "single_coerce" { mut_hit = left_tof && right_tof }
+        else if style == "fdiv" { mut_hit = left_tof || right_tof }
+        else { mut_hit = false }
+        if !mut_hit { i += 1; continue }
+        // Comments near fdiv operator or removed to_f calls.
+        if style == "fdiv" {
+            if smo_comment_in_range(ctx, left_e, right_s) { i += 1; continue }
+        }
+        let mut_comment = false
+        if style == "left_coerce" || style == "single_coerce" {
+            if rtof.ok && smo_comment_in_range(ctx, rtof.recv_e, rtof.sel_s) { mut_comment = true }
+        } else if style == "right_coerce" {
+            if ltof.ok && smo_comment_in_range(ctx, ltof.recv_e, ltof.sel_s) { mut_comment = true }
+        } else if style == "fdiv" {
+            if ltof.ok && smo_comment_in_range(ctx, ltof.recv_e, ltof.sel_s) { mut_comment = true }
+            if rtof.ok && smo_comment_in_range(ctx, rtof.recv_e, rtof.sel_s) { mut_comment = true }
+        }
+        if mut_comment { i += 1; continue }
+        let message = if style == "left_coerce" { "Prefer using `.to_f` on the left side." }
+            else if style == "right_coerce" { "Prefer using `.to_f` on the right side." }
+            else if style == "single_coerce" { "Prefer using `.to_f` on one side only." }
+            else { "Prefer using `fdiv` for float divisions." }
+        let edits: Vec<SmEdit> = []
+        if style == "left_coerce" || style == "single_coerce" {
+            if !left_tof { edits.push(SmEdit { start: left_e, end: left_e, replacement: ".to_f" }) }
+            if rtof.ok { edits.push(SmEdit { start: rtof.recv_e, end: rtof.sel_e, replacement: "" }) }
+        } else if style == "right_coerce" {
+            if ltof.ok { edits.push(SmEdit { start: ltof.recv_e, end: ltof.sel_e, replacement: "" }) }
+            if !right_tof { edits.push(SmEdit { start: right_e, end: right_e, replacement: ".to_f" }) }
+        } else if style == "fdiv" {
+            if ltof.ok { edits.push(SmEdit { start: ltof.recv_e, end: ltof.sel_e, replacement: "" }) }
+            let arg_paren = smo_paren_whole(ctx, model, rf, rt)
+            let repl = if arg_paren { ".fdiv" } else { ".fdiv(" }
+            edits.push(SmEdit { start: left_e, end: right_s, replacement: repl })
+            if rtof.ok { edits.push(SmEdit { start: rtof.recv_e, end: rtof.sel_e, replacement: "" }) }
+            if !arg_paren { edits.push(SmEdit { start: right_e, end: right_e, replacement: ")" }) }
+        }
+        let node_s = left_s
+        let node_e = right_e
+        out.push(sm_combined_diag(code, message, node_s, node_e, ctx.source, edits, false))
+        i += 1
+    }
+}
+
+// --- NumericPredicate ------------------------------------------------------
+
+priv fn smo_gvar_text(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if to != from + 1 { return false }
+    let t = sm_text(ctx, model, from)
+    t.starts_with("$")
+}
+
+priv fn smo_allowed_method_name(ctx: RuleContext, code: str, name: str) -> bool {
+    let methods = if ctx.options.contains("$code.AllowedMethods") { ctx.values(code, "AllowedMethods") } else { [] }
+    if methods.contains(name.clone()) { return true }
+    let patterns = if ctx.options.contains("$code.AllowedPatterns") { ctx.values(code, "AllowedPatterns") } else { [] }
+    for pat in patterns {
+        if pat.is_empty() { continue }
+        if sm_regex_match(pat, name) { return true }
+    }
+    false
+}
+
+priv fn smo_allowed_ancestor(ctx: RuleContext, code: str, node_s: u64, node_e: u64) -> bool {
+    for call in ctx.syntax.calls {
+        let sel = ctx.selector(call).to_owned()
+        let mut_contains = call.span.start <= node_s && call.span.end >= node_e
+        if !mut_contains {
+            if call.block is .Some(b) { mut_contains = b.start <= node_s && b.end >= node_e }
+        }
+        if !mut_contains { continue }
+        if call.span.start == node_s && call.span.end == node_e { continue }
+        if smo_allowed_method_name(ctx, code, sel) { return true }
+    }
+    false
+}
+
+priv fn smo_numeric_operator_method_ctx(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    // A block receiver is not an operator send, even when its parameters
+    // or body contain operators.
+    if from < to {
+        let last = sm_text(ctx, model, to - 1)
+        if last == "end" || last == "}" {
+            let start = sm_start(ctx, model, from)
+            let end = sm_end(ctx, model, to - 1)
+            for call in ctx.syntax.calls {
+                if call.span.start != start { continue }
+                if call.block is .Some(block) {
+                    if block.end == end { return false }
+                }
+            }
+        }
+    }
+    return smo_is_operator_expr(ctx, model, from, to)
+}
+
+priv fn smo_bitwise_config_enabled(ctx: RuleContext) -> bool {
+    if !smo_target_at_least(ctx, 2, 5) { return false }
+    // Pending is truthy for RuboCop's cross-cop check, independent of --only.
+    let default_on = !ctx.flag("AllCops", "DisabledByDefault", false)
+    ctx.flag("Style/BitwisePredicate", "Enabled", ctx.flag("Style", "Enabled", default_on))
+}
+
+priv struct SmoNumericMatch {
+    node_s: u64 = 0
+    node_e: u64 = 0
+    message: str = ""
+    replacement: str = ""
+}
+
+priv fn smo_integer_zero(raw: str) -> bool {
+    if raw.is_empty() || raw.byte(0) != '0' || raw.byte(raw.len() - 1) != '0' { return false }
+    let i: u64 = 1
+    if raw.len() > 2 && raw.byte(1) < 128 && "xXoObBdD".contains(raw[1..2]) { i += 1 }
+    while i < raw.len() {
+        if raw.byte(i) != '0' && raw.byte(i) != '_' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_stylemeta_numeric_predicate(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/NumericPredicate"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "predicate")
+    let model = sm_build(ctx)
+    let matches: Vec<SmoNumericMatch> = []
+    if style == "predicate" {
+        // comparison forms
+        let i: u64 = 0
+        while i < model.sig.len() {
+            let t = sm_text(ctx, model, i)
+            if t != "==" && t != ">" && t != "<" { i += 1; continue }
+            if smo_is_unary_at(ctx, model, i) { i += 1; continue }
+            let prec = sm_binary_prec(t)
+            let left_start = sm_binary_left_start(ctx, model, i, prec)
+            let right_end = sm_binary_right_end(ctx, model, i, prec)
+            if left_start == SM_NONE || right_end == SM_NONE || left_start >= i || right_end < i + 1 { i += 1; continue }
+            let lf = left_start
+            let lt = i
+            let rf = i + 1
+            let rt = right_end + 1
+            let left_lit = smo_int_literal_text(ctx, model, lf, lt)
+            let right_lit = smo_int_literal_text(ctx, model, rf, rt)
+            let mut_numeric_s: u64 = 0
+            let mut_numeric_e: u64 = 0
+            let mut_op = t.to_owned()
+            let mut_hit = false
+            if smo_integer_zero(right_lit) && !smo_gvar_text(ctx, model, lf, lt) {
+                mut_hit = true
+                mut_numeric_s = lf
+                mut_numeric_e = lt
+                mut_op = t.to_owned()
+            } else if smo_integer_zero(left_lit) && !smo_gvar_text(ctx, model, rf, rt) {
+                mut_hit = true
+                mut_numeric_s = rf
+                mut_numeric_e = rt
+                // inverted: swap > and <
+                if t == ">" { mut_op = "<" } else if t == "<" { mut_op = ">" } else { mut_op = t.to_owned() }
+            }
+            if !mut_hit { i += 1; continue }
+            if (mut_op == ">" || mut_op == "<") && !smo_target_at_least(ctx, 2, 3) { i += 1; continue }
+            let node_s = sm_start(ctx, model, lf)
+            let node_e = sm_end(ctx, model, rt - 1)
+            if smo_bitwise_config_enabled(ctx) && smo_bitwise_candidate_span(ctx, model, node_s, node_e) { i += 1; continue }
+            if smo_allowed_method_name(ctx, code, t) { i += 1; continue }
+            if smo_allowed_ancestor(ctx, code, node_s, node_e) { i += 1; continue }
+            let numeric_src = sm_slice(ctx, model, mut_numeric_s, mut_numeric_e)
+            let parens = smo_numeric_operator_method_ctx(ctx, model, mut_numeric_s, mut_numeric_e)
+            let base = if parens { "(${numeric_src})" } else { numeric_src }
+            let method = if mut_op == "==" { "zero?" } else if mut_op == ">" { "positive?" } else { "negative?" }
+            let replacement = "${base}.${method}"
+            let node_src = ctx.source[node_s..node_e]
+            let message = "Use `$replacement` instead of `$node_src`."
+            matches.push(SmoNumericMatch { node_s, node_e, message, replacement })
+            i += 1
+        }
+    } else if style == "comparison" {
+        for call in ctx.syntax.calls {
+            if call.kind != .Send { continue }
+            if !call.arguments.is_empty() || call.block.is_some() { continue }
+            let sel = ctx.selector(call).to_owned()
+            if sel != "zero?" && sel != "positive?" && sel != "negative?" { continue }
+            let .Some(recv) = call.receiver else { continue }
+            let node_s = call.span.start
+            let node_e = call.span.end
+            if smo_bitwise_config_enabled(ctx) && smo_bitwise_candidate_span(ctx, model, node_s, node_e) { continue }
+            let method_name = sel.clone()
+            if smo_allowed_method_name(ctx, code, method_name) { continue }
+            if smo_allowed_ancestor(ctx, code, node_s, node_e) { continue }
+            let numeric_src = ctx.source[recv.start..recv.end].clone()
+            let op = if sel == "zero?" { "==" } else if sel == "positive?" { ">" } else { "<" }
+            if (op == ">" || op == "<") && !smo_target_at_least(ctx, 2, 3) { continue }
+            // comparison_requires_parentheses?
+            let mut_need_parens = false
+            let next_pos = sm_pos_at_or_after(ctx, model, node_e)
+            if next_pos < model.sig.len() {
+                let nt = sm_text(ctx, model, next_pos)
+                if nt == "." || nt == "&." || nt == "::" { mut_need_parens = true }
+                if nt == "[" && sm_start(ctx, model, next_pos) == node_e { mut_need_parens = true }
+                if smo_op_method_token_set(nt) && nt != "[" && nt != "]" { mut_need_parens = true }
+            }
+            let prev_pos = if node_s > 0 { sm_pos_before_or_at(ctx, model, node_s - 1) } else { SM_NONE }
+            if !mut_need_parens && prev_pos != SM_NONE {
+                let pt = sm_text(ctx, model, prev_pos)
+                if smo_op_method_token_set(pt) && pt != "[" && pt != "]" && (pt != "|" || model.operations.contains(sm_start(ctx, model, prev_pos))) { mut_need_parens = true }
+            }
+            let replacement = if mut_need_parens {
+                "(${numeric_src} ${op} 0)"
+            } else {
+                "${numeric_src} ${op} 0"
+            }
+            let node_src = ctx.source[node_s..node_e]
+            let message = "Use `$replacement` instead of `$node_src`."
+            matches.push(SmoNumericMatch { node_s, node_e, message, replacement })
+        }
+    }
+    // Emit and skip edits for nodes nested inside another corrected node.
+    for m in matches {
+        let nested = false
+        let mut_nested = false
+        for o in matches {
+            if (o.node_s != m.node_s || o.node_e != m.node_e) && o.node_s <= m.node_s && o.node_e >= m.node_e {
+                mut_nested = true
+            }
+        }
+        let _ = nested
+        if mut_nested {
+            out.push(Diagnostic.new(code, m.message, m.node_s, m.node_e))
+        } else {
+            out.push(sm_unsafe_edit(code, m.message, m.node_s, m.node_e, m.node_s, m.node_e, m.replacement))
+        }
+    }
+}
+
+// SM_OPS_APPEND

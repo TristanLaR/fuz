@@ -1,0 +1,104 @@
+namespace sweep
+
+test "railsquery model scopes and duplicate expressions" {
+    let ctx = rule_test_context("class Story < ApplicationRecord\n  scope :old, where(active: true)\n  scope :new, where(active: true)\n  scope :inactive, -> { where(active: false) }\nend\n", ["Rails/DuplicateScope", "Rails/ScopeArgs"])
+    ctx.file = "app/models/story.rb"
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 4
+    assert out[0].code == "Rails/ScopeArgs"
+    let .Some(edit) = out[0].edit else { assert false; return }
+    assert edit.replacement == "-> { where(active: true) }"
+    assert out[1].message == "Multiple scopes share this same expression."
+    assert ctx.source[out[1].start..out[1].end] == "scope :old, where(active: true)"
+}
+
+test "railsquery enabled modern Rails queries" {
+    let ctx = rule_test_context("Book.pluck(:title).first\nBook.left_joins(:review).where(reviews: {id: nil})\nBook.where('score >= ? AND score < ?', 2, 9)\nBook.where('score > ?', 2)\n", ["Rails/Pick", "Rails/WhereMissing", "Rails/WhereRange"])
+    let _ = ctx.options.insert("AllCops.TargetRailsVersion", ["7.1"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 3
+    assert out[0].message == "Prefer `pick(:title)` over `pluck(:title).first`."
+    assert ctx.source[out[1].start..out[1].end] == "left_joins(:review)"
+    let .Some(e) = out[1].edit else { assert false; return }
+    assert e.replacement == "where.missing(:review)"
+    assert out[2].message == "Use `where(score: 2...9)` instead of manually constructing SQL."
+}
+
+test "railsquery options and clean queries" {
+    let ctx = rule_test_context("Team.where(active: true).first\nTeam.find_by_email_and_name(email, name)\nTeam.find_by_id(1)\nTeam.where('email LIKE ?', pattern)\nTeam.order('lower(name)')\n", railsquery_rules())
+    let _ = ctx.options.insert("Rails/DynamicFindBy.AllowedMethods", ["find_by_id"])
+    let _ = ctx.options.insert("Rails/FindBy.IgnoreWhereFirst", ["false"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 2
+    assert out[0].edit is .None
+    assert out[0].message == "Use `find_by` instead of `where.first`."
+    let .Some(edit) = out[1].edit else { assert false; return }
+    assert edit.replacement == "Team.find_by(email: email, name: name)"
+    assert !edit.safe
+}
+
+test "railsquery configured patterns and nested where arguments" {
+    let ctx = rule_test_context("Book.sorted_by_title.where(active: true).each\nBook.where(active: true).each\nBook.where(id: wrap(User.pluck(:id)))\nBook.rewhere(id: User.ids)\n", ["Rails/FindEach", "Rails/PluckInWhere"])
+    let _ = ctx.options.insert("Rails/FindEach.AllowedPatterns", ["^sorted_by_.*$"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 2
+    assert out[0].code == "Rails/FindEach"
+    assert out[1].message == "Use `select(:id)` instead of `ids` within `where` query method."
+}
+
+test "railsquery chained and grouped select map preserve intervening filters" {
+    let ctx = rule_test_context("Book.select(:title).where(active: true).collect(&:title)\n(Book.select('title')).map(&:title)\nBook.where(id: Author.select(:id)).map(&:id)\nBook.select(:id).select(:id).map(&:id)\n", ["Rails/SelectMap"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 2
+    let .Some(chain) = out[0].edit else { assert false; return }
+    assert chain.replacement == "where(active: true).pluck(:title)"
+    assert out[0].parts.len() == 3
+    let .Some(group) = out[1].edit else { assert false; return }
+    assert group.replacement == "Book.pluck(:title)"
+    assert group.start < out[1].start
+}
+
+test "railsquery named array binds and safe navigation" {
+    let ctx = rule_test_context("Book&.where(['title <> :t', { t: lookup(1, 2) }])\nBook.where(['title = :t', { t: 'Ruby' }])\nBook.where(['title = :t', { other: 'Ruby' }])\nPost&.where(id: Book&.active&.pluck(:id))\n", ["Rails/WhereNot", "Rails/WhereEquals", "Rails/PluckInWhere"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 3
+    let .Some(negated) = out[0].edit else { assert false; return }
+    assert negated.replacement == "where&.not(title: lookup(1, 2))"
+    assert negated.safe
+    let .Some(equal) = out[1].edit else { assert false; return }
+    assert equal.replacement == "where(title: 'Ruby')"
+    assert out[2].code == "Rails/PluckInWhere"
+}
+
+test "railsquery only memoizes direct unconditional find_by" {
+    let ctx = rule_test_context("@a ||= Book.find_by(id: k) || fallback\n@b ||= Book.find_by(id: k) if k\n@c ||= Book.find_by(id: k) unless skip\ndef book(k) = @book ||= Book.find_by(id: k)\n", ["Rails/FindByOrAssignmentMemoization"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 1
+    assert out[0].parts.len() == 3
+    let .Some(edit) = out[0].edit else { assert false; return }
+    assert edit.replacement == "\nreturn @book if defined?(@book)\n\n@book = Book.find_by(id: k)\nend"
+}
+
+test "railsquery distinguishes SQL comments from quoted dashes" {
+    let ctx = rule_test_context("<<~SQL\n  SELECT [--id], '--', \"--name\"\nSQL\n<<~SQL\n  SELECT 'x' -- trailing comment\nSQL\n", ["Rails/SquishedSQLHeredocs"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 1
+    assert out[0].start == 0
+}
+
+test "railsquery pluck respects iteration and local reads in keys" {
+    let ctx = rule_test_context("rows.each { |row| row.map { |v| v[:id] } }\nrows.map { _1[start..._1.size] }\nwrap { rows.collect { |v| v[key.v] } }\n", ["Rails/Pluck"])
+    let out: Vec<Diagnostic> = []
+    check_railsquery(ctx, mut out)
+    assert out.len() == 1
+    let .Some(edit) = out[0].edit else { assert false; return }
+    assert edit.replacement == "pluck(key.v)"
+}

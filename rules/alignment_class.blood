@@ -1,0 +1,463 @@
+namespace sweep
+
+priv fn alignment_expected_order(ctx: RuleContext) -> Vec<str> {
+    let configured = ctx.values("Layout/ClassStructure", "ExpectedOrder")
+    if !configured.is_empty() { return configured }
+    let out: Vec<str> = []
+    out.push("module_inclusion")
+    out.push("constants")
+    out.push("public_class_methods")
+    out.push("initializer")
+    out.push("public_methods")
+    out.push("protected_methods")
+    out.push("private_class_methods")
+    out.push("private_methods")
+    out
+}
+
+priv fn alignment_class_category_for_macro(ctx: RuleContext, name: str) -> str {
+    let categories = ctx.values("Layout/ClassStructure", "Categories")
+    for category in categories {
+        let entries = ctx.values("Layout/ClassStructure", "Categories.$category")
+        for entry in entries {
+            if entry == name { return category.clone() }
+        }
+    }
+    // RuboCop's built-in default Categories mapping.
+    if name == "include" || name == "prepend" || name == "extend" {
+        return "module_inclusion"
+    }
+    name.clone()
+}
+
+priv fn alignment_order_index(order: Vec<str>, category: str) -> i64 {
+    let i: u64 = 0
+    while i < order.len() {
+        if order[i] == category { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+// Collect class body elements, flattening explicit kwbegin wrappers.
+priv fn alignment_class_elements(ctx: RuleContext, model: alignment_Model,
+                                  block: u64) -> Vec<alignment_Stmt> {
+    let stmts = alignment_segment_statements(ctx, model, block, 0)
+    let out: Vec<alignment_Stmt> = []
+    for st in stmts {
+        let child = alignment_block_opening_at(model, st.start_sig)
+        if child != alignment_none() && model.blocks[child].parent == block
+            && model.blocks[child].kind is .Begin
+            && st.start_sig == model.blocks[child].open_sig
+            && model.blocks[child].close_sig + 1 == st.end_sig {
+            let inner = alignment_class_elements(ctx, model, child)
+            for s in inner { out.push(s) }
+        } else {
+            out.push(st)
+        }
+    }
+    out
+}
+
+priv fn alignment_stmt_has_def_block(model: alignment_Model, st: alignment_Stmt) -> u64 {
+    for b in 1..model.blocks.len() {
+        if !(model.blocks[b].kind is .Def) { continue }
+        let open = model.blocks[b].open_sig
+        if st.start_sig <= open && open < st.end_sig { return b }
+    }
+    alignment_none()
+}
+
+priv fn alignment_stmt_is_bare_visibility(ctx: RuleContext, model: alignment_Model,
+                                           st: alignment_Stmt) -> u64 {
+    // Returns 0 none, 1 public, 2 protected, 3 private
+    if st.end_sig != st.start_sig + 1 { return 0 }
+    let t = alignment_text(ctx, model, st.start_sig)
+    if t == "public" { return 1 }
+    if t == "protected" { return 2 }
+    if t == "private" { return 3 }
+    0
+}
+
+priv fn alignment_stmt_call_name(ctx: RuleContext, model: alignment_Model,
+                                  st: alignment_Stmt) -> str {
+    // Name of a receiverless command call at statement start, or "".
+    let first = model.sig[st.start_sig]
+    if !(first.kind is .Identifier || first.kind is .Keyword) { return "" }
+    let text = alignment_text(ctx, model, st.start_sig)
+    if first.kind is .Keyword {
+        if !(text == "super" || text == "yield") { return "" }
+    }
+    // Reject plain assignments and binary operations.
+    let next = alignment_next_code(model, st.start_sig + 1)
+    if next >= st.end_sig { return "" }
+    let nt = alignment_text(ctx, model, next)
+    if nt == "=" || alignment_assignment_op(nt) { return "" }
+    if nt == "." || nt == "&." || nt == "::" {
+        // Receiver call: not a macro.
+        return ""
+    }
+    if nt == "(" && first.end == model.sig[next].start { return "" }
+    text
+}
+
+priv fn alignment_class_stmt_arg_has_name(ctx: RuleContext, model: alignment_Model,
+                                           st: alignment_Stmt, name: str) -> bool {
+    let src = ctx.source[model.sig[st.start_sig].start..model.sig[st.end_sig - 1].end].clone()
+    let sym = ":"
+    sym.push(name.clone())
+    if src.contains(sym) { return true }
+    let dq = "\""; dq.push(name.clone()); dq.push("\"")
+    if src.contains(dq) { return true }
+    let sq = "'"; sq.push(name.clone()); sq.push("'")
+    src.contains(sq)
+}
+
+priv fn alignment_class_private_constant(ctx: RuleContext, model: alignment_Model,
+                                          elements: Vec<alignment_Stmt>, name: str) -> bool {
+    for st in elements {
+        let call = alignment_stmt_call_name(ctx, model, st)
+        if call == "private_constant" {
+            if alignment_class_stmt_arg_has_name(ctx, model, st, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn alignment_class_defs_method_name(ctx: RuleContext, model: alignment_Model,
+                                          def_block: u64) -> str {
+    let open = model.blocks[def_block].open_sig
+    let nx = alignment_next_code(model, open + 1)
+    let name_sig = nx
+    if nx < model.sig.len() && alignment_is(ctx, model, nx, "self") {
+        let dot = alignment_next_code(model, nx + 1)
+        if dot < model.sig.len() {
+            name_sig = alignment_next_code(model, dot + 1)
+        }
+    }
+    if name_sig < model.sig.len() { alignment_text(ctx, model, name_sig) } else { "" }
+}
+
+priv fn alignment_class_defs_is_singleton(ctx: RuleContext, model: alignment_Model,
+                                           def_block: u64) -> bool {
+    let open = model.blocks[def_block].open_sig
+    let nx = alignment_next_code(model, open + 1)
+    nx < model.sig.len() && alignment_is(ctx, model, nx, "self")
+}
+
+priv fn alignment_class_visibility_state(ctx: RuleContext, model: alignment_Model,
+                                          block: u64) -> Vec<u64> {
+    // visibility index per class element: 0 public, 1 protected, 2 private
+    let elems = alignment_class_elements(ctx, model, block)
+    let out: Vec<u64> = []
+    let vis: u64 = 0
+    for st in elems {
+        let v = alignment_stmt_is_bare_visibility(ctx, model, st)
+        if v != 0 {
+            vis = v - 1
+            out.push(vis)
+        } else {
+            out.push(vis)
+        }
+    }
+    out
+}
+
+priv fn alignment_class_element_category(ctx: RuleContext, model: alignment_Model,
+                                          block: u64, elems: Vec<alignment_Stmt>,
+                                          elem_index: u64, vis_state: u64,
+                                          order: Vec<str>) -> str {
+    let st = elems[elem_index]
+    let first_text = alignment_text(ctx, model, st.start_sig)
+    // Bare visibility declaration.
+    if alignment_stmt_is_bare_visibility(ctx, model, st) != 0 { return "" }
+    // Constant assignment: uppercase constant followed by assignment.
+    if model.sig[st.start_sig].kind is .Identifier && first_text.byte(0) < 128
+        && std.text.is_ascii_upper(first_text.byte(0)) {
+        let nx = alignment_next_code(model, st.start_sig + 1)
+        if nx < st.end_sig && alignment_assignment_op(alignment_text(ctx, model, nx)) {
+            if alignment_class_private_constant(ctx, model, elems, first_text) {
+                return ""
+            }
+            return "constants"
+        }
+    }
+    // Def or adjacent def modifier.
+    let defb = alignment_stmt_has_def_block(model, st)
+    if defb != alignment_none() {
+        let def_open = model.blocks[defb].open_sig
+        let mod_prefix_len = def_open - st.start_sig
+        if mod_prefix_len == 0 {
+            // Plain def.
+            let name = alignment_class_defs_method_name(ctx, model, defb)
+            if alignment_class_defs_is_singleton(ctx, model, defb) {
+                // Search right siblings for private_class_method/public_class_method.
+                let mod_name = ""
+                let k = elem_index + 1
+                while k < elems.len() {
+                    let later = elems[k]
+                    let call = alignment_stmt_call_name(ctx, model, later)
+                    if (call == "private_class_method" || call == "public_class_method")
+                        && alignment_class_stmt_arg_has_name(ctx, model, later, name) {
+                        mod_name = call
+                    }
+                    k += 1
+                }
+                if !mod_name.is_empty() {
+                    return "$mod_name s".replace(" s", "s")
+                }
+                return "public_class_methods"
+            }
+            if name == "initialize" { return "initializer" }
+            let vis_word = match vis_state { 1 => "protected", 2 => "private", _ => "public" }
+            for k in elem_index + 1..elems.len() {
+                let later = elems[k]
+                let call = alignment_stmt_call_name(ctx, model, later)
+                if (call == "private" || call == "public" || call == "protected")
+                    && alignment_class_stmt_arg_has_name(ctx, model, later, name) { vis_word = call }
+            }
+            return "$vis_word _methods".replace(" _", "_")
+        }
+        // Inline def modifier: all preceding tokens are modifiers.
+        let mod_word = alignment_text(ctx, model, st.start_sig)
+        let valid = true
+        let k = st.start_sig
+        while k < def_open {
+            if model.sig[k].kind is .Newline { k += 1; continue }
+            let t = alignment_text(ctx, model, k)
+            if !(t == "private" || t == "protected" || t == "public" || t == "module_function"
+                 || t == "private_class_method" || t == "public_class_method") {
+                valid = false
+                break
+            }
+            k += 1
+        }
+        if valid {
+            // Walk modifier chain; outermost decides visibility key.
+            let m = st.start_sig
+            while m < def_open {
+                if model.sig[m].kind is .Newline { m += 1; continue }
+                mod_word = alignment_text(ctx, model, m)
+                m += 1
+            }
+            if mod_word.ends_with("_class_method") {
+                let c = "$mod_word s".replace(" s", "s")
+                return c
+            }
+            return "$mod_word _methods".replace(" _", "_")
+        }
+    }
+    // Receiverless macro call.
+    let call = alignment_stmt_call_name(ctx, model, st)
+    if !call.is_empty() {
+        // Configured categories (default config: module_inclusion).
+        let key = alignment_class_category_for_macro(ctx, call)
+        let vis_word = match vis_state { 1 => "protected", 2 => "private", _ => "public" }
+        let vis_key = "$vis_word _$key".replace(" _", "_")
+        if alignment_order_index(order, vis_key) >= 0 { return vis_key }
+        if alignment_order_index(order, key) >= 0 { return key }
+    }
+    ""
+}
+
+priv fn check_alignment_class_structure(ctx: RuleContext, model: alignment_Model,
+                                         mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/ClassStructure") { return }
+    let order = alignment_expected_order(ctx)
+    let heredocs = alignment_scan_heredocs(ctx, model.starts)
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        if !(kind is .Class | .SClass) { continue }
+        let elems = alignment_class_elements(ctx, model, b)
+        if elems.is_empty() { continue }
+        let vis_state = alignment_class_visibility_state(ctx, model, b)
+        // Walk elements and collect out-of-order offenses.
+        let max_index: i64 = -1
+        let prev_category = ""
+        let out_of_order_indices: Vec<u64> = []
+        let categories: Vec<str> = []
+        let out_of_order_prev: Vec<str> = []
+        for ei in 0..elems.len() {
+            let cat = alignment_class_element_category(ctx, model, b, elems, ei,
+                vis_state[ei], order)
+            categories.push(cat.clone())
+            if cat.is_empty() { continue }
+            let idx = alignment_order_index(order, cat)
+            if idx < 0 { continue }
+            if idx < max_index && cat != prev_category {
+                out_of_order_indices.push(ei)
+                let prev_idx = if max_index >= 0 { max_index.to_u64() } else { 0 }
+                out_of_order_prev.push(order[prev_idx].clone())
+            }
+            if idx > max_index { max_index = idx }
+            prev_category = cat
+        }
+        // Emit in reverse for correction ordering parity; final sort handles
+        // diagnostic order.
+        let oi = out_of_order_indices.len()
+        while oi > 0 {
+            oi -= 1
+            let ei = out_of_order_indices[oi]
+            let cat = categories[ei].clone()
+            let prev = out_of_order_prev[oi].clone()
+            let st = elems[ei]
+            let span = alignment_span_of_stmt(model, st)
+            let msg = "`$cat` is supposed to appear before `$prev`."
+            // Find insertion anchor among left siblings after last barrier.
+            let node_idx = alignment_order_index(order, cat)
+            if alignment_stmt_is_dynamic_constant(ctx, model, st) {
+                out.push(Diagnostic.new("Layout/ClassStructure", msg, span.start, span.end))
+                continue
+            }
+            let visibility_dependent = alignment_is(ctx, model, st.start_sig, "def")
+                || cat.contains("attribute_macros")
+            let barrier: u64 = 0
+            let k: u64 = 0
+            while k < ei {
+                let s = elems[k]
+                if (visibility_dependent && alignment_stmt_is_bare_visibility(ctx, model, s) != 0)
+                    || alignment_stmt_is_dynamic_constant(ctx, model, s) {
+                    barrier = k + 1
+                }
+                k += 1
+            }
+            let anchor_idx: u64 = alignment_none()
+            let s_k = barrier
+            while s_k < ei {
+                let scat = categories[s_k]
+                if !scat.is_empty() {
+                    let sidx = alignment_order_index(order, scat)
+                    if sidx > node_idx {
+                        anchor_idx = s_k
+                        break
+                    }
+                }
+                s_k += 1
+            }
+            if anchor_idx == alignment_none() {
+                out.push(Diagnostic.new("Layout/ClassStructure", msg, span.start, span.end))
+                continue
+            }
+            // Contiguous same-category group after the node.
+            let group_end_idx = ei
+            let g = ei + 1
+            while g < elems.len() {
+                let scat = categories[g]
+                if scat != cat { break }
+                if alignment_stmt_is_dynamic_constant(ctx, model, elems[g]) { break }
+                group_end_idx = g
+                g += 1
+            }
+            let anchor_st = elems[anchor_idx]
+            let group_first = elems[ei]
+            let group_last = elems[group_end_idx]
+            let anchor_line = model.sig[anchor_st.start_sig].line
+            let group_first_line = model.sig[group_first.start_sig].line
+            let group_last_line = model.sig[group_last.end_sig - 1].end_line
+            for h in heredocs {
+                if h.open_line >= group_first_line && h.open_line <= group_last_line && h.closing_line > group_last_line {
+                    group_last_line = h.closing_line
+                }
+            }
+            while anchor_line > 1 && alignment_line_text(ctx.source, model.starts, anchor_line - 1).trim().starts_with("#") {
+                anchor_line -= 1
+            }
+            while group_first_line > 1 && alignment_line_text(ctx.source, model.starts, group_first_line - 1).trim().starts_with("#") {
+                group_first_line -= 1
+            }
+            if anchor_line < group_first_line {
+                let anchor_pos = alignment_line_start(model.starts, anchor_line)
+                let group_start = alignment_line_start(model.starts, group_first_line)
+                let group_end = alignment_line_start_of_after(ctx, model, group_last_line)
+                // Consecutive siblings move together. Detached comments stay
+                // behind, and a blank line can separate the remaining siblings.
+                let group_text = ""
+                let detached = ""
+                let had_blank = false
+                let cursor = group_start
+                for index in ei..group_end_idx + 1 {
+                    let item = elems[index]
+                    let first_line = model.sig[item.start_sig].line
+                    let last_line = model.sig[item.end_sig - 1].end_line
+                    while first_line > 1 && alignment_line_text(ctx.source, model.starts, first_line - 1).trim().starts_with("#") {
+                        first_line -= 1
+                    }
+                    let begin = alignment_line_start(model.starts, first_line)
+                    if begin > cursor {
+                        let gap = ctx.source[cursor..begin]
+                        if gap.trim().is_empty() { had_blank = true }
+                        else if gap.trim().starts_with("#") {
+                            detached.push(gap.trim_end())
+                            detached.push("\n")
+                        } else { group_text.push(gap) }
+                    }
+                    let stop = if index == group_end_idx { group_end } else { alignment_line_start_of_after(ctx, model, last_line) }
+                    if stop > cursor && stop > begin { group_text.push(ctx.source[std.num.max(cursor, begin)..stop]) }
+                    cursor = std.num.max(cursor, stop)
+                }
+                // Drop blank lines immediately above the moved group; they do
+                // not travel with the moved elements.
+                let middle = ctx.source[anchor_pos..group_start].clone()
+                let trimmed_end = middle.len()
+                let k = trimmed_end
+                while k > 0 {
+                    if middle.byte(k - 1) != '\n' { break }
+                    let ls = k - 1
+                    while ls > 0 && middle.byte(ls - 1) != '\n' { ls -= 1 }
+                    let blank = true
+                    let p = ls
+                    while p < k - 1 {
+                        let c = middle.byte(p)
+                        if c != ' ' && c != '\t' && c != '\r' { blank = false; break }
+                        p += 1
+                    }
+                    if !blank { break }
+                    k = ls
+                }
+                let followed = (group_end_idx + 1 < elems.len() && model.sig[elems[group_end_idx + 1].start_sig].line == group_last_line + 1)
+                    || (group_last_line < model.starts.len() && alignment_line_text(ctx.source, model.starts, group_last_line + 1).trim().starts_with("#"))
+                    || !detached.is_empty()
+                let middle_clean = middle[..k].clone()
+                if followed {
+                    if k < middle.len() { middle_clean.push(middle[k..]) }
+                    else if had_blank { middle_clean.push("\n") }
+                }
+                middle_clean.push(detached)
+                let repl = group_text
+                repl.push(middle_clean)
+                let d = Diagnostic.edit("Layout/ClassStructure", msg,
+                    span.start, span.end, anchor_pos, group_end, repl.clone())
+                d.edit = .Some(Edit { start: anchor_pos, end: group_end,
+                    replacement: repl, safe: false })
+                out.push(d)
+            } else {
+                out.push(Diagnostic.new("Layout/ClassStructure", msg, span.start, span.end))
+            }
+        }
+    }
+}
+
+priv fn alignment_line_start_of_after(ctx: RuleContext, model: alignment_Model, line: u64) -> u64 {
+    let next = alignment_next_line_start(ctx.source,
+        alignment_line_start(model.starts, line))
+    std.num.min(next, ctx.source.len())
+}
+
+priv fn alignment_stmt_is_dynamic_constant(ctx: RuleContext, model: alignment_Model,
+                                            st: alignment_Stmt) -> bool {
+    let first_text = alignment_text(ctx, model, st.start_sig)
+    if !(model.sig[st.start_sig].kind is .Identifier && first_text.byte(0) < 128
+         && std.text.is_ascii_upper(first_text.byte(0))) { return false }
+    let nx = alignment_next_code(model, st.start_sig + 1)
+    if nx >= st.end_sig || !alignment_assignment_op(alignment_text(ctx, model, nx)) { return false }
+    let rhs = alignment_next_code(model, nx + 1)
+    if rhs >= st.end_sig { return false }
+    // A literal RHS (number/string/symbol/array/hash) is static; a call is dynamic.
+    let k = model.sig[rhs].kind
+    if k is .Number | .String | .Symbol { return false }
+    let rt = alignment_text(ctx, model, rhs)
+    if rt == "true" || rt == "false" || rt == "nil" { return false }
+    if rt == "[" || rt == "{" { return false }
+    // Allow `... .freeze` on a literal receiver.
+    true
+}

@@ -1,0 +1,271 @@
+namespace sweep
+
+priv fn exact_selection(code: str, names: Vec<str>) -> bool {
+    let split = code.find("/") ?? return false
+    for name in names {
+        if name == code || name == code[split + 1..] { return true }
+    }
+    false
+}
+
+priv fn enable_pending(settings: Map<str, Vec<str>>, pending: str, cop: CopInfo, dept: str) -> bool {
+    if !pending.is_empty() { return pending == "enable" }
+    let setting_all = setting(settings, "AllCops.NewCops", "pending")
+    let choice = setting(settings, "$dept.NewCops", setting_all)
+    if choice == "enable" { return true }
+    new_cops_covered(choice, cop.version)
+}
+
+priv fn selected_cop(opts: CheckOptions, project: Project, cop: CopInfo) -> bool {
+    let code = cop.code
+    if opts.lint_only && !code.starts_with("Lint/") { return false }
+    if opts.rules.is_empty() && (opts.only_guide || setting(project.options, "AllCops.StyleGuideCopsOnly", "") == "true") &&
+        !has_style_guide(project, code) { return false }
+    if opts.fixes is .Layout && !code.starts_with("Layout/") { return false }
+    if selected_by(code, opts.except) { return false }
+    if !opts.rules.is_empty() {
+        if exact_selection(code, opts.rules) { return true }
+        if !selected_by(code, opts.rules) { return false }
+    }
+    let dept = department(code)
+    let values = project.options
+    if opts.safe_only && setting(values, "$code.Safe", std.text.show(cop.safe)) != "true" { return false }
+    let default_on = setting(values, "AllCops.EnabledByDefault", "false") == "true"
+    let default_off = setting(values, "AllCops.DisabledByDefault", "false") == "true"
+    let state = setting(values, "$code.Enabled", "")
+    if state.is_empty() {
+        let dep = setting(values, "$dept.Enabled", "")
+        if dep == "false" { return false }
+        if default_off && project.mentioned.contains(code) { return true }
+        if default_off && dep != "true" { return false }
+        if default_on { return true }
+        state = cop.enabled.clone()
+    }
+    if state == "pending" { return enable_pending(values, opts.pending, cop, dept) }
+    if state == "preview" { return setting(values, "AllCops.Preview", "false") == "true" }
+    state == "true"
+}
+
+priv fn inject_preview(mut project: Project, cop: CopInfo) {
+    if cop.preview.is_empty() { return }
+    for pair in cop.preview.split("|") {
+        let split = pair.find("=") ?? continue
+        let key = "${cop.code}.${pair[..split]}"
+        if !project.options.contains(key) {
+            project.options.insert(key, [pair[split + 1..].clone()])
+        }
+    }
+}
+
+priv fn configure_project(mut project: Project, registry: Registry, opts: CheckOptions) {
+    apply_plugin_settings(mut project, opts.command is .ShowCops)
+    plugin_defaults(mut project, registry)
+    if !opts.rules.is_empty() {
+        project.options.insert("Sweep.Only", ["true"])
+        project.options.insert("Sweep.Rules", opts.rules.clone())
+    }
+    if !opts.except.is_empty() { project.options.insert("Sweep.Except", opts.except.clone()) }
+    if !project.plugins.is_empty() { project.options.insert("Sweep.Plugins", project.plugins.clone()) }
+    if !opts.pending.is_empty() { project.options.insert("Sweep.Pending", [opts.pending.clone()]) }
+    if opts.lint_only { project.options.insert("Sweep.LintOnly", ["true"]) }
+    if opts.display_suppressed { project.options.insert("Sweep.DisplaySuppressed", ["true"]) }
+    if opts.fixes is .Layout { project.options.insert("Sweep.LayoutOnly", ["true"]) }
+    if !opts.default_mode.is_empty() {
+        project.options.insert("AllCops.DisabledByDefault", [if opts.default_mode == "disable" { "true" } else { "false" }])
+        project.options.insert("AllCops.EnabledByDefault", [if opts.default_mode == "enable" { "true" } else { "false" }])
+    }
+    if !opts.preview.is_empty() { project.options.insert("AllCops.Preview", [opts.preview.clone()]) }
+    let preview = setting(project.options, "AllCops.Preview", "") == "true"
+    let fallback = if preview { "warning" } else { "refactor" }
+    project.fail_level = parse_level(setting(project.options, "AllCops.FailLevel", fallback))
+    if !opts.fail_level.is_empty() && opts.fail_level != "autocorrect" { project.fail_level = opts.fail_level.clone() }
+    if setting(project.options, "AllCops.EnabledByDefault", "") == "true" &&
+        setting(project.options, "AllCops.DisabledByDefault", "") == "true" {
+        project.issues.push("EnabledByDefault and DisabledByDefault cannot both be true")
+    }
+    if !opts.target_ruby.is_empty() { project.options.insert("AllCops.TargetRubyVersion", [opts.target_ruby.clone()]) }
+    let ruby = setting(project.options, "AllCops.TargetRubyVersion", "2.7")
+    let version = version_value(ruby) ?? 0
+    if version < 20000 || (version > 20007 && version < 30000) ||
+        (version > 30004 && version != 40000 && version != 40001) {
+        project.issues.push("unsupported target Ruby version `$ruby`")
+    }
+    if opts.editing || opts.command is .Server { project.options.insert("Sweep.Editing", ["true"]) }
+    for code in registry.cops.keys_view() {
+        let .Some(cop) = registry.cops.get_view(code) else { continue }
+        if !plugin_enabled(project, registry, code, opts) { continue }
+        if preview { inject_preview(mut project, cop) }
+        if !selected_cop(opts, project, cop) { continue }
+        if !registry.groups.contains(code) {
+            project.unimplemented.push(code.clone())
+            continue
+        }
+        if !runtime_supported(project, cop, version) { continue }
+        let dept = department(code)
+        for key in ["Severity", "AutoCorrect"] {
+            if project.options.contains("$dept.$key") && !project.options.contains("$code.$key") {
+                let values = project.options.get_cloned("$dept.$key") ?? []
+                project.options.insert("$code.$key", move values)
+            }
+        }
+        project.codes.push(code.clone())
+        if !cop.include.is_empty() || !cop.exclude.is_empty() || project.options.contains("$code.Include")
+            || project.options.contains("$code.Exclude") || project.options.contains("$dept.Include")
+            || project.options.contains("$dept.Exclude") {
+            project.filtered.push(code.clone())
+        }
+    }
+    if project.codes.contains("Naming/PredicatePrefix") {
+        let names = project.options.get_cloned("Naming/PredicatePrefix.NamePrefix") ?? measures_default_prefixes()
+        let forbidden = project.options.get_cloned("Naming/PredicatePrefix.ForbiddenPrefixes") ?? measures_default_prefixes()
+        for prefix in forbidden {
+            if names.contains(prefix) { continue }
+            project.issues.push("The `Naming/PredicatePrefix` cop is misconfigured. Prefix $prefix must be included in NamePrefix because it is included in ForbiddenPrefixes.")
+            break
+        }
+    }
+    project.codes.sort()
+    project.unimplemented.sort()
+    if !project.unimplemented.is_empty() && !(opts.command is .ShowCops | .ShowSettings | .ListFiles | .ListEnabled) {
+        let required = opts.strict || opts.rubocop || !opts.rules.is_empty() || opts.lint_only ||
+                       !(opts.fixes is .None) || !project.config.is_empty()
+        if required {
+            let count = project.unimplemented.len()
+            let limit = std.num.min(count, 5)
+            let names = std.text.join(project.unimplemented[..limit].to_vec(), ", ")
+            let suffix = if count > limit { " and ${count - limit} more" } else { "" }
+            project.issues.push("selected cops without a native implementation: $names$suffix")
+        }
+    }
+}
+
+priv fn load_project(path: str, cwd: str, registry: Registry, opts: CheckOptions) -> Project
+    needs { std.sys.Fs } {
+    let base = if path.is_empty() { cwd.clone() } else { parent_directory(path) }
+    let project = Project { config: path.clone(), base, options: Map.new() }
+    let name = std.path.file_name(path) ?? ""
+    if !name.starts_with(".rubocop") { project.pattern_base = cwd.clone() }
+    if !path.is_empty() {
+        let config = sweep.config.load_without(path, opts.omit_config)
+        for issue in config.issues {
+            project.issues.push("${issue.file}:${issue.line}: ${issue.message}")
+        }
+        for entry in config.entries {
+            if opts.ignore_unknown && !entry.section.is_empty() && entry.section != "AllCops" &&
+                !known_selector(registry, normalize_section(registry, entry.section)) { continue }
+            add_entry(mut project, registry, entry)
+        }
+        if opts.command is .ShowCops | .Explain | .DocsUrl {
+            for entry in config.entries {
+                if !entry.section.is_empty() {
+                    let item = entry.clone()
+                    item.section = normalize_section(registry, entry.section)
+                    project.display_entries.push(move item)
+                }
+            }
+        }
+        project.files = config.files
+        if !opts.ignore_parent { inherit_root_excludes(mut project, cwd, opts.omit_config) }
+    }
+    for name in opts.plugins { activate_plugin(mut project, registry, name, "command line") }
+    for name in opts.rules {
+        let dept = department(name)
+        if registry.plugins.contains(dept) && !project.plugins.contains(dept) { project.plugins.push(dept.clone()) }
+    }
+    if !opts.isolated && opts.target_ruby.is_empty() { infer_ruby_version(mut project) }
+    if !opts.isolated && !project.plugins.is_empty() { load_locked_gems(mut project) }
+    configure_project(mut project, registry, opts)
+    rails_context(mut project, cwd, opts)
+    project
+}
+
+priv fn matches_patterns(options: Map<str, Vec<str>>, key: str, path: str, default_result: bool) -> bool {
+    let .Some(patterns) = options.get_view(key) else { return default_result }
+    for pattern in patterns[..] {
+        if sweep.discovery.config_glob_matches(pattern, path) { return true }
+    }
+    false
+}
+
+priv fn pattern_relative_path(project: Project, absolute: str) -> str {
+    let dir = if project.pattern_base.is_empty() { project.base } else { project.pattern_base }
+    std.path.relative(dir, absolute)
+}
+
+priv fn default_pattern_matches(glob: str, relative: str, absolute: str, include: bool) -> bool {
+    if sweep.discovery.config_glob_matches(glob, relative) { return true }
+    // RuboCop also tries the absolute filename for excludes and for
+    // includes outside the config root. A **/ glob cannot consume ../.
+    (!include || relative.starts_with("..")) && sweep.discovery.config_glob_matches(glob, absolute)
+}
+
+priv fn matches_default(patterns: str, relative: str, absolute: str, include: bool) -> bool {
+    if patterns.is_empty() { return false }
+    for glob in patterns.split(",") {
+        if default_pattern_matches(glob, relative, absolute, include) { return true }
+    }
+    false
+}
+
+// The loader anchors explicit filters to the declaring YAML. Bundled
+// department globs are relative, just like defaults for individual cops.
+// A hidden ancestor outside the project must not hide the entire project.
+priv fn matches_department_patterns(settings: Map<str, Vec<str>>, key: str, relative: str,
+                                    absolute: str, include: bool) -> bool {
+    let .Some(patterns) = settings.get_view(key) else { return include }
+    for glob in patterns[..] {
+        if std.path.is_abs(glob) {
+            if sweep.discovery.config_glob_matches(glob, absolute) { return true }
+        } else if default_pattern_matches(glob, relative, absolute, include) { return true }
+    }
+    false
+}
+
+priv fn applies_to(project: Project, cop: CopInfo, absolute: str, relative: str) -> bool {
+    let code = cop.code
+    let dept = department(code)
+    let settings = project.options
+    // RuboCop merges department settings with the cop, taking the union of excludes.
+    if matches_department_patterns(settings, "$dept.Exclude", relative, absolute, false) { return false }
+    if settings.contains("$code.Include") {
+        if !matches_patterns(settings, "$code.Include", absolute, true) { return false }
+    } else if !cop.include.is_empty() {
+        if !matches_default(cop.include, relative, absolute, true) { return false }
+    } else if !matches_department_patterns(settings, "$dept.Include", relative, absolute, true) { return false }
+    if settings.contains("$code.Exclude") {
+        return !matches_patterns(settings, "$code.Exclude", absolute, false)
+    }
+    !matches_default(cop.exclude, relative, absolute, false)
+}
+
+priv fn policy_for(project: Project, absolute: str, registry: Registry, opts: CheckOptions) -> FilePolicy {
+    let selected: Set<str> = Set.new()
+    let groups: Set<str> = Set.new()
+    let relative = pattern_relative_path(project, absolute)
+    let excluded: Set<str> = Set.new()
+    for code in project.filtered {
+        let .Some(info) = registry.cops.get_view(code) else { continue }
+        if !applies_to(project, info, absolute, relative) { let _ = excluded.insert(code.clone()) }
+    }
+    for code in project.codes {
+        if excluded.contains(code) { continue }
+        let .Some(group) = registry.groups.get_view(code) else { continue }
+        let _ = selected.insert(code.clone())
+        let _ = groups.insert(group.to_owned())
+    }
+    let options = project.options.clone()
+    if opts.disable_uncorrectable {
+        options.insert("Sweep.DisableUncorrectable", ["true"])
+        if opts.fixes is .Safe { options.insert("Sweep.SafeOnlyCorrections", ["true"]) }
+    }
+    if !project.schema.is_empty() && (selected.contains("Rails/UniqueValidationWithoutIndex") ||
+            selected.contains("Rails/UnusedIgnoredColumns")) {
+        options.insert("Sweep.DbSchema", [project.schema.clone()])
+    }
+    if project.plugins.contains("Rails") && migrated_file(absolute, setting(options, "AllCops.MigratedSchemaVersion", "")) {
+        options.insert("Sweep.Migrated", ["true"])
+    }
+    options.insert("Sweep.AbsolutePath", [absolute.clone()])
+    if groups.contains("projectindex") { options.insert("Sweep.IndexConfig", [project.config.clone()]) }
+    FilePolicy { selected, groups, options, ignore_directives: opts.ignore_directives, rubocop: opts.rubocop }
+}

@@ -1,0 +1,234 @@
+namespace sweep.mainspring
+
+// An embedded expression is a new token stream. Its span is absolute within
+// the document and all offsets in its syntax tree are local to the expression.
+// Splitting the streams keeps the main token sequence lossless and allows a
+// formatter to leave the surrounding literal untouched.
+pub struct Fragment {
+    pub span: Span
+    pub syntax: RubySyntax
+    pub in_string: bool
+}
+
+// Keep the ancestry of nested interpolations. A dynamic string can contain
+// a dynamic regexp (and vice versa), with a distinct token stream per layer.
+priv fn inside_string(syntax: RubySyntax, span: Span) -> bool {
+    let i = syntax.token_at(span.start)
+    if i == 0 { return false }
+    let token = syntax.tokens[i - 1]
+    if token.kind is .Data {
+        for doc in syntax.heredocs {
+            if doc.body != token.span { continue }
+            let index = syntax.token_at(doc.opener.start)
+            return index < syntax.tokens.len() && !syntax.tokens[index].text.contains("`")
+        }
+        return false
+    }
+    if !(token.kind is .String) { return false }
+    let text = token.text
+    !text.starts_with("/") && !text.starts_with("%r") && !text.starts_with("%x") &&
+        !text.starts_with("`") && !text.starts_with("%I")
+}
+
+pub fn fragments(source: str, syntax: RubySyntax) -> Vec<Fragment> {
+    let out: Vec<Fragment> = []
+    if !syntax.issues.is_empty() { return out }
+    // Push siblings in reverse source order to visit parents before their
+    // children. This also avoids sorting (and moving) complete syntax trees.
+    let pending: Vec<(Span, bool)> = []
+    let i = syntax.interpolations.len()
+    while i > 0 {
+        i -= 1
+        let span = syntax.interpolations[i]
+        pending.push((span, inside_string(syntax, span)))
+    }
+    while !pending.is_empty() {
+        let (span, in_string) = pending.pop() ?? break
+        if span.start > span.end || span.end > source.len() ||
+            !source.is_char_boundary(span.start) || !source.is_char_boundary(span.end) { continue }
+        let inner = parse_source(source[span.start..span.end], syntax.version, true)
+        if inner.issues.is_empty() {
+            let n = inner.interpolations.len()
+            while n > 0 {
+                n -= 1
+                let nested = inner.interpolations[n]
+                let absolute = Span { start: span.start + nested.start, end: span.start + nested.end }
+                pending.push((absolute, in_string || inside_string(inner, nested)))
+            }
+        } else if span.end < source.len() && source.byte(span.end) == '}' {
+            // The fragment EOF is the enclosing interpolation's closing brace.
+            for j in 0..inner.issues.len() {
+                if inner.issues[j].span.start == span.end - span.start &&
+                    inner.issues[j].message.starts_with("unexpected end-of-input, assuming it is closing the parent ") {
+                    inner.issues[j].message = "unexpected '}', assuming it is closing the parent embedded expression"
+                }
+            }
+        }
+        out.push(Fragment { span, syntax: inner, in_string })
+    }
+    out
+}
+
+test "fragments keep byte offsets inside nested strings" {
+    let source = r####"message = "é#{format("#{ { a: 1, a: 2 } }")}""####
+    let tree = parse_ruby(source)
+    let children = fragments(source, tree)
+    assert children.len() == 2
+    assert children[1].syntax.issues.is_empty()
+    assert children[1].syntax.keys.len() == 2
+    let duplicate = children[1].syntax.keys[1].span
+    let absolute = children[1].span.start + duplicate.start
+    assert source[absolute..absolute + 4] == "a: 2"
+}
+
+// Interpolation keeps its own lossless token stream but can read bindings
+// from the surrounding expression. Resolve by source position so a later
+// assignment never retroactively turns an earlier method call into a read.
+pub fn RubySyntax.scope_at(syntax: RubySyntax, offset: u64) -> u64 {
+    let i = syntax.scopes.len()
+    while i > 1 {
+        i -= 1
+        let span = syntax.scopes[i].span
+        if span.start <= offset && offset < span.end { return i }
+    }
+    0
+}
+
+// A heredoc body is stored after the opener's line. Its expressions still
+// execute at the opener, even when the containing block has already closed.
+pub fn RubySyntax.expression_offset(syntax: RubySyntax, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = syntax.heredocs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let site = syntax.heredocs[mid]
+        if offset < site.body.start { hi = mid }
+        else if offset >= site.body.end { lo = mid + 1 }
+        else { return site.opener.start }
+    }
+    offset
+}
+
+pub fn RubySyntax.visible_local(syntax: RubySyntax, name: str, offset: u64) -> Option<u64> {
+    if syntax.scopes.is_empty() { return .None }
+    let at = syntax.expression_offset(offset)
+    local_at(syntax, syntax.scope_at(at), name, at)
+}
+
+priv fn local_at(syntax: RubySyntax, start: u64, name: str, offset: u64) -> Option<u64> {
+    let current = start
+    loop {
+        let scope = syntax.scopes[current]
+        if scope.names.get_cloned(name) is .Some(id) {
+            if syntax.locals[id].declaration.start <= offset { return .Some(id) }
+        }
+        if !(scope.kind is .Block | .Lambda) { break }
+        current = scope.parent ?? break
+    }
+    .None
+}
+
+priv fn reads_outer_scope(syntax: RubySyntax, scope: u64) -> bool {
+    let id = scope
+    while id > 0 {
+        if !(syntax.scopes[id].kind is .Block | .Lambda) { return false }
+        id = syntax.scopes[id].parent ?? return false
+    }
+    true
+}
+
+priv fn capture_read(mut inner: RubySyntax, index: u64, name: str, outer_id: u64) {
+    let span = inner.calls[index].selector
+    let id = inner.locals.len()
+    inner.locals.push(LocalBinding { scope: 0, name: name.clone(), kind: .Captured,
+                                     declaration: span, reads: [span], outer: .Some(outer_id) })
+    inner.calls[index].local = .Some(id)
+}
+
+pub fn bound_fragments(source: str, mut syntax: RubySyntax) -> Vec<Fragment> {
+    let children = fragments(source, syntax)
+    if children.is_empty() || syntax.scopes.is_empty() { return children }
+    // Fragments are visited depth-first. Check shadowing only in the
+    // enclosing expressions, never in an unrelated earlier interpolation.
+    let ancestors: Vec<u64> = []
+    for i in 0..children.len() {
+        let span = children[i].span
+        while !ancestors.is_empty() {
+            let outer = children[ancestors[ancestors.len() - 1]].span
+            if outer.start <= span.start && span.end <= outer.end { break }
+            let _ = ancestors.pop() ?? break
+        }
+        if !children[i].syntax.issues.is_empty() { continue }
+        let at = syntax.expression_offset(span.start)
+        let scope = syntax.scope_at(at)
+        for ci in 0..children[i].syntax.calls.len() {
+            let call = children[i].syntax.calls[ci]
+            if !(call.kind is .Bare) || call.local.is_some() { continue }
+            if !reads_outer_scope(children[i].syntax, call.scope) { continue }
+            let absolute = Span { start: span.start + call.selector.start, end: span.start + call.selector.end }
+            let name = source[absolute.start..absolute.end].clone()
+            let hidden = false
+            for j in ancestors {
+                let parent = children[j]
+                if parent.syntax.scopes.is_empty() { continue }
+                let relative = parent.syntax.expression_offset(span.start - parent.span.start)
+                let owner = parent.syntax.scope_at(relative)
+                if !reads_outer_scope(parent.syntax, owner) || local_at(parent.syntax, owner, name, relative).is_some() {
+                    hidden = true
+                    break
+                }
+            }
+            if hidden { continue }
+            let binding = local_at(syntax, scope, name, at) ?? continue
+            syntax.locals[binding].reads.push(absolute)
+            if !syntax.version.at_least(3, 4) && syntax.locals[binding].default_value is .Some(value)
+                && value.start <= at && at < value.end {
+                let local = syntax.locals[binding]
+                let location = if syntax.version.at_least(3, 3) { local.declaration } else { absolute }
+                syntax.issues.push(circular_reference(local, location))
+            }
+            capture_read(mut children[i].syntax, ci, name, binding)
+        }
+        ancestors.push(i)
+    }
+    children
+}
+
+test "interpolations refer to lexically visible locals without treating explicit calls as reads" {
+    let s = r####"def greet(name)
+  puts "Hello #{name.upcase}, #{name()} and #{"#{name}"}"
+  puts "#{later}"
+  later = 2
+end"####
+    let tree = parse_ruby(s)
+    let parts = bound_fragments(s, mut tree)
+    assert parts.len() == 5
+    assert tree.locals.len() == 2
+    assert tree.locals[0].reads.len() == 2 && tree.locals[1].reads.is_empty()
+    assert parts[0].syntax.calls[0].local.is_some()
+    assert parts[1].syntax.calls[0].local.is_none()
+    for read in tree.locals[0].reads { assert s[read.start..read.end] == "name" }
+}
+
+test "heredoc reads belong to each opener even after the block delimiter" {
+    let source = r####"foo { |left| <<~A }; bar { |right| <<~B }
+  #{left} #{right}
+A
+  #{right} #{left}
+B
+"####
+    let tree = parse_ruby(source)
+    assert tree.issues.is_empty() && tree.heredocs.len() == 2
+    let parts = bound_fragments(source, mut tree)
+    assert parts.len() == 4
+    assert parts[0].syntax.calls[0].local.is_some()
+    assert parts[1].syntax.calls[0].local.is_none()
+    assert parts[2].syntax.calls[0].local.is_some()
+    assert parts[3].syntax.calls[0].local.is_none()
+    assert tree.locals.len() == 2
+    for binding in tree.locals {
+        assert binding.reads.len() == 1
+        let read = binding.reads[0]
+        assert source[read.start..read.end] == binding.name
+    }
+}

@@ -1,0 +1,249 @@
+namespace sweep
+
+priv const DIRECTIVE_SYNTAX: str = "Lint/CopDirectiveSyntax"
+priv const MISSING_ENABLE: str = "Lint/MissingCopEnableDirective"
+priv const UNUSED_DISABLE: str = "Lint/RedundantCopDisableDirective"
+priv const UNUSED_ENABLE: str = "Lint/RedundantCopEnableDirective"
+
+@derive(Copy, Eq)
+priv enum SwitchMode { Ignore, Disable, Enable, OneStatement, Push, Pop }
+
+priv struct SwitchTarget {
+    name: str
+    enable: bool
+    start: u64
+    end: u64
+}
+
+priv struct Switch {
+    mode: SwitchMode = .Ignore
+    start: u64
+    end: u64
+    // Marker plus arguments, without a trailing reason.
+    marker: u64
+    stop: u64
+    line_start: u64
+    inline: bool
+    targets: Vec<SwitchTarget> = []
+    attached: Option<sweep.mainspring.Span> = .None
+    problem: str = ""
+}
+
+priv fn switch_at(source: str, span: sweep.mainspring.Span) -> Switch {
+    parse_switch(source, span, true)
+}
+
+priv fn parse_switch(source: str, span: sweep.mainspring.Span, whole: bool) -> Switch {
+    let first = source.rskip_bytes(span.start) { b => b != '\n' }
+    let d = Switch { start: span.start, end: span.end, marker: span.start, stop: span.end,
+                     line_start: first, inline: !source[first..span.start].trim_view().is_empty() }
+    if source.byte(span.start) != '#' { return d }
+    if d.end > d.start && source.byte(d.end - 1) == '\r' { d.end -= 1 }
+    let at = span.start
+    loop {
+        let body = source[at + 1..d.end].trim_start_view()
+        if body.starts_with("rubocop") {
+            let tail = body[7..].trim_start_view()
+            if tail.starts_with(":") {
+                if at != span.start && source[span.start + 1..at].trim_view().is_empty() { return d }
+                d.marker = at
+                if at != span.start { d.inline = true }
+                at = d.end - tail.len() + 1
+                break
+            }
+        }
+        let rel = source[at + 1..d.end].find("#") ?? return d
+        at += rel + 1
+    }
+    let start = source.skip_bytes(at, is_directive_space)
+    let end = source.skip_bytes(start) { b => std.text.is_ascii_alpha(b) || b == '-' }
+    let word: view str = source[start..end]
+    d.mode = match word {
+        "disable" | "todo" => .Disable,
+        "enable" => .Enable,
+        "disable-next" | "todo-next" | "enable-next" | "next" => .OneStatement,
+        "push" => .Push,
+        "pop" => .Pop,
+        _ => .Ignore,
+    }
+    let common = "Malformed directive comment detected. "
+    let signed = word == "push" || word == "next"
+    let invalid_sign = "$common`push` and `next` arguments must be `+`- or `-`-prefixed cop names, and `pop` takes no arguments."
+    d.stop = end
+    if d.mode is .Ignore {
+        d.problem = if word.is_empty() { "${common}The mode name is missing." }
+            else { "${common}The mode name must be one of `enable`, `disable`, `disable-next`, `enable-next`, `todo`, `todo-next`, `next`, `push`, or `pop`." }
+        return d
+    }
+    at = source.skip_bytes(end, is_directive_space)
+    while at < d.end {
+        if source[at..d.end].starts_with("--") { break }
+        if d.mode is .Pop { d.problem = invalid_sign.clone(); break }
+        let enable = word == "enable" || word == "enable-next"
+        if signed {
+            let sign = source.byte(at)
+            if sign != '+' && sign != '-' { d.problem = invalid_sign.clone(); break }
+            enable = sign == '+'
+            at += 1
+        }
+        let next = source.skip_bytes(at) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '/' }
+        if at == next {
+            d.problem = "${common}Cop names must be separated by commas. Comment in the directive must start with `--`."
+            break
+        }
+        d.targets.push(SwitchTarget { name: source[at..next].clone(), enable, start: at, end: next })
+        d.stop = next
+        at = source.skip_bytes(next, is_directive_space)
+        if at >= d.end || source[at..d.end].starts_with("--") { break }
+        if !signed {
+            if source.byte(at) != ',' {
+                d.problem = "${common}Cop names must be separated by commas. Comment in the directive must start with `--`."
+                break
+            }
+            at = source.skip_bytes(at + 1, is_directive_space)
+        }
+    }
+    if d.targets.is_empty() && !(d.mode is .Pop | .Push) && d.problem.is_empty() {
+        d.problem = "${common}The cop name is missing."
+    }
+    if whole && d.mode is .OneStatement && d.inline {
+        d.problem = "A `-next` directive must be on its own line, above the statement it applies to."
+    }
+    if whole && d.stop < d.end && has_following_directive(source, d) {
+        d.problem = "${common}Only the first directive on a line takes effect. List the cop names in a single directive instead."
+    }
+    d
+}
+
+// A reason may quote another directive in prose. A complete directive
+// at the very end is still counted, but the intervening reason precludes
+// an automatic merge.
+priv fn has_following_directive(source: str, d: Switch) -> bool {
+    let tail = source[d.stop..d.end]
+    let last = tail.rfind("#") ?? return false
+    let reason = tail.trim_start_view().starts_with("--")
+    if !reason {
+        let at = d.stop
+        while at < d.end {
+            let hash = source[at..d.end].find("#") ?? return false
+            at += hash + 1
+            let text = source[at..d.end].trim_start_view()
+            if text.starts_with("rubocop") && text[7..].trim_start_view().starts_with(":") { return true }
+        }
+        return false
+    }
+    let next = parse_switch(source, sweep.mainspring.Span { start: d.stop + last, end: d.end }, false)
+    !(next.mode is .Ignore) && next.problem.is_empty() && source[next.stop..d.end].trim_view().is_empty()
+}
+
+priv fn is_directive_space(b: u8) -> bool { b == ' ' || b == '\t' || b == 11 || b == 12 }
+
+// Stacked next directives share a target. Comment-only lines extend the
+// chain, and a blank line detaches it.
+priv fn attached_span(source: str, statements: [sweep.mainspring.Span], mut index: u64,
+                      mut through: u64) -> Option<sweep.mainspring.Span> {
+    while through < source.len() {
+        let line = source.find_from("\n", through) ?? source.len()
+        through = line
+        if line == source.len() { return .None }
+        let first = source.skip_bytes(line + 1, is_directive_space)
+        through = first
+        if first >= source.len() || source.byte(first) == '\n' || source.byte(first) == '\r' { return .None }
+        if source.byte(first) == '#' { continue }
+        while index < statements.len() && statements[index].start < first { index += 1 }
+        let last = if index < statements.len() && statements[index].start == first { statements[index].end } else { first }
+        let end = source.find_from("\n", last) ?? source.len()
+        return .Some(sweep.mainspring.Span { start: line + 1, end })
+    }
+    .None
+}
+
+priv fn collect_switches(ctx: RuleContext) -> Vec<Switch> {
+    let out: Vec<Switch> = []
+    let index: u64 = 0
+    let through: u64 = 0
+    let target: Option<sweep.mainspring.Span> = .None
+    for span in ctx.syntax.comments {
+        let body = ctx.source[span.start..span.end]
+        if !body.contains("rubocop") && (!ctx.enabled(DIRECTIVE_SYNTAX) || !body.contains(":")) { continue }
+        let d = switch_at(ctx.source, span)
+        if d.mode is .Ignore && d.problem.is_empty() && ctx.enabled(DIRECTIVE_SYNTAX) {
+            d.problem = directive_typo(ctx.source, d.start, d.end)
+        }
+        if d.mode is .Ignore && d.problem.is_empty() { continue }
+        if d.mode is .OneStatement && !d.inline {
+            if d.start >= through {
+                through = d.end
+                target = attached_span(ctx.source, ctx.syntax.statements, mut index, mut through)
+            }
+            d.attached = target
+        }
+        out.push(d)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Disabled {
+    start: u64
+    end: u64
+    by: u64
+    // Reinstating a saved state starts a new range. A later offense
+    // doesn't make a previous, empty disabled range useful.
+    restored: bool = false
+}
+
+priv fn switch_ranges(code: str, switches: [Switch], length: u64, initially_off: bool) -> Vec<Disabled> {
+    let out: Vec<Disabled> = []
+    let stack: Vec<Option<Disabled>> = []
+    let open: Option<Disabled> = .None
+    if initially_off { open = .Some(Disabled { start: 0, end: length, by: switches.len() }) }
+    for i in 0..switches.len() {
+        let d = switches[i]
+        if d.mode is .Push { stack.push(open) }
+        if d.mode is .Pop {
+            if stack.is_empty() { continue }
+            if open is .Some(old) { out.push(Disabled { start: old.start, end: d.line_start, by: old.by, restored: old.restored }) }
+            open = stack.pop() ?? .None
+            if open is .Some(saved) { open = .Some(Disabled { start: d.line_start, end: length, by: saved.by, restored: true }) }
+            continue
+        }
+        for t in d.targets {
+            if !matches_selector(code, t.name) { continue }
+            if code == UNUSED_DISABLE && t.name == "all" { continue }
+            if d.mode is .OneStatement {
+                let .Some(bounds) = d.attached else { continue }
+                if !t.enable {
+                    out.push(Disabled { start: bounds.start, end: bounds.end, by: i })
+                } else if open is .Some(old) {
+                    if old.start < bounds.start {
+                        out.push(Disabled { start: old.start, end: bounds.start, by: old.by, restored: old.restored })
+                    }
+                    open = .Some(Disabled { start: bounds.end, end: length, by: old.by, restored: true })
+                }
+            } else if d.inline && !(d.mode is .Push) {
+                if !t.enable { out.push(Disabled { start: d.line_start, end: d.end, by: i }) }
+            } else if t.enable {
+                if open is .Some(old) {
+                    out.push(Disabled { start: old.start, end: d.end, by: old.by, restored: old.restored })
+                    open = .None
+                }
+            } else if open.is_none() {
+                open = .Some(Disabled { start: d.line_start, end: length, by: i })
+            }
+        }
+    }
+    if open is .Some(last) { out.push(last) }
+    out.sort_by_key { item => item.start }
+    out
+}
+
+priv fn suppressed_at(ranges: [Disabled], d: Diagnostic) -> Option<Disabled> {
+    for r in ranges {
+        if r.start >= d.end && r.start > d.start { break }
+        if r.start < r.end && (r.end > d.start || (r.end == d.start && d.start == d.end)) {
+            return .Some(r)
+        }
+    }
+    .None
+}

@@ -1,0 +1,769 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared token patterns
+// ---------------------------------------------------------------------------
+
+priv fn sc_is_int_text(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    let i: u64 = 0
+    if t.byte(0) == '-' || t.byte(0) == '+' { i = 1 }
+    if i >= t.len() { return false }
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn sc_int_value(text: str) -> Option<i64> {
+    let t = text.trim()
+    if !sc_is_int_text(t) { return .None }
+    let v = std.num.parse_i64(t) ?? return .None
+    .Some(v)
+}
+
+priv fn sc_is_sym_text(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with(":") && t.len() > 1
+}
+
+priv fn sc_is_array_literal_text(text: str) -> bool {
+    let t = text.trim()
+    if t.starts_with("[") {
+        let close = t.find("]") ?? return false
+        return close == t.len() - 1 && !t.starts_with("[]") || t == "[]"
+    }
+    if t.len() >= 3 && t.byte(0) == '%' {
+        let kind = t.byte(1)
+        if kind == 'w' || kind == 'W' || kind == 'i' || kind == 'I' {
+            let open = t.byte(2)
+            let close_byte = if open == '(' { ')' } else if open == '[' { ']' } else if open == '{' { '}' } else { open }
+            return t.byte(t.len() - 1) == close_byte
+        }
+    }
+    false
+}
+
+priv fn sc_token_is_string_literal(ctx: RuleContext, m: ScModel, pos: u64) -> bool {
+    if pos >= m.sig.len() { return false }
+    let tok = ctx.syntax.tokens[m.sig[pos]]
+    if tok.kind is .String {
+        let t = tok.text
+        return (t.starts_with("\"") || t.starts_with("'")) && !tok.dynamic
+    }
+    false
+}
+
+priv fn sc_token_is_array_literal(ctx: RuleContext, m: ScModel, pos: u64) -> bool {
+    if pos >= m.sig.len() { return false }
+    let tok = ctx.syntax.tokens[m.sig[pos]]
+    let t = tok.text
+    if t.starts_with("%") { return sc_is_array_literal_text(t) }
+    false
+}
+
+// Match a bracket literal beginning at sig pos and return its closing sig pos.
+priv fn sc_bracket_literal_end(ctx: RuleContext, m: ScModel, pos: u64) -> u64 {
+    if pos >= m.sig.len() { return SC_NONE }
+    let t = sc_tok_text(ctx, m, pos)
+    if t == "[" { return sc_match_pair(ctx, m, pos, "[", "]") }
+    if t == "{" { return sc_match_pair(ctx, m, pos, "{", "}") }
+    if t == "(" { return sc_match_pair(ctx, m, pos, "(", ")") }
+    SC_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Style/ArrayCoercion
+// ---------------------------------------------------------------------------
+
+priv fn sc_check_array_coercion(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArrayCoercion"
+    if !ctx.enabled(code) { return }
+    // [*var]
+    let i: u64 = 0
+    while i < m.sig.len() {
+        if sc_tok_text(ctx, m, i) == "[" && i + 3 < m.sig.len() && sc_tok_text(ctx, m, i + 1) == "*" {
+            let close = sc_match_pair(ctx, m, i, "[", "]")
+            if close != SC_NONE && close == i + 3 {
+                let arg_start = sc_tok_start(ctx, m, i + 2)
+                let arg_end = sc_tok_end(ctx, m, i + 2)
+                let arg = ctx.source[arg_start..arg_end]
+                let start = sc_tok_start(ctx, m, i)
+                let end = sc_tok_end(ctx, m, close)
+                let msg = "Use `Array($arg)` instead of `[*$arg]`."
+                let d = Diagnostic.new(code, msg, start, end)
+                d.edit = .Some(Edit { start, end, replacement: "Array($arg)".clone(), safe: false })
+                out.push(d)
+            }
+        }
+        i += 1
+    }
+    // paths = [paths] unless paths.is_a?(Array)
+    let sts = ctx.syntax.statements
+    for si in 0..sts.len() {
+        let st = sts[si]
+        let (from, to) = sc_sig_range(ctx, m, st.start, st.end)
+        if from >= to { continue }
+        let unless_pos = SC_NONE
+        let j = from
+        while j < to {
+            if sc_tok_text(ctx, m, j) == "unless" { unless_pos = j; break }
+            j += 1
+        }
+        if unless_pos == SC_NONE || unless_pos == from { continue }
+        // LHS before unless: ident = [ ident ]
+        let lhs = from
+        if unless_pos != lhs + 5 { continue }
+        let var1 = sc_tok_text(ctx, m, lhs).clone()
+        if var1.is_empty() { continue }
+        if sc_tok_text(ctx, m, lhs + 1) != "=" || sc_tok_text(ctx, m, lhs + 2) != "[" { continue }
+        let var2 = sc_tok_text(ctx, m, lhs + 3)
+        if sc_tok_text(ctx, m, lhs + 4) != "]" || var1 != var2 { continue }
+        // RHS: var . is_a? ( [::] Array )
+        let r = from
+        let _ = r
+        let k = unless_pos + 1
+        if k >= to { continue }
+        if sc_tok_text(ctx, m, k) != var1 { continue }
+        let p = k + 1
+        if p >= to || sc_tok_text(ctx, m, p) != "." { continue }
+        p += 1
+        if p >= to || sc_tok_text(ctx, m, p) != "is_a?" { continue }
+        p += 1
+        if p >= to || sc_tok_text(ctx, m, p) != "(" { continue }
+        p += 1
+        if p < to && sc_tok_text(ctx, m, p) == "::" { p += 1 }
+        if p >= to || sc_tok_text(ctx, m, p) != "Array" { continue }
+        p += 1
+        if p >= to || sc_tok_text(ctx, m, p) != ")" || p + 1 != to { continue }
+        let start = sc_tok_start(ctx, m, from)
+        let end = sc_tok_end(ctx, m, to - 1)
+        let msg = "Use `Array($var1)` instead of explicit `Array` check."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: "$var1 = Array($var1)".clone(), safe: false })
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ArrayFirstLast
+// ---------------------------------------------------------------------------
+
+priv fn sc_index_compound_or_chained(ctx: RuleContext, m: ScModel, call: sweep.mainspring.CallSite) -> bool {
+    let end = call.span.end
+    let next = sc_pos_at_or_after(ctx, m, end)
+    if next < m.sig.len() {
+        let t = sc_tok_text(ctx, m, next)
+        if t == "[" && !ctx.source[end..sc_tok_start(ctx, m, next)].contains("\n") { return true }
+        match t {
+            "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|=" | "&=" | "^="
+            | "<<=" | ">>=" => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn sc_check_array_first_last(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArrayFirstLast"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        let explicit = sc_call_is(ctx, call, "[]") && call.operator.is_some()
+        if explicit && call.arguments.is_empty() && !call.parenthesized {
+            // Mainspring can parse a command-style negative argument as subtraction.
+            let minus = sc_pos_at_or_after(ctx, m, call.selector.end)
+            if minus + 1 < m.sig.len() && sc_tok_text(ctx, m, minus) == "-" && sc_tok_text(ctx, m, minus + 1) == "1"
+                && sc_tok_start(ctx, m, minus) > call.selector.end && sc_tok_end(ctx, m, minus) == sc_tok_start(ctx, m, minus + 1)
+                && !ctx.source[call.selector.end..sc_tok_start(ctx, m, minus)].contains("\n") {
+                let start = call.selector.start
+                let end = sc_tok_end(ctx, m, minus + 1)
+                let (_, line_end) = sc_line_bounds(ctx.source, end)
+                if !ctx.source[end..line_end].trim().is_empty() { continue }
+                let d = Diagnostic.new(code, "Use `last`.", start, end)
+                d.edit = .Some(Edit { start, end, replacement: "last", safe: false })
+                out.push(d)
+            }
+            continue
+        }
+        if (!explicit && !sc_call_is_index(ctx, call)) || call.arguments.len() != 1 || call.assignment.is_some() { continue }
+        let arg = ctx.argument(call, 0).trim()
+        if arg != "0" && arg != "-1" { continue }
+        if sc_index_compound_or_chained(ctx, m, call) { continue }
+        // Skip inner index in arr[0][-2], where this index is the receiver of another index.
+        let chained_receiver = false
+        for other in ctx.syntax.calls {
+            if sc_call_is_index(ctx, other) {
+                if other.receiver is .Some(r) {
+                    if r.start == call.span.start && r.end == call.span.end { chained_receiver = true }
+                    if call.receiver is .Some(base) && base.start == other.span.start && base.end == other.span.end { chained_receiver = true }
+                }
+            }
+        }
+        if chained_receiver { continue }
+        let preferred = if arg == "0" { "first" } else { "last" }
+        let start = call.selector.start
+        let end = call.span.end
+        let msg = "Use `$preferred`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: if explicit { preferred.clone() } else { ".$preferred".clone() }, safe: false })
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ArrayIntersect
+// ---------------------------------------------------------------------------
+
+priv fn sc_intersection_base(ctx: RuleContext, m: ScModel, span: sweep.mainspring.Span) -> Option<(str, str, str)> {
+    let text = ctx.source[span.start..span.end].trim()
+    if text.starts_with("(") {
+        let from = sc_pos_at_or_after(ctx, m, span.start)
+        let to_sig = sc_pos_at_or_after(ctx, m, span.end)
+        if from < to_sig && sc_tok_text(ctx, m, from) == "(" && to_sig - 1 == sc_match_pair(ctx, m, from, "(", ")") {
+            // Find a single top-level & inside the parentheses.
+            let depth: u64 = 0
+            let amp = SC_NONE
+            let i = from + 1
+            let close = to_sig - 1
+            while i < close {
+                let t = sc_tok_text(ctx, m, i)
+                if t == "(" || t == "[" || t == "{" { depth += 1 }
+                else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                else if depth == 0 && t == "&" {
+                    if amp != SC_NONE { return .None }
+                    amp = i
+                }
+                i += 1
+            }
+            if amp == SC_NONE { return .None }
+            let left_start = sc_tok_start(ctx, m, from + 1)
+            let left_end = sc_tok_end(ctx, m, amp - 1)
+            let right_start = sc_tok_start(ctx, m, amp + 1)
+            let right_end = sc_tok_end(ctx, m, close - 1)
+            if left_start > left_end || right_start > right_end { return .None }
+            return .Some((ctx.source[left_start..left_end].trim().clone(),
+                           ctx.source[right_start..right_end].trim().clone(), "."))
+        }
+    }
+    // a.intersection(b)
+    for call in ctx.syntax.calls {
+        if call.span.start != span.start || call.span.end != span.end { continue }
+        if !sc_call_is(ctx, call, "intersection") || call.arguments.len() != 1 { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let receiver = ctx.source[recv.start..recv.end].trim().clone()
+        let argument = ctx.argument(call, 0).trim().clone()
+        let dot = if call.kind is .SafeSend { "&." } else { "." }
+        return .Some((receiver, argument, dot))
+    }
+    .None
+}
+
+priv fn sc_intersect_make_repl(base_recv: str, base_arg: str, dot: str, bang: bool) -> str {
+    if bang { "!$base_recv${dot}intersect?($base_arg)".clone() }
+    else { "$base_recv${dot}intersect?($base_arg)".clone() }
+}
+
+priv fn sc_intersect_effective_dot(ctx: RuleContext, m: ScModel, call: sweep.mainspring.CallSite,
+                                       recv: sweep.mainspring.Span, base_dot: str) -> str {
+    let _ = m
+    let text = ctx.source[recv.start..recv.end].trim()
+    if text.starts_with("(") {
+        if call.kind is .SafeSend { return "&." }
+        return "."
+    }
+    base_dot.clone()
+}
+
+priv fn sc_check_array_intersect(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArrayIntersect"
+    if !ctx.enabled(code) { return }
+    let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
+    // Predicates directly on the intersection value.
+    for call in ctx.syntax.calls {
+        let name = sc_call_name(ctx, call)
+        let is_pred = name == "any?" || name == "empty?" || name == "none?" || (active_support && (name == "present?" || name == "blank?"))
+        if !is_pred || call.block is .Some(_) || !call.arguments.is_empty() { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(base) = sc_intersection_base(ctx, m, recv) else { continue }
+        let bang = name == "empty?" || name == "none?" || name == "blank?"
+        let actual_dot = sc_intersect_effective_dot(ctx, m, call, recv, base.2)
+        if base.0.is_empty() || base.1.is_empty() { continue }
+        if bang && actual_dot == "&." { continue }
+        let replacement = sc_intersect_make_repl(base.0, base.1, actual_dot, bang)
+        let start = call.span.start
+        let end = sc_call_full_end(ctx, call)
+        let existing = ctx.source[start..end]
+        let msg = "Use `$replacement` instead of `$existing`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement, safe: false })
+        out.push(d)
+    }
+    // Block form: a.any? { |e| b.member?(e) }
+    for call in ctx.syntax.calls {
+        let name = sc_call_name(ctx, call)
+        if (name != "any?" && name != "none?") || call.arguments.len() != 0 { continue }
+        let .Some(block_span) = call.block else { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let b = sc_block_info(ctx, m, block_span)
+        let params = sc_block_param_texts(ctx, m, b)
+        if params.len() > 1 { continue }
+        let pname = if params.is_empty() { "" } else { sc_param_name(params[0]) }
+        if pname.starts_with("(") || pname.contains(" ") { continue }
+        // Body must be receiver.method?(pname).
+        let (bf, bt) = sc_sig_range(ctx, m, b.body_start, b.body_end)
+        if bf >= bt { continue }
+        let found_inner = false
+        let inner_receiver = ""
+        let inner_method = ""
+        for inner in ctx.syntax.calls {
+            if inner.span.start < b.body_start || inner.span.end > b.body_end { continue }
+            if inner.receiver is .None { continue }
+            let mname = sc_call_name(ctx, inner)
+            if mname != "member?" && mname != "include?" { continue }
+            if inner.arguments.len() != 1 { continue }
+            let element = ctx.argument(inner, 0).trim()
+            if params.is_empty() {
+                if !sc_implicit_element(ctx, element) { continue }
+            } else if element != pname { continue }
+            let .Some(irecv) = inner.receiver else { continue }
+            // Body must consist of just this call.
+            if inner.span.start != b.body_start || inner.span.end != b.body_end { continue }
+            if mname == "include?" {
+                let rt = ctx.source[irecv.start..irecv.end].trim()
+                if !sc_is_array_literal_text(rt) { continue }
+            }
+            found_inner = true
+            inner_receiver = ctx.source[irecv.start..irecv.end].trim().clone()
+            inner_method = mname.clone()
+        }
+        if !found_inner { continue }
+        let _ = inner_method
+        let bang = name == "none?"
+        let dot = if call.kind is .SafeSend { "&." } else { "." }
+        if bang && dot == "&." { continue }
+        let replacement = sc_intersect_make_repl(ctx.source[recv.start..recv.end].trim(), inner_receiver, dot, bang)
+        let start = call.span.start
+        let end = sc_call_full_end(ctx, call)
+        let existing = ctx.source[start..end]
+        let msg = "Use `$replacement` instead of `$existing`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement, safe: false })
+        out.push(d)
+    }
+    // (a & b).count > 0 / .count.positive? etc.
+    for call in ctx.syntax.calls {
+        let name = sc_call_name(ctx, call)
+        if name != "count" && name != "size" && name != "length" { continue }
+        if call.arguments.len() != 0 || call.block is .Some(_) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(base) = sc_intersection_base(ctx, m, recv) else { continue }
+        if base.0.is_empty() || base.1.is_empty() { continue }
+        let base_start = call.span.start
+        let count_end = call.span.end
+        let next = sc_pos_at_or_after(ctx, m, count_end)
+        if next >= m.sig.len() { continue }
+        let nt = sc_tok_text(ctx, m, next)
+        let predicate = ""
+        let end = count_end
+        let dot = "."
+        if nt == "." || nt == "&." {
+            if next + 1 >= m.sig.len() { continue }
+            let pred_name = sc_tok_text(ctx, m, next + 1)
+            if pred_name != "positive?" && pred_name != "zero?" { continue }
+            predicate = pred_name.to_owned()
+            dot = nt.to_owned()
+            end = sc_tok_end(ctx, m, next + 1)
+        } else if nt == ">" || nt == "==" || nt == "!=" {
+            if next + 1 >= m.sig.len() { continue }
+            let rhs = sc_tok_text(ctx, m, next + 1)
+            let v = sc_int_value(rhs) ?? continue
+            if v != 0 && !(nt == ">" && (v == 0 || v == 1)) { continue }
+            predicate = "$nt $v".clone()
+            end = sc_tok_end(ctx, m, next + 1)
+        } else { continue }
+        let bang = false
+        let replacement = ""
+        if predicate == "> 0" || predicate == "!= 0" || predicate == "positive?" {
+            bang = false
+            replacement = sc_intersect_make_repl(base.0, base.1, dot, false)
+        } else if predicate == "== 0" || predicate == "zero?" {
+            bang = true
+            replacement = sc_intersect_make_repl(base.0, base.1, dot, true)
+        } else { continue }
+        if bang && dot == "&." { continue }
+        let existing = ctx.source[base_start..end]
+        let msg = "Use `$replacement` instead of `$existing`."
+        let d = Diagnostic.new(code, msg, base_start, end)
+        d.edit = .Some(Edit { start: base_start, end, replacement, safe: false })
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ArrayIntersectWithSingleElement
+// ---------------------------------------------------------------------------
+
+priv fn sc_percent_literal_first(ctx: RuleContext, span: sweep.mainspring.Span) -> str {
+    let text = ctx.source[span.start..span.end].trim()
+    // %i[a b] / %w[a b]
+    if text.len() < 4 || text.byte(0) != '%' { return text.clone() }
+    let kind = text.byte(1)
+    let inner = text[3..text.len() - 1].trim()
+    let first = inner.split(" ")[0]
+    if kind == 'i' || kind == 'I' { return ":$first".clone() }
+    if kind == 'w' || kind == 'W' { return "\"$first\"".clone() }
+    text.clone()
+}
+
+priv fn sc_check_array_intersect_single(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArrayIntersectWithSingleElement"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if call.kind is .SafeSend || !sc_call_is(ctx, call, "intersect?") || call.receiver is .None || call.arguments.len() != 1 { continue }
+        let arg_span = call.arguments[0]
+        let from = sc_pos_at_or_after(ctx, m, arg_span.start)
+        let to_sig = sc_pos_at_or_after(ctx, m, arg_span.end)
+        if from >= to_sig { continue }
+        let percent = sc_tok_text(ctx, m, from).starts_with("%")
+        let elem_start = arg_span.start
+        let elem_end = arg_span.end
+        let replacement_elem = ""
+        if percent {
+            if to_sig - from != 1 { continue }
+            let kind = sc_tok_text(ctx, m, from).byte(1)
+            if kind != 'i' && kind != 'I' && kind != 'w' && kind != 'W' { continue }
+            replacement_elem = sc_percent_literal_first(ctx, arg_span)
+        } else {
+            if sc_tok_text(ctx, m, from) != "[" { continue }
+            let close = sc_match_pair(ctx, m, from, "[", "]")
+            if close == SC_NONE || close + 1 != to_sig { continue }
+            if close != from + 2 { continue }
+            if sc_tok_text(ctx, m, from + 1) == "*" { continue }
+            elem_start = sc_tok_start(ctx, m, from + 1)
+            elem_end = sc_tok_end(ctx, m, from + 1)
+            replacement_elem = ctx.source[elem_start..elem_end].trim().clone()
+            // An implicit hash or splat is not a single element.
+            if sc_tok_text(ctx, m, from + 1) == "**" { continue }
+        }
+        let elem_msg = if percent && replacement_elem.starts_with(":") { replacement_elem[1..].clone() } else { replacement_elem.clone() }
+        let start = call.selector.start
+        let end = call.span.end
+        let existing = if percent { "intersect?([$elem_msg])" } else { ctx.source[start..end].clone() }
+        let msg = "Use `include?($elem_msg)` instead of `$existing`."
+        let edits: Vec<ScEdit> = [sc_edit(call.selector.start, call.selector.end, "include?"),
+                                  sc_edit(arg_span.start, arg_span.end, replacement_elem.clone())]
+        let d = sc_make_diag(ctx, code, msg, start, end, edits)
+        // Oracle marks this autocorrection unsafe.
+        if d.edit is .Some(e) {
+            let u = Diagnostic.new(code, msg, start, end)
+            u.edit = .Some(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+            out.push(u)
+        } else { out.push(d) }
+        let _ = elem_start
+        let _ = elem_end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ArrayJoin
+// ---------------------------------------------------------------------------
+
+priv fn sc_is_left_literal_start(ctx: RuleContext, m: ScModel, pos: u64) -> bool {
+    if pos == 0 { return true }
+    let prev = sc_tok_text(ctx, m, pos - 1)
+    match prev {
+        "(" | "[" | "{" | "," | "=" | "=>" | "&&" | "||" | "and" | "or" | "return" | "then"
+        | ";" | "!" | "~" | "+" | "-" | "*" | "/" | "%" | "?" | ":" => true,
+        _ => {
+            // A newline boundary also begins an expression.
+            sc_is_statement_boundary(ctx, m, pos)
+        },
+    }
+}
+
+priv fn sc_check_array_join(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArrayJoin"
+    if !ctx.enabled(code) { return }
+    let i: u64 = 0
+    while i < m.sig.len() {
+        if sc_tok_text(ctx, m, i) != "*" { i += 1; continue }
+        if i == 0 || i + 1 >= m.sig.len() { i += 1; continue }
+        if !sc_token_is_string_literal(ctx, m, i + 1) { i += 1; continue }
+        let array_start = SC_NONE
+        let array_end = SC_NONE
+        let left = i - 1
+        if sc_token_is_array_literal(ctx, m, left) {
+            array_start = sc_tok_start(ctx, m, left)
+            array_end = sc_tok_end(ctx, m, left)
+        } else if sc_tok_text(ctx, m, left) == "]" {
+            // Find matching opening bracket backwards.
+            let depth: u64 = 0
+            let j = left
+            let open = SC_NONE
+            loop {
+                let t = sc_tok_text(ctx, m, j)
+                if t == "]" { depth += 1 }
+                else if t == "[" {
+                    depth -= 1
+                    if depth == 0 { open = j; break }
+                }
+                if j == 0 { break }
+                j -= 1
+            }
+            if open != SC_NONE && sc_is_left_literal_start(ctx, m, open) {
+                array_start = sc_tok_start(ctx, m, open)
+                array_end = sc_tok_end(ctx, m, left)
+            }
+        }
+        if array_start == SC_NONE { i += 1; continue }
+        // Ensure the left operand is exactly the array literal (not a method call/index).
+        if left != sc_pos_at_or_after(ctx, m, array_start) { i += 1; continue }
+        let right = i + 1
+        let op_start = sc_tok_start(ctx, m, i)
+        let op_end = sc_tok_end(ctx, m, i)
+        let str_start = sc_tok_start(ctx, m, right)
+        let str_end = sc_tok_end(ctx, m, right)
+        let array_src = ctx.source[array_start..array_end].trim()
+        let str_src = ctx.source[str_start..str_end].trim()
+        let replacement = "$array_src.join($str_src)"
+        let msg = "Favor `Array#join` over `Array#*`."
+        let d = Diagnostic.new(code, msg, op_start, op_end)
+        d.edit = .Some(Edit { start: array_start, end: str_end, replacement, safe: true })
+        out.push(d)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/CollectionCompact
+// ---------------------------------------------------------------------------
+
+priv fn sc_implicit_element(ctx: RuleContext, name: str) -> bool {
+    (name == "_1" && sc_target_at_least(ctx, 2, 7)) || (name == "it" && sc_target_at_least(ctx, 3, 4))
+}
+
+priv fn sc_block_body_nil_check(ctx: RuleContext, m: ScModel, b: ScBlock) -> (bool, str) {
+    // Returns (is_negated_nil_check, argument_name).
+    let (from, to) = sc_sig_range(ctx, m, b.body_start, b.body_end)
+    if from >= to { return (false, "") }
+    let pos = from
+    let negated = false
+    if sc_tok_text(ctx, m, pos) == "!" { negated = true; pos += 1 }
+    if pos + 2 >= to { return (false, "") }
+    let varname = sc_tok_text(ctx, m, pos).to_owned()
+    if varname.is_empty() { return (false, "") }
+    if (sc_tok_text(ctx, m, pos + 1) != "." && sc_tok_text(ctx, m, pos + 1) != "&.") || sc_tok_text(ctx, m, pos + 2) != "nil?" { return (false, "") }
+    if pos + 5 == to && sc_tok_text(ctx, m, pos + 3) == "&." && sc_tok_text(ctx, m, pos + 4) == "!" { return (!negated, varname) }
+    if pos + 3 != to { return (false, "") }
+    (negated, varname)
+}
+
+priv fn sc_check_collection_compact(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/CollectionCompact"
+    if !ctx.enabled(code) { return }
+    let allowed = ctx.values(code, "AllowedReceivers")
+    for call in ctx.syntax.calls {
+        let name = sc_call_name(ctx, call)
+        let is_reject = name == "reject" || name == "reject!"
+        let is_select = name == "select" || name == "select!" || name == "filter" || name == "filter!"
+        let is_grep = name == "grep_v"
+        if !is_reject && !is_select && !is_grep { continue }
+        if call.receiver is .None { continue }
+        if declared_receiver_allowed(ctx, allowed, call) { continue }
+        let good = if name == "reject!" || name == "select!" || name == "filter!" { "compact!" } else { "compact" }
+        if is_grep {
+            if call.arguments.len() != 1 || call.block is .Some(_) { continue }
+            let arg = ctx.argument(call, 0).trim()
+            if arg != "nil" && arg != "NilClass" && arg != "::NilClass" { continue }
+            let start = call.selector.start
+            let end = call.span.end
+            let bad = ctx.source[start..end]
+            let msg = "Use `$good` instead of `$bad`."
+            let d = Diagnostic.new(code, msg, start, end)
+            d.edit = .Some(Edit { start, end, replacement: good.clone(), safe: false })
+            out.push(d)
+            continue
+        }
+        // Block pass &:nil?
+        if call.block is .None && call.arguments.len() == 1 && sc_is_block_pass(ctx, call.arguments[0]) {
+            if !is_reject { continue }
+            if sc_block_pass_name(ctx, call.arguments[0]) != "nil?" { continue }
+            let start = call.selector.start
+            let end = call.span.end
+            let bad = ctx.source[start..end]
+            let msg = "Use `$good` instead of `$bad`."
+            let d = Diagnostic.new(code, msg, start, end)
+            d.edit = .Some(Edit { start, end, replacement: good.clone(), safe: false })
+            out.push(d)
+            continue
+        }
+        // Block form.
+        let .Some(block_span) = call.block else { continue }
+        let b = sc_block_info(ctx, m, block_span)
+        let params = sc_block_param_texts(ctx, m, b)
+        let (negated, varname) = sc_block_body_nil_check(ctx, m, b)
+        if params.is_empty() {
+            if !sc_implicit_element(ctx, varname) { continue }
+        } else if varname.is_empty() || varname != sc_param_name(params[params.len() - 1]) { continue }
+        if is_reject && negated { continue }
+        if is_select && !negated { continue }
+        let start = call.selector.start
+        let end = block_span.end
+        let bad = ctx.source[start..end]
+        let msg = "Use `$good` instead of `$bad`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: good.clone(), safe: false })
+        out.push(d)
+    }
+}
+
+priv fn declared_receiver_allowed(ctx: RuleContext, allowed: Vec<str>, call: sweep.mainspring.CallSite) -> bool {
+    if allowed.is_empty() { return false }
+    if call.receiver is .Some(r) {
+        let receiver = ctx.source[r.start..r.end]
+        for name in allowed { if receiver.starts_with("$name.") || receiver.starts_with("$name&.") { return true } }
+    }
+    sc_allowed_receiver(ctx, allowed, call)
+}
+
+// ---------------------------------------------------------------------------
+// Style/CollectionMethods
+// ---------------------------------------------------------------------------
+
+priv fn sc_collection_method_preferred(ctx: RuleContext, code: str, method: str) -> str {
+    if ctx.options.contains("$code.PreferredMethods.$method") {
+        let vals = ctx.values(code, "PreferredMethods.$method")
+        if !vals.is_empty() { return vals[0].clone() }
+    }
+    let defaults: Vec<(str, str)> = [
+        ("collect", "map"), ("collect!", "map!"), ("collect_concat", "flat_map"),
+        ("inject", "reduce"), ("detect", "find"), ("find_all", "select"), ("member?", "include?"),
+    ]
+    for item in defaults {
+        if item.0 == method { return item.1.clone() }
+    }
+    ""
+}
+
+priv fn sc_collection_methods_accept_symbol(ctx: RuleContext, code: str) -> Vec<str> {
+    if ctx.options.contains("$code.MethodsAcceptingSymbol") {
+        return ctx.values(code, "MethodsAcceptingSymbol")
+    }
+    ["inject", "reduce"]
+}
+
+priv fn sc_check_collection_methods(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/CollectionMethods"
+    if !ctx.enabled(code) { return }
+    let _ = m
+    let accept = sc_collection_methods_accept_symbol(ctx, code)
+    for call in ctx.syntax.calls {
+        let method = sc_call_name(ctx, call)
+        let prefer = sc_collection_method_preferred(ctx, code, method)
+        if prefer.is_empty() { continue }
+        let eligible = call.block is .Some(_)
+        if !eligible && call.arguments.len() > 0 {
+            let last = call.arguments[call.arguments.len() - 1]
+            if sc_is_block_pass(ctx, last) { eligible = true }
+            else {
+                let last_text = ctx.source[last.start..last.end].trim()
+                if sc_is_sym_text(last_text) {
+                    for a in accept {
+                        if a == method { eligible = true }
+                    }
+                }
+            }
+        }
+        if !eligible { continue }
+        let start = call.selector.start
+        let end = call.selector.end
+        let msg = "Prefer `$prefer` over `$method`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: prefer.clone(), safe: false })
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/CollectionQuerying
+// ---------------------------------------------------------------------------
+
+priv fn sc_count_predicate(ctx: RuleContext, m: ScModel, call: sweep.mainspring.CallSite) -> Option<(bool, str, u64)> {
+    // Returns (has_block, predicate_key, expression_end).
+    if !sc_call_is(ctx, call, "count") || call.receiver is .None { return .None }
+    let has_block = call.block is .Some(_)
+    for a in call.arguments {
+        if sc_is_block_pass(ctx, a) { has_block = true }
+        else { return .None }
+    }
+    let full_end = sc_call_full_end(ctx, call)
+    let next = sc_pos_at_or_after(ctx, m, full_end)
+    if next >= m.sig.len() { return .None }
+    let t = sc_tok_text(ctx, m, next)
+    if t == "." {
+        if next + 1 >= m.sig.len() { return .None }
+        let pred = sc_tok_text(ctx, m, next + 1)
+        if pred != "positive?" && pred != "zero?" { return .None }
+        return .Some((has_block, pred.to_owned(), sc_tok_end(ctx, m, next + 1)))
+    }
+    if t == ">" || t == "==" || t == "!=" {
+        if next + 1 >= m.sig.len() { return .None }
+        let rhs = sc_tok_text(ctx, m, next + 1)
+        let v = sc_int_value(rhs) ?? return .None
+        if v != 0 && v != 1 { return .None }
+        return .Some((has_block, "$t $v".clone(), sc_tok_end(ctx, m, next + 1)))
+    }
+    .None
+}
+
+priv fn sc_check_collection_querying(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/CollectionQuerying"
+    if !ctx.enabled(code) { return }
+    let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
+    for call in ctx.syntax.calls {
+        let .Some(pred) = sc_count_predicate(ctx, m, call) else { continue }
+        let has_block = pred.0
+        let key = pred.1
+        let expr_end = pred.2
+        let prefer = ""
+        if has_block {
+            if key == "positive?" || key == "> 0" || key == "!= 0" { prefer = "any?" }
+            else if key == "zero?" || key == "== 0" { prefer = "none?" }
+            else if key == "== 1" { prefer = "one?" }
+            else if key == "> 1" { prefer = "many?" }
+        } else {
+            if key == "positive?" || key == "> 0" || key == "!= 0" { prefer = "!empty?" }
+            else if key == "zero?" || key == "== 0" { prefer = "empty?" }
+        }
+        if prefer.is_empty() { continue }
+        if prefer == "many?" && !active_support { continue }
+        let bang = false
+        let method = prefer.clone()
+        if prefer.starts_with("!") { bang = true; method = prefer[1..].clone() }
+        // Do not produce `!` when the predicate expression is itself the receiver of a call.
+        if bang {
+            let after = sc_pos_at_or_after(ctx, m, expr_end)
+            if after < m.sig.len() {
+                let at = sc_tok_text(ctx, m, after)
+                if at == "." || at == "&." { continue }
+            }
+        }
+        let full_end = sc_call_full_end(ctx, call)
+        let offense_start = call.selector.start
+        let offense_end = expr_end
+        let edits: Vec<ScEdit> = []
+        if bang {
+            edits.push(sc_edit(call.span.start, call.span.start, "!"))
+            edits.push(sc_edit(call.selector.start, call.selector.end, method.clone()))
+        } else {
+            edits.push(sc_edit(call.selector.start, call.selector.end, method.clone()))
+        }
+        edits.push(sc_edit(full_end, expr_end, ""))
+        let msg = "Use `$prefer` instead."
+        let d = sc_make_unsafe_diag(ctx, code, msg, offense_start, offense_end, edits)
+        out.push(d)
+    }
+}

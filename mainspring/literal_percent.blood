@@ -1,0 +1,196 @@
+namespace sweep.mainspring
+
+@derive(Copy, Eq)
+priv enum PercentMode {
+    SingleString,
+    DoubleString,
+    WordsPlain,
+    WordsInterp,
+    SymbolsPlain,
+    SymbolsInterp,
+    Regex,
+    SymbolSingle,
+    Command,
+}
+
+// Percent literals share delimiter nesting and escaping rules. The caller has
+// already decided that `%` starts a literal rather than the modulo operator.
+priv fn scan_percent_literal(
+    source: str, start: u64, pct_at: u64,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    let at = pct_at + 1
+    if at >= source.len() {
+        fail malformed(at_byte(pct_at), "Unterminated percent literal.")
+    }
+    let mode = PercentMode.DoubleString
+    let first = source.byte(at)
+    if std.text.is_ascii_alpha(first) {
+        mode = match first {
+            'q' => .SingleString,
+            'Q' => .DoubleString,
+            'w' => .WordsPlain,
+            'W' => .WordsInterp,
+            'i' => .SymbolsPlain,
+            'I' => .SymbolsInterp,
+            'r' => .Regex,
+            's' => .SymbolSingle,
+            'x' => .Command,
+            _ => fail malformed(at_byte(at), "Invalid percent literal type."),
+        }
+        at += 1
+    }
+    if at >= source.len() {
+        fail malformed(at_byte(pct_at), "Unterminated percent literal.")
+    }
+    let open = source.byte(at)
+    if open >= 128 {
+        fail unsupported(Span { start: at, end: at + 1 }, "Multibyte percent delimiters are unsupported.")
+    }
+    if std.text.is_ascii_alnum(open) {
+        fail malformed(at_byte(at), "Invalid percent literal delimiter.")
+    }
+    at += 1
+    let body_start = at
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        _ => open,
+    }
+    let paired = open != close
+    let single_style = mode is .SingleString | .SymbolSingle
+    let regex_mode = mode is .Regex
+    let plain_words = mode is .WordsPlain | .SymbolsPlain
+    let double_escapes = mode is .DoubleString | .WordsInterp | .SymbolsInterp | .Command
+    let interpolates = mode is .DoubleString | .WordsInterp | .SymbolsInterp | .Regex | .Command
+    let decode = mode is .SingleString | .DoubleString | .SymbolSingle
+    let dynamic = mode is .WordsPlain | .WordsInterp | .SymbolsPlain | .SymbolsInterp | .Regex | .Command
+    let segment = body_start
+    let had_interp = false
+    let bytes = std.bytes.Bytes.new()
+    let nesting: u64 = 1
+    let closed = false
+    while at < source.len() {
+        if !pending.is_empty() && source.byte(at - 1) == '\n' {
+            if regex_mode { regexp_segment(source, segment, at)? }
+            if regex_mode { had_interp = true }
+            at = nested_heredocs(source, at, mut literals, depth, collect, mut pending)?
+            segment = at
+            continue
+        }
+        let b = source.byte(at)
+        if b == '\\' && close != '\\' {
+            if single_style {
+                if at + 1 < source.len() {
+                    let next = source.byte(at + 1)
+                    if next == '\\' || next == close || (paired && next == open) {
+                        if decode { bytes.push_byte(next) }
+                        at += 2
+                    } else {
+                        if decode { bytes.push_byte('\\') }
+                        at += 1
+                    }
+                } else {
+                    if decode { bytes.push_byte('\\') }
+                    at += 1
+                }
+                continue
+            }
+            if regex_mode || plain_words {
+                if at + 1 < source.len() { at += 2 } else { at += 1 }
+                continue
+            }
+            if double_escapes {
+                if at + 1 < source.len() {
+                    let next_at = literal_escape(source, at, mut bytes, literals.version)?
+                    at = next_at
+                } else {
+                    at += 1
+                }
+                continue
+            }
+        }
+        if paired && b == open {
+            nesting += 1
+            if decode { bytes.push_byte(b) }
+            at += 1
+            continue
+        }
+        if b == close {
+            nesting -= 1
+            if nesting == 0 {
+                at += 1
+                closed = true
+                break
+            }
+            if decode { bytes.push_byte(b) }
+            at += 1
+            continue
+        }
+        if interpolates && b == '#' && at + 1 < source.len() {
+            let next = source.byte(at + 1)
+            if next == '{' {
+                if depth >= LEX_MAX_DEPTH {
+                    fail unsupported(Span { start: at, end: at + 2 }, "String interpolation nesting exceeds the supported depth.")
+                }
+                if regex_mode { regexp_segment(source, segment, at)? }
+                had_interp = true
+                let after = scan_interpolation(source, at, depth + 1, mut literals, collect, mut pending)?
+                at = after
+                segment = at
+                continue
+            }
+            if next == '@' || next == '$' {
+                if shorthand_var_end(source, at + 1) is .Some(var_end) {
+                    if regex_mode { regexp_segment(source, segment, at)? }
+                    had_interp = true
+                    if collect { literals.interpolations.push(Span { start: at + 1, end: var_end }) }
+                    at = var_end
+                    segment = at
+                    continue
+                }
+            }
+        }
+        if decode && !(b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n') {
+            bytes.push_byte(b)
+        }
+        at += 1
+    }
+    if !closed {
+        if regex_mode { fail unterminated_regexp(Span { start: pct_at, end: body_start }) }
+        let opening = Span { start: pct_at, end: body_start }
+        if mode is .WordsPlain | .WordsInterp | .SymbolsPlain | .SymbolsInterp {
+            let tag = source[pct_at..body_start - 1]
+            fail malformed(opening, "unterminated list; expected a closing delimiter for the `$tag`")
+        }
+        fail unclosed_literal(source, opening, single_style, mode is .SymbolSingle, mode is .Command, had_interp)
+    }
+    if regex_mode {
+        let body_end = at - 1
+        at = regex_flags_end(source, at)?
+        if had_interp { regexp_segment(source, segment, body_end)? }
+        else { validate_regexp(source, body_start, body_end, at)? }
+    }
+    let final_dynamic = dynamic || had_interp
+    let kind = if mode is .SymbolSingle { TokenKind.Symbol } else { TokenKind.String }
+    if decode && !final_dynamic { return decoded_literal(move bytes, at, kind) }
+    LexLiteral { end: at, dynamic: final_dynamic, kind }
+}
+
+// A separator in a plain list starts another required element. Escaped
+// whitespace belongs to the previous element instead.
+priv fn missing_list_element(source: str, opening: Span) -> Option<ParseIssue> {
+    if opening.end != opening.start + 3 || opening.end >= source.len() || source.byte(opening.start) != '%' {
+        return .None
+    }
+    let tag = source.byte(opening.start + 1)
+    if tag != 'w' && tag != 'i' { return .None }
+    let last = source.len() - 1
+    if !std.text.is_ascii_space(source.byte(last)) { return .None }
+    let before = source.rskip_bytes(last) { b => b == '\\' }
+    if before >= opening.end && (last - before) % 2 == 1 { return .None }
+    let message = if tag == 'w' { "expected a string in a `%w` list" } else { "expected a symbol in a `%i` list" }
+    .Some(malformed(Span { start: source.len(), end: source.len() }, message))
+}

@@ -1,0 +1,619 @@
+namespace sweep
+
+// A diagnostic resolved against the source version its offsets refer to.
+// Corrections may refer to different versions of the same buffer. RuboCop
+// sorts them by location together with remaining findings in the final text.
+priv struct FormatSpot {
+    code: str
+    message: str
+    severity: str
+    start: u64
+    end: u64
+    line: u64
+    column: u64
+    end_line: u64
+    end_column: u64
+    original: bool
+    edition: u64 = 0
+    corrected: bool
+    annotated: bool = false
+    correctable: bool
+    suppressed: bool = false
+}
+
+@derive(Copy)
+priv struct FormatTotals {
+    offenses: u64 = 0
+    corrections: u64 = 0
+    correctable: u64 = 0
+}
+
+priv fn format_report(opts: CheckOptions, files: Vec<CheckedFile>) -> str {
+    match opts.format {
+        .Simple | .Quiet | .Progress | .Clang | .Files | .Emacs | .Github => format_text_report(opts, files, ""),
+        .Junit => format_junit_report(opts, files),
+        .Sarif => format_sarif_report(opts, files),
+        .Offenses => format_offenses_report(opts, files),
+        .Worst => format_worst_report(opts, files),
+        .Tap => format_tap_report(opts, files),
+        .Markdown => format_markdown_report(opts, files),
+        .Html => format_html_report(opts, files),
+        .Fuubar => format_fuubar_report(opts, files),
+        .Pacman => format_pacman_report(opts, files),
+        _ => "",
+    }
+}
+
+priv fn format_text_report(opts: CheckOptions, files: Vec<CheckedFile>, cwd: str) -> str {
+    if opts.format is .Github { return format_github_report(opts, files, cwd) }
+    if !file_formatter(opts.format) { return "" }
+    let totals = FormatTotals {}
+    let out = format_file_events(opts, [opts.format], files, cwd, files.len(), mut totals)
+    out.push(format_finish(opts, files, cwd, totals))
+    out
+}
+
+// Editor integrations require absolute paths. Other text reports use paths
+// relative to the working directory for files inside it.
+priv fn format_editor_path(cwd: str, file: str) -> str {
+    if cwd.is_empty() { return file.clone() }
+    absolute_path(cwd, file)
+}
+
+priv fn format_spot_order(a: FormatSpot, b: FormatSpot) -> Ordering {
+    if a.line != b.line { return a.line.cmp(b.line) }
+    if a.column != b.column { return a.column.cmp(b.column) }
+    if a.code != b.code { return a.code.cmp(b.code) }
+    if a.message != b.message { return a.message.cmp(b.message) }
+    format_severity_rank(a.severity).cmp(format_severity_rank(b.severity))
+}
+
+priv fn format_spots(result: CheckedFile) -> Vec<FormatSpot> {
+    let spots: Vec<FormatSpot> = []
+    let cursor = Cursor {}
+    let edition: u64 = 0
+    for d in result.corrected {
+        if d.edition != edition { edition = d.edition; cursor = Cursor {} }
+        let source = correction_source(result, edition)
+        let start = scan_to(source, mut cursor, d.start)
+        let end = report_end(source, mut cursor, d)
+        spots.push(FormatSpot {
+            code: d.code.clone(),
+            message: d.message.clone(),
+            severity: effective_level(d),
+            start: d.start,
+            end: d.end,
+            line: start.line,
+            column: start.column,
+            end_line: end.line,
+            end_column: end.column,
+            original: true,
+            edition,
+            corrected: true,
+            annotated: d.annotated,
+            correctable: false,
+        })
+    }
+    let final_cursor = Cursor {}
+    for d in result.diagnostics {
+        let start = scan_to(final_source(result), mut final_cursor, d.start)
+        let end = scan_to(final_source(result), mut final_cursor, d.end)
+        let corrected = d.corrected
+        spots.push(FormatSpot {
+            code: d.code.clone(),
+            message: d.message.clone(),
+            severity: effective_level(d),
+            start: d.start,
+            end: d.end,
+            line: start.line,
+            column: start.column,
+            end_line: end.line,
+            end_column: end.column,
+            original: false,
+            corrected,
+            annotated: d.annotated && corrected,
+            suppressed: d.suppressed,
+            correctable: (d.edit.is_some() || d.make_executable) && !corrected,
+        })
+    }
+    spots.sort_by(format_spot_order)
+    spots
+}
+
+priv fn format_add_totals(mut totals: FormatTotals, spots: Vec<FormatSpot>) {
+    for spot in spots {
+        totals.offenses += 1
+        if spot.corrected {
+            totals.corrections += 1
+        } else if spot.correctable {
+            totals.correctable += 1
+        }
+    }
+}
+
+priv fn format_pluralize(number: u64, thing: str, no_for_zero: bool) -> str {
+    let out = ""
+    if number == 0 && no_for_zero {
+        out.push("no ")
+        out.push(thing)
+        out.push("s")
+    } else if number == 1 {
+        out.push("1 ")
+        out.push(thing)
+    } else {
+        std.text.push_u64(mut out, number)
+        out.push(" ")
+        out.push(thing)
+        out.push("s")
+    }
+    out
+}
+
+priv fn format_escape_code() -> str { "\u{001b}[" }
+
+priv fn format_color(opts: CheckOptions, text: str, code: str) -> str {
+    if !opts.color { return text.clone() }
+    let out = ""
+    out.push(format_escape_code())
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push("\u{001b}[0m")
+    out
+}
+
+priv fn format_severity_rank(level: str) -> u64 {
+    if std.text.eq_ignore_ascii_case(level, "info") { return 1 }
+    if std.text.eq_ignore_ascii_case(level, "refactor") { return 2 }
+    if std.text.eq_ignore_ascii_case(level, "convention") { return 3 }
+    if std.text.eq_ignore_ascii_case(level, "warning") { return 4 }
+    if std.text.eq_ignore_ascii_case(level, "error") { return 5 }
+    if std.text.eq_ignore_ascii_case(level, "fatal") { return 6 }
+    3
+}
+
+priv fn format_severity_code(level: str) -> str {
+    if std.text.eq_ignore_ascii_case(level, "info") { return "I" }
+    if std.text.eq_ignore_ascii_case(level, "refactor") { return "R" }
+    if std.text.eq_ignore_ascii_case(level, "convention") { return "C" }
+    if std.text.eq_ignore_ascii_case(level, "warning") { return "W" }
+    if std.text.eq_ignore_ascii_case(level, "error") { return "E" }
+    if std.text.eq_ignore_ascii_case(level, "fatal") { return "F" }
+    "C"
+}
+
+priv fn format_severity_ansi(level: str) -> str {
+    if std.text.eq_ignore_ascii_case(level, "info") { return "38;5;188" }
+    if std.text.eq_ignore_ascii_case(level, "refactor") { return "33" }
+    if std.text.eq_ignore_ascii_case(level, "convention") { return "33" }
+    if std.text.eq_ignore_ascii_case(level, "warning") { return "35" }
+    if std.text.eq_ignore_ascii_case(level, "error") { return "31" }
+    if std.text.eq_ignore_ascii_case(level, "fatal") { return "31" }
+    "33"
+}
+
+priv fn format_colored_severity(opts: CheckOptions, level: str) -> str {
+    format_color(opts, format_severity_code(level), format_severity_ansi(level))
+}
+
+priv fn format_pad3(number: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, number)
+    let out = ""
+    if digits.len() < 3 {
+        out.push(std.text.repeat(" ", 3 - digits.len()))
+    }
+    out.push(digits)
+    out
+}
+
+priv fn format_annotated_message(opts: CheckOptions, spot: FormatSpot) -> str {
+    let out = ""
+    if opts.display_names {
+        out.push(spot.code)
+        out.push(": ")
+    }
+    out.push(spot.message)
+    out
+}
+
+// SimpleTextFormatter#annotate_message strips the backticks and colors the
+// enclosed code yellow. Unmatched backticks stay untouched.
+priv fn format_annotate_backticks(opts: CheckOptions, message: str) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    let at = message.find_from("`", cursor) ?? message.len()
+    while at < message.len() {
+        out.push(message[cursor..at])
+        let close = message.find_from("`", at + 1) ?? message.len()
+        if close < message.len() {
+            let inner = message[at + 1..close].clone()
+            if opts.color {
+                out.push(format_color(opts, inner, "33"))
+            } else {
+                out.push(inner)
+            }
+            cursor = close + 1
+            at = message.find_from("`", cursor) ?? message.len()
+        } else {
+            out.push(message[at..])
+            cursor = message.len()
+            at = message.len()
+        }
+    }
+    if cursor < message.len() { out.push(message[cursor..]) }
+    out
+}
+
+priv fn format_flagged_message(opts: CheckOptions, spot: FormatSpot) -> str {
+    let out = ""
+    if spot.suppressed {
+        out.push(format_color(opts, "[Suppressed] ", "35"))
+    } else if spot.corrected {
+        let status = if spot.annotated { "[Todo] " } else { "[Corrected] " }
+        out.push(format_color(opts, status, "32"))
+    } else if spot.correctable {
+        out.push(format_color(opts, "[Correctable] ", "33"))
+    }
+    let message = format_annotated_message(opts, spot)
+    out.push(format_annotate_backticks(opts, message))
+    out
+}
+
+priv fn format_emacs_message(opts: CheckOptions, spot: FormatSpot) -> str {
+    let out = ""
+    if spot.suppressed {
+        out.push("[Suppressed] ")
+    } else if spot.corrected {
+        if spot.annotated { out.push("[Todo] ") } else { out.push("[Corrected] ") }
+    } else if spot.correctable {
+        out.push("[Correctable] ")
+    }
+    let message = format_annotated_message(opts, spot)
+    for c in message.chars() {
+        if c == '\n' {
+            out.push(" ")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn format_is_blank(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 0 && b != 9 && b != 10 && b != 11 && b != 12 && b != 13 && b != 32 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Parser::Source::Buffer normalizes CRLF to LF before slicing source lines.
+priv fn format_line_text(source: str, at: u64) -> str {
+    let len = source.len()
+    let target = source.floor_char_boundary(std.num.min(at, len))
+    let start = target
+    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+    let end = target
+    while end < len && source.byte(end) != '\n' { end += 1 }
+    let finish = end
+    if end < len && end > start && source.byte(end - 1) == '\r' { finish = end - 1 }
+    source[start..finish].clone()
+}
+
+priv fn format_spot_line_text(result: CheckedFile, spot: FormatSpot) -> str {
+    if spot.original {
+        format_line_text(correction_source(result, spot.edition), spot.start)
+    } else {
+        format_line_text(final_source(result), spot.start)
+    }
+}
+
+priv fn format_char_count(s: str) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() {
+        at += std.text.decode_char(s, at).len
+        count += 1
+    }
+    count
+}
+
+priv fn format_byte_at_char(s: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while seen < count && at < s.len() {
+        at += std.text.decode_char(s, at).len
+        seen += 1
+    }
+    at
+}
+
+priv fn format_without_tabs(prefix: str) -> str {
+    let out = ""
+    for c in prefix.chars() {
+        if c != '\t' { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+// Match Unicode::DisplayWidth.of: printable graphemes follow str_width while
+// ASCII controls are zero width only for NUL, ENQ, BEL, BS, and LF..SI.
+priv fn format_display_width(s: str) -> u64 {
+    let has_control = for c in s.chars() {
+        if c < 32 || c == 127 { break true }
+    } else { false }
+    if !has_control { return s.str_width() }
+    let total: i64 = 0
+    let segment_start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let c = decoded.c
+        if c < 32 || c == 127 {
+            if at > segment_start {
+                total += s[segment_start..at].str_width().to_i64()
+            }
+            if c == 8 {
+                total -= 1
+            } else if c != 0 && c != 5 && c != 7 && c != 10 && c != 11 && c != 12 && c != 13 && c != 14 && c != 15 {
+                total += 1
+            }
+            segment_start = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if segment_start < s.len() { total += s[segment_start..].str_width().to_i64() }
+    if total < 0 { 0 } else { total.to_u64() }
+}
+
+priv fn format_tab_count(prefix: str) -> u64 {
+    let count: u64 = 0
+    for c in prefix.chars() {
+        if c == '\t' { count += 1 }
+    }
+    count
+}
+
+priv fn format_clang_caret_line(opts: CheckOptions, result: CheckedFile, spot: FormatSpot) -> str {
+    let line = format_spot_line_text(result, spot)
+    if format_is_blank(line) { return "" }
+    let out = ""
+    out.push(line)
+    if spot.line != spot.end_line {
+        out.push(" ")
+        out.push(format_color(opts, "...", "33"))
+    }
+    out.push("\n")
+    let line_chars = format_char_count(line)
+    let prefix_chars = std.num.min(spot.column - 1, line_chars)
+    let highlight_chars: u64 = if spot.line == spot.end_line {
+        if spot.end_column > spot.column { spot.end_column - spot.column } else { 0 }
+    } else {
+        if line_chars > prefix_chars { line_chars - prefix_chars } else { 0 }
+    }
+    let prefix_end = format_byte_at_char(line, prefix_chars)
+    let selected_end = format_byte_at_char(line, std.num.min(prefix_chars + highlight_chars, line_chars))
+    let prefix = line[0..prefix_end]
+    let selected = line[prefix_end..selected_end]
+    out.push(std.text.repeat("\t", format_tab_count(prefix)))
+    out.push(std.text.repeat(" ", format_display_width(format_without_tabs(prefix))))
+    out.push(std.text.repeat("^", format_display_width(selected)))
+    out.push("\n")
+    out
+}
+
+priv fn format_clang_offense(opts: CheckOptions, result: CheckedFile, spot: FormatSpot) -> str {
+    format_clang_at(opts, result, spot, result.file)
+}
+
+priv fn format_clang_at(opts: CheckOptions, result: CheckedFile, spot: FormatSpot, path: str) -> str {
+    let out = ""
+    out.push(format_color(opts, path, "36"))
+    out.push(":")
+    std.text.push_u64(mut out, spot.line)
+    out.push(":")
+    std.text.push_u64(mut out, spot.column)
+    out.push(": ")
+    out.push(format_colored_severity(opts, spot.severity))
+    out.push(": ")
+    out.push(format_flagged_message(opts, spot))
+    out.push("\n")
+    out.push(format_clang_caret_line(opts, result, spot))
+    out
+}
+
+priv fn format_safe_autocorrect(opts: CheckOptions) -> bool {
+    opts.fixes is .Safe || (opts.diff && opts.fixes is .None)
+}
+
+priv fn format_correctable_summary(opts: CheckOptions, count: u64) -> str {
+    if format_safe_autocorrect(opts) {
+        let text = format_pluralize(count, "more offense", false)
+        let colored = format_color(opts, text, "33")
+        return "$colored can be corrected with `rubocop -A`"
+    }
+    let text = format_pluralize(count, "offense", false)
+    let colored = format_color(opts, text, "33")
+    "$colored autocorrectable"
+}
+
+priv fn format_summary(opts: CheckOptions, file_count: u64, offense_count: u64,
+                       correction_count: u64, correctable_count: u64) -> str {
+    let files = format_pluralize(file_count, "file", false)
+    let offense_text = format_pluralize(offense_count, "offense", true)
+    let offense_color = if offense_count == 0 { "32" } else { "31" }
+    let offenses = format_color(opts, offense_text, offense_color)
+    let out = "$files inspected, $offenses detected"
+    if correction_count > 0 {
+        let correction_text = format_pluralize(correction_count, "offense", false)
+        let correction_color = if correction_count == offense_count { "32" } else { "36" }
+        out.push(", ")
+        out.push(format_color(opts, correction_text, correction_color))
+        out.push(" corrected")
+        if correctable_count > 0 {
+            out.push(", ")
+            out.push(format_correctable_summary(opts, correctable_count))
+        }
+    } else if correctable_count > 0 {
+        out.push(", ")
+        out.push(format_correctable_summary(opts, correctable_count))
+    }
+    out
+}
+
+priv fn file_formatter(format: Format) -> bool {
+    format is .Simple | .Quiet | .Clang | .Emacs | .Progress | .Files
+}
+
+// RuboCop notifies all formatters at the start of a scan, once per file,
+// then at the end. Reports sharing stdout or stderr therefore interleave
+// by file. Resolve each location only once for that group of reports.
+priv fn format_file_events(opts: CheckOptions, formats: [Format], files: Vec<CheckedFile>, cwd: str,
+                           total: u64, mut totals: FormatTotals) -> str {
+    let out = ""
+    if formats.is_empty() { return out }
+    for format in formats {
+        if format is .Progress {
+            let file_word = format_pluralize(total, "file", false)
+            out.push("Inspecting $file_word\n")
+        }
+    }
+    for file in files {
+        let spots = format_spots(file)
+        format_add_totals(mut totals, spots)
+        for format in formats {
+            if format is .Progress { out.push(format_progress_mark(opts, spots)); continue }
+            if spots.is_empty() { continue }
+            if format is .Files | .Emacs {
+                let path = format_editor_path(cwd, file.file)
+                if format is .Files { out.push("$path\n"); continue }
+                for spot in spots {
+                    out.push(path)
+                    out.push(":")
+                    std.text.push_u64(mut out, spot.line)
+                    out.push(":")
+                    std.text.push_u64(mut out, spot.column)
+                    out.push(": ")
+                    out.push(format_severity_code(spot.severity))
+                    out.push(": ")
+                    out.push(format_emacs_message(opts, spot))
+                    out.push("\n")
+                }
+                continue
+            }
+            let path = ci_path(cwd, file.file)
+            if format is .Clang {
+                for spot in spots { out.push(format_clang_at(opts, file, spot, path)) }
+                continue
+            }
+            out.push(format_color(opts, "== $path ==", "33"))
+            out.push("\n")
+            for spot in spots {
+                out.push(format_colored_severity(opts, spot.severity))
+                out.push(":")
+                out.push(format_pad3(spot.line))
+                out.push(":")
+                out.push(format_pad3(spot.column))
+                out.push(": ")
+                out.push(format_flagged_message(opts, spot))
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn format_progress_mark(opts: CheckOptions, spots: Vec<FormatSpot>) -> str {
+    if spots.is_empty() { return format_color(opts, ".", "32") }
+    let highest = spots[0].severity.clone()
+    let highest_rank = format_severity_rank(highest)
+    for i in 1..spots.len() {
+        let rank = format_severity_rank(spots[i].severity)
+        if rank > highest_rank { highest = spots[i].severity.clone(); highest_rank = rank }
+    }
+    format_colored_severity(opts, highest)
+}
+
+priv fn format_finish(opts: CheckOptions, files: Vec<CheckedFile>, cwd: str, totals: FormatTotals) -> str {
+    if opts.format is .Files | .Emacs || (opts.format is .Quiet && totals.offenses == 0) { return "" }
+    let out = ""
+    if opts.format is .Progress {
+        out.push("\n")
+        if totals.offenses > 0 {
+            out.push("\nOffenses:\n\n")
+            for file in files {
+                let spots = format_spots(file)
+                if spots.is_empty() { continue }
+                let path = ci_path(cwd, file.file)
+                for spot in spots { out.push(format_clang_at(opts, file, spot, path)) }
+            }
+        }
+    }
+    out.push("\n")
+    out.push(format_summary(opts, files.len(), totals.offenses, totals.corrections, totals.correctable))
+    out.push("\n")
+    out
+}
+
+priv fn format_github_fail_level(opts: CheckOptions) -> str {
+    if opts.fail_level.is_empty() || std.text.eq_ignore_ascii_case(opts.fail_level, "autocorrect") {
+        return "refactor"
+    }
+    opts.fail_level.clone()
+}
+
+priv fn format_github_severity(opts: CheckOptions, level: str) -> str {
+    let threshold = format_github_fail_level(opts)
+    if format_severity_rank(level) < format_severity_rank(threshold) {
+        "warning"
+    } else {
+        "error"
+    }
+}
+
+priv fn format_github_escape(message: str) -> str {
+    let out = ""
+    for c in message.chars() {
+        if c == '%' {
+            out.push("%25")
+        } else if c == '\n' {
+            out.push("%0A")
+        } else if c == '\r' {
+            out.push("%0D")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn format_github_report(opts: CheckOptions, files: Vec<CheckedFile>, cwd: str) -> str {
+    let out = ""
+    for result in files {
+        let spots = format_spots(result)
+        if spots.is_empty() { continue }
+        // Preserve ordinary filename punctuation, but keep filenames from
+        // terminating a workflow command or starting another one.
+        let path = ci_path(cwd, result.file).replace("\r", "%0D").replace("\n", "%0A").replace("::", "%3A%3A")
+        for spot in spots {
+            out.push("\n::")
+            out.push(format_github_severity(opts, spot.severity))
+            out.push(" file=")
+            out.push(path)
+            out.push(",line=")
+            std.text.push_u64(mut out, spot.line)
+            out.push(",col=")
+            std.text.push_u64(mut out, spot.column)
+            out.push("::")
+            let message = format_annotated_message(opts, spot)
+            out.push(format_github_escape(message))
+        }
+    }
+    out.push("\n")
+    out
+}

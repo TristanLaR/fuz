@@ -1,0 +1,353 @@
+namespace sweep
+
+priv fn flow_void_is_unary_operator(name: str) -> bool {
+    match name {
+        "+@" | "-@" | "~" | "!" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_void_operator(name: str) -> bool {
+    if flow_void_is_unary_operator(name) { return true }
+    match name {
+        "*" | "/" | "%" | "+" | "-" | "==" | "===" | "!=" | "<" | ">" | "<="
+        | ">=" | "<=>" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_void_nonmutating_method(name: str) -> bool {
+    match name {
+        "capitalize" | "chomp" | "chop" | "compact" | "delete_prefix"
+        | "delete_suffix" | "downcase" | "encode" | "flatten" | "gsub"
+        | "lstrip" | "merge" | "next" | "reject" | "reverse" | "rotate"
+        | "rstrip" | "scrub" | "select" | "shuffle" | "slice" | "sort"
+        | "sort_by" | "squeeze" | "strip" | "sub" | "succ" | "swapcase"
+        | "tr" | "tr_s" | "transform_values" | "unicode_normalize" | "uniq"
+        | "upcase" | "collect" | "map" => true,
+        _ => false,
+    }
+}
+
+
+// Look up complete expressions only. A local read can be one argument in a
+// command call, the RHS of an assignment, or a discarded statement.
+priv struct FlowVoidFacts {
+    calls: Map<sweep.mainspring.Span, u64>
+    operators: Map<sweep.mainspring.Span, u64>
+    bodies: Map<sweep.mainspring.Span, u64>
+    ternaries: Map<sweep.mainspring.Span, u64>
+    collections: Map<sweep.mainspring.Span, u64>
+    keys: Map<u64, u64>
+    nonmutating: bool
+}
+
+priv fn flow_void_facts(ctx: RuleContext) -> FlowVoidFacts {
+    let facts = FlowVoidFacts {
+        calls: Map.new(), operators: Map.new(), bodies: Map.new(), ternaries: Map.new(),
+        collections: Map.new(), keys: Map.new(),
+        nonmutating: ctx.flag("Lint/Void", "CheckForMethodsWithNoSideEffects", false)
+    }
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if call.assignment.is_none() { facts.calls.insert(call.expression(), i) }
+    }
+    for i in 0..ctx.syntax.operators.len() { facts.operators.insert(ctx.syntax.operators[i].span, i) }
+    for i in 0..ctx.syntax.ternaries.len() { facts.ternaries.insert(ctx.syntax.ternaries[i].span, i) }
+    for i in 0..ctx.syntax.collections.len() { facts.collections.insert(ctx.syntax.collections[i].span, i) }
+    for i in 0..ctx.syntax.keys.len() { facts.keys.insert(ctx.syntax.keys[i].span.start, i) }
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if body.primary != i || body.parent.is_none() { continue }
+        let open = ctx.text(body.opener)
+        if open == "(" || open == "if" || open == "unless" || open == "case" {
+            let span = sweep.mainspring.Span { start: body.opener.start, end: ctx.syntax.body_end(i).end }
+            facts.bodies.insert(span, i)
+        }
+    }
+    facts
+}
+
+priv fn flow_void_spaces(source: str, offset: u64) -> u64 {
+    let i = offset
+    while i > 0 && (source.byte(i - 1) == ' ' || source.byte(i - 1) == '\t') { i -= 1 }
+    i
+}
+
+priv fn flow_void_op_edit(ctx: RuleContext, name: str, span: sweep.mainspring.Span,
+        selector: sweep.mainspring.Span, dot: Option<sweep.mainspring.Span>,
+        receiver: sweep.mainspring.Span, unary: bool, mut out: Vec<Diagnostic>) {
+    let msg = "Operator `$name` used in void context."
+    if unary {
+        out.push(Diagnostic.edit("Lint/Void", msg, selector.start, selector.end,
+            span.start, span.end, "${ctx.text(receiver)}"))
+        return
+    }
+    let start = flow_void_spaces(ctx.source, selector.start)
+    let end = selector.end
+    while end < span.end && (ctx.source.byte(end) == ' ' || ctx.source.byte(end) == '\t') { end += 1 }
+    let replacement = "\n"
+    if dot is .Some(token) {
+        if token.end < start { replacement = "${ctx.source[token.end..start]}\n" }
+        start = token.start
+    }
+    out.push(Diagnostic.edit("Lint/Void", msg, selector.start, selector.end, start, end, replacement))
+}
+
+priv fn flow_void_op(ctx: RuleContext, facts: FlowVoidFacts, original: sweep.mainspring.Span,
+        mut out: Vec<Diagnostic>) {
+    let span = original
+    while facts.bodies.get_cloned(span) is .Some(i) {
+        let body = ctx.syntax.bodies[i]
+        if ctx.text(body.opener) != "(" || body.statements.is_empty() { return }
+        span = body.statements[0].span
+    }
+    if facts.operators.get_cloned(span) is .Some(id) {
+        let site = ctx.syntax.operators[id]
+        let op = ctx.text(site.operator)
+        let unary = site.argument.is_none()
+        if unary && (op == "+" || op == "-") && site.operator.end == site.receiver.start {
+            if ctx.syntax.single_token(site.receiver) is .Some(n) {
+                if ctx.syntax.tokens[n].kind is .Number { return }
+            }
+        }
+        let name = if op == "not" { "!" }
+            else if unary && (op == "+" || op == "-") { "$op@" }
+            else { "$op" }
+        if flow_void_operator(name) {
+            flow_void_op_edit(ctx, name, span, site.operator, .None, site.receiver, unary, mut out)
+        }
+        return
+    }
+    let .Some(id) = facts.calls.get_cloned(span) else { return }
+    let call = ctx.syntax.calls[id]
+    let .Some(receiver) = call.receiver else { return }
+    let name = ctx.selector(call)
+    if !flow_void_operator(name) || call.block.is_some() || call.arguments.len() > 1 { return }
+    if call.arguments.is_empty() {
+        if !flow_void_is_unary_operator(name) { return }
+    } else {
+        let arg = call.arguments[0]
+        let text = ctx.text(arg)
+        if text.starts_with("*") || text.starts_with("&") || text == "..." ||
+            ctx.source[arg.end..span.end].contains(",") { return }
+        let first = ctx.syntax.token_at(arg.start)
+        let next = ctx.after(first)
+        if next < ctx.syntax.tokens.len() && ctx.syntax.tokens[next].span.start < arg.end {
+            let word = ctx.syntax.tokens[next].text
+            if word == ":" || word == "=>" { return }
+        }
+    }
+    flow_void_op_edit(ctx, name, span, call.selector, call.operator, receiver, call.arguments.is_empty(), mut out)
+}
+
+priv fn flow_void_literal(ctx: RuleContext, facts: FlowVoidFacts, original: sweep.mainspring.Span,
+                          depth: u64) -> bool {
+    if depth > 96 { return false }
+    let span = original
+    while facts.calls.get_cloned(span) is .Some(id) {
+        let call = ctx.syntax.calls[id]
+        if ctx.selector(call) != "freeze" || call.block.is_some() || !call.arguments.is_empty() { break }
+        let .Some(receiver) = call.receiver else { return false }
+        if receiver.end >= span.end { return false }
+        span = receiver
+    }
+    let first = ctx.syntax.token_at(span.start)
+    if first >= ctx.syntax.tokens.len() { return false }
+    let token = ctx.syntax.tokens[first]
+    if token.span == span {
+        if token.kind is .Number | .Symbol { return true }
+        if token.kind is .String {
+            return !token.text.starts_with("`") && !token.text.starts_with("%x") &&
+                !token.text.starts_with("<<`") && !token.text.starts_with("<<~`")
+        }
+        return token.text == "true" || token.text == "false" || token.text == "__FILE__" ||
+            token.text == "__LINE__" || (depth > 0 && token.text == "nil")
+    }
+    if token.text == "+" || token.text == "-" {
+        return first + 1 < ctx.syntax.tokens.len() && ctx.syntax.tokens[first + 1].kind is .Number &&
+            token.span.end == ctx.syntax.tokens[first + 1].span.start && ctx.syntax.tokens[first + 1].span.end == span.end
+    }
+    let .Some(i) = facts.collections.get_cloned(span) else { return false }
+    let collection = ctx.syntax.collections[i]
+    for element in collection.elements {
+        // The last elements of an array can form a hash without braces.
+        if facts.keys.get_cloned(element.start) is .Some(k) {
+            let key = ctx.syntax.keys[k]
+            let .Some(value) = key.expression else { return false }
+            if value.end != element.end { return false }
+            if !(key.kind is .Symbol) && !flow_void_literal(ctx, facts, key.span, depth + 1) { return false }
+            if !flow_void_literal(ctx, facts, value, depth + 1) { return false }
+        } else if !flow_void_literal(ctx, facts, element, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn flow_void_nonmutating(ctx: RuleContext, span: sweep.mainspring.Span, call: sweep.mainspring.CallSite,
+        mut out: Vec<Diagnostic>) {
+    let name = ctx.selector(call)
+    if !flow_void_nonmutating_method(name) { return }
+    let suggestion = if name == "map" || name == "collect" { "each" } else { "$name!" }
+    let msg = "Method `#$name` used in void context. Did you mean `#$suggestion`?"
+    out.push(Diagnostic.edit("Lint/Void", msg, span.start, span.end, call.selector.start, call.selector.end, suggestion))
+}
+
+priv fn flow_void_atom(ctx: RuleContext, facts: FlowVoidFacts, span: sweep.mainspring.Span,
+        removable: bool, mut out: Vec<Diagnostic>) {
+    let start = ctx.syntax.token_at(span.start)
+    if start >= ctx.syntax.tokens.len() { return }
+    let first = ctx.syntax.tokens[start]
+    let text = ctx.text(span)
+    let local = false
+    let closure = false
+    if facts.calls.get_cloned(span) is .Some(i) {
+        let call = ctx.syntax.calls[i]
+        let name = ctx.selector(call)
+        local = call.local.is_some()
+        if !local && facts.nonmutating { flow_void_nonmutating(ctx, span, call, mut out) }
+        if call.arguments.is_empty() {
+            closure = ((name == "proc" || name == "lambda") && call.receiver.is_none() && call.block.is_some()) ||
+                (name == "new" && (ctx.receiver(call) == "Proc" || ctx.receiver(call) == "::Proc"))
+        }
+    }
+    let correct = removable
+    let cut_end = span.end
+    let label = ""
+    if flow_void_literal(ctx, facts, span, 0) {
+        label = "Literal "
+        if text.contains("#{") { correct = false }
+        // A heredoc can occupy a separate range after the expression.
+        // Only one standalone, non-interpolated document is contiguous
+        // with this statement. Never delete a sibling or a comment.
+        for doc in ctx.syntax.heredocs {
+            if doc.opener.start < span.start || doc.opener.start >= span.end { continue }
+            if doc.opener != span || doc.interpolated || doc.body.start < span.end ||
+                    !ctx.source[span.end..doc.body.start].trim_view().is_empty() {
+                correct = false
+                break
+            }
+            cut_end = doc.body.end
+            if cut_end > doc.body.start && ctx.source.byte(cut_end - 1) == '\n' {
+                cut_end -= 1
+                if cut_end > doc.body.start && ctx.source.byte(cut_end - 1) == '\r' { cut_end -= 1 }
+            }
+        }
+    } else if local || text == "__ENCODING__" ||
+        (first.span == span && (text.starts_with("@") || text.starts_with("$"))) {
+        label = "Variable "
+    } else if ctx.syntax.constant_path(span) {
+        label = "Constant "
+        correct = false
+    } else if first.text == "->" {
+        let bare_lambda = false
+        for scope in ctx.syntax.scopes {
+            if scope.kind is .Lambda && scope.span == span { bare_lambda = true; break }
+        }
+        if !bare_lambda { return }
+    } else if !closure && text != "self" && !ctx.syntax.defined_expressions.contains(span) { return }
+    let msg = "$label`$text` used in void context."
+    if correct {
+        let cut = flow_void_spaces(ctx.source, span.start)
+        while cut > 0 && ctx.source.byte(cut - 1) == '\n' {
+            cut -= 1
+            if cut > 0 && ctx.source.byte(cut - 1) == '\r' { cut -= 1 }
+        }
+        out.push(Diagnostic.edit("Lint/Void", msg, span.start, span.end, cut, cut_end, ""))
+    } else {
+        out.push(Diagnostic.new("Lint/Void", msg, span.start, span.end))
+    }
+}
+
+priv fn flow_void_expression(ctx: RuleContext, facts: FlowVoidFacts, item: sweep.mainspring.StatementSite,
+        removable: bool, mut out: Vec<Diagnostic>) {
+    if item.expression != item.span {
+        let after = ctx.after(ctx.before(ctx.syntax.token_at(item.expression.end)))
+        if after < ctx.syntax.tokens.len() {
+            let keyword = ctx.syntax.tokens[after].text
+            if keyword == "if" || keyword == "unless" {
+                flow_void_atom(ctx, facts, item.expression, false, mut out)
+            }
+        }
+        return
+    }
+    if facts.ternaries.get_cloned(item.span) is .Some(id) {
+        flow_void_atom(ctx, facts, ctx.syntax.ternaries[id].positive, false, mut out)
+        return
+    }
+    if facts.bodies.get_cloned(item.span) is .Some(id) {
+        let first = ctx.syntax.bodies[id]
+        let open = ctx.text(first.opener)
+        if open == "case" {
+            let branch = id
+            loop {
+                let clause = ctx.syntax.bodies[branch]
+                if clause.statements.len() == 1 {
+                    flow_void_expression(ctx, facts, clause.statements[0], false, mut out)
+                }
+                let .Some(next) = clause.next_branch else { break }
+                branch = next
+            }
+        } else if (open == "if" || open == "unless") && first.statements.len() == 1 {
+            flow_void_atom(ctx, facts, first.statements[0].span, false, mut out)
+        }
+        return
+    }
+    flow_void_atom(ctx, facts, item.span, removable, mut out)
+}
+
+priv fn flow_void_value_discarded(ctx: RuleContext, id: u64) -> bool {
+    let body = ctx.syntax.bodies[id]
+    if body.parent.is_none() { return false }
+    if ctx.text(body.header) == "ensure" { return true }
+    if id != body.primary || body.next_branch.is_some() { return false }
+    if body.block_call is .Some(call) { return ctx.selector(ctx.syntax.calls[call]) == "tap" }
+    if ctx.text(body.opener) == "for" { return true }
+    if ctx.text(body.opener) == "def" && body.scope < ctx.syntax.scopes.len() {
+        if ctx.syntax.scopes[body.scope].definition is .Some(i) {
+            let site = ctx.syntax.definitions[i]
+            return site.receiver.is_none() && ctx.text(site.name) == "initialize"
+        }
+    }
+    false
+}
+
+priv fn flow_check_void(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let facts = flow_void_facts(ctx)
+    for id in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[id]
+        let count = body.statements.len()
+        if count == 0 { continue }
+        let discarded = flow_void_value_discarded(ctx, id)
+        let ensure = ctx.text(body.header) == "ensure"
+        let sequence = count > 1 || ctx.text(body.opener) == "(" || ctx.text(body.opener) == "begin"
+        if count == 1 && (!discarded || (!sequence && !ensure && body.block_call.is_none())) { continue }
+        let setter = false
+        let each = false
+        let nearest = true
+        let scope = body.scope
+        while scope < ctx.syntax.scopes.len() {
+            let enclosing = ctx.syntax.scopes[scope]
+            if nearest && enclosing.kind is .Block | .Lambda {
+                nearest = false
+                if enclosing.block_call is .Some(i) { each = ctx.selector(ctx.syntax.calls[i]) == "each" }
+            }
+            if enclosing.definition is .Some(i) {
+                let defn = ctx.syntax.definitions[i]
+                if defn.kind is .Method {
+                    setter = flow_is_assignment_method_name(ctx.text(defn.name))
+                    break
+                }
+            }
+            let .Some(parent) = enclosing.parent else { break }
+            scope = parent
+        }
+        let end = if discarded { count } else { count - 1 }
+        for n in 0..end {
+            let item = body.statements[n]
+            if !each && !(ensure && count == 1) {
+                flow_void_op(ctx, facts, item.span, mut out)
+            }
+            flow_void_expression(ctx, facts, item, !setter, mut out)
+        }
+    }
+}

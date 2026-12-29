@@ -1,0 +1,564 @@
+namespace sweep
+
+@derive(Copy, Eq)
+priv enum LBListKind {
+    Array,
+    Hash,
+    CallArgs,
+    DefParams,
+}
+
+@derive(Copy)
+priv struct LBList {
+    kind: LBListKind
+    open_idx: u64
+    close_idx: u64
+    owner_idx: u64
+    is_super: bool
+    is_yield: bool
+}
+
+priv fn linebreaks_bracket_is_index(tokens: [sweep.mainspring.Token], idx: u64) -> bool {
+    let prev = linebreaks_prev_any(tokens, idx) ?? return false
+    let token = tokens[prev]
+    if token.kind is .Newline { return false }
+    if token.span.end != tokens[idx].span.start { return false }
+    if token.text == "." || token.text == "&." || token.text == "::" { return true }
+    linebreaks_can_end_expr(token)
+}
+
+priv fn linebreaks_in_def_name(tokens: [sweep.mainspring.Token], idx: u64) -> bool {
+    let at = idx
+    while at > 0 {
+        at -= 1
+        let token = tokens[at]
+        if token.kind is .Newline || token.text == ";" || token.text == "=" { return false }
+        if token.kind is .Keyword && token.text == "def" { return true }
+        if !linebreaks_kind_space(token.kind) && token.text == "end" { return false }
+    }
+    false
+}
+
+priv fn linebreaks_def_param_opens(tokens: [sweep.mainspring.Token], pairs: LBPairs) -> Map<u64, u64> {
+    let found: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind is .Keyword && tokens[i].text == "def" {
+            let at = linebreaks_next_code(tokens, i + 1)
+            let prev_code = i
+            while at < tokens.len() {
+                let token = tokens[at]
+                if token.kind is .Newline || token.text == ";" { break }
+                if token.kind is .Comment || token.kind is .Whitespace || token.kind is .Data {
+                    at += 1
+                    continue
+                }
+                if token.text == "=" {
+                    let adjacent = token.span.start == tokens[prev_code].span.end
+                    let next = linebreaks_next_code(tokens, at + 1)
+                    let paren_next = next < tokens.len() && tokens[next].text == "("
+                    if adjacent && paren_next {
+                        prev_code = at
+                        at += 1
+                        continue
+                    }
+                    break
+                }
+                if token.text == "(" {
+                    found.insert(at, i)
+                    break
+                }
+                if token.text == "[" {
+                    if pairs.open_to_close.lookup(at) is .Some(close) {
+                        prev_code = close
+                        at = close + 1
+                        continue
+                    }
+                }
+                prev_code = at
+                at += 1
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn linebreaks_call_owner(tokens: [sweep.mainspring.Token], open_idx: u64) -> Option<u64> {
+    let prev = linebreaks_prev_any(tokens, open_idx) ?? return .None
+    let token = tokens[prev]
+    if token.kind is .Newline { return .None }
+    if token.span.end != tokens[open_idx].span.start { return .None }
+    if token.kind is .Identifier { return .Some(prev) }
+    if token.kind is .Keyword && (token.text == "super" || token.text == "yield") { return .Some(prev) }
+    .None
+}
+
+priv fn linebreaks_is_super_owner(tokens: [sweep.mainspring.Token], owner: u64) -> bool {
+    owner < tokens.len() && tokens[owner].kind is .Keyword && tokens[owner].text == "super"
+}
+
+priv fn linebreaks_build_lists(tokens: [sweep.mainspring.Token], model: LBModel) -> Vec<LBList> {
+    let out: Vec<LBList> = []
+    let def_params = linebreaks_def_param_opens(tokens, model.pairs)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let text = tokens[i].text
+        if text == "[" && model.pairs.open_to_close.lookup(i) is .Some(close) {
+            if !linebreaks_bracket_is_index(tokens, i) && !linebreaks_in_def_name(tokens, i) {
+                out.push(LBList { kind: .Array, open_idx: i, close_idx: close, owner_idx: i, is_super: false, is_yield: false })
+            }
+        } else if text == "{" && model.pairs.open_to_close.lookup(i) is .Some(close) {
+            if !model.brace_block.contains(i) {
+                out.push(LBList { kind: .Hash, open_idx: i, close_idx: close, owner_idx: i, is_super: false, is_yield: false })
+            }
+        } else if text == "(" && model.pairs.open_to_close.lookup(i) is .Some(close) {
+            if def_params.lookup(i) is .Some(def_idx) {
+                out.push(LBList { kind: .DefParams, open_idx: i, close_idx: close, owner_idx: def_idx, is_super: false, is_yield: false })
+            } else if linebreaks_call_owner(tokens, i) is .Some(owner) {
+                let is_yield = tokens[owner].kind is .Keyword && tokens[owner].text == "yield"
+                out.push(LBList {
+                    kind: .CallArgs, open_idx: i, close_idx: close, owner_idx: owner,
+                    is_super: linebreaks_is_super_owner(tokens, owner),
+                    is_yield,
+                })
+            }
+        }
+        i += 1
+    }
+    if out.len() > 1 {
+        let a: u64 = 1
+        while a < out.len() {
+            let key = out[a]
+            let b = a
+            while b > 0 && out[b - 1].open_idx > key.open_idx {
+                out[b] = out[b - 1]
+                b -= 1
+            }
+            out[b] = key
+            a += 1
+        }
+    }
+    out
+}
+
+priv fn linebreaks_list_elements(tokens: [sweep.mainspring.Token], model: LBModel, list: LBList) -> Vec<LBRange> {
+    linebreaks_split_elements(tokens, model, list.open_idx, list.close_idx)
+}
+
+priv fn linebreaks_token_index_at_or_after(tokens: [sweep.mainspring.Token], byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = tokens.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tokens[mid].span.start < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn linebreaks_range_from_span(tokens: [sweep.mainspring.Token],
+                                   sp: sweep.mainspring.Span) -> LBRange {
+    let first = linebreaks_token_index_at_or_after(tokens, sp.start)
+    let stop = linebreaks_token_index_at_or_after(tokens, sp.end)
+    let last = if stop > first { stop - 1 } else { first }
+    LBRange { start: sp.start, end: sp.end, first_tok: first, last_tok: last, valid: true }
+}
+
+priv fn linebreaks_max_first_line(lines: [LBLine], tokens: [sweep.mainspring.Token],
+                                  elems: [LBRange]) -> u64 {
+    let max: u64 = 0
+    for el in elems {
+        let fl = linebreaks_elem_first_line(lines, tokens, el)
+        if fl > max { max = fl }
+    }
+    max
+}
+
+priv fn linebreaks_max_last_line(lines: [LBLine], tokens: [sweep.mainspring.Token],
+                                 elems: [LBRange]) -> u64 {
+    let max: u64 = 0
+    for el in elems {
+        let ll = linebreaks_elem_last_line(lines, tokens, el)
+        if ll > max { max = ll }
+    }
+    max
+}
+
+priv fn linebreaks_first_line_violation(source: str, model: LBModel, tokens: [sweep.mainspring.Token],
+                                        list: LBList, code: str, msg: str, check_line: u64,
+                                        ignore_last: bool) -> Option<Diagnostic> {
+    let _ = source
+    let elems = linebreaks_list_elements(tokens, model, list)
+    if elems.is_empty() { return .None }
+    let first = elems[0]
+    let min_line = linebreaks_elem_first_line(model.lines, tokens, first)
+    if check_line != min_line { return .None }
+    let max_line = if ignore_last {
+        linebreaks_max_first_line(model.lines, tokens, elems)
+    } else {
+        linebreaks_max_last_line(model.lines, tokens, elems)
+    }
+    if check_line == max_line { return .None }
+    .Some(Diagnostic.edit(code, msg, first.start, first.end, first.start, first.start, "\n"))
+}
+
+priv fn linebreaks_lhs_is_target(tokens: [sweep.mainspring.Token], model: LBModel,
+                                 start_idx: u64, eq_idx: u64) -> bool {
+    if start_idx >= eq_idx || eq_idx >= tokens.len() { return false }
+    let first = tokens[start_idx]
+    if first.kind is .Keyword && first.text != "self" && first.text != "super" { return false }
+    let prev_primary = false
+    let any_primary = false
+    let i = start_idx
+    while i < eq_idx {
+        let t = tokens[i]
+        if linebreaks_kind_trivia(t.kind) { i += 1; continue }
+        if t.text == "," {
+            prev_primary = false
+            i += 1
+            continue
+        }
+        if t.text == "(" || t.text == "[" || t.text == "{" {
+            if model.pairs.open_to_close.lookup(i) is .Some(close) {
+                if close < eq_idx {
+                    any_primary = true
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        if t.text == "." || t.text == "&." || t.text == "::" || t.text == "*"
+            || t.text == "&" || t.text == "**" || t.text == "@" || t.text == "@@"
+            || t.text == "$" {
+            prev_primary = false
+            i += 1
+            continue
+        }
+        let primary = t.kind is .Identifier | .Number | .String | .Symbol
+            || t.text == "self" || t.text == "super" || t.text == "true"
+            || t.text == "false" || t.text == "nil"
+            || t.text == ")" || t.text == "]" || t.text == "}"
+        if primary {
+            // Two adjacent primaries (`foo a = ...`) are a command call, not
+            // an assignment target.
+            if prev_primary { return false }
+            prev_primary = true
+            any_primary = true
+        }
+        i += 1
+    }
+    any_primary
+}
+
+// Implicit array literals such as `a = b,\n  c` have no brackets and are
+// represented by assignments whose right-hand side is a comma-separated list.
+priv fn linebreaks_first_array_implicit(ctx: RuleContext, source: str, model: LBModel,
+                                        mut out: Vec<Diagnostic>) {
+    let _ = source
+    if ctx.flag("Layout/FirstArrayElementLineBreak", "AllowImplicitArrayLiterals", false) { return }
+    let ignore_last = ctx.flag("Layout/FirstArrayElementLineBreak", "AllowMultilineFinalElement", false)
+    let msg = "Add a line break before the first element of a multi-line array."
+    let tokens = ctx.syntax.tokens
+    let scopes = linebreaks_collect_scopes(tokens, model)
+    for scope in scopes {
+        for st in scope {
+            if st.start_tok > st.end_tok || st.end_tok >= tokens.len() { continue }
+            let eq_idx = tokens.len()
+            let i = st.start_tok
+            while i <= st.end_tok && i < tokens.len() {
+                let t = tokens[i]
+                if linebreaks_kind_trivia(t.kind) { i += 1; continue }
+                if t.text == "(" || t.text == "[" || t.text == "{" {
+                    if model.pairs.open_to_close.lookup(i) is .Some(close) {
+                        if close <= st.end_tok {
+                            i = close + 1
+                            continue
+                        }
+                    }
+                }
+                if t.text == "=" {
+                    eq_idx = i
+                    break
+                }
+                i += 1
+            }
+            if eq_idx >= tokens.len() { continue }
+            if !linebreaks_lhs_is_target(tokens, model, st.start_tok, eq_idx) { continue }
+            let eq_line = linebreaks_token_line(model.lines, tokens, eq_idx)
+            let rhs_first = linebreaks_next_code(tokens, eq_idx + 1)
+            if rhs_first > st.end_tok || rhs_first >= tokens.len() { continue }
+            if linebreaks_token_line(model.lines, tokens, rhs_first) != eq_line { continue }
+            let elems = linebreaks_split_elements(tokens, model, eq_idx, st.end_tok + 1)
+            if elems.len() < 2 { continue }
+            let first = elems[0]
+            let check_line = linebreaks_elem_first_line(model.lines, tokens, first)
+            let max_line = if ignore_last {
+                linebreaks_max_first_line(model.lines, tokens, elems)
+            } else {
+                linebreaks_max_last_line(model.lines, tokens, elems)
+            }
+            if check_line == max_line { continue }
+            out.push(Diagnostic.edit("Layout/FirstArrayElementLineBreak", msg,
+                                     first.start, first.end, first.start, first.start, "\n"))
+        }
+    }
+}
+
+priv fn linebreaks_first_array(ctx: RuleContext, source: str, model: LBModel, lists: [LBList],
+                               mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/FirstArrayElementLineBreak") { return }
+    let ignore_last = ctx.flag("Layout/FirstArrayElementLineBreak", "AllowMultilineFinalElement", false)
+    let msg = "Add a line break before the first element of a multi-line array."
+    for list in lists {
+        if list.kind is .Array {
+            let check_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, list.open_idx)
+            if linebreaks_first_line_violation(source, model, ctx.syntax.tokens, list,
+                "Layout/FirstArrayElementLineBreak", msg, check_line, ignore_last) is .Some(d) {
+                out.push(d)
+            }
+        }
+    }
+    linebreaks_first_array_implicit(ctx, source, model, mut out)
+}
+
+priv fn linebreaks_first_hash(ctx: RuleContext, source: str, model: LBModel, lists: [LBList],
+                              mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/FirstHashElementLineBreak") { return }
+    let ignore_last = ctx.flag("Layout/FirstHashElementLineBreak", "AllowMultilineFinalElement", false)
+    let msg = "Add a line break before the first element of a multi-line hash."
+    for list in lists {
+        if list.kind is .Hash {
+            let check_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, list.open_idx)
+            if linebreaks_first_line_violation(source, model, ctx.syntax.tokens, list,
+                "Layout/FirstHashElementLineBreak", msg, check_line, ignore_last) is .Some(d) {
+                out.push(d)
+            }
+        }
+    }
+}
+
+priv fn linebreaks_allowed_method(ctx: RuleContext, code: str, name: str) -> bool {
+    for allowed in ctx.values(code, "AllowedMethods") {
+        if allowed == name { return true }
+    }
+    false
+}
+
+priv fn linebreaks_first_method_argument(ctx: RuleContext, source: str, model: LBModel,
+                                         lists: [LBList], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/FirstMethodArgumentLineBreak") { return }
+    let ignore_last = ctx.flag("Layout/FirstMethodArgumentLineBreak", "AllowMultilineFinalElement", false)
+    let msg = "Add a line break before the first argument of a multi-line method argument list."
+    for list in lists {
+        if list.kind is .CallArgs && !list.is_yield {
+            let owner = list.owner_idx
+            if owner < ctx.syntax.tokens.len() {
+                if linebreaks_allowed_method(ctx, "Layout/FirstMethodArgumentLineBreak",
+                                             ctx.syntax.tokens[owner].text) { continue }
+            }
+            let check_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, owner)
+            if linebreaks_first_line_violation(source, model, ctx.syntax.tokens, list,
+                "Layout/FirstMethodArgumentLineBreak", msg, check_line, ignore_last) is .Some(d) {
+                out.push(d)
+            }
+        }
+    }
+}
+
+priv fn linebreaks_first_method_parameter(ctx: RuleContext, source: str, model: LBModel,
+                                          lists: [LBList], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/FirstMethodParameterLineBreak") { return }
+    let ignore_last = ctx.flag("Layout/FirstMethodParameterLineBreak", "AllowMultilineFinalElement", false)
+    let msg = "Add a line break before the first parameter of a multi-line method parameter list."
+    for list in lists {
+        if list.kind is .DefParams {
+            let check_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, list.owner_idx)
+            if linebreaks_first_line_violation(source, model, ctx.syntax.tokens, list,
+                "Layout/FirstMethodParameterLineBreak", msg, check_line, ignore_last) is .Some(d) {
+                out.push(d)
+            }
+        }
+    }
+}
+
+priv fn linebreaks_multiline_ranges_violations(tokens: [sweep.mainspring.Token], model: LBModel,
+                                               elems: [LBRange], code: str, msg: str,
+                                               ignore_last: bool, mut out: Vec<Diagnostic>) {
+    if elems.is_empty() { return }
+    let first = elems[0]
+    let last_el = elems[elems.len() - 1]
+    if ignore_last {
+        let fl = linebreaks_elem_first_line(model.lines, tokens, first)
+        let ll = linebreaks_elem_first_line(model.lines, tokens, last_el)
+        if fl == ll { return }
+    } else {
+        let fl = linebreaks_elem_first_line(model.lines, tokens, first)
+        let ll = linebreaks_elem_last_line(model.lines, tokens, last_el)
+        if fl == ll { return }
+    }
+    let last_seen: u64 = 0
+    let has_seen = false
+    let scan = first.first_tok
+    let heredoc_line: Option<u64> = .None
+    for el in elems {
+        while scan < el.first_tok && scan < tokens.len() {
+            if linebreaks_is_heredoc_opener(tokens[scan]) {
+                heredoc_line = .Some(linebreaks_token_line(model.lines, tokens, scan))
+            }
+            scan += 1
+        }
+        let child_first = linebreaks_elem_first_line(model.lines, tokens, el)
+        if has_seen && last_seen >= child_first {
+            if heredoc_line is .Some(line) && line == child_first { continue }
+            out.push(Diagnostic.edit(code, msg, el.start, el.end, el.start, el.start, "\n"))
+        } else {
+            last_seen = linebreaks_elem_last_line(model.lines, tokens, el)
+            has_seen = true
+        }
+    }
+}
+
+priv fn linebreaks_multiline_elem_violations(tokens: [sweep.mainspring.Token], model: LBModel,
+                                             list: LBList, code: str, msg: str,
+                                             ignore_last: bool, mut out: Vec<Diagnostic>) {
+    let elems = linebreaks_list_elements(tokens, model, list)
+    linebreaks_multiline_ranges_violations(tokens, model, elems, code, msg, ignore_last, mut out)
+}
+
+priv fn linebreaks_multiline_array(ctx: RuleContext, model: LBModel, lists: [LBList],
+                                   mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineArrayLineBreaks") { return }
+    let ignore_last = ctx.flag("Layout/MultilineArrayLineBreaks", "AllowMultilineFinalElement", false)
+    let msg = "Each item in a multi-line array must start on a separate line."
+    for list in lists {
+        if list.kind is .Array {
+            linebreaks_multiline_elem_violations(ctx.syntax.tokens, model, list,
+                "Layout/MultilineArrayLineBreaks", msg, ignore_last, mut out)
+        }
+    }
+}
+
+priv fn linebreaks_multiline_hash_keys(ctx: RuleContext, model: LBModel, lists: [LBList],
+                                       mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineHashKeyLineBreaks") { return }
+    let ignore_last = ctx.flag("Layout/MultilineHashKeyLineBreaks", "AllowMultilineFinalElement", false)
+    let msg = "Each key in a multi-line hash must start on a separate line."
+    for list in lists {
+        if list.kind is .Hash {
+            linebreaks_multiline_elem_violations(ctx.syntax.tokens, model, list,
+                "Layout/MultilineHashKeyLineBreaks", msg, ignore_last, mut out)
+        }
+    }
+}
+
+priv fn linebreaks_multiline_method_arguments(ctx: RuleContext, model: LBModel, lists: [LBList],
+                                              mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineMethodArgumentLineBreaks") { return }
+    let ignore_last = ctx.flag("Layout/MultilineMethodArgumentLineBreaks", "AllowMultilineFinalElement", false)
+    let msg = "Each argument in a multi-line method call must start on a separate line."
+    for list in lists {
+        if list.kind is .CallArgs && !list.is_super && !list.is_yield {
+            let owner = list.owner_idx
+            if owner < ctx.syntax.tokens.len() && ctx.syntax.tokens[owner].text == "[]=" { continue }
+            linebreaks_multiline_elem_violations(ctx.syntax.tokens, model, list,
+                "Layout/MultilineMethodArgumentLineBreaks", msg, ignore_last, mut out)
+        }
+    }
+    // Bare and index calls have no parenthesized LBList.
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if call.parenthesized || call.assignment is .Some(_) || call.arguments.len() < 2 { continue }
+        let sel = ctx.text(call.selector)
+        if sel == "super" || sel == "yield" { continue }
+        let ranges: Vec<LBRange> = []
+        for arg in call.arguments {
+            ranges.push(linebreaks_range_from_span(tokens, arg))
+        }
+        linebreaks_multiline_ranges_violations(tokens, model, ranges,
+            "Layout/MultilineMethodArgumentLineBreaks", msg, ignore_last, mut out)
+    }
+}
+
+priv fn linebreaks_multiline_method_parameters(ctx: RuleContext, model: LBModel, lists: [LBList],
+                                               mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineMethodParameterLineBreaks") { return }
+    let ignore_last = ctx.flag("Layout/MultilineMethodParameterLineBreaks", "AllowMultilineFinalElement", false)
+    let msg = "Each parameter in a multi-line method definition must start on a separate line."
+    for list in lists {
+        if list.kind is .DefParams {
+            linebreaks_multiline_elem_violations(ctx.syntax.tokens, model, list,
+                "Layout/MultilineMethodParameterLineBreaks", msg, ignore_last, mut out)
+        }
+    }
+    // Bare parameter lists are not parenthesized LBList entries.
+    let tokens = ctx.syntax.tokens
+    for defn in ctx.syntax.definitions {
+        if defn.kind is .Method {
+            if defn.parameters is .Some(ps) && ps.end > ps.start {
+                if ctx.source.byte(ps.start) != '(' {
+                    let first = linebreaks_token_index_at_or_after(tokens, ps.start)
+                    let stop = linebreaks_token_index_at_or_after(tokens, ps.end)
+                    let elems = linebreaks_split_token_between(tokens, model, first, stop)
+                    linebreaks_multiline_ranges_violations(tokens, model, elems,
+                        "Layout/MultilineMethodParameterLineBreaks", msg, ignore_last, mut out)
+                }
+            }
+        }
+    }
+}
+
+// Word and symbol arrays are single lexer tokens. Track escaped whitespace
+// as part of a word and never insert a break inside interpolation.
+priv fn linebreaks_word_arrays(ctx: RuleContext, model: LBModel, mut out: Vec<Diagnostic>) {
+    let first_code = "Layout/FirstArrayElementLineBreak"
+    let brace_code = "Layout/MultilineArrayBraceLayout"
+    if !ctx.enabled(first_code) && !ctx.enabled(brace_code) { return }
+    let source = ctx.source
+    for token in ctx.syntax.tokens {
+        let t = token.text
+        if t.len() < 5 || !(t.starts_with("%w") || t.starts_with("%W")
+            || t.starts_with("%i") || t.starts_with("%I")) || !t.contains("\n") || t.contains("#{") { continue }
+        let i = rule_char_end(source, token.span.start + 2)
+        let close = token.span.end - 1
+        if source.byte(close) >= 128 { continue }
+        let first = close
+        let first_end = close
+        let last_end = i
+        while i < close {
+            if linebreaks_is_any_space(source.byte(i)) { i += 1; continue }
+            let start = i
+            while i < close && !linebreaks_is_any_space(source.byte(i)) {
+                if source.byte(i) == '\\' && i + 1 < close { i += 1 }
+                i = rule_char_end(source, i)
+            }
+            if first == close { first = start; first_end = i }
+            last_end = i
+        }
+        if first == close { continue }
+        let open_line = linebreaks_line_of_offset(model.lines, token.span.start)
+        let same = linebreaks_line_of_offset(model.lines, first) == open_line
+        if ctx.enabled(first_code) && same && linebreaks_line_of_offset(model.lines, last_end - 1) > open_line {
+            out.push(Diagnostic.edit(first_code, "Add a line break before the first element of a multi-line array.",
+                                     first, first_end, first, first, "\n"))
+        }
+        if !ctx.enabled(brace_code) { continue }
+        let style = ctx.option(brace_code, "EnforcedStyle", "symmetrical")
+        let join = style == "same_line" || (style == "symmetrical" && same)
+        let apart = linebreaks_line_of_offset(model.lines, last_end) != linebreaks_line_of_offset(model.lines, close)
+        if join && apart {
+            let msg = if style == "same_line" {
+                "The closing array brace must be on the same line as the last array element."
+            } else {
+                "The closing array brace must be on the same line as the last array element when the opening brace is on the same line as the first array element."
+            }
+            out.push(Diagnostic.edit(brace_code, msg, close, token.span.end, last_end, close, ""))
+        } else if !join && !apart {
+            let msg = if style == "new_line" {
+                "The closing array brace must be on the line after the last array element."
+            } else {
+                "The closing array brace must be on the line after the last array element when the opening brace is on a separate line from the first array element."
+            }
+            out.push(Diagnostic.edit(brace_code, msg, close, token.span.end, close, close, "\n"))
+        }
+    }
+}

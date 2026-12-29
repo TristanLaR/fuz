@@ -1,0 +1,306 @@
+namespace sweep.discovery
+
+// Glob patterns follow Ruby File.fnmatch with FNM_PATHNAME: `*`, `?` and
+// character classes never cross `/`, `**/` spans zero or more directories,
+// and braces expand to alternatives. Matching is an NFA simulation over
+// pattern states, so pathological patterns stay linear in path length rather
+// than backtracking exponentially. Wildcards match leading dots (hidden
+// files). Slashes and redundant `./` segments are normalized on both sides.
+
+enum GlobNode {
+    Lit(u32),
+    Any,
+    Star,
+    GlobStarSlash,
+    GlobStar,
+    Class { from: u64, to: u64, negated: bool },
+    Seq(Vec<GlobNode>),
+    Alt(Vec<Vec<GlobNode>>),
+}
+
+@derive(Copy)
+enum GlobInst {
+    Match,
+    Split { a: u64, b: u64 },
+    Char { codepoint: u32, next: u64 },
+    AnyNonSlash { next: u64 },
+    Star { next: u64 },
+    Class { from: u64, to: u64, negated: bool, next: u64 },
+    GlobStarSlash { slash_to: u64, stay: u64 },
+    GlobStarAny { next: u64 },
+}
+
+priv fn glob_normalize(text: str) -> str {
+    if text.is_empty() { return "" }
+    std.path.normalize(text.replace("\\", "/"))
+}
+
+// Parse one sequence. When `stop_at_brace` is set, a top-level `,` or `}`
+// ends the sequence for the enclosing brace group.
+priv fn glob_parse_seq(pat: str, mut at: u64, stop_at_brace: bool, ruby: bool, initial_component: bool) -> Vec<GlobNode> {
+    let nodes: Vec<GlobNode> = []
+    let begin = at
+    while at < pat.len() {
+        let c = pat.byte(at)
+        if stop_at_brace && (c == ',' || c == '}') { break }
+        let component_start = if at == begin { initial_component } else { pat.byte(at - 1) == '/' }
+        if c == '{' {
+            let save = at
+            let parsed = glob_parse_brace(pat, mut at, ruby, component_start)
+            if parsed is .Some(node) {
+                nodes.push(node)
+                continue
+            }
+            at = save + 1
+            nodes.push(GlobNode.Lit(c.to_u32()))
+            continue
+        }
+        if c == '*' {
+            if component_start && at + 1 < pat.len() && pat.byte(at + 1) == '*' {
+                if at + 2 < pat.len() && pat.byte(at + 2) == '/' {
+                    nodes.push(GlobNode.GlobStarSlash)
+                    at += 3
+                    continue
+                }
+                if !ruby && at + 2 == pat.len() {
+                    nodes.push(GlobNode.GlobStar)
+                    at += 2
+                    continue
+                }
+            }
+            at += 1
+            while at < pat.len() && pat.byte(at) == '*' { at += 1 }
+            nodes.push(GlobNode.Star)
+            continue
+        }
+        if c == '?' {
+            nodes.push(GlobNode.Any)
+            at += 1
+            continue
+        }
+        if c == '[' {
+            let k = at + 1
+            if k < pat.len() {
+                let negated = pat.byte(k) == '!' || pat.byte(k) == '^'
+                if negated { k += 1 }
+                let from = k
+                if k < pat.len() && pat.byte(k) == ']' { k += 1 }
+                while k < pat.len() && pat.byte(k) != ']' { k += 1 }
+                if k < pat.len() && k > from {
+                    nodes.push(GlobNode.Class { from, to: k, negated })
+                    at = k + 1
+                    continue
+                }
+            }
+        }
+        if ruby && c == '\\' && at + 1 < pat.len() { at += 1 }
+        let literal = std.text.decode_char(pat, at)
+        nodes.push(GlobNode.Lit(literal.c))
+        at += literal.len
+    }
+    nodes
+}
+
+priv fn glob_parse_brace(pat: str, mut at: u64, ruby: bool, component_start: bool) -> Option<GlobNode> {
+    // pat.byte(at) == '{'
+    at += 1
+    let alts: Vec<Vec<GlobNode>> = []
+    loop {
+        let seq = glob_parse_seq(pat, mut at, true, ruby, ruby && component_start)
+        alts.push(seq)
+        if at >= pat.len() { return .None }
+        let c = pat.byte(at)
+        if c == ',' {
+            at += 1
+            continue
+        }
+        if c == '}' {
+            at += 1
+            return .Some(GlobNode.Alt(alts))
+        }
+        return .None
+    }
+}
+
+priv fn glob_compile_seq(mut insts: Vec<GlobInst>, move nodes: Vec<GlobNode>, next: u64) -> u64 {
+    let ordered = nodes
+    ordered.reverse()
+    let target = next
+    for node in move ordered {
+        target = glob_compile_node(mut insts, node, target)
+    }
+    target
+}
+
+// Compile backwards from `next` so every jump target is already known. Each
+// node adds a small constant-size fragment; alternatives share `next`.
+priv fn glob_compile_node(mut insts: Vec<GlobInst>, move node: GlobNode, next: u64) -> u64 {
+    match node {
+        GlobNode.Lit(codepoint) => {
+            let s = insts.len()
+            insts.push(GlobInst.Char { codepoint, next })
+            s
+        },
+        GlobNode.Any => {
+            let s = insts.len()
+            insts.push(GlobInst.AnyNonSlash { next })
+            s
+        },
+        GlobNode.Star => {
+            let s = insts.len()
+            insts.push(GlobInst.Star { next })
+            s
+        },
+        GlobNode.GlobStarSlash => {
+            let s = insts.len()
+            insts.push(GlobInst.Split { a: s + 1, b: next })
+            insts.push(GlobInst.GlobStarSlash { slash_to: s, stay: s + 1 })
+            s
+        },
+        GlobNode.GlobStar => {
+            let s = insts.len()
+            insts.push(GlobInst.Split { a: s + 1, b: next })
+            insts.push(GlobInst.GlobStarAny { next: s })
+            s
+        },
+        GlobNode.Class { from, to, negated } => {
+            let s = insts.len()
+            insts.push(GlobInst.Class { from, to, negated, next })
+            s
+        },
+        GlobNode.Seq(children) => glob_compile_seq(mut insts, move children, next),
+        GlobNode.Alt(alts) => {
+            let starts: Vec<u64> = []
+            for alt in move alts {
+                starts.push(glob_compile_seq(mut insts, move alt, next))
+            }
+            if starts.is_empty() { return next }
+            let choice = starts[starts.len() - 1]
+            let index = starts.len() - 1
+            while index > 0 {
+                index -= 1
+                let s = insts.len()
+                insts.push(GlobInst.Split { a: starts[index], b: choice })
+                choice = s
+            }
+            choice
+        },
+    }
+}
+
+priv fn glob_class_matches(pat: str, from: u64, to: u64, negated: bool, b: u32) -> bool {
+    let matched = false
+    let i = from
+    while i < to {
+        let first = std.text.decode_char(pat, i)
+        i += first.len
+        if i + 1 < to && pat.byte(i) == '-' {
+            let last = std.text.decode_char(pat, i + 1)
+            if first.c <= b && b <= last.c { matched = true }
+            i += 1 + last.len
+        } else if b == first.c {
+            matched = true
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+// Epsilon closure from `stack`, appending consuming state indices to
+// `active`. `marks` uses a generation counter so each closure reuses one
+// vector without clearing it. Returns whether an accepting state was reached.
+priv fn glob_closure(
+    insts: Vec<GlobInst>, mut marks: Vec<u64>, generation: u64,
+    mut stack: Vec<u64>, mut active: Vec<u64>, leading_dot: bool
+) -> bool {
+    let accept = false
+    while !stack.is_empty() {
+        let s = stack.pop() ?? 0u64
+        if marks[s] == generation { continue }
+        marks[s] = generation
+        match insts[s] {
+            .Match => accept = true,
+            .Split { a, b } => {
+                stack.push(a)
+                stack.push(b)
+            },
+            // Even a zero-width star cannot precede a leading dot in Ruby.
+            .Star { next } => if !leading_dot {
+                active.push(s)
+                stack.push(next)
+            },
+            _ => active.push(s),
+        }
+    }
+    accept
+}
+
+priv fn glob_run(pat: str, start: u64, insts: Vec<GlobInst>, path: str, dotmatch: bool) -> bool {
+    let marks = std.Vec.filled(insts.len(), 0u64)
+    let generation: u64 = 1
+    let active: Vec<u64> = []
+    let seeds: Vec<u64> = [start]
+    let leading_dot = !dotmatch && path.starts_with(".")
+    let accept = glob_closure(insts, mut marks, generation, mut seeds, mut active, leading_dot)
+    let at: u64 = 0
+    while at < path.len() {
+        if !accept && active.is_empty() { return false }
+        let character = std.text.decode_char(path, at)
+        let b = character.c
+        let next_seeds: Vec<u64> = []
+        for s in active {
+            match insts[s] {
+                .Char { codepoint, next } => if b == codepoint { next_seeds.push(next) },
+                _ if leading_dot => (),
+                .Star { .. } => if b != '/' { next_seeds.push(s) },
+                .AnyNonSlash { next } => if b != '/' { next_seeds.push(next) },
+                .Class { from, to, negated, next } => {
+                    if b != '/' && glob_class_matches(pat, from, to, negated, b) {
+                        next_seeds.push(next)
+                    }
+                },
+                .GlobStarSlash { slash_to, stay } => {
+                    if b == '/' { next_seeds.push(slash_to) } else { next_seeds.push(stay) }
+                },
+                .GlobStarAny { next } => next_seeds.push(next),
+                _ => (),
+            }
+        }
+        generation += 1
+        active.clear()
+        at += character.len
+        leading_dot = !dotmatch && b == '/' && at < path.len() && path.byte(at) == '.'
+        accept = glob_closure(insts, mut marks, generation, mut next_seeds, mut active, leading_dot)
+    }
+    accept
+}
+
+/// Match `path` against `pattern` with FNM_PATHNAME-style semantics, `**/`,
+/// `*`, `?`, character classes, brace alternatives and hidden files.
+pub fn glob_matches(pattern: str, path: str) -> bool {
+    let pat = glob_normalize(pattern)
+    let text = glob_normalize(path)
+    glob_match_impl(pat, text, false, true)
+}
+
+/// Ruby FNM_PATHNAME | FNM_EXTGLOB. Only **/ crosses directories.
+pub fn shell_glob_matches(pattern: str, path: str) -> bool {
+    glob_match_impl(pattern, path, true, false)
+}
+
+/// RuboCop 1.93 PathUtil only permits implicit dots for a hidden basename
+/// following a slash, with no hidden ancestors. Explicit dots always work.
+pub fn config_glob_matches(pattern: str, path: str) -> bool {
+    if pattern == path { return true }
+    let hidden = path.find("/.") ?? path.len()
+    let dotmatch = hidden < path.len() && !path.starts_with(".") && !path[hidden + 2..path.len()].contains("/")
+    glob_match_impl(pattern, path, true, dotmatch)
+}
+
+priv fn glob_match_impl(pat: str, text: str, ruby: bool, dotmatch: bool) -> bool {
+    let at: u64 = 0
+    let nodes = glob_parse_seq(pat, mut at, false, ruby, true)
+    // State 0 is the accepting state; compile the pattern before it.
+    let insts: Vec<GlobInst> = [GlobInst.Match]
+    let start = glob_compile_seq(mut insts, move nodes, 0u64)
+    glob_run(pat, start, insts, text, dotmatch)
+}

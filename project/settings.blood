@@ -1,0 +1,236 @@
+namespace sweep
+
+// A config is read once. Path filters are anchored to the declaring YAML
+// file so inherited TODO exclusions still work from a subdirectory.
+priv struct Project {
+    base: str
+    // Explicit Include and Exclude values are rebased by the YAML loader.
+    // The bundled defaults need the same origin when a custom policy is used.
+    pattern_base: str = ""
+    config: str
+    merge_default_includes: bool = false
+    merge_default_excludes: bool = false
+    recognized_names: Vec<str> = []
+    recognized_extensions: Vec<str> = []
+    includes_hidden: bool = false
+    files: Vec<str> = []
+    plugins: Vec<str> = []
+    schema: str = ""
+    gems: Vec<LockedGem> = []
+    options: Map<str, Vec<str>>
+    codes: Vec<str> = []
+    filtered: Vec<str> = []
+    mentioned: Vec<str> = []
+    // Retained only for --show-cops. Scalar, list and nested map values
+    // have the same representation in the hot-path options table.
+    display_entries: Vec<sweep.config.Entry> = []
+    unimplemented: Vec<str> = []
+    issues: Vec<str> = []
+    fail_level: str = "refactor"
+}
+
+priv fn absolute_path(cwd: str, path: str) -> str {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+priv fn parent_directory(path: str) -> str {
+    if std.path.parent_view(path) is .Some(dir) {
+        if !dir.is_empty() { return dir.to_owned() }
+    }
+    "."
+}
+
+priv fn setting(options: Map<str, Vec<str>>, key: str, fallback: str) -> str {
+    let .Some(items) = options.get_view(key) else { return fallback.clone() }
+    if items.is_empty() { return fallback.clone() }
+    items[0].clone()
+}
+
+priv fn department(code: str) -> str {
+    let slash = code.find("/") ?? return code.clone()
+    code[..slash].clone()
+}
+
+priv fn normalize_section(registry: Registry, section: str) -> str {
+    if section == "AllCops" || section.contains("/") || is_department(registry, section) {
+        return section.clone()
+    }
+    for code in registry.cops.keys_view() {
+        if matches_selector(code, section) { return code.clone() }
+    }
+    section.clone()
+}
+
+priv fn version_value(value: str) -> Option<u64> {
+    let parts = value.split(".")
+    if parts.len() != 2 { return .None }
+    let major = std.num.parse_u64(parts[0]) ?? return .None
+    let minor = std.num.parse_u64(parts[1]) ?? return .None
+    if major > 9999 || minor > 9999 { return .None }
+    .Some(major * 10000 + minor)
+}
+
+priv fn valid_number(value: str) -> bool {
+    let _ = std.num.parse_u64(value) ?? return false
+    true
+}
+
+priv fn valid_choice(cop: CopInfo, key: str, value: str) -> bool {
+    for rule in cop.choices.split("|") {
+        let eq = rule.find("=") ?? continue
+        if rule[..eq] != key { continue }
+        let possible = rule[eq + 1..].clone()
+        for option in possible.split(",") {
+            if value == option { return true }
+        }
+        return false
+    }
+    true
+}
+
+priv fn shared_key(key: str) -> bool {
+    match key {
+        "Enabled" | "Severity" | "Include" | "Exclude" | "AutoCorrect" | "Safe" | "SafeAutoCorrect"
+        | "Description" | "VersionAdded" | "VersionChanged" | "StyleGuide" | "Reference" | "References"
+        | "Details" | "Documentation" => true,
+        _ => key.starts_with("SupportedStyles"),
+    }
+}
+
+priv fn project_key(key: str) -> bool {
+    match key {
+        "RubyInterpreters" | "Include" | "Exclude" | "DefaultFormatter" | "FailLevel"
+        | "DisplayCopNames" | "EnabledByDefault" | "DisabledByDefault" | "NewCops"
+        | "Preview" | "UseCache" | "MaxFilesInCache" | "CacheRootDirectory"
+        | "TargetRailsVersion" | "MigratedSchemaVersion" | "TargetRubyVersion" | "SuggestExtensions" | "ActiveSupportExtensionsEnabled"
+        | "StringLiteralsFrozenByDefault" | "ParserEngine" | "DocumentationBaseURL"
+        | "DocumentationExtension" | "StyleGuideBaseURL" | "DisplayStyleGuide"
+        | "ExtraDetails" | "StyleGuideCopsOnly" | "UseProjectIndex" | "ProjectIndexIncludesGems"
+        | "AllowSymlinksInCacheRootDirectory" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_option(registry: Registry, section: str, key: str, value: str) -> str {
+    if section == "AllCops" {
+        if !project_key(key) { return "unknown AllCops setting `$key`" }
+    } else if !section.contains("/") {
+        if key != "Enabled" && key != "NewCops" && key != "Severity" && key != "AutoCorrect" &&
+            key != "Include" && key != "Exclude" && key != "DocumentationBaseURL" &&
+            key != "StyleGuideBaseURL" && key != "DocumentationExtension" &&
+            !(section == "RSpec" && key == "Language") {
+            return "unsupported department setting `$section.$key`"
+        }
+    } else if !shared_key(key) {
+        if registry.options.get_view(section) is .Some(keys) {
+            if !keys.contains(key) { return "unsupported setting `$section.$key`" }
+        }
+    }
+    match key {
+        "Severity" => {
+            if severity_rank(value) == 0 { return "invalid severity `$value` for $section" }
+        },
+        "FailLevel" => {
+            if parse_level(value).is_empty() { return "unknown fail level `$value`" }
+        },
+        "Enabled" => {
+            if value != "true" && value != "false" && value != "pending" && value != "preview" {
+                return "invalid Enabled value `$value` for $section"
+            }
+        },
+        "AutoCorrect" => {
+            if value != "true" && value != "false" && value != "always" &&
+                value != "contextual" && value != "disabled" {
+                return "invalid AutoCorrect value `$value` for $section"
+            }
+        },
+        "NewCops" => {
+            if value != "enable" && value != "disable" && value != "pending" &&
+                (section == "AllCops" || !new_cops_version(value)) {
+                return "invalid NewCops value `$value`"
+            }
+        },
+        "Safe" | "SafeAutoCorrect" | "UseCache" | "EnabledByDefault" | "DisabledByDefault"
+        | "Preview" | "DisplayCopNames" | "StringLiteralsFrozenByDefault" | "ActiveSupportExtensionsEnabled"
+        | "UseProjectIndex" | "ProjectIndexIncludesGems" | "AllowSymlinksInCacheRootDirectory" => {
+            if value != "true" && value != "false" { return "$section.$key must be true or false" }
+        },
+        "Max" | "MaxRangeSize" | "Width" | "Min" | "IndentationWidth" | "MaxFilesInCache" => {
+            if section == "Metrics/AbcSize" && key == "Max" {
+                let parts = value.split(".")
+                if parts.len() == 2 && valid_number(parts[0]) && valid_number(parts[1]) { return "" }
+            }
+            if value != ".inf" && !valid_number(value) {
+                return "invalid number `$value` for $section.$key"
+            }
+        },
+        _ => (),
+    }
+    if key.starts_with("EnforcedStyle") {
+        if registry.cops.get_view(section) is .Some(cop) {
+            if !valid_choice(cop, key, value) { return "invalid value `$value` for $section.$key" }
+        }
+    }
+    ""
+}
+
+priv fn add_entry(mut project: Project, registry: Registry, entry: sweep.config.Entry) {
+    let place = "${entry.file}:${entry.line}"
+    let key = entry.key
+    if entry.section.is_empty() {
+        for name in entry.values {
+            activate_plugin(mut project, registry, name, place)
+        }
+        return
+    }
+    let section = normalize_section(registry, entry.section)
+    if section != "AllCops" && !known_selector(registry, section) {
+        let hint = if similar_name(registry, section) is .Some(other) { ", did you mean `$other`?" } else { "" }
+        project.issues.push("$place: unknown cop or department `$section`$hint")
+        return
+    }
+    let value = if entry.values.is_empty() { "" } else { entry.values[0].clone() }
+    let issue = if entry.nested { "" } else { validate_option(registry, section, key, value) }
+    if !issue.is_empty() {
+        project.issues.push("$place: $issue")
+        return
+    }
+    if !project.mentioned.contains(section) { project.mentioned.push(section.clone()) }
+    let full = "$section.$key"
+    // An empty map still inherits the bundled entries. An explicit null
+    // clears the value. Preserve that distinction in the rule and cache
+    // options even though both have an empty scalar list.
+    if entry.values.is_empty() && !entry.mapping && !entry.list {
+        project.options.insert("Sweep.Null.$full", ["true"])
+    }
+    if key == "Include" || key == "Exclude" {
+        if section == "AllCops" {
+            if key == "Include" {
+                project.merge_default_includes = entry.merge_defaults
+                for glob in entry.values {
+                    if glob.starts_with(".") || glob.contains("/.") { project.includes_hidden = true }
+                    if glob.starts_with("**/*.") {
+                        project.recognized_extensions.push(glob[4..].clone())
+                    } else if glob.starts_with("**/") {
+                        project.recognized_names.push(glob[3..].clone())
+                    } else if !glob.contains("/") {
+                        project.recognized_names.push(glob.clone())
+                    }
+                }
+            } else {
+                project.merge_default_excludes = entry.merge_defaults
+            }
+        }
+        let patterns: Vec<str> = []
+        let dir = parent_directory(absolute_path(project.base, entry.file))
+        for pattern in entry.values {
+            if sweep.discovery.config_pattern(dir, pattern, key == "Exclude") is .Some(path) {
+                patterns.push(path)
+            }
+        }
+        project.options.insert(full, move patterns)
+    } else {
+        project.options.insert(full, entry.values.clone())
+    }
+}

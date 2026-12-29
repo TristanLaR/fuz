@@ -1,0 +1,1879 @@
+namespace sweep
+
+// Shared token and structure helpers for the Lint variable and definition
+// rules. Analysis is a single linear pass over the lossless token stream:
+// significant positions include newlines so statements stay separated.
+
+@derive(Copy, Eq)
+priv enum LintvarsParamKind {
+    Arg,
+    OptArg,
+    RestArg,
+    KwArg,
+    KwOptArg,
+    KwRestArg,
+    BlockArg,
+    Forward,
+}
+
+priv struct LintvarsParam {
+    kind: LintvarsParamKind
+    name: str
+    named: bool
+    keyword: bool
+    block_local: bool
+    destructured: bool
+    name_start: u64
+    name_end: u64
+    span_start: u64
+    span_end: u64
+    sig_start: u64
+    sig_end: u64
+    default_sig_start: u64
+    default_sig_end: u64
+}
+
+@derive(Copy, Eq)
+priv enum LintvarsBlockKind {
+    Top,
+    Class,
+    Module,
+    Sclass,
+    Def,
+    Defs,
+    DoBlock,
+    BraceBlock,
+    If,
+    Unless,
+    While,
+    Until,
+    Case,
+    Begin,
+    For,
+}
+
+@derive(Copy, Eq)
+priv enum LintvarsReceiverKind {
+    None,
+    SelfReceiver,
+    ConstReceiver,
+    OtherReceiver,
+}
+
+priv struct LintvarsBlock {
+    kind: LintvarsBlockKind
+    open: u64
+    close: u64
+    body_start: u64
+    body_end: u64
+    parent: u64
+    brace: bool
+    lambda: bool
+    name_start: u64
+    name_end: u64
+    header_start: u64
+    header_end: u64
+    super_start: u64
+    super_end: u64
+    params_start: u64
+    params_end: u64
+}
+
+priv struct LintvarsScan {
+    sig: Vec<u64>
+    sig_lines: Vec<u64>
+    lines: Vec<u64>
+    brackets: Vec<u64>
+    blocks: Vec<LintvarsBlock>
+    open_block: Vec<u64>
+}
+
+priv struct LintvarsDef {
+    def_pos: u64
+    block: u64
+    name: str
+    name_start: u64
+    name_end: u64
+    name_sig_start: u64
+    name_sig_end: u64
+    receiver_kind: LintvarsReceiverKind
+    receiver_start: u64
+    receiver_end: u64
+    params: Vec<LintvarsParam>
+    has_parens: bool
+    params_open: u64
+    params_close: u64
+    body_start: u64
+    body_end: u64
+    close: u64
+    span_start: u64
+    span_end: u64
+    endless: bool
+}
+
+priv fn lintvars_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    starts
+}
+
+priv fn lintvars_line_at(lines: [u64], pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+// Index of the token holding the first byte of the line containing pos.
+priv fn lintvars_line_start(lines: [u64], line: u64) -> u64 {
+    if line == 0 || line > lines.len() { return 0 }
+    lines[line - 1]
+}
+
+priv fn lintvars_line_end_offset(source: str, lines: [u64], line: u64) -> u64 {
+    if line == 0 { return 0 }
+    let start = lintvars_line_start(lines, line)
+    let end = if line < lines.len() { lines[line] - 1 } else { source.len() }
+    if end > start && source.byte(end - 1) == '\r' { return end - 1 }
+    end
+}
+
+priv fn lintvars_is_trivia(k: sweep.mainspring.TokenKind) -> bool {
+    k is .Whitespace | .Comment | .Data | .Eof
+}
+
+priv fn lintvars_build_sig(tokens: [sweep.mainspring.Token], lines: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let sig: Vec<u64> = []
+    let sig_lines: Vec<u64> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let k = tokens[i].kind
+        if !lintvars_is_trivia(k) {
+            sig.push(i)
+            sig_lines.push(lintvars_line_at(lines, tokens[i].span.start))
+        }
+        i += 1
+    }
+    (sig, sig_lines)
+}
+
+priv fn lintvars_match_brackets(tokens: [sweep.mainspring.Token], sig: [u64]) -> Vec<u64> {
+    let n = sig.len()
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(std.u64.MAX)
+        i += 1
+    }
+    let opens: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let t = tokens[sig[i]].text
+        if t == "(" || t == "[" || t == "{" {
+            opens.push(i)
+        } else if t == ")" || t == "]" || t == "}" {
+            let want = if t == ")" { "(" } else if t == "]" { "[" } else { "{" }
+            if !opens.is_empty() && tokens[sig[opens[opens.len() - 1]]].text == want {
+                let o = opens[opens.len() - 1]
+                opens.truncate(opens.len() - 1)
+                out[o] = i
+                out[i] = o
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn match_bracket_of(tokens: [sweep.mainspring.Token], sig: [u64], close_pos: u64, closer: str) -> u64 {
+    let opener = if closer == ")" { "(" } else if closer == "]" { "[" } else { "{" }
+    let depth: u64 = 0
+    let i = close_pos
+    loop {
+        let t = tokens[sig[i]].text
+        if t == closer { depth += 1 }
+        if t == opener {
+            if depth <= 1 { return i }
+            depth -= 1
+        }
+        if i == 0 { return std.u64.MAX }
+        i -= 1
+    }
+}
+
+priv fn lintvars_member_before(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let prev = tokens[sig[pos - 1]].text
+    prev == "." || prev == "&." || prev == "::"
+}
+
+priv fn lintvars_label_at(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos + 1 >= sig.len() { return false }
+    let tok = tokens[sig[pos]]
+    if !(tok.kind is .Identifier | .Keyword | .String) { return false }
+    let colon = tokens[sig[pos + 1]]
+    colon.text == ":" && colon.span.start == tok.span.end
+}
+
+priv fn lintvars_keyword_at(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    tokens[sig[pos]].kind is .Keyword
+        && !lintvars_member_before(tokens, sig, pos)
+        && !lintvars_label_at(tokens, sig, pos)
+}
+
+priv fn lintvars_prev_on_line(lines: [u64], pos: u64) -> bool {
+    pos > 0 && lines[pos - 1] == lines[pos]
+}
+
+priv fn lintvars_after_block_params(
+    tokens: [sweep.mainspring.Token], sig: [u64], pos: u64
+) -> u64 {
+    if pos >= sig.len() { return pos }
+    let text = tokens[sig[pos]].text
+    if text == "||" { return pos + 1 }
+    if text != "|" { return pos }
+    let i = pos + 1
+    let depth: u64 = 0
+    while i < sig.len() {
+        let t = tokens[sig[i]].text
+        if t == "|" && depth == 0 { return i + 1 }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_block_param_bounds(
+    tokens: [sweep.mainspring.Token], sig: [u64], open_pos: u64
+) -> (u64, u64, bool) {
+    let p = open_pos + 1
+    if p >= sig.len() { return (std.u64.MAX, std.u64.MAX, false) }
+    let t = tokens[sig[p]].text
+    if t == "||" { return (p, p, true) }
+    if t != "|" { return (std.u64.MAX, std.u64.MAX, false) }
+    let close = p + 1
+    let depth: u64 = 0
+    while close < sig.len() {
+        let q = tokens[sig[close]].text
+        if q == "|" && depth == 0 { return (p + 1, close, true) }
+        if q == "(" || q == "[" || q == "{" { depth += 1 }
+        if (q == ")" || q == "]" || q == "}") && depth > 0 { depth -= 1 }
+        close += 1
+    }
+    (std.u64.MAX, std.u64.MAX, false)
+}
+
+priv fn lintvars_header_end(
+    tokens: [sweep.mainspring.Token], sig: [u64], sig_lines: [u64], from: u64, stop_do: bool
+) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    let line = if from < sig.len() { sig_lines[from] } else { 1 }
+    while i < sig.len() {
+        let t = tokens[sig[i]].text
+        if depth == 0 && i > from {
+            if t == "do" && stop_do && sig_lines[i] == line { return i + 1 }
+            if sig_lines[i] != line && t != "." && t != "&." && t != "::" {
+                let prev = i
+                while prev > from && tokens[sig[prev - 1]].kind is .Newline { prev -= 1 }
+                if prev == from { return i }
+                let op = tokens[sig[prev - 1]].text
+                if op != "," && op != "and" && op != "or" && op != "&&" && op != "||" { return i }
+                line = sig_lines[i]
+            }
+            if t == ";" || t == "then" { return i + 1 }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_class_header_end(
+    tokens: [sweep.mainspring.Token], sig: [u64], sig_lines: [u64], from: u64
+) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    let line = if from < sig.len() { sig_lines[from] } else { 1 }
+    while i < sig.len() {
+        let t = tokens[sig[i]].text
+        if depth == 0 && i > from {
+            if sig_lines[i] != line && t != "." && t != "&." && t != "::" { return i }
+            if t == ";" { return i + 1 }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_skip_statement_break(
+    tokens: [sweep.mainspring.Token], sig: [u64], from: u64, limit: u64
+) -> u64 {
+    let i = from
+    let cap = std.num.min(limit, sig.len())
+    while i < cap {
+        let t = tokens[sig[i]].text
+        if t == ";" { i += 1; continue }
+        if tokens[sig[i]].kind is .Newline { i += 1; continue }
+        break
+    }
+    i
+}
+
+priv fn lintvars_scan(syntax: sweep.mainspring.RubySyntax, source: str) -> LintvarsScan {
+    let tokens = syntax.tokens
+    let lines = lintvars_line_starts(source)
+    let pair = lintvars_build_sig(tokens, lines)
+    let sig = pair.0
+    let sig_lines = pair.1
+    let brackets = lintvars_match_brackets(tokens, sig)
+    let n = sig.len()
+    let blocks: Vec<LintvarsBlock> = []
+    blocks.push(LintvarsBlock {
+        kind: .Top, open: 0, close: n, body_start: 0, body_end: n, parent: std.u64.MAX,
+        brace: false, lambda: false, name_start: 0, name_end: 0, header_start: 0,
+        header_end: 0, super_start: 0, super_end: 0,
+        params_start: std.u64.MAX, params_end: std.u64.MAX,
+    })
+    let open_block: Vec<u64> = []
+    let k: u64 = 0
+    while k < n {
+        open_block.push(std.u64.MAX)
+        k += 1
+    }
+    // Mainspring has already paired each body with its real closing token.
+    // Block arguments, modifier keywords, hash literals and calls such as
+    // range.end cannot open or close a lexical scope by accident.
+    let closes: Map<u64, u64> = Map.new()
+    for bi in 1..syntax.bodies.len() {
+        let body = syntax.bodies[bi]
+        if body.primary != bi { continue }
+        let end = syntax.body_end(bi).start
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if tokens[sig[mid]].span.start < end { lo = mid + 1 } else { hi = mid }
+        }
+        closes.insert(body.opener.start, lo)
+    }
+    let stack: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[sig[i]]
+        let close = closes.get_cloned(tok.span.start) ?? { i += 1; continue }
+        while stack.len() > 1 && blocks[stack[stack.len() - 1]].close <= i {
+            let _ = stack.try_pop()
+        }
+        let opened: LintvarsBlockKind = match tok.text {
+            "def" => .Def,
+            "class" => if i + 1 < n && tokens[sig[i + 1]].text == "<<" { .Sclass } else { .Class },
+            "module" => .Module,
+            "if" => .If, "unless" => .Unless, "while" => .While, "until" => .Until,
+            "case" => .Case, "begin" => .Begin, "for" => .For,
+            "do" => .DoBlock, "{" => .BraceBlock,
+            _ => { i += 1; continue },
+        }
+        let parent = stack[stack.len() - 1]
+        let brace = opened is .BraceBlock
+        let header_from = i + 1
+        let mut_body = header_from
+        let mut_header_end = header_from
+        let mut_name_start: u64 = 0
+        let mut_name_end: u64 = 0
+        let mut_super_start: u64 = 0
+        let mut_super_end: u64 = 0
+        let mut_params_start = std.u64.MAX
+        let mut_params_end = std.u64.MAX
+        let lambda = false
+        if opened is .DoBlock || opened is .BraceBlock {
+            if i > 0 && tokens[sig[i - 1]].text == "->" {
+                lambda = true
+            } else if i > 1 && tokens[sig[i - 2]].text == "->" {
+                lambda = true
+                if i - 1 > i - 2 {
+                    mut_params_start = i - 1
+                    mut_params_end = i
+                }
+            } else if i > 0 && tokens[sig[i - 1]].text == ")" {
+                let open_p = match_bracket_of(tokens, sig, i - 1, ")")
+                if open_p > 0 && tokens[sig[open_p - 1]].text == "->" {
+                    lambda = true
+                    if open_p + 1 <= i - 1 {
+                        mut_params_start = open_p + 1
+                        mut_params_end = i - 1
+                    }
+                }
+            }
+            if lambda {
+                mut_header_end = header_from
+            } else {
+                let pb = lintvars_block_param_bounds(tokens, sig, i)
+                if pb.2 {
+                    mut_params_start = pb.0
+                    mut_params_end = pb.1
+                    mut_header_end = lintvars_after_block_params(tokens, sig, header_from)
+                } else {
+                    mut_header_end = header_from
+                }
+            }
+        } else if opened is .While || opened is .Until || opened is .For {
+            mut_header_end = lintvars_header_end(tokens, sig, sig_lines, header_from, true)
+        } else if opened is .Begin {
+            mut_header_end = header_from
+        } else if opened is .Sclass {
+            mut_header_end = lintvars_header_end(tokens, sig, sig_lines, header_from, false)
+        } else if opened is .Class || opened is .Module {
+            mut_header_end = lintvars_class_header_end(tokens, sig, sig_lines, header_from)
+            // Record the class/module identifier and optional superclass.
+            let h = header_from
+            if h < mut_header_end {
+                mut_name_start = tokens[sig[h]].span.start
+                let name_h = if tokens[sig[h]].text == "::" && h + 1 < mut_header_end {
+                    h + 1
+                } else {
+                    h
+                }
+                let last_end = tokens[sig[name_h]].span.end
+                // Constant path name.
+                let scan_h = name_h
+                while scan_h + 2 < mut_header_end && tokens[sig[scan_h]].text != "<"
+                    && tokens[sig[scan_h + 1]].text == "::"
+                    && tokens[sig[scan_h + 2]].kind is .Identifier {
+                    scan_h += 2
+                    last_end = tokens[sig[scan_h]].span.end
+                }
+                mut_name_end = last_end
+                let tail_h = scan_h + 1
+                while tail_h < mut_header_end {
+                    if tokens[sig[tail_h]].text == "<" {
+                        if tail_h + 1 < mut_header_end {
+                            mut_super_start = tokens[sig[tail_h + 1]].span.start
+                            mut_super_end = tokens[sig[mut_header_end - 1]].span.end
+                        }
+                        break
+                    }
+                    tail_h += 1
+                }
+            }
+        } else if opened is .Def {
+            // Header ends after the parameter list; params are parsed in the
+            // second def pass.
+            let end_of = lintvars_def_header_end(tokens, sig, sig_lines, i)
+            mut_header_end = end_of
+        } else {
+            // If/Unless/Case: header ends at `then` or line break.
+            mut_header_end = lintvars_header_end(tokens, sig, sig_lines, header_from, false)
+        }
+        mut_body = lintvars_skip_statement_break(tokens, sig, mut_header_end, n)
+        let idx = blocks.len()
+        blocks.push(LintvarsBlock {
+            kind: opened, open: i, close, body_start: mut_body, body_end: close,
+            parent, brace, lambda, name_start: mut_name_start, name_end: mut_name_end,
+            header_start: header_from, header_end: mut_header_end,
+            super_start: mut_super_start, super_end: mut_super_end,
+            params_start: mut_params_start, params_end: mut_params_end,
+        })
+        open_block[i] = idx
+        stack.push(idx)
+        i += 1
+    }
+    LintvarsScan { sig, sig_lines, lines, brackets, blocks, open_block }
+}
+
+priv fn lintvars_prev_ending_token(
+    tokens: [sweep.mainspring.Token], sig: [u64], pos: u64
+) -> bool {
+    if pos == 0 { return false }
+    let prev = tokens[sig[pos - 1]]
+    let p = prev.text
+    if p == ";" || p == "then" || p == "else" || p == "elsif" || p == "when"
+        || p == "in" || p == "rescue" || p == "ensure" || p == "do" || p == "begin"
+        || p == "=" || p == "(" || p == "[" || p == "{" || p == "," || p == "=>"
+        || p == "&&" || p == "||" || p == "and" || p == "or" || p == "not"
+        || p == "!" || p == "~" || p == "+" || p == "-" || p == "*" || p == "?"
+        || p == ":" || p == "||=" || p == "&&=" || p == "+=" || p == "-="
+        || p == "*=" || p == "|=" || p == "&=" || p == "^=" || p == ">>="
+        || p == "**=" || p == "return" || p == "break" || p == "next" || p == "yield" {
+        return false
+    }
+    true
+}
+
+priv fn lintvars_is_rescue_modifier(
+    tokens: [sweep.mainspring.Token], sig: [u64], sig_lines: [u64], pos: u64
+) -> bool {
+    if pos == 0 { return false }
+    if !lintvars_prev_on_line(sig_lines, pos) { return false }
+    lintvars_prev_ending_token(tokens, sig, pos)
+}
+
+priv fn lintvars_def_name(
+    source: str, tokens: [sweep.mainspring.Token], sig: [u64], def_pos: u64
+) -> (str, u64, u64, u64, u64, LintvarsReceiverKind, u64, u64, bool) {
+    // returns (name, name_start, name_end, name_sig_start, next_sig,
+    //          receiver_kind, receiver_start, receiver_end, is_singleton)
+    let n = def_pos + 1
+    if n >= sig.len() { return ("", 0, 0, def_pos, n, .None, 0, 0, false) }
+    let rkind: LintvarsReceiverKind = .None
+    let rstart: u64 = 0
+    let rend: u64 = 0
+    let singleton = false
+    // Look for a receiver separator on the header before the method name.
+    let sep_pos = std.u64.MAX
+    let q = n
+    let depth: u64 = 0
+    while q < sig.len() {
+        let t = tokens[sig[q]].text
+        if depth == 0 {
+            if t == ";" || tokens[sig[q]].kind is .Newline || t == "end" { break }
+            if t == "(" { break }
+            if t == "." || t == "::" {
+                sep_pos = q
+                break
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        q += 1
+    }
+    let name_pos = n
+    if sep_pos != std.u64.MAX && sep_pos > n {
+        singleton = true
+        rstart = tokens[sig[n]].span.start
+        rend = tokens[sig[sep_pos - 1]].span.end
+        let first = tokens[sig[n]]
+        if sep_pos == n + 1 && first.text == "self" { rkind = .SelfReceiver }
+        else {
+            let only_const = first.kind is .Identifier && !first.text.is_empty()
+                && std.text.is_ascii_upper(first.text.byte(0))
+            let c = n + 1
+            while c < sep_pos {
+                let b = tokens[sig[c]]
+                if b.text == "::" && c + 1 < sep_pos {
+                    let d = tokens[sig[c + 1]]
+                    if !(d.kind is .Identifier && !d.text.is_empty()
+                        && std.text.is_ascii_upper(d.text.byte(0))) {
+                        only_const = false
+                    }
+                    c += 2
+                } else if b.text == "::" {
+                    c += 1
+                } else {
+                    only_const = false
+                    c += 1
+                }
+            }
+            rkind = if only_const { .ConstReceiver } else { .OtherReceiver }
+        }
+        name_pos = sep_pos + 1
+    }
+    if name_pos >= sig.len() { return ("", 0, 0, name_pos, name_pos, rkind, rstart, rend, singleton) }
+    let tok = tokens[sig[name_pos]]
+    let t = tok.text
+    if t == "[" && name_pos + 1 < sig.len() && tokens[sig[name_pos + 1]].text == "]"
+        && tokens[sig[name_pos + 1]].span.start == tok.span.end {
+        let after = name_pos + 2
+        let nend = tokens[sig[name_pos + 1]].span.end
+        let name = "[]"
+        if after < sig.len() && tokens[sig[after]].text == "="
+            && tokens[sig[after]].span.start == nend {
+            after += 1
+            nend = tokens[sig[after - 1]].span.end
+            name = "[]="
+        }
+        return (name, tok.span.start, nend, name_pos, after, rkind, rstart, rend, singleton)
+    }
+    if tok.kind is .Identifier || (tok.kind is .Keyword && t == "self") {
+        let after = name_pos + 1
+        let nend = tok.span.end
+        let name = t.clone()
+        if after < sig.len() && tokens[sig[after]].text == "="
+            && tokens[sig[after]].span.start == nend {
+            // `def foo=(x)` setter; endless `def foo = x` has a space.
+            after += 1
+            nend = tokens[sig[after - 1]].span.end
+            name.push("=")
+        }
+        return (name, tok.span.start, nend, name_pos, after, rkind, rstart, rend, singleton)
+    }
+    // Operator method names.
+    let after = name_pos + 1
+    if t == "=" || t == "!" || t == "<" || t == ">" || t == "&" || t == "|"
+        || t == "+" || t == "-" || t == "*" || t == "~" || t == "^" {
+        while after < sig.len() {
+            let nt = tokens[sig[after]]
+            if nt.span.start == tokens[sig[after - 1]].span.end
+                && (nt.text == "=" || nt.text == ">" || nt.text == "<" || nt.text == "@" || nt.text == "~") {
+                after += 1
+            } else { break }
+        }
+        let nend = tokens[sig[after - 1]].span.end
+        let name = ""
+        let k = name_pos
+        while k < after {
+            name.push(tokens[sig[k]].text)
+            k += 1
+        }
+        return (name, tok.span.start, nend, name_pos, after, rkind, rstart, rend, singleton)
+    }
+    (t.clone(), tok.span.start, tok.span.end, name_pos, after, rkind, rstart, rend, singleton)
+}
+
+priv fn lintvars_def_header_end(
+    tokens: [sweep.mainspring.Token], sig: [u64], sig_lines: [u64], def_pos: u64
+) -> u64 {
+    let info = lintvars_def_name("", tokens, sig, def_pos)
+    let next = info.4
+    if next >= sig.len() { return next }
+    let t = tokens[sig[next]].text
+    // A parenthesised parameter list.
+    if t == "(" {
+        // Find the matching close from the scan-independent bracket pass.
+        let depth: u64 = 0
+        let q = next
+        while q < sig.len() {
+            let s = tokens[sig[q]].text
+            if s == "(" { depth += 1 }
+            if s == ")" {
+                depth -= 1
+                if depth == 0 { next = q + 1; break }
+            }
+            q += 1
+        }
+        return next
+    }
+    if t == ";" || tokens[sig[next]].kind is .Newline || t == "end" || t == "=" {
+        return next
+    }
+    // Parenthesis-less parameters run to the line break or `;`.
+    lintvars_header_end(tokens, sig, sig_lines, next, false)
+}
+
+priv fn lintvars_param_from_segment(
+    source: str, tokens: [sweep.mainspring.Token], sig: [u64],
+    seg_start: u64, seg_end: u64, block_local: bool
+) -> Option<LintvarsParam> {
+    if seg_start >= seg_end { return .None }
+    let first = tokens[sig[seg_start]]
+    let first_text = first.text
+    if first_text == "..." {
+        let e = tokens[sig[seg_end - 1]].span.end
+        return .Some(LintvarsParam {
+            kind: .Forward, name: "...", named: false, keyword: false,
+            block_local, destructured: false, name_start: first.span.start,
+            name_end: first.span.end, span_start: first.span.start, span_end: e,
+            sig_start: seg_start, sig_end: seg_end - 1,
+            default_sig_start: std.u64.MAX, default_sig_end: std.u64.MAX,
+        })
+    }
+    if first_text == "(" {
+        // Destructuring: flatten the names inside the parentheses.
+        let close = seg_start + 1
+        let depth: u64 = 1
+        while close < seg_end {
+            let s = tokens[sig[close]].text
+            if s == "(" { depth += 1 }
+            if s == ")" {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            close += 1
+        }
+        // Only the first name is returned here; callers that need every name
+        // use lintvars_params_from_range which expands this recursively.
+        let q = seg_start + 1
+        while q < close {
+            let tok = tokens[sig[q]]
+            if tok.kind is .Identifier && !tok.text.starts_with("@") && !tok.text.starts_with("$") {
+                return .Some(LintvarsParam {
+                    kind: .Arg, name: tok.text.clone(), named: true, keyword: false,
+                    block_local, destructured: true, name_start: tok.span.start,
+                    name_end: tok.span.end, span_start: tok.span.start,
+                    span_end: tok.span.end, sig_start: q, sig_end: q,
+                    default_sig_start: std.u64.MAX, default_sig_end: std.u64.MAX,
+                })
+            }
+            q += 1
+        }
+        return .None
+    }
+    let kind: LintvarsParamKind = .Arg
+    let prefix: u64 = 0
+    let name_pos = seg_start
+    if first_text == "**" {
+        kind = .KwRestArg
+        prefix = 2
+        name_pos = seg_start + 1
+    } else if first_text == "*" {
+        kind = .RestArg
+        prefix = 1
+        name_pos = seg_start + 1
+    } else if first_text == "&" {
+        kind = .BlockArg
+        prefix = 1
+        name_pos = seg_start + 1
+    }
+    let span_start = first.span.start
+    let span_end = tokens[sig[seg_end - 1]].span.end
+    if name_pos >= seg_end {
+        // Anonymous rest / block parameter.
+        let nend = if prefix > 0 { first.span.end } else { first.span.start }
+        return .Some(LintvarsParam {
+            kind, name: "", named: false, keyword: false, block_local,
+            destructured: false, name_start: span_start, name_end: nend,
+            span_start, span_end, sig_start: seg_start, sig_end: seg_end - 1,
+            default_sig_start: std.u64.MAX, default_sig_end: std.u64.MAX,
+        })
+    }
+    let name_tok = tokens[sig[name_pos]]
+    if !(name_tok.kind is .Identifier) {
+        return .None
+    }
+    let name_start = name_tok.span.start
+    let name_end = name_tok.span.end
+    let def_start = std.u64.MAX
+    let def_end = std.u64.MAX
+    let after_pos = name_pos + 1
+    if kind is .Arg || kind is .OptArg {
+        if after_pos < seg_end {
+            let a = tokens[sig[after_pos]]
+            if a.text == "=" {
+                kind = .OptArg
+                def_start = after_pos + 1
+                def_end = seg_end
+            } else if a.text == ":" && a.span.start == name_end {
+                if after_pos + 1 < seg_end {
+                    kind = .KwOptArg
+                    def_start = after_pos + 1
+                    def_end = seg_end
+                } else {
+                    kind = .KwArg
+                }
+            }
+        }
+    }
+    .Some(LintvarsParam {
+        kind, name: name_tok.text.clone(), named: true,
+        keyword: kind is .KwArg || kind is .KwOptArg || kind is .KwRestArg,
+        block_local, destructured: false, name_start, name_end, span_start, span_end,
+        sig_start: seg_start, sig_end: seg_end - 1,
+        default_sig_start: def_start, default_sig_end: def_end,
+    })
+}
+
+priv fn lintvars_params_from_range(
+    source: str, tokens: [sweep.mainspring.Token], sig: [u64],
+    from: u64, to: u64, block_params: bool
+) -> Vec<LintvarsParam> {
+    let out: Vec<LintvarsParam> = []
+    let n = std.num.min(to, sig.len())
+    let i = from
+    let depth: u64 = 0
+    let seg_start = from
+    let block_local = false
+    while i <= n {
+        let split = if i == n {
+            true
+        } else {
+            let t = tokens[sig[i]].text
+            if depth == 0 && block_params && t == ";" {
+                if i > seg_start {
+                    lintvars_push_param_params(source, tokens, sig, seg_start, i, block_local, mut out)
+                }
+                block_local = true
+                seg_start = i + 1
+                i += 1
+                continue
+            }
+            if t == "(" || t == "[" || t == "{" || t == "<" { depth += 1 }
+            if (t == ")" || t == "]" || t == "}" || t == ">") && depth > 0 { depth -= 1 }
+            depth == 0 && t == ","
+        }
+        if split {
+            if i > seg_start {
+                lintvars_push_param_params(source, tokens, sig, seg_start, i, block_local, mut out)
+            }
+            if i == n { break }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn lintvars_push_param_params(
+    source: str, tokens: [sweep.mainspring.Token], sig: [u64],
+    from: u64, to: u64, block_local: bool, mut out: Vec<LintvarsParam>
+) {
+    let seg_start = from
+    let seg_end = to
+    while seg_start < seg_end && tokens[sig[seg_start]].kind is .Newline { seg_start += 1 }
+    while seg_start < seg_end && tokens[sig[seg_end - 1]].kind is .Newline { seg_end -= 1 }
+    if seg_start >= seg_end { return }
+    let first = tokens[sig[seg_start]]
+    if first.text == "(" {
+        // Expand every simple name in a destructuring segment.
+        let close = seg_start + 1
+        let depth: u64 = 1
+        while close < seg_end {
+            let s = tokens[sig[close]].text
+            if s == "(" { depth += 1 }
+            if s == ")" {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            close += 1
+        }
+        let q = seg_start + 1
+        let piece = q
+        while q <= close {
+            let boundary = q == close || tokens[sig[q]].text == ","
+            if boundary {
+                if q > piece {
+                    lintvars_push_destructured_names(tokens, sig, piece, q, block_local, mut out)
+                }
+                piece = q + 1
+            }
+            q += 1
+        }
+        return
+    }
+    if lintvars_param_from_segment(source, tokens, sig, seg_start, seg_end, block_local) is .Some(p) {
+        out.push(p)
+    }
+}
+
+priv fn lintvars_push_destructured_names(
+    tokens: [sweep.mainspring.Token], sig: [u64], a: u64, b: u64,
+    block_local: bool, mut out: Vec<LintvarsParam>
+) {
+    let i = a
+    while i < b {
+        let tok = tokens[sig[i]]
+        let t = tok.text
+        if t == "(" {
+            // Nested destructuring: collect names recursively.
+            let depth: u64 = 1
+            let q = i + 1
+            let piece = q
+            while q <= b {
+                let boundary = q == b || (depth == 1 && tokens[sig[q]].text == ",")
+                if q < b {
+                    let s = tokens[sig[q]].text
+                    if s == "(" { depth += 1 }
+                    if s == ")" {
+                        depth -= 1
+                        if depth == 0 { break }
+                    }
+                }
+                if boundary {
+                    if q > piece {
+                        lintvars_push_destructured_names(tokens, sig, piece, q, block_local, mut out)
+                    }
+                    piece = q + 1
+                }
+                q += 1
+                if q > b { break }
+            }
+            i = q + 1
+            continue
+        }
+        if tok.kind is .Identifier && !t.starts_with("@") && !t.starts_with("$")
+            && (i == a || tokens[sig[i - 1]].text == "," || tokens[sig[i - 1]].text == "("
+                || tokens[sig[i - 1]].text == "*") {
+            out.push(LintvarsParam {
+                kind: if i > a && tokens[sig[i - 1]].text == "*" { .RestArg } else { .Arg },
+                name: t.clone(), named: true, keyword: false, block_local,
+                destructured: true, name_start: tok.span.start, name_end: tok.span.end,
+                span_start: tok.span.start, span_end: tok.span.end,
+                sig_start: i, sig_end: i,
+                default_sig_start: std.u64.MAX, default_sig_end: std.u64.MAX,
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn lintvars_blocks_of(scan: LintvarsScan, kind: LintvarsBlockKind) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < scan.blocks.len() {
+        if scan.blocks[i].kind == kind { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+// Innermost block containing sig position `pos`. When `include_open` is false
+// the opener token itself is excluded.
+priv fn lintvars_enclosing(scan: LintvarsScan, pos: u64, include_open: bool) -> u64 {
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < scan.blocks.len() {
+        let b = scan.blocks[i]
+        if b.kind is .Top { i += 1; continue }
+        let inside = if b.close == scan.sig.len() {
+            b.open <= pos
+        } else {
+            b.open <= pos && pos <= b.close
+        }
+        if inside && (include_open || pos != b.open) {
+            // Prefer the innermost (larger open position).
+            if found == 0 || scan.blocks[found].open <= b.open { found = i }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn lintvars_body_first(scan: LintvarsScan, block_idx: u64) -> u64 {
+    let b = scan.blocks[block_idx]
+    b.body_start
+}
+
+priv fn lintvars_block_contains(scan: LintvarsScan, block_idx: u64, pos: u64) -> bool {
+    if block_idx >= scan.blocks.len() { return false }
+    let b = scan.blocks[block_idx]
+    if b.kind is .Top { return true }
+    let end = if b.close == scan.sig.len() { scan.sig.len() } else { b.close }
+    b.open <= pos && pos < end
+}
+
+priv fn lintvars_defs(
+    source: str, tokens: [sweep.mainspring.Token], scan: LintvarsScan
+) -> Vec<LintvarsDef> {
+    let out: Vec<LintvarsDef> = []
+    let i: u64 = 0
+    while i < scan.sig.len() {
+        if tokens[scan.sig[i]].text == "def" && lintvars_keyword_at(tokens, scan.sig, i) {
+            let info = lintvars_def_name(source, tokens, scan.sig, i)
+            let name = info.0
+            let name_start = info.1
+            let name_end = info.2
+            let name_sig_start = info.3
+            let next = info.4
+            let rkind = info.5
+            let rstart = info.6
+            let rend = info.7
+            let params: Vec<LintvarsParam> = []
+            let has_parens = false
+            let p_open = std.u64.MAX
+            let p_close = std.u64.MAX
+            let endless = false
+            let body_start = i
+            let body_end = i
+            let close = i
+            let span_end = tokens[scan.sig[i]].span.end
+            let block_idx = std.u64.MAX
+            // Find the block pushed for this def, if any.
+            let bi: u64 = 1
+            while bi < scan.blocks.len() {
+                if scan.blocks[bi].open == i && (scan.blocks[bi].kind is .Def || scan.blocks[bi].kind is .Defs) {
+                    block_idx = bi
+                    break
+                }
+                bi += 1
+            }
+            if next < scan.sig.len() && tokens[scan.sig[next]].text == "(" {
+                has_parens = true
+                p_open = next
+                // Find matching close.
+                let depth: u64 = 0
+                let q = next
+                let close_pos = std.u64.MAX
+                while q < scan.sig.len() {
+                    let s = tokens[scan.sig[q]].text
+                    if s == "(" { depth += 1 }
+                    if s == ")" {
+                        depth -= 1
+                        if depth == 0 { close_pos = q; break }
+                    }
+                    q += 1
+                }
+                p_close = close_pos
+                if close_pos != std.u64.MAX {
+                    params = lintvars_params_from_range(source, tokens, scan.sig, next + 1, close_pos, false)
+                    next = close_pos + 1
+                }
+            } else if next < scan.sig.len() && tokens[scan.sig[next]].text != ";"
+                && !(tokens[scan.sig[next]].kind is .Newline)
+                && tokens[scan.sig[next]].text != "="
+                && tokens[scan.sig[next]].text != "end" {
+                let stop = lintvars_header_end(tokens, scan.sig, scan.sig_lines, next, false)
+                params = lintvars_params_from_range(source, tokens, scan.sig, next, stop, false)
+                next = stop
+            }
+            if next < scan.sig.len() && tokens[scan.sig[next]].text == "="
+                && scan.sig_lines[next] == scan.sig_lines[i]
+                && tokens[scan.sig[next]].span.start > name_end {
+                endless = true
+                body_start = lintvars_skip_statement_break(tokens, scan.sig, next + 1, scan.sig.len())
+                body_end = lintvars_expr_end(tokens, scan, body_start)
+                span_end = if body_end > body_start {
+                    tokens[scan.sig[body_end - 1]].span.end
+                } else {
+                    tokens[scan.sig[next]].span.end
+                }
+                close = body_end
+            } else if block_idx != std.u64.MAX {
+                let b = scan.blocks[block_idx]
+                body_start = b.body_start
+                body_end = b.body_end
+                close = b.close
+                span_end = if b.close < scan.sig.len() {
+                    tokens[scan.sig[b.close]].span.end
+                } else if b.body_end > b.body_start {
+                    tokens[scan.sig[b.body_end - 1]].span.end
+                } else {
+                    tokens[scan.sig[i]].span.end
+                }
+            }
+            out.push(LintvarsDef {
+                def_pos: i, block: block_idx, name, name_start, name_end,
+                name_sig_start, name_sig_end: next,
+                receiver_kind: rkind, receiver_start: rstart, receiver_end: rend,
+                params, has_parens, params_open: p_open, params_close: p_close,
+                body_start, body_end, close,
+                span_start: tokens[scan.sig[i]].span.start, span_end,
+                endless,
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn lintvars_block_params(
+    source: str, tokens: [sweep.mainspring.Token], scan: LintvarsScan, block_idx: u64
+) -> Vec<LintvarsParam> {
+    if block_idx == std.u64.MAX || block_idx >= scan.blocks.len() { return [] }
+    let b = scan.blocks[block_idx]
+    if !(b.kind is .DoBlock || b.kind is .BraceBlock) { return [] }
+    if b.params_start == std.u64.MAX { return [] }
+    if b.params_end == b.params_start { return [] }
+    lintvars_params_from_range(source, tokens, scan.sig, b.params_start, b.params_end, true)
+}
+
+// End (exclusive sig position) of the expression starting at `from`.
+// Handles nested brackets and attached blocks, statement separators and
+// trailing modifier keywords.
+priv fn lintvars_expr_end(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64
+) -> u64 {
+    let n = scan.sig.len()
+    if from >= n { return from }
+    let i = from
+    let depth: u64 = 0
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let t = tok.text
+        // An attached block extends the expression through its end.
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+            let c = scan.blocks[bi].close
+            i = if c < n { c + 1 } else { n }
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.brackets[i]
+            if m != std.u64.MAX {
+                i = m + 1
+                continue
+            }
+            depth += 1
+            i += 1
+            continue
+        }
+        if t == ")" || t == "]" || t == "}" {
+            if depth == 0 { break }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            if tokens[scan.sig[i]].kind is .Newline { break }
+            if t == ";" || t == "then" || t == "end" || t == "else" || t == "elsif"
+                || t == "when" || t == "in" || t == "ensure" || t == "do" { break }
+            if (t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue")
+                && i > from && lintvars_keyword_at(tokens, scan.sig, i)
+                && lintvars_prev_ending_token(tokens, scan.sig, i) {
+                break
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+// End of a statement at top level of a block body (commas and modifiers kept).
+priv fn lintvars_stmt_end(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64, limit: u64
+) -> u64 {
+    let n = std.num.min(limit, scan.sig.len())
+    let i = from
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let t = tok.text
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+            let c = scan.blocks[bi].close
+            i = if c < n { c + 1 } else { n }
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.brackets[i]
+            if m != std.u64.MAX && m < n {
+                i = m + 1
+                continue
+            }
+        }
+        if tokens[scan.sig[i]].kind is .Newline { break }
+        if t == ";" { break }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_is_const_name(s: str) -> bool {
+    !s.is_empty() && s.byte(0) < 128 && std.text.is_ascii_upper(s.byte(0))
+}
+
+priv fn lintvars_is_local_ident(tok: sweep.mainspring.Token) -> bool {
+    if !(tok.kind is .Identifier) { return false }
+    let t = tok.text
+    if t.is_empty() { return false }
+    let b = t.byte(0)
+    if b == '@' || b == '$' { return false }
+    if b < 128 && std.text.is_ascii_upper(b) { return false }
+    true
+}
+
+priv fn lintvars_ivar_ident(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Identifier && tok.text.starts_with("@@") == false && tok.text.starts_with("@")
+}
+
+priv fn lintvars_cvar_ident(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Identifier && tok.text.starts_with("@@")
+}
+
+priv fn lintvars_gvar_ident(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Identifier && tok.text.starts_with("$")
+}
+
+priv fn lintvars_operator_assign(text: str) -> bool {
+    text == "+=" || text == "-=" || text == "*=" || text == "**=" || text == "||="
+        || text == "&&=" || text == "|=" || text == "&=" || text == "^=" || text == ">>="
+}
+
+priv fn lintvars_all_assign_ops(text: str) -> bool {
+    text == "=" || lintvars_operator_assign(text)
+}
+
+priv fn lintvars_source_text(source: str, start: u64, end: u64) -> str {
+    if start >= end || end > source.len() { return "" }
+    source[start..end].clone()
+}
+
+priv fn lintvars_text_at(source: str, tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> str {
+    if pos >= sig.len() { return "" }
+    tokens[sig[pos]].text.clone()
+}
+
+priv fn lintvars_start_at(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> u64 {
+    if pos >= sig.len() { return 0 }
+    tokens[sig[pos]].span.start
+}
+
+priv fn lintvars_end_at(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> u64 {
+    if pos >= sig.len() { return 0 }
+    tokens[sig[pos]].span.end
+}
+
+// Locate the start of a call expression whose method token is at `method_pos`.
+priv fn lintvars_call_start(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, method_pos: u64
+) -> u64 {
+    if method_pos == 0 { return tokens[scan.sig[method_pos]].span.start }
+    let sep = tokens[scan.sig[method_pos - 1]].text
+    if sep != "." && sep != "&." && sep != "::" {
+        return tokens[scan.sig[method_pos]].span.start
+    }
+    if method_pos < 2 { return tokens[scan.sig[method_pos - 1]].span.start }
+    let p = method_pos - 2
+    loop {
+        let t = tokens[scan.sig[p]].text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[p]
+            if m == std.u64.MAX { break }
+            p = m
+            if p == 0 { break }
+            let bt = tokens[scan.sig[p]].text
+            if bt == "." || bt == "&." || bt == "::" {
+                if p < 2 { p = 0; break }
+                p -= 2
+                continue
+            }
+            break
+        }
+        if t == ")" || t == "]" { break }
+        if p >= 2 {
+            let before = tokens[scan.sig[p - 1]].text
+            if before == "." || before == "&." || before == "::" {
+                p -= 2
+                continue
+            }
+        }
+        break
+    }
+    tokens[scan.sig[p]].span.start
+}
+
+priv struct LintvarsArg {
+    start: u64
+    end: u64
+    byte_start: u64
+    byte_end: u64
+    hash: bool
+    braced: bool
+}
+
+priv fn lintvars_segment_pair(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    if a >= b { return false }
+    let first = tokens[scan.sig[a]]
+    if first.text == "{" { return false }
+    if first.text == "**" { return true }
+    if lintvars_label_at(tokens, scan.sig, a) { return true }
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+            && scan.brackets[i] < b {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        if t == "=>" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_split_args(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64, to: u64
+) -> Vec<LintvarsArg> {
+    let segs: Vec<LintvarsArg> = []
+    let n = std.num.min(to, scan.sig.len())
+    let seg_start = from
+    let i = from
+    while i <= n {
+        let split = if i == n {
+            true
+        } else {
+            let t = tokens[scan.sig[i]].text
+            if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+                && scan.brackets[i] < n {
+                i = scan.brackets[i] + 1
+                continue
+            }
+            let bi = scan.open_block[i]
+            if bi != std.u64.MAX
+                && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock)
+                && scan.blocks[bi].close < n {
+                i = scan.blocks[bi].close + 1
+                continue
+            }
+            t == ","
+        }
+        if split {
+            if i > seg_start {
+                let a = seg_start
+                let b = i
+                let bs = tokens[scan.sig[a]].span.start
+                let be = tokens[scan.sig[b - 1]].span.end
+                let first = tokens[scan.sig[a]].text
+                let braced = first == "{" && scan.brackets[a] != std.u64.MAX
+                segs.push(LintvarsArg {
+                    start: a, end: b, byte_start: bs, byte_end: be,
+                    hash: braced, braced,
+                })
+            }
+            if i == n { break }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    // Group trailing keyword pairs into one hash argument.
+    let out: Vec<LintvarsArg> = []
+    let first_pair = std.u64.MAX
+    let k: u64 = 0
+    while k < segs.len() {
+        if !segs[k].braced && lintvars_segment_pair(tokens, scan, segs[k].start, segs[k].end) {
+            first_pair = k
+            break
+        }
+        out.push(LintvarsArg {
+            start: segs[k].start, end: segs[k].end, byte_start: segs[k].byte_start,
+            byte_end: segs[k].byte_end, hash: segs[k].hash, braced: segs[k].braced,
+        })
+        k += 1
+    }
+    if first_pair != std.u64.MAX {
+        let last = segs.len() - 1
+        let has_kwsplat = false
+        let j = first_pair
+        while j <= last {
+            if tokens[scan.sig[segs[j].start]].text == "**" { has_kwsplat = true }
+            j += 1
+        }
+        let _ = has_kwsplat
+        out.push(LintvarsArg {
+            start: segs[first_pair].start, end: segs[last].end,
+            byte_start: segs[first_pair].byte_start, byte_end: segs[last].byte_end,
+            hash: true, braced: false,
+        })
+    }
+    out
+}
+
+priv fn lintvars_args_in_parens(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, open_pos: u64
+) -> Vec<LintvarsArg> {
+    if open_pos >= scan.sig.len() || tokens[scan.sig[open_pos]].text != "(" { return [] }
+    let close = scan.brackets[open_pos]
+    if close == std.u64.MAX { return [] }
+    lintvars_split_args(tokens, scan, open_pos + 1, close)
+}
+
+// Find the beginning of the statement (or argument expression) containing pos.
+priv fn lintvars_stmt_start_sig(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> u64 {
+    if pos == 0 { return 0 }
+    let i = pos
+    while i > 0 {
+        let q = i - 1
+        let t = tokens[scan.sig[q]].text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m < q { i = m; continue }
+        }
+        if t == "(" || t == "[" || t == "{" { return q + 1 }
+        if tokens[scan.sig[q]].kind is .Newline { return q + 1 }
+        if t == ";" || t == "then" || t == "do" || t == "else" || t == "elsif"
+            || t == "when" || t == "in" || t == "begin" || t == "ensure" || t == "rescue"
+            || t == "=>" || t == "=" || t == "||=" || t == "&&=" || t == "+=" || t == "-="
+            || t == "*=" || t == "**=" || t == "|=" || t == "&=" || t == "^=" || t == ">>="
+            || t == "&&" || t == "||" || t == "and" || t == "or" || t == "not"
+            || t == "+" || t == "-" || t == "*" || t == "?" || t == ":" || t == "return"
+            || t == "yield" {
+            return q + 1
+        }
+        i = q
+    }
+    0
+}
+
+// Method name and span information for the call owning a block.
+// Returns (name, has_receiver, method_pos, call_start_byte, block_end_byte).
+priv fn lintvars_block_call_info(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, block_idx: u64, source: str
+) -> (str, bool, u64, u64, u64) {
+    let b = scan.blocks[block_idx]
+    let open = b.open
+    let close_pos = b.close
+    let end_byte = if close_pos < scan.sig.len() {
+        tokens[scan.sig[close_pos]].span.end
+    } else if b.body_end > 0 {
+        tokens[scan.sig[b.body_end - 1]].span.end
+    } else {
+        tokens[scan.sig[open]].span.end
+    }
+    if b.lambda {
+        let start_byte = if open >= 2 && tokens[scan.sig[open - 2]].text == "->" {
+            tokens[scan.sig[open - 2]].span.start
+        } else if open >= 1 && tokens[scan.sig[open - 1]].text == "->" {
+            tokens[scan.sig[open - 1]].span.start
+        } else if open >= 1 && tokens[scan.sig[open - 1]].text == ")" {
+            let m = match_bracket_of(tokens, scan.sig, open - 1, ")")
+            if m > 0 && m < scan.sig.len() && tokens[scan.sig[m - 1]].text == "->" {
+                tokens[scan.sig[m - 1]].span.start
+            } else {
+                tokens[scan.sig[open]].span.start
+            }
+        } else {
+            tokens[scan.sig[open]].span.start
+        }
+        return ("lambda", false, open, start_byte, end_byte)
+    }
+    if open == 0 { return ("", false, 0, 0, end_byte) }
+    let p = open - 1
+    let method_pos = std.u64.MAX
+    let t = tokens[scan.sig[p]]
+    if t.text == ")" {
+        let m = match_bracket_of(tokens, scan.sig, p, ")")
+        if m > 0 && tokens[scan.sig[m - 1]].kind is .Identifier | .Keyword {
+            method_pos = m - 1
+        }
+    }
+    if method_pos == std.u64.MAX {
+        if t.kind is .Identifier | .Keyword {
+            let before_dot = p > 0 && {
+                let d = tokens[scan.sig[p - 1]].text
+                d == "." || d == "&." || d == "::"
+            }
+            if before_dot {
+                method_pos = p
+            } else {
+                // A bare call may still have arguments (`task :lint do`).
+                method_pos = p
+            }
+        }
+    }
+    if method_pos == std.u64.MAX {
+        // Command call with arguments before `do`/`{`: locate the first
+        // expression of the statement chain.
+        let start = lintvars_stmt_start_sig(tokens, scan, open)
+        let q = start
+        if q < open {
+            let first = tokens[scan.sig[q]]
+            if first.kind is .Identifier | .Keyword {
+                method_pos = q
+                if q + 2 < open && (tokens[scan.sig[q + 1]].text == "."
+                    || tokens[scan.sig[q + 1]].text == "&."
+                    || tokens[scan.sig[q + 1]].text == "::")
+                    && tokens[scan.sig[q + 2]].kind is .Identifier | .Keyword {
+                    method_pos = q + 2
+                }
+            }
+        }
+        let _ = source
+    }
+    if method_pos == std.u64.MAX {
+        return ("", false, open, tokens[scan.sig[open]].span.start, end_byte)
+    }
+    // If the immediate previous token is an argument, prefer the chain head.
+    let has_receiver = method_pos > 0 && {
+        let d = tokens[scan.sig[method_pos - 1]].text
+        d == "." || d == "&." || d == "::"
+    }
+    let name = tokens[scan.sig[method_pos]].text.clone()
+    // Walk back across a receiver chain to the start of the call.
+    let start_byte = lintvars_call_start(tokens, scan, method_pos)
+    let _ = has_receiver
+    if !has_receiver && method_pos > 0 {
+        // A command call's receiver chain could sit before method_pos only
+        // when a dot was skipped; the direct token check above is enough.
+        has_receiver = method_pos > 0 && {
+            let d = tokens[scan.sig[method_pos - 1]].text
+            d == "." || d == "&." || d == "::"
+        }
+    }
+    if method_pos + 1 < open && tokens[scan.sig[method_pos]].kind is .Identifier {
+        // `task :lint do` has no receiver even though the method name is the
+        // first token on the line.
+    }
+    name = tokens[scan.sig[method_pos]].text.clone()
+    (name, has_receiver, method_pos, start_byte, end_byte)
+}
+
+priv fn lintvars_in_param_list(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], pos: u64
+) -> bool {
+    let i: u64 = 0
+    while i < defs.len() {
+        let d = defs[i]
+        if pos >= d.name_sig_start && pos < d.name_sig_end { return true }
+        if d.has_parens && d.params_open != std.u64.MAX && pos > d.params_open
+            && pos < d.params_close {
+            return true
+        }
+        if !d.has_parens && !(d.body_start == d.name_sig_end) && pos >= d.name_sig_end
+            && pos < d.body_start {
+            // Parenthesis-less parameter list occupies the header range.
+            let k = d.name_sig_end
+            while k < d.body_start {
+                if k == pos { return true }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    let bi: u64 = 1
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if (b.kind is .DoBlock || b.kind is .BraceBlock) && b.params_start != std.u64.MAX
+            && pos >= b.params_start && pos < b.params_end {
+            return true
+        }
+        if (b.kind is .DoBlock || b.kind is .BraceBlock) && b.lambda && b.params_start != std.u64.MAX
+            && pos >= b.params_start && pos < b.params_end {
+            return true
+        }
+        bi += 1
+    }
+    let _ = tokens
+    false
+}
+
+// Is the token at pos a reference to local variable `name`? Returns
+// (is_occurrence, is_assignment_target, is_compound_assignment).
+priv fn lintvars_ident_occurrence(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, pos: u64, name: str
+) -> (bool, bool, bool) {
+    if pos >= scan.sig.len() { return (false, false, false) }
+    let tok = tokens[scan.sig[pos]]
+    if tok.text != name { return (false, false, false) }
+    if !lintvars_is_local_ident(tok) { return (false, false, false) }
+    if lintvars_member_before(tokens, scan.sig, pos) { return (false, false, false) }
+    if lintvars_label_at(tokens, scan.sig, pos) { return (false, false, false) }
+    // Skip method definitions and declarations contexts.
+    if pos > 0 {
+        let pt = tokens[scan.sig[pos - 1]]
+        let p = pt.text
+        if pt.kind is .Keyword && (p == "def" || p == "class" || p == "module" || p == "alias"
+            || p == "undef") {
+            return (false, false, false)
+        }
+        if p == ":" || p == "&" || p == "*" || p == "**" {
+            // Symbols are already single tokens; splats are declarations.
+            if p == ":" { return (false, false, false) }
+        }
+    }
+    // A call with parentheses is a method invocation, not a variable read.
+    if pos + 1 < scan.sig.len() {
+        let n = tokens[scan.sig[pos + 1]]
+        if n.text == "(" && n.span.start == tok.span.end { return (false, false, false) }
+        if n.text == "{" { return (false, false, false) }
+        if n.kind is .Keyword && n.text == "do" { return (false, false, false) }
+        if n.text == ":" && n.span.start == tok.span.end { return (false, false, false) }
+    }
+    let target = false
+    let compound = false
+    if pos > 0 {
+        let pt = tokens[scan.sig[pos - 1]].text
+        if pt == "*" || pt == "**" || pt == "&" { target = true }
+    }
+    if pos + 1 < scan.sig.len() {
+        let n = tokens[scan.sig[pos + 1]].text
+        if n == "=" { target = true }
+        else if lintvars_operator_assign(n) { compound = true; target = true }
+    }
+    // Multiple assignment targets: a bare identifier in a comma list that is
+    // followed by `=` later on the same statement at the same bracket depth.
+    if !target && !compound && pos + 1 < scan.sig.len() {
+        let n = tokens[scan.sig[pos + 1]].text
+        if n == "," {
+            let floor = lintvars_stmt_start_sig(tokens, scan, pos)
+            let q = pos
+            let depth: u64 = 0
+            let found_eq = false
+            while q < scan.sig.len() {
+                let s = tokens[scan.sig[q]].text
+                if s == "(" || s == "[" || s == "{" {
+                    if scan.brackets[q] != std.u64.MAX { q = scan.brackets[q] + 1; continue }
+                    depth += 1
+                }
+                if (s == ")" || s == "]" || s == "}") && depth > 0 { depth -= 1 }
+                if depth == 0 && s == "=" { found_eq = true; break }
+                if depth == 0 && (s == ";" || tokens[scan.sig[q]].kind is .Newline
+                    || s == "then" || s == "do") { break }
+                if floor > 0 && q >= scan.sig.len() - 1 { break }
+                q += 1
+            }
+            if found_eq {
+                // Only a target when no value starts before the `=` (i.e.
+                // we are on the left side).
+                target = true
+            }
+        }
+    }
+    (true, target, compound)
+}
+
+priv fn lintvars_unsafe_edit(
+    code: str, message: str, start: u64, end: u64,
+    edit_start: u64, edit_end: u64, replacement: str
+) -> Diagnostic {
+    let d = Diagnostic.edit(code, message, start, end, edit_start, edit_end, replacement)
+    d.edit = .Some(Edit {
+        start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false,
+    })
+    d
+}
+
+// Value expression end. Unlike lintvars_expr_end it can stop at a top-level
+// comma when the value sits inside a call's argument list.
+priv fn lintvars_value_end(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64, stop_comma: bool
+) -> u64 {
+    let n = scan.sig.len()
+    if from >= n { return from }
+    let i = from
+    let depth: u64 = 0
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let t = tok.text
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX
+            && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+            let c = scan.blocks[bi].close
+            i = if c < n { c + 1 } else { n }
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.brackets[i]
+            if m != std.u64.MAX && m < n {
+                i = m + 1
+                continue
+            }
+            depth += 1
+            i += 1
+            continue
+        }
+        if t == ")" || t == "]" || t == "}" {
+            if depth == 0 { break }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            if tokens[scan.sig[i]].kind is .Newline { break }
+            if t == ";" || t == "then" || t == "end" || t == "else" || t == "elsif"
+                || t == "when" || t == "in" || t == "ensure" || t == "do" { break }
+            if stop_comma && t == "," { break }
+            if (t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue")
+                && i > from && lintvars_keyword_at(tokens, scan.sig, i)
+                && lintvars_prev_ending_token(tokens, scan.sig, i) {
+                break
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_norm(tokens: [sweep.mainspring.Token], sig: [u64], a: u64, b: u64) -> str {
+    let out = ""
+    let i = a
+    let cap = std.num.min(b, sig.len())
+    while i < cap {
+        out.push(tokens[sig[i]].text)
+        i += 1
+    }
+    out
+}
+
+// Floor for the left-hand side of an assignment: returns (floor_sig,
+// enclosed_in_brackets).
+priv fn lintvars_assignment_floor(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, op: u64
+) -> (u64, bool) {
+    let i = op
+    while i > 0 {
+        let q = i - 1
+        let t = tokens[scan.sig[q]].text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m < q { i = m; continue }
+            i = q
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" { return (q + 1, true) }
+        if tokens[scan.sig[q]].kind is .Newline { return (q + 1, false) }
+        if t == ";" || t == "then" || t == "do" || t == "else" || t == "elsif"
+            || t == "when" || t == "in" || t == "begin" || t == "ensure" || t == "rescue"
+            || t == "=>" || t == "=" || t == "||=" || t == "&&=" || t == "+=" || t == "-="
+            || t == "*=" || t == "**=" || t == "|=" || t == "&=" || t == "^=" || t == ">>="
+            || t == "&&" || t == "||" || t == "and" || t == "or" || t == "not"
+            || t == "+" || t == "-" || t == "*" || t == "?" || t == ":"
+            || tokens[scan.sig[q]].text == "return" || t == "break" || t == "next"
+            || t == "yield" {
+            return (q + 1, false)
+        }
+        i = q
+    }
+    (0, false)
+}
+
+priv fn lintvars_lhs_start(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, op: u64, floor: u64, allow_comma: bool
+) -> u64 {
+    let p = op
+    while p > floor {
+        let q = p - 1
+        let tok = tokens[scan.sig[q]]
+        let t = tok.text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m >= floor { p = m; continue }
+            break
+        }
+        if t == "." || t == "&." || t == "::" { p = q; continue }
+        if allow_comma && (t == "," || t == "*" || t == "**" || t == "&") { p = q; continue }
+        if !allow_comma && (t == "*" || t == "**" || t == "&") { p = q; continue }
+        if tok.kind is .Identifier | .Number | .String | .Symbol
+            || (tok.kind is .Keyword && (t == "self" || t == "true" || t == "false" || t == "nil")) {
+            p = q
+            continue
+        }
+        break
+    }
+    p
+}
+
+priv fn lintvars_range_has_top_comma(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+            && scan.brackets[i] < b {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        if t == "," { return true }
+        i += 1
+    }
+    false
+}
+
+// Does a range contain a bare identifier (a likely method call) inside index
+// brackets? Used by Lint/SelfAssignment to allow `hash[foo] = hash[foo]`.
+priv fn lintvars_bracket_args_have_call(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if t == "[" && scan.brackets[i] != std.u64.MAX && scan.brackets[i] < b {
+            let close = scan.brackets[i]
+            let q = i + 1
+            while q < close {
+                let tok = tokens[scan.sig[q]]
+                if lintvars_is_local_ident(tok) {
+                    let member = lintvars_member_before(tokens, scan.sig, q)
+                    let label = lintvars_label_at(tokens, scan.sig, q)
+                    if !member && !label { return true }
+                }
+                q += 1
+            }
+            i = close + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_target_version(ctx: RuleContext) -> (u64, u64) {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "3.4")
+    let major: u64 = 3
+    let minor: u64 = 4
+    let text = raw.trim()
+    let dot = text.find(".") ?? std.u64.MAX
+    if dot != std.u64.MAX {
+        major = std.num.parse_u64(text[..dot]) ?? major
+        let rest = text[dot + 1..]
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+        if end > 0 { minor = std.num.parse_u64(rest[..end]) ?? minor }
+    } else {
+        major = std.num.parse_u64(text) ?? major
+        minor = 0
+    }
+    (major, minor)
+}
+
+// True when the innermost containing def is a Def (not Defs) with the given
+// name, returning the def index or MAX.
+priv fn lintvars_enclosing_def(
+    scan: LintvarsScan, defs: [LintvarsDef], pos: u64
+) -> u64 {
+    let bi = lintvars_enclosing(scan, pos, false)
+    while bi != 0 {
+        let b = scan.blocks[bi]
+        if b.kind is .Def || b.kind is .Defs {
+            let i: u64 = 0
+            while i < defs.len() {
+                if defs[i].def_pos == b.open { return i }
+                i += 1
+            }
+            return std.u64.MAX
+        }
+        bi = b.parent
+    }
+    std.u64.MAX
+}
+
+priv fn lintvars_enclosing_block_kind(
+    scan: LintvarsScan, pos: u64, kind: LintvarsBlockKind
+) -> u64 {
+    let bi = lintvars_enclosing(scan, pos, false)
+    while bi != 0 {
+        let b = scan.blocks[bi]
+        if b.kind == kind { return bi }
+        bi = b.parent
+    }
+    std.u64.MAX
+}
+
+// Split argument text into raw comma-separated segments (no keyword grouping).
+priv fn lintvars_raw_segments(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64, to: u64
+) -> Vec<LintvarsArg> {
+    let segs: Vec<LintvarsArg> = []
+    let n = std.num.min(to, scan.sig.len())
+    let seg_start = from
+    let i = from
+    while i <= n {
+        let split = if i == n {
+            true
+        } else {
+            let t = tokens[scan.sig[i]].text
+            if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+                && scan.brackets[i] < n {
+                i = scan.brackets[i] + 1
+                continue
+            }
+            t == ","
+        }
+        if split {
+            if i > seg_start {
+                let a = seg_start
+                let b = i
+                let first = tokens[scan.sig[a]].text
+                let braced = first == "{" && scan.brackets[a] != std.u64.MAX
+                segs.push(LintvarsArg {
+                    start: a, end: b,
+                    byte_start: tokens[scan.sig[a]].span.start,
+                    byte_end: tokens[scan.sig[b - 1]].span.end,
+                    hash: braced, braced,
+                })
+            }
+            if i == n { break }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    segs
+}
+
+priv fn lintvars_parse_u64(s: str) -> Option<u64> {
+    let value = std.num.parse_u64(s.trim()) ?? std.u64.MAX
+    if value == std.u64.MAX { return .None }
+    .Some(value)
+}

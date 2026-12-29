@@ -1,0 +1,66 @@
+# frozen_string_literal: true
+
+require_relative "cli"
+
+class SweepCliTest
+  def changed_call(tool, error: false, **args)
+    request = { jsonrpc: "2.0", id: 1, method: "tools/call",
+                params: { name: "rubocop_#{tool}", arguments: args } }
+    out, err = invoke(0, "--mcp", input: request.to_json + "\n")
+    assert_empty err
+    result = JSON.parse(out).fetch("result")
+    assert_equal error, result.fetch("isError"), out
+    text = result.fetch("content").first.fetch("text")
+    error ? text : JSON.parse(text)
+  end
+
+  def test_mcp_changed_inspection
+    git_project
+    git_save
+    write("lib/hello.rb", SAMPLE)
+    fixture_git("add", "lib/hello.rb")
+    git_save("Second")
+    write("lib/café.rb", SAMPLE)
+    write(".gitignore", "ignored.rb\n")
+    write("ignored.rb", SAMPLE)
+    write("new.rb", SAMPLE)
+    inspect_paths = lambda do |changed, path = "."|
+      result = changed_call("inspection", changed: changed, path: path, only: [COP])
+      result.fetch("files").map { |file| file.fetch("path") }.sort
+    end
+    assert_equal %w[lib/café.rb new.rb], inspect_paths.call(true)
+    assert_equal %w[lib/café.rb lib/hello.rb], inspect_paths.call("HEAD~1", "lib")
+    assert_empty inspect_paths.call(true, "edit.rb")
+    assert_equal ["edit.rb"], inspect_paths.call(false, "edit.rb")
+    literal = "file;touch injected.rb"
+    write(literal, SAMPLE)
+    assert_equal [literal], inspect_paths.call(true, literal)
+    refute File.exist?(File.join(@dir, "injected.rb"))
+  end
+
+  def test_mcp_changed_autocorrection
+    source = "# rubocop:enable #{COP}\n"
+    args = { safety: true, only: ["Lint/RedundantCopEnableDirective"], changed: true }
+    write("clean.rb", source)
+    correct = ->(**opts) { changed_call("autocorrection", **args.merge(opts)) }
+    correct.call(error: true, apply: true)
+    assert_equal source, read_output("clean.rb")
+    fixture_git("init", "-q")
+    fixture_git("add", "clean.rb", "edit.rb")
+    git_save
+    write("new.rb", source)
+    correct.call(error: true, apply: true, source_code: source)
+    ["", "unknown", "HEAD;touch injected"].each do |revision|
+      correct.call(error: true, apply: true, changed: revision)
+    end
+    refute File.exist?(File.join(@dir, "injected"))
+    preview = correct.call
+    assert_equal ["new.rb"], preview.fetch("files").map { |file| file.fetch("path") }
+    assert_includes preview.fetch("files").first.fetch("diff"), "rubocop:enable"
+    assert_equal preview, correct.call(apply: true, dry_run: true)
+    assert_equal source, read_output("new.rb")
+    assert_equal 1, correct.call(changed: "HEAD", apply: true).dig("summary", "corrected_file_count")
+    refute_equal source, read_output("new.rb")
+    assert_equal source, read_output("clean.rb")
+  end
+end

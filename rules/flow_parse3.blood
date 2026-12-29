@@ -1,0 +1,540 @@
+namespace sweep
+
+priv fn flow_assign_op(text: str) -> bool {
+    match text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&="
+        | "|=" | "&=" | "^=" | "<<=" | ">>=" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_assignable(mut m: FModel, id: u64) -> bool {
+    if id == FLOW_NONE || id >= m.nodes.len() { return false }
+    if m.nodes[id].kind is .Var | .Const | .Call | .OpAssign { return true }
+    false
+}
+
+priv fn flow_masgn_ahead(m: FModel, from: u64) -> bool {
+    let j = from
+    let depth: u64 = 0
+    let steps: u64 = 0
+    while j < m.toks.len() && steps < 96 {
+        let t = m.toks[j].text
+        if depth == 0 {
+            if t == "=" { return true }
+            if t == ";" || m.toks[j].kind is .Newline { return false }
+            if t == ")" || t == "]" || t == "}" || t == "then" || t == "do" { return false }
+            if m.toks[j].kind is .Keyword {
+                match t {
+                    "if" | "unless" | "while" | "until" | "rescue" | "end" | "else"
+                    | "elsif" | "when" | "in" | "ensure" => return false,
+                    _ => (),
+                }
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if t == ")" || t == "]" || t == "}" {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        j += 1
+        steps += 1
+    }
+    false
+}
+
+priv fn flow_target_name(m: FModel, id: u64) -> str {
+    if id == FLOW_NONE || id >= m.nodes.len() { return "" }
+    let t = m.nodes[id].t0
+    if t == FLOW_NONE || t >= m.toks.len() { return "" }
+    m.toks[t].text.clone()
+}
+
+priv fn flow_make_var_target(mut m: FModel, id: u64, register: bool) -> u64 {
+    if id == FLOW_NONE || id >= m.nodes.len() { return id }
+    if m.nodes[id].kind is .Call {
+        let recv = m.nodes[id].recv
+        if recv == FLOW_NONE && m.nodes[id].kids.is_empty()
+            && (m.nodes[id].flags & (FLOW_F_BINARY | FLOW_F_UNARY | FLOW_F_INDEX | FLOW_F_PAREN | FLOW_F_CMD)) == 0 {
+            let t = m.nodes[id].t0
+            let text = if t != FLOW_NONE && t < m.toks.len() { m.toks[t].text.clone() } else { "" }
+            if t != FLOW_NONE && t < m.toks.len() && !text.is_empty() {
+                let first = text.byte(0)
+                if first >= 'a' && first <= 'z' || first == '_' {
+                    m.nodes[id].kind = .Var
+                    if register { flow_define_local(mut m, text) }
+                }
+            }
+        }
+    } else if m.nodes[id].kind is .Var {
+        let text = flow_target_name(m, id)
+        if !text.is_empty() && text.byte(0) != '@' && text.byte(0) != '$' && register {
+            flow_define_local(mut m, text)
+        }
+    }
+    id
+}
+
+priv fn flow_parse_rhs_list(mut m: FModel, command: bool) -> u64 {
+    let first = flow_parse_assign(mut m, command, true)
+    if !flow_is(m, m.p, ",") { return first }
+    let values: Vec<u64> = []
+    values.push(first)
+    while flow_is(m, m.p, ",") {
+        m.p += 1
+        flow_skip_newlines(mut m)
+        if flow_command_stop(m, m.p) || flow_at_end(m) { break }
+        values.push(flow_parse_assign(mut m, command, true))
+    }
+    let array = flow_new_node(mut m, .ArrayLit, m.nodes[first].b0, m.last_end)
+    m.nodes[array].flags = m.nodes[array].flags | FLOW_F_BARE_ARRAY
+    for v in values { flow_push_child(mut m, array, v) }
+    array
+}
+
+priv fn flow_parse_expr(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    let lhs = flow_parse_not(mut m, command, stop_comma)
+    loop {
+        if m.p >= m.toks.len() { break }
+        let txt = m.toks[m.p].text.clone()
+        let is_and = txt == "and"
+        let is_or = txt == "or"
+        if !(is_and || is_or) { break }
+        if !(m.toks[m.p].kind is .Keyword) { break }
+        let op_tok = flow_advance(mut m)
+        flow_skip_newlines(mut m)
+        let rhs = flow_parse_not(mut m, command, stop_comma)
+        let node = flow_new_node(mut m, if is_and { .And } else { .Or }, m.nodes[lhs].b0, m.last_end)
+        m.nodes[node].t0 = op_tok
+        flow_push_child(mut m, node, lhs)
+        flow_push_child(mut m, node, rhs)
+        lhs = node
+    }
+    lhs
+}
+
+priv fn flow_parse_not(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    if flow_is(m, m.p, "not") && flow_is_kind(m, m.p, .Keyword) {
+        let op_tok = flow_advance(mut m)
+        flow_skip_newlines(mut m)
+        let operand = flow_parse_assign(mut m, command, stop_comma)
+        let node = flow_new_node(mut m, .Call, m.toks[op_tok].start, m.last_end)
+        m.nodes[node].t0 = op_tok
+        m.nodes[node].recv = operand
+        m.nodes[node].flags = m.nodes[node].flags | FLOW_F_UNARY
+        flow_attach(mut m, node, operand)
+        return node
+    }
+    flow_parse_assign(mut m, command, stop_comma)
+}
+
+priv fn flow_convert_bare_target(mut m: FModel, id: u64, register: bool) -> u64 {
+    if id == FLOW_NONE || id >= m.nodes.len() { return id }
+    if m.nodes[id].kind is .Call {
+        let recv = m.nodes[id].recv
+        if recv == FLOW_NONE && m.nodes[id].kids.is_empty()
+            && (m.nodes[id].flags & (FLOW_F_BINARY | FLOW_F_UNARY | FLOW_F_INDEX | FLOW_F_PAREN | FLOW_F_CMD)) == 0 {
+            let t = m.nodes[id].t0
+            if t != FLOW_NONE && t < m.toks.len() {
+                let text = m.toks[t].text.clone()
+                if !text.is_empty() {
+                    let first = text.byte(0)
+                    if (first >= 'a' && first <= 'z') || first == '_' {
+                        m.nodes[id].kind = .Var
+                        if register { flow_define_local(mut m, text) }
+                        return id
+                    }
+                }
+            }
+        }
+    } else if m.nodes[id].kind is .Var {
+        let text = flow_target_name(m, id)
+        if !text.is_empty() && text.byte(0) != '@' && text.byte(0) != '$' && register {
+            // Cannot mutate through helper call above without mut; define here.
+            flow_define_local(mut m, text)
+        }
+    }
+    id
+}
+
+priv fn flow_parse_assign(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    let lhs = flow_parse_ternary(mut m, command, stop_comma)
+    if lhs == FLOW_NONE { return lhs }
+    if !stop_comma && flow_is(m, m.p, ",") && flow_masgn_ahead(m, m.p) {
+        let mlhs = flow_new_node(mut m, .Mlhs, m.nodes[lhs].b0, m.nodes[lhs].b1)
+        let first = flow_convert_bare_target(mut m, lhs, true)
+        flow_push_child(mut m, mlhs, first)
+        while flow_is(m, m.p, ",") {
+            m.p += 1
+            flow_skip_newlines(mut m)
+            if flow_is(m, m.p, "=") { break }
+            let t = flow_parse_ternary(mut m, false, true)
+            let t2 = flow_convert_bare_target(mut m, t, true)
+            flow_push_child(mut m, mlhs, t2)
+        }
+        if !flow_is(m, m.p, "=") { m.ok = false; return mlhs }
+        let eq = flow_advance(mut m)
+        flow_skip_newlines(mut m)
+        let rhs = flow_parse_rhs_list(mut m, command)
+        let last_target = m.nodes[mlhs].kids[m.nodes[mlhs].kids.len() - 1]
+        m.nodes[mlhs].b1 = m.nodes[last_target].b1
+        let node = flow_new_node(mut m, .Masgn, m.nodes[mlhs].b0, m.nodes[rhs].b1)
+        m.nodes[node].t1 = eq
+        flow_push_child(mut m, node, mlhs)
+        flow_push_child(mut m, node, rhs)
+        return node
+    }
+    flow_parse_assign_tail(mut m, lhs, command)
+}
+
+priv fn flow_parse_assign_tail(mut m: FModel, lhs: u64, command: bool) -> u64 {
+    if m.p >= m.toks.len() { return lhs }
+    let op_text = m.toks[m.p].text.clone()
+    if !flow_assign_op(op_text) { return lhs }
+    if !flow_assignable(mut m, lhs) { return lhs }
+    let op_tok = flow_advance(mut m)
+    flow_skip_newlines(mut m)
+    let is_call = m.nodes[lhs].kind is .Call && m.nodes[lhs].recv != FLOW_NONE
+    let flags = m.nodes[lhs].flags
+    let is_setter = is_call && op_text == "=" && (flags & (FLOW_F_BINARY | FLOW_F_UNARY)) == 0
+        && (m.nodes[lhs].kids.is_empty() || (flags & FLOW_F_INDEX) != 0)
+    if op_text == "=" {
+        let target = if is_setter { lhs } else { flow_convert_bare_target(mut m, lhs, true) }
+        let rhs = flow_parse_rhs_list(mut m, command)
+        let node = flow_new_node(mut m, .Assign, m.nodes[target].b0, m.nodes[rhs].b1)
+        m.nodes[node].t1 = op_tok
+        if is_setter { m.nodes[node].flags = m.nodes[node].flags | FLOW_F_SETTER }
+        flow_push_child(mut m, node, target)
+        flow_push_child(mut m, node, rhs)
+        return node
+    }
+    let target = flow_convert_bare_target(mut m, lhs, true)
+    let rhs = flow_parse_assign(mut m, command, true)
+    let node = flow_new_node(mut m, .OpAssign, m.nodes[target].b0, m.nodes[rhs].b1)
+    m.nodes[node].t1 = op_tok
+    flow_push_child(mut m, node, target)
+    flow_push_child(mut m, node, rhs)
+    node
+}
+
+priv fn flow_parse_ternary(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    let cond = flow_parse_binary(mut m, -1, command, stop_comma)
+    if flow_is(m, m.p, "?") {
+        m.p += 1
+        flow_skip_newlines(mut m)
+        let yes = flow_parse_assign(mut m, command, true)
+        flow_skip_newlines(mut m)
+        let colon = FLOW_NONE
+        if flow_is(m, m.p, ":") {
+            colon = flow_advance(mut m)
+        } else {
+            m.ok = false
+        }
+        flow_skip_newlines(mut m)
+        let no = flow_parse_assign(mut m, command, true)
+        let node = flow_new_node(mut m, .If, m.nodes[cond].b0, m.nodes[no].b1)
+        m.nodes[node].flags = m.nodes[node].flags | FLOW_F_TERNARY
+        m.nodes[node].t1 = colon
+        flow_push_child(mut m, node, cond)
+        flow_push_child(mut m, node, yes)
+        flow_push_child(mut m, node, no)
+        return node
+    }
+    cond
+}
+
+// Binary operator precedence, highest binds first. Returns true when the
+// operator belongs to the requested level.
+priv fn flow_binary_level(op: str) -> i64 {
+    match op {
+        "**" => 9,
+        "*" | "/" | "%" => 8,
+        "+" | "-" => 7,
+        "<<" | ">>" => 6,
+        "&" => 5,
+        "|" | "^" => 4,
+        ">" | ">=" | "<" | "<=" => 3,
+        "<=>" | "==" | "===" | "!=" | "=~" | "!~" => 2,
+        "&&" => 1,
+        "||" => 0,
+        ".." | "..." => -1,
+        _ => -99,
+    }
+}
+
+priv fn flow_range_missing_rhs(m: FModel) -> bool {
+    if m.p >= m.toks.len() { return true }
+    let tok = m.toks[m.p]
+    if tok.kind is .Newline { return true }
+    let t = tok.text
+    if t == "," || t == ")" || t == "]" || t == "}" || t == ";" || t == "then"
+        || t == "do" { return true }
+    if tok.kind is .Keyword {
+        match t {
+            "end" | "else" | "elsif" | "when" | "in" | "rescue" | "ensure"
+            | "if" | "unless" | "while" | "until" | "and" | "or" => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn flow_parse_binary(mut m: FModel, min_level: i64, command: bool, stop_comma: bool) -> u64 {
+    let lhs = flow_parse_unary(mut m, command, stop_comma)
+    loop {
+        if m.p >= m.toks.len() { break }
+        let tok = m.toks[m.p]
+        let op = tok.text.clone()
+        if m.p == m.param_pipe { break }
+        let level = flow_binary_level(op)
+        if level < min_level || level == -99 { break }
+        // Do not treat the '?' of ternary or a label colon as binary.
+        if op == ":" { break }
+        let op_tok = flow_advance(mut m)
+        flow_skip_newlines(mut m)
+        if (op == ".." || op == "...") && flow_range_missing_rhs(m) {
+            let n = flow_new_node(mut m, .RangeLit, m.nodes[lhs].b0, m.toks[op_tok].end)
+            m.nodes[n].t0 = op_tok
+            flow_push_child(mut m, n, lhs)
+            lhs = n
+            continue
+        }
+        let next_min = if op == "**" { level } else { level + 1 }
+        let rhs = flow_parse_binary(mut m, next_min, command, stop_comma)
+        if rhs == FLOW_NONE { return lhs }
+        if m.p < m.toks.len() && flow_assign_op(m.toks[m.p].text.clone()) {
+            let after = flow_parse_assign_tail(mut m, rhs, command)
+            if after != rhs { rhs = after }
+        }
+        let node = if op == "&&" {
+            let n = flow_new_node(mut m, .And, m.nodes[lhs].b0, m.nodes[rhs].b1)
+            m.nodes[n].t0 = op_tok
+            flow_push_child(mut m, n, lhs)
+            flow_push_child(mut m, n, rhs)
+            n
+        } else if op == "||" {
+            let n = flow_new_node(mut m, .Or, m.nodes[lhs].b0, m.nodes[rhs].b1)
+            m.nodes[n].t0 = op_tok
+            flow_push_child(mut m, n, lhs)
+            flow_push_child(mut m, n, rhs)
+            n
+        } else if op == ".." || op == "..." {
+            let n = flow_new_node(mut m, .RangeLit, m.nodes[lhs].b0, m.nodes[rhs].b1)
+            m.nodes[n].t0 = op_tok
+            flow_push_child(mut m, n, lhs)
+            flow_push_child(mut m, n, rhs)
+            n
+        } else {
+            let n = flow_new_node(mut m, .Call, m.nodes[lhs].b0, m.nodes[rhs].b1)
+            m.nodes[n].t0 = op_tok
+            m.nodes[n].recv = lhs
+            m.nodes[n].flags = m.nodes[n].flags | FLOW_F_BINARY
+            flow_attach(mut m, n, lhs)
+            flow_push_child(mut m, n, rhs)
+            n
+        };
+        lhs = node
+    }
+    lhs
+}
+
+priv fn flow_unary_op(text: str) -> bool {
+    match text {
+        "!" | "~" | "+" | "-" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_parse_unary(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    if m.p < m.toks.len() {
+        let t = m.toks[m.p].text.clone()
+        if (t == ".." || t == "...") && !flow_range_missing_rhs(m) {
+            let op_tok = flow_advance(mut m)
+            let rhs = flow_parse_unary(mut m, command, stop_comma)
+            let b1 = flow_node_end(m, rhs, m.toks[op_tok].end)
+            let node = flow_new_node(mut m, .RangeLit, m.toks[op_tok].start, b1)
+            m.nodes[node].t0 = op_tok
+            flow_push_child(mut m, node, rhs)
+            return node
+        }
+        if flow_unary_op(t) {
+            let next_ok = m.p + 1 < m.toks.len()
+            // A binary operator cannot start an expression, so this is unary.
+            if next_ok {
+                let op_tok = flow_advance(mut m)
+                flow_skip_newlines(mut m)
+                let operand = flow_parse_unary(mut m, command, stop_comma)
+                let node = flow_new_node(mut m, .Call, m.toks[op_tok].start, m.last_end)
+                m.nodes[node].t0 = op_tok
+                m.nodes[node].recv = operand
+                m.nodes[node].flags = m.nodes[node].flags | FLOW_F_UNARY
+                flow_attach(mut m, node, operand)
+                return node
+            }
+        }
+    }
+    flow_parse_postfix(mut m, command, stop_comma)
+}
+
+priv fn flow_parse_postfix(mut m: FModel, command: bool, stop_comma: bool) -> u64 {
+    let result = flow_parse_primary(mut m, command, stop_comma)
+    if result == FLOW_NONE { return result }
+    loop {
+        if m.p >= m.toks.len() { break }
+        let cur = m.toks[m.p].text.clone()
+        // Method chain and namespace access.
+        if cur == "." || cur == "&." || cur == "::" {
+            let dot_tok = flow_advance(mut m)
+            flow_skip_newlines(mut m)
+            if m.p >= m.toks.len() { m.ok = false; break }
+            if cur == "." && flow_is(m, m.p, "(") && m.toks[m.p].start == m.toks[dot_tok].end {
+                let open = m.p
+                let args = flow_parse_paren_args(mut m)
+                let close_end = if m.p > open && m.p - 1 < m.toks.len() {
+                    m.toks[m.p - 1].end
+                } else { m.toks[dot_tok].end }
+                let call = flow_new_node(mut m, .Call, m.nodes[result].b0, close_end)
+                m.nodes[call].t0 = open
+                m.nodes[call].t1 = dot_tok
+                m.nodes[call].t2 = open
+                if m.p > open { m.nodes[call].t3 = m.p - 1 }
+                m.nodes[call].recv = result
+                m.nodes[call].flags = m.nodes[call].flags | FLOW_F_DOT_CALL | FLOW_F_PAREN
+                flow_attach(mut m, call, result)
+                for a in args { flow_push_child(mut m, call, a) }
+                result = call
+                continue
+            }
+            let name_tok = m.p
+            let name_kind = m.toks[name_tok].kind
+            let name_is_operator = name_kind is .Punct
+                && flow_operator_method_name(m.toks[name_tok].text.clone())
+            if !(name_kind is .Identifier | .Keyword) && !name_is_operator {
+                m.ok = false
+                break
+            }
+            let name_text = m.toks[name_tok].text.clone()
+            m.p += 1
+            if cur == "::" && name_text.len() > 0 && name_text.byte(0) >= 'A' && name_text.byte(0) <= 'Z'
+                && m.nodes[result].kind is .Const {
+                m.nodes[result].b1 = m.toks[name_tok].end
+                continue
+            }
+            let call = flow_new_node(mut m, .Call, m.nodes[result].b0, m.toks[name_tok].end)
+            m.nodes[call].t0 = name_tok
+            m.nodes[call].t1 = dot_tok
+            m.nodes[call].recv = result
+            if cur == "&." { m.nodes[call].flags = m.nodes[call].flags | FLOW_F_SAFE_NAV }
+            flow_attach(mut m, call, result)
+            result = call
+            // Parenthesized arguments directly attached to the selector.
+            if m.p < m.toks.len() && flow_is(m, m.p, "(")
+                && m.toks[m.p].start == m.toks[name_tok].end {
+                let open = m.p
+                let args = flow_parse_paren_args(mut m)
+                let close_end = if m.p > open && m.p - 1 < m.toks.len() { m.toks[m.p - 1].end } else { m.toks[name_tok].end }
+                m.nodes[call].flags = m.nodes[call].flags | FLOW_F_PAREN
+                m.nodes[call].t2 = open
+                if m.p > open { m.nodes[call].t3 = m.p - 1 }
+                m.nodes[call].b1 = close_end
+                for a in args { flow_push_child(mut m, call, a) }
+            }
+            if m.p < m.toks.len() && flow_is(m, m.p, "[")
+                && m.toks[m.p].start == (if m.p > 0 { m.toks[m.p - 1].end } else { 0 }) {
+                let open = m.p
+                let args = flow_parse_bracket_args(mut m)
+                let close_end = if m.p > open && m.p - 1 < m.toks.len() { m.toks[m.p - 1].end } else { m.toks[name_tok].end }
+                let idx = flow_new_node(mut m, .Call, m.nodes[call].b0, close_end)
+                m.nodes[idx].t0 = open
+                m.nodes[idx].t1 = FLOW_NONE
+                m.nodes[idx].recv = call
+                m.nodes[idx].flags = m.nodes[idx].flags | FLOW_F_INDEX
+                flow_attach(mut m, idx, call)
+                for a in args { flow_push_child(mut m, idx, a) }
+                result = idx
+            }
+            continue
+        }
+        // Attached argument list for a bare call or parenthesized call.
+        if cur == "(" && m.p > 0 && m.toks[m.p].start == m.toks[m.p - 1].end
+            && m.nodes[result].kind is .Call && (m.nodes[result].flags & (FLOW_F_PAREN | FLOW_F_UNARY | FLOW_F_BINARY)) == 0
+            && m.nodes[result].kids.is_empty() {
+            let open = m.p
+            let args = flow_parse_paren_args(mut m)
+            let close_end = if m.p > open && m.p - 1 < m.toks.len() { m.toks[m.p - 1].end } else { m.toks[m.p - 1].end }
+            m.nodes[result].flags = m.nodes[result].flags | FLOW_F_PAREN
+            m.nodes[result].t2 = open
+            if m.p > open { m.nodes[result].t3 = m.p - 1 }
+            m.nodes[result].b1 = close_end
+            for a in args { flow_push_child(mut m, result, a) }
+            continue
+        }
+        // Index access on arbitrary expression when adjacent.
+        if cur == "[" && m.p > 0 && m.toks[m.p].start == m.toks[m.p - 1].end
+            && !(m.nodes[result].kind is .ArrayLit && (m.nodes[result].flags & FLOW_F_BARE_ARRAY) != 0) {
+            let open = m.p
+            let args = flow_parse_bracket_args(mut m)
+            let close_end = if m.p > open && m.p - 1 < m.toks.len() { m.toks[m.p - 1].end } else { m.toks[m.p - 1].end }
+            let idx = flow_new_node(mut m, .Call, m.nodes[result].b0, close_end)
+            m.nodes[idx].t0 = open
+            m.nodes[idx].recv = result
+            m.nodes[idx].flags = m.nodes[idx].flags | FLOW_F_INDEX
+            flow_attach(mut m, idx, result)
+            for a in args { flow_push_child(mut m, idx, a) }
+            result = idx
+            continue
+        }
+        // Command arguments without parentheses.
+        let can_call = m.nodes[result].kind is .Call
+            && (m.nodes[result].flags & (FLOW_F_PAREN | FLOW_F_UNARY | FLOW_F_BINARY | FLOW_F_INDEX)) == 0
+            && m.nodes[result].kids.is_empty()
+        if command && can_call && m.p > 0 && m.toks[m.p].start > m.toks[m.p - 1].end
+            && flow_can_start_command_arg(m, m.p) && !stop_comma {
+            let args = flow_parse_command_args(mut m)
+            m.nodes[result].flags = m.nodes[result].flags | FLOW_F_CMD
+            m.nodes[result].b1 = m.last_end
+            for a in args { flow_push_child(mut m, result, a) }
+            continue
+        }
+        // Blocks attach to calls (and indexed calls).
+        if (cur == "{" || (cur == "do" && !m.loop_header && flow_is_kind(m, m.p, .Keyword)))
+            && (m.nodes[result].kind is .Call || m.nodes[result].kind is .Block
+                || m.nodes[result].kind is .Super)
+            && m.p > 0 && m.toks[m.p].start >= m.toks[m.p - 1].end {
+            // A '{' block belongs to the call only if it is not a command hash;
+            // after a call result, Ruby always treats it as a block.
+            let block = flow_parse_block(mut m, result, false)
+            result = block
+            continue
+        }
+        break
+    }
+    result
+}
+
+priv fn flow_operator_method_name(text: str) -> bool {
+    match text {
+        "+" | "-" | "*" | "/" | "%" | "**" | "==" | "===" | "!=" | "=~" | "!~"
+        | "<=>" | "<" | "<=" | ">" | ">=" | "<<" | ">>" | "&" | "|" | "^" | "~"
+        | "!" | "[]" | "[]=" | "call" => true,
+        _ => false,
+    }
+}
+
+priv fn flow_can_start_command_arg(m: FModel, i: u64) -> bool {
+    if i >= m.toks.len() { return false }
+    let tok = m.toks[i]
+    let k = tok.kind
+    if k is .Identifier | .Number | .String | .Symbol { return true }
+    if k is .Keyword {
+        match tok.text {
+            "true" | "false" | "nil" | "self" | "super" | "yield" | "defined?"
+            | "__FILE__" | "__LINE__" | "__ENCODING__" => return true,
+            _ => return false,
+        }
+    }
+    match tok.text {
+        "(" | "[" | "->" => true,
+        _ => false,
+    }
+}

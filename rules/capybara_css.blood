@@ -1,0 +1,225 @@
+namespace sweep
+
+// Keep quoted attribute values intact while separating the CSS components.
+priv struct CapybaraCss {
+    tag: str = ""
+    keys: Vec<str> = []
+    values: Vec<str> = []
+    valid: bool = true
+}
+
+priv fn capybara_css(s: str, descendant: bool) -> CapybaraCss {
+    let css = CapybaraCss {}
+    let start: u64 = 0
+    let i: u64 = 0
+    let negated = false
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == '[' {
+            let j = i+1
+            let quote: u8 = 0
+            while j < s.len() {
+                let b = s.byte(j)
+                if quote != 0 {
+                    if b == quote { quote = 0 }
+                } else if b == '"' || b == '\'' { quote = b }
+                else if b == ']' { break }
+                j += 1
+            }
+            if j == s.len() { css.valid = false
+                return css }
+            let pair = s[i+1..j].trim()
+            let k = pair.find("=") ?? pair.len()
+            let key = pair[..k].trim()
+            let raw = if k < pair.len() { pair[k+1..].trim() } else { "" }
+            if (raw.contains(" ") && !capybara_string(raw)) || (negated && !capybara_in(raw,"true false")) { css.valid = false }
+            css.keys.push(key.clone())
+            css.values.push(capybara_unquote(raw))
+            i = j+1
+            continue
+        }
+        if ch == ':' {
+            let j = i+1
+            while j < s.len() && s.byte(j) >= 'a' && s.byte(j) <= 'z' { j += 1 }
+            let pseudo = s[i+1..j].clone()
+            if !capybara_in(pseudo,"not enabled disabled checked unchecked") { css.valid = false }
+            negated = pseudo == "not"
+            i = j
+            continue
+        }
+        if ch == ')' { negated = false }
+        if ch == ' ' && descendant { start = i+1 }
+        else if ch == ' ' || ch == '>' || ch == '+' || ch == '~' || ch == ',' { css.valid = false }
+        i += 1
+    }
+    let end = start
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == '.' || b == '#' || b == ':' || b == '[' { break }
+        end += 1
+    }
+    css.tag = s[start..end].clone()
+    css
+}
+
+priv fn capybara_supported(css: CapybaraCss, name: str, href: bool, finder: bool) -> bool {
+    let link = href
+    for i in 0..css.keys.len() {
+        let key = css.keys[i]
+        let value = css.values[i]
+        if key == "href" { link = true }
+        if value.is_empty() { return false }
+        if capybara_in(key,"id class style") { continue }
+        let ok = match name {
+            "button" => capybara_in(key,"disabled name value title type"),
+            "link" => capybara_in(key,"href alt title download"),
+            "table" => capybara_in(key,"cols rows"),
+            "select" => capybara_in(key,"disabled name placeholder selected multiple"),
+            "field" => (capybara_in(key,"name placeholder type") || (!finder && capybara_in(key,"checked disabled readonly multiple"))) && !(key == "type" && capybara_in(value,"hidden image submit")),
+            _ => false
+        }
+        if !ok { return false }
+    }
+    css.valid && (name != "link" || link)
+}
+
+priv fn capybara_specific(ctx: RuleContext,c: sweep.mainspring.CallSite,mut out: Vec<Diagnostic>) {
+    let n = ctx.selector(c).to_owned()
+    if n == "find" && ctx.enabled("Capybara/SpecificFinders") { capybara_specific_find(ctx,c,mut out) }
+    let action = n == "click"
+    let code = if action { "Capybara/SpecificActions" } else { "Capybara/RSpec/SpecificMatcher" }
+    if !ctx.enabled(code) { return }
+    let i = if action {
+        if !c.arguments.is_empty() || c.block is .Some(_) { return }
+        let .Some(j) = capybara_parent(ctx,c) else { return }
+        if ctx.selector(ctx.syntax.calls[j]) != "find" { return }
+        j
+    } else {
+        if !capybara_in(n,"have_css have_no_css have_selector have_no_selector") || c.receiver is .Some(_) { return }
+        let .Some(j) = capybara_call(ctx,c.span) else { return }
+        j
+    }
+    let f = ctx.syntax.calls[i]
+    if f.arguments.is_empty() { return }
+    let .Some(t) = ctx.syntax.single_token(f.arguments[0]) else { return }
+    let token = ctx.syntax.tokens[t]
+    if token.dynamic || !capybara_string(token.text) { return }
+    let css = capybara_css(token.value,action)
+    let tag = css.tag
+    let name = match tag {
+        "button" => "button",
+        "a" => "link",
+        "table" => "table",
+        "input" => "field",
+        "select" => "select",
+        _ => return
+    }
+    let href = false
+    for arg in f.arguments {
+        let text = ctx.text(arg)
+        if text.starts_with("href:") { href = true }
+        if !action && (text.starts_with("text:") || text.starts_with("exact_text:")) && (text.contains(": /") || text.contains(": %r")) { return }
+    }
+    if !capybara_supported(css,name,href,false) { return }
+    if action {
+        if capybara_in(name,"link button") {
+            out.push(Diagnostic.new(code,"Prefer `click_$name` over `find('$tag').click`.",f.selector.start,c.span.end))
+        }
+    } else {
+        let good = n.replace("selector",name).replace("css",name)
+        capybara_emit(ctx,mut out,code,"Prefer `$good` over `$n`.",c.span)
+    }
+}
+
+priv fn capybara_quote(value: str) -> str {
+    let escaped = value.replace("\\","\\\\").replace("'","\\'")
+    "'$escaped'"
+}
+
+priv fn capybara_specific_find(ctx: RuleContext,c: sweep.mainspring.CallSite,mut out: Vec<Diagnostic>) {
+    let first = ctx.argument(c,0)
+    let i: u64 = if capybara_in(first,":css :id :link :field") { 1 } else { 0 }
+    if i >= c.arguments.len() { return }
+    let .Some(t) = ctx.syntax.single_token(c.arguments[i]) else { return }
+    let token = ctx.syntax.tokens[t]
+    if token.dynamic || !capybara_string(token.text) { return }
+    let v = token.value
+    let good = "find_by_id"
+    let args: Vec<str> = []
+    let classes: Vec<str> = []
+    let safe = true
+    if capybara_in(first,":link :field :id") {
+        if first == ":link" { good = "find_link" }
+        if first == ":field" { good = "find_field" }
+        args.push(token.text.clone())
+    } else if v.starts_with("#") && v.len() > 1 {
+        let item = ""
+        let escaped = false
+        let j: u64 = 1
+        while j < v.len() {
+            let end = rule_char_end(v,j)
+            let ch = v[j..end].clone()
+            if escaped {
+                if !capybara_in(ch,". > , + ~") { return }
+                item.push(ch)
+                escaped = false
+            } else if ch == "\\" { escaped = true }
+            else if ch == "." {
+                if args.is_empty() { args.push(capybara_quote(item)) }
+                else if !item.is_empty() { classes.push(item.clone()) }
+                item = ""
+            } else if " #[]:>,+~'\"".contains(ch) { return }
+            else { item.push(ch) }
+            j = end
+        }
+        if escaped { return }
+        if args.is_empty() { args.push(capybara_quote(item)) }
+        else if !item.is_empty() { classes.push(item.clone()) }
+    } else if v.starts_with("[id=") || v.starts_with("input[") {
+        let css = capybara_css(v,false)
+        if !css.valid || css.keys.is_empty() || !v.ends_with("]") { return }
+        if v.starts_with("input[") {
+            if !capybara_supported(css,"field",false,true) { return }
+            good = "find_field"
+        }
+        for j in 0..css.keys.len() {
+            let k = css.keys[j]
+            let val = css.values[j]
+            if good == "find_by_id" && j == 0 { args.push(capybara_quote(val))
+                continue }
+            if good == "find_by_id" && !capybara_in(k,"class style") { return }
+            let q = if val.is_empty() { "nil" } else if capybara_in(val,"true false") { val.clone() } else { capybara_quote(val) }
+            args.push("$k: $q")
+        }
+    } else { return }
+    let index = args.len()
+    let rest: Vec<str> = []
+    for j in i+1..c.arguments.len() {
+        let arg = ctx.argument(c,j)
+        if !classes.is_empty() && arg.starts_with("class:") {
+            index = args.len()+rest.len()
+            let val = arg[6..].trim()
+            let list: Vec<str> = if val.starts_with("[") && val.ends_with("]") { val[1..val.len()-1].clone().split(",") } else { [val.clone()] }
+            for value in list {
+                if !capybara_string(value.trim()) || value.contains("#{") { safe = false }
+                classes.push(capybara_unquote(value.trim()))
+            }
+        } else { rest.push(arg.to_owned()) }
+    }
+    for j in 0..=rest.len() {
+        if args.len() == index && !classes.is_empty() {
+            let quoted: Vec<str> = []
+            for cls in classes { quoted.push("\"$cls\"") }
+            let joined = std.text.join(quoted,", ")
+            let value = if classes.len() == 1 { capybara_quote(classes[0]) } else { "[$joined]" }
+            args.push("class: $value")
+        }
+        if j < rest.len() { args.push(rest[j].clone()) }
+    }
+    let body = std.text.join(args,", ")
+    let replacement = if c.parenthesized { "$good($body)" } else { "$good $body" }
+    let d = Diagnostic.new("Capybara/SpecificFinders","Prefer `$good` over `find`.",c.selector.start,c.span.end)
+    if safe { d.edit = .Some(Edit { start:c.selector.start,end:c.span.end,replacement }) }
+    out.push(d)
+}
+

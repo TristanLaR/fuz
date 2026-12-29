@@ -1,0 +1,253 @@
+namespace sweep.mainspring
+
+// Single-quoted strings and symbols only interpret backslash before the quote
+// and another backslash. Other backslashes and line breaks stay literal.
+priv fn scan_single_quoted(
+    source: str, start: u64, quote_at: u64, symbol: bool,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    let bytes = std.bytes.Bytes.new()
+    let at = quote_at + 1
+    let kind = if symbol { TokenKind.Symbol } else { TokenKind.String }
+    while at < source.len() {
+        if !pending.is_empty() && source.byte(at - 1) == '\n' {
+            at = nested_heredocs(source, at, mut literals, depth, collect, mut pending)?
+            continue
+        }
+        let b = source.byte(at)
+        if b == '\'' {
+            let value = bytes.into_str() ?? fail unsupported(
+                Span { start, end: at + 1 }, "Non-UTF-8 string escapes are unsupported."
+            )
+            return LexLiteral { end: at + 1, value, dynamic: false, kind }
+        }
+        if b == '\\' && at + 1 < source.len() {
+            let next = source.byte(at + 1)
+            if next == '\\' || next == '\'' {
+                bytes.push_byte(next)
+                at += 2
+                continue
+            }
+            bytes.push_byte('\\')
+            at += 1
+            continue
+        }
+        if b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n' {
+            at += 1
+            continue
+        }
+        bytes.push_byte(b)
+        at += 1
+    }
+    fail unclosed_literal(source, Span { start, end: quote_at + 1 }, true, symbol, false, false)
+}
+
+// Shared body scanner for double-quoted strings, quoted symbols, backticks and
+// commands. Escapes are validated even when the value is dynamic, and
+// interpolation expressions are recorded when `collect` is true.
+priv fn scan_interpolated_literal(
+    source: str, start: u64, open_at: u64, close_byte: u8,
+    kind: TokenKind, always_dynamic: bool, value_needed: bool,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    let bytes = std.bytes.Bytes.new()
+    let at = open_at + 1
+    let interpolated = false
+    while at < source.len() {
+        if !pending.is_empty() && source.byte(at - 1) == '\n' {
+            at = nested_heredocs(source, at, mut literals, depth, collect, mut pending)?
+            continue
+        }
+        let b = source.byte(at)
+        if b == close_byte {
+            let dynamic = always_dynamic || interpolated
+            if value_needed && !dynamic { return decoded_literal(move bytes, at + 1, kind) }
+            return LexLiteral { end: at + 1, dynamic, kind }
+        }
+        if b == '\\' {
+            if at + 1 < source.len() {
+                let next_at = literal_escape(source, at, mut bytes, literals.version)?
+                at = next_at
+                continue
+            }
+            at += 1
+            continue
+        }
+        if b == '#' && at + 1 < source.len() {
+            let next = source.byte(at + 1)
+            if next == '{' {
+                if depth >= LEX_MAX_DEPTH {
+                    fail unsupported(Span { start: at, end: at + 2 }, "String interpolation nesting exceeds the supported depth.")
+                }
+                interpolated = true
+                let after = scan_interpolation(source, at, depth + 1, mut literals, collect, mut pending)?
+                at = after
+                continue
+            }
+            if next == '@' || next == '$' {
+                if shorthand_var_end(source, at + 1) is .Some(var_end) {
+                    interpolated = true
+                    if collect { literals.interpolations.push(Span { start: at + 1, end: var_end }) }
+                    at = var_end
+                    continue
+                }
+            }
+        }
+        if value_needed && !(b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n') {
+            bytes.push_byte(b)
+        }
+        at += 1
+    }
+    fail unclosed_literal(source, Span { start, end: open_at + 1 }, false, kind is .Symbol, always_dynamic, interpolated)
+}
+
+priv fn scan_quoted_literal(
+    source: str, start: u64, quote_at: u64, symbol: bool,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    if source.byte(quote_at) == '\'' {
+        return scan_single_quoted(source, start, quote_at, symbol, mut literals, depth, collect, mut pending)?
+    }
+    let kind = if symbol { TokenKind.Symbol } else { TokenKind.String }
+    scan_interpolated_literal(source, start, quote_at, '"', kind, false, true, mut literals, depth, collect, mut pending)?
+}
+
+priv fn scan_command_literal(
+    source: str, start: u64, tick_at: u64,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    scan_interpolated_literal(source, start, tick_at, '`', .String, true, false, mut literals, depth, collect, mut pending)?
+}
+
+// Regexp literal options. Ruby 3.4 accepts these letters after the closing
+// delimiter; an unknown letter is a malformed regexp literal.
+priv fn regex_flags_end(source: str, at: u64) -> u64 fails { ParseIssue } {
+    let p = at
+    let unknown = ""
+    while p < source.len() && std.text.is_ascii_alpha(source.byte(p)) {
+        let c = source.byte(p)
+        if !(c == 'i' || c == 'm' || c == 'x' || c == 'o' ||
+            c == 'u' || c == 'e' || c == 's' || c == 'n') {
+            unknown.push(source[p..p + 1])
+        }
+        p += 1
+    }
+    if !unknown.is_empty() {
+        fail malformed(Span { start: at - 1, end: p }, "unknown regexp options: $unknown")
+    }
+    p
+}
+
+// Slash-delimited regexp. Ruby terminates the literal at the first unescaped
+// slash even inside character classes, so `[\/]` is the way to match a slash.
+priv fn scan_regex_literal(
+    source: str, start: u64, slash_at: u64,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    let segment = slash_at + 1
+    let static_body = true
+    let at = slash_at + 1
+    while at < source.len() {
+        if !pending.is_empty() && source.byte(at - 1) == '\n' {
+            regexp_segment(source, segment, at)?
+            static_body = false
+            at = nested_heredocs(source, at, mut literals, depth, collect, mut pending)?
+            segment = at
+            continue
+        }
+        let b = source.byte(at)
+        if b == '/' {
+            let after = regex_flags_end(source, at + 1)?
+            if static_body { validate_regexp(source, slash_at + 1, at, after)? }
+            else { regexp_segment(source, segment, at)? }
+            return LexLiteral { end: after, value: "", dynamic: true, kind: .String }
+        }
+        if b == '\\' {
+            if at + 1 >= source.len() {
+                fail unterminated_regexp(at_byte(slash_at))
+            }
+            at += 2
+            continue
+        }
+        if b == '#' && at + 1 < source.len() {
+            let next = source.byte(at + 1)
+            if next == '{' {
+                if depth >= LEX_MAX_DEPTH {
+                    fail unsupported(Span { start: at, end: at + 2 }, "String interpolation nesting exceeds the supported depth.")
+                }
+                regexp_segment(source, segment, at)?
+                static_body = false
+                let after = scan_interpolation(source, at, depth + 1, mut literals, collect, mut pending)?
+                at = after
+                segment = at
+                continue
+            }
+            if next == '@' || next == '$' {
+                if shorthand_var_end(source, at + 1) is .Some(var_end) {
+                    regexp_segment(source, segment, at)?
+                    static_body = false
+                    if collect { literals.interpolations.push(Span { start: at + 1, end: var_end }) }
+                    at = var_end
+                    segment = at
+                    continue
+                }
+            }
+        }
+        at += 1
+    }
+    fail unterminated_regexp(at_byte(slash_at))
+}
+
+// Symbol starting at the colon. A lone or whitespace-followed colon is the
+// punctuation token `:` rather than a symbol.
+priv fn scan_symbol_token(
+    source: str, start: u64,
+    mut literals: LiteralScan, depth: u64, collect: bool, mut pending: Vec<HeredocOpen>
+) -> LexLiteral fails { ParseIssue } {
+    let at = start + 1
+    if at >= source.len() { return LexLiteral { end: at, kind: .Punct } }
+    let b = source.byte(at)
+    if std.text.is_ascii_space(b) { return LexLiteral { end: at, kind: .Punct } }
+    if b == '"' || b == '\'' {
+        return scan_quoted_literal(source, start, at, true, mut literals, depth, collect, mut pending)?
+    }
+    if b == '@' {
+        if at_var_end(source, at) is .Some(end) {
+            return LexLiteral { end, value: source[at..end].clone(), dynamic: false, kind: .Symbol }
+        }
+        fail invalid_variable(source, at)
+    }
+    if b == '$' {
+        if global_var_end(source, at) is .Some(end) {
+            return LexLiteral { end, value: source[at..end].clone(), dynamic: false, kind: .Symbol }
+        }
+        fail invalid_variable(source, at)
+    }
+    if is_ident_start(b) {
+        let end = ident_end(source, at)
+        if end < source.len() && source.byte(end) == '=' {
+            if source.byte(end - 1) == '?' {
+                fail unsupported(at_byte(end), "Ambiguous symbol suffix and operator.")
+            }
+            let rest: view str = source[end..]
+            if !rest.starts_with("=>") && !rest.starts_with("==") && !rest.starts_with("=~") {
+                return LexLiteral {
+                    end: end + 1, value: source[at..end + 1].clone(),
+                    dynamic: false, kind: .Symbol,
+                }
+            }
+        }
+        return LexLiteral { end, value: source[at..end].clone(), dynamic: false, kind: .Symbol }
+    }
+    if b == '`' {
+        return LexLiteral { end: at + 1, value: "`", dynamic: false, kind: .Symbol }
+    }
+    if source[at..].starts_with("||") || source[at..].starts_with("&&") {
+        fail malformed(at_byte(at), "Invalid operator symbol.")
+    }
+    let width = symbol_operator_width(source[at..])
+    if width == 0 {
+        fail malformed(at_byte(at), "invalid symbol")
+    }
+    LexLiteral { end: at + width, value: source[at..at + width].clone(), dynamic: false, kind: .Symbol }
+}

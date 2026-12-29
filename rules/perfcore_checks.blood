@@ -1,0 +1,944 @@
+namespace sweep
+
+priv fn perf_call_args_join(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    let out = ""
+    for i in 0..call.arguments.len() {
+        if i > 0 { out.push(", ") }
+        let sp = call.arguments[i]
+        out.push(ctx.source[sp.start..sp.end])
+    }
+    out
+}
+
+priv fn perf_find_call_span(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    for j in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[j]
+        if c.span == span { return .Some(j) }
+    }
+    .None
+}
+
+priv fn perf_all_digits(value: view str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn perf_dot_of(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    let .Some(op) = call.operator else { return "." }
+    ctx.source[op.start..op.end].clone()
+}
+
+priv fn perf_check_big_decimal_args(ctx: RuleContext, scan: PerfScan, call: sweep.mainspring.CallSite,
+                                       recv: sweep.mainspring.Span, call_start: u64, call_end: u64,
+                                       is_to_d: bool, mut out: Vec<Diagnostic>) {
+    let code = PERF_BIG_DECIMAL
+    let (lo, hi) = perf_range(ctx, scan, recv.start, recv.end)
+    if perf_string_type(ctx, scan, lo, hi) == 1 {
+        let .Some(value) = perf_plain_string_value(ctx, scan, lo, hi) else { return }
+        if !perf_all_digits(value[0..value.len()]) { return }
+        let msg = "Convert string literal to integer and pass it to `BigDecimal`."
+        if is_to_d {
+            let replacement = "$value.to_d"
+            out.push(perf_edit(code, msg, recv.start, recv.end, call_start, call_end, replacement))
+        } else {
+            out.push(perf_edit(code, msg, recv.start, recv.end, recv.start, recv.end, value))
+        }
+        return
+    }
+    let (is_num, floating) = perf_is_number(ctx, scan, lo, hi)
+    if !is_num || !floating { return }
+    let msg = "Convert float literal to string and pass it to `BigDecimal`."
+    if is_to_d {
+        let recv_text = ctx.source[recv.start..recv.end]
+        let args = perf_call_args_join(ctx, call)
+        let joined = if args.is_empty() { "'${recv_text}'".clone() } else { "'${recv_text}', $args".clone() }
+        let replacement = "BigDecimal($joined)"
+        out.push(perf_edit(code, msg, recv.start, recv.end, call_start, call_end, replacement))
+    } else {
+        let replacement = "'${ctx.source[recv.start..recv.end]}'"
+        out.push(perf_edit(code, msg, recv.start, recv.end, recv.start, recv.end, replacement))
+    }
+}
+
+priv fn check_perfcore_big_decimal(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let sel = ctx.selector(call)
+        if sel == "BigDecimal" && call.receiver is .None {
+            if call.arguments.is_empty() { continue }
+            perf_check_big_decimal_args(ctx, scan, call, call.arguments[0],
+                                        call.span.start, call.span.end, false, mut out)
+        } else if sel == "to_d" {
+            let .Some(recv0) = call.receiver else { continue }
+            let recv = recv0
+            let call_start = call.span.start
+            let (clo, _) = perf_range(ctx, scan, call.span.start, call.span.end)
+            if clo > 0 {
+                let prev = perf_text(ctx, scan, clo - 1)
+                if prev == "-" || prev == "+" {
+                    let sign_start = perf_span(ctx, scan, clo - 1).start
+                    let unary = if clo == 1 {
+                        true
+                    } else {
+                        let before_sp = perf_span(ctx, scan, clo - 2)
+                        let gap = ctx.source[before_sp.end..sign_start]
+                        let has_newline = gap.contains("\n")
+                        let before = perf_text(ctx, scan, clo - 2)
+                        let before_kind = perf_kind(ctx, scan, clo - 2)
+                        let ends_expr = before_kind is .Identifier | .Number | .String | .Symbol ||
+                            before == ")" || before == "]" || before == "}" ||
+                            before == "true" || before == "false" || before == "nil" ||
+                            before == "self" || before == "end"
+                        has_newline || before == ";" || !ends_expr
+                    }
+                    if unary && perf_span(ctx, scan, clo - 1).end == perf_span(ctx, scan, clo).start {
+                        recv.start = perf_span(ctx, scan, clo - 1).start
+                        call_start = recv.start
+                    }
+                }
+            }
+            perf_check_big_decimal_args(ctx, scan, call, recv, call_start, call.span.end, true, mut out)
+        }
+    }
+}
+
+priv fn check_perfcore_bind_call(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_BIND_CALL
+    for call in ctx.syntax.calls {
+        let is_call = (call.kind is .Send && ctx.selector(call) == "call") || (call.kind is .Invoke)
+        if !is_call { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(inner_idx) = perf_find_call_span(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !(inner.kind is .Send) || ctx.selector(inner) != "bind" { continue }
+        if inner.arguments.len() != 1 { continue }
+        let bind_arg = ctx.source[inner.arguments[0].start..inner.arguments[0].end]
+        let call_args = perf_call_args_join(ctx, call)
+        let comma = if call_args.is_empty() { "" } else { ", " }
+        let message = "Use `bind_call($bind_arg$comma$call_args)` instead of `bind($bind_arg).call($call_args)`."
+        let replacement = if call_args.is_empty() {
+            "bind_call($bind_arg)".clone()
+        } else {
+            "bind_call($bind_arg, $call_args)".clone()
+        }
+        let start = inner.selector.start
+        let end = call.span.end
+        out.push(perf_edit(code, message, start, end, start, end, replacement))
+    }
+}
+
+priv fn perf_method_block_arg(ctx: RuleContext, scan: PerfScan, def: sweep.mainspring.DefinitionSite) -> Option<str> {
+    let .Some(params) = def.parameters else { return .None }
+    let (lo, hi) = perf_range(ctx, scan, params.start, params.end)
+    if lo >= hi { return .None }
+    let start_text = perf_text(ctx, scan, lo)
+    let base_depth: u64 = if start_text == "(" { 1 } else { 0 }
+    if start_text == "(" && scan.mate[lo] != hi - 1 { }
+    let depth: u64 = 0
+    let i = lo
+    while i < hi {
+        let text = perf_text(ctx, scan, i)
+        if text == "(" || text == "[" || text == "{" { depth += 1; i += 1; continue }
+        if text == ")" || text == "]" || text == "}" { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == base_depth && text == "&" && i + 1 < hi {
+            let nextk = perf_kind(ctx, scan, i + 1)
+            if nextk is .Identifier {
+                let name = perf_text(ctx, scan, i + 1).to_owned()
+                return .Some(name)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn perf_def_body_tokens(ctx: RuleContext, scan: PerfScan, def: sweep.mainspring.DefinitionSite) -> (u64, u64) {
+    let (lo, hi) = perf_range(ctx, scan, def.span.start, def.span.end)
+    if lo >= hi { return (0, 0) }
+    if def.endless {
+        let eq = perf_top_token(ctx, scan, lo, hi, "=") ?? return (0, 0)
+        return (eq + 1, hi)
+    }
+    let last = perf_text(ctx, scan, hi - 1)
+    let end_hi = if last == "end" { hi - 1 } else { hi }
+    let header_end = if def.parameters is .Some(p) { p.end } else { def.name.end }
+    let start = perf_lower(ctx, scan, header_end)
+    while start < end_hi && (perf_text(ctx, scan, start) == ";" || perf_text(ctx, scan, start) == "then") {
+        start += 1
+    }
+    (start, end_hi)
+}
+
+priv fn perf_token_text_is_assign(text: view str) -> bool {
+    text == "=" || text == "||=" || text == "&&=" || text == "+=" || text == "-=" ||
+    text == "*=" || text == "/=" || text == "%=" || text == "**=" || text == "|=" ||
+    text == "&=" || text == "^=" || text == "<<=" || text == ">>="
+}
+
+priv fn perf_body_assigns(ctx: RuleContext, scan: PerfScan, body_lo: u64, body_hi: u64, name: str) -> bool {
+    let i = body_lo
+    while i + 1 < body_hi {
+        if perf_text(ctx, scan, i) == name && perf_kind(ctx, scan, i) is .Identifier &&
+            perf_token_text_is_assign(perf_text(ctx, scan, i + 1)) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_perfcore_block_given(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_BLOCK_GIVEN
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .Bare) || ctx.selector(call) != "block_given?" { continue }
+        if !call.arguments.is_empty() { continue }
+        let target = call.span.start
+        let best: Option<u64> = .None
+        let best_len = std.u64.MAX
+        for di in 0..ctx.syntax.definitions.len() {
+            let def = ctx.syntax.definitions[di]
+            if !(def.kind is .Method) { continue }
+            if def.span.start <= target && target < def.span.end {
+                let len = def.span.end - def.span.start
+                if len < best_len { best = .Some(di); best_len = len }
+            }
+        }
+        let .Some(di) = best else { continue }
+        let def = ctx.syntax.definitions[di]
+        let .Some(name) = perf_method_block_arg(ctx, scan, def) else { continue }
+        let (blo, bhi) = perf_def_body_tokens(ctx, scan, def)
+        if bhi == 0 { continue }
+        if perf_body_assigns(ctx, scan, blo, bhi, name[0..name.len()]) { continue }
+        let msg = "Check block argument explicitly instead of using `block_given?`."
+        out.push(perf_edit(code, msg, call.span.start, call.span.end,
+                           call.span.start, call.span.end, name))
+    }
+}
+
+priv fn perf_caller_inner(ctx: RuleContext, scan: PerfScan, call: sweep.mainspring.CallSite) -> Option<(str, i64)> {
+    let .Some(recv) = call.receiver else { return .None }
+    let .Some(inner_idx) = perf_find_call_span(ctx, recv) else { return .None }
+    let inner = ctx.syntax.calls[inner_idx]
+    if inner.receiver is .Some(_) { return .None }
+    let sel = ctx.selector(inner)
+    if sel != "caller" && sel != "caller_locations" { return .None }
+    if inner.arguments.len() > 1 { return .None }
+    let n: i64 = 1
+    if inner.arguments.len() == 1 {
+        let (lo, hi) = perf_range(ctx, scan, inner.arguments[0].start, inner.arguments[0].end)
+        let .Some(text) = perf_is_int_literal(ctx, scan, lo, hi) else { return .None }
+        let .Some(value) = perf_int_value(text[0..text.len()]) else { return .None }
+        n = value
+    }
+    let name = ctx.source[inner.selector.start..inner.selector.end].clone()
+    .Some((name, n))
+}
+
+priv fn check_perfcore_caller(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_CALLER
+    for call in ctx.syntax.calls {
+        let is_first = call.kind is .Send && ctx.selector(call) == "first" && call.arguments.is_empty()
+        let is_index = call.kind is .Index
+        if !is_first && !is_index { continue }
+        let .Some((method_name, base)) = perf_caller_inner(ctx, scan, call) else { continue }
+        let n: i64 = base
+        if is_index {
+            if call.arguments.len() != 1 { continue }
+            let (lo, hi) = perf_range(ctx, scan, call.arguments[0].start, call.arguments[0].end)
+            let .Some(text) = perf_is_int_literal(ctx, scan, lo, hi) else { continue }
+            let .Some(m) = perf_int_value(text[0..text.len()]) else { continue }
+            n = n + m
+        }
+        let preferred = "$method_name($n..$n).first"
+        let current = ctx.source[call.span.start..call.span.end]
+        let message = "Use `$preferred` instead of `$current`."
+        out.push(perf_edit(code, message, call.span.start, call.span.end,
+                           call.span.start, call.span.end, preferred))
+    }
+}
+
+priv fn check_perfcore_concurrent_time(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_CONCURRENT_TIME
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "monotonic_time" { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let recv_text = ctx.source[recv.start..recv.end]
+        if recv_text != "Concurrent" && recv_text != "::Concurrent" { continue }
+        let optional = if call.arguments.is_empty() {
+            ""
+        } else {
+            ", ${ctx.source[call.arguments[0].start..call.arguments[0].end]}".clone()
+        }
+        let prefer = "Process.clock_gettime(Process::CLOCK_MONOTONIC$optional)"
+        let current = ctx.source[call.span.start..call.span.end]
+        let message = "Use `$prefer` instead of `$current`."
+        out.push(perf_edit(code, message, call.span.start, call.span.end,
+                           call.span.start, call.span.end, prefer))
+    }
+}
+
+priv fn check_perfcore_open_struct(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_OPEN_STRUCT
+    let msg = "Consider using `Struct` over `OpenStruct` to optimize the performance."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "new" { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let text = ctx.source[recv.start..recv.end]
+        if text != "OpenStruct" && text != "::OpenStruct" { continue }
+        out.push(Diagnostic.new(code, msg, call.selector.start, call.selector.end))
+    }
+}
+
+priv fn check_perfcore_uri_parser(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_URI_PARSER
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "new" { continue }
+        if !call.arguments.is_empty() { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let text = ctx.source[recv.start..recv.end]
+        let dc = if text == "::URI::Parser" { "::" } else if text == "URI::Parser" { "" } else { continue }
+        let message = "Use `${dc}URI::DEFAULT_PARSER` instead of `${dc}URI::Parser.new`."
+        let replacement = "${dc}URI::DEFAULT_PARSER"
+        out.push(perf_edit(code, message, call.span.start, call.span.end,
+                           call.span.start, call.span.end, replacement))
+    }
+}
+
+priv fn perf_outer_call_has_receiver_span(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    perf_find_call_span(ctx, span)
+}
+
+priv fn check_perfcore_string_bytesize(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_STRING_BYTESIZE
+    let msg = "Use `String#bytesize` instead of calculating the size of the bytes array."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) || !call.arguments.is_empty() { continue }
+        let sel = ctx.selector(call)
+        if sel != "size" && sel != "length" && sel != "count" { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(inner_idx) = perf_find_call_span(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !(inner.kind is .Send | .SafeSend) || ctx.selector(inner) != "bytes" { continue }
+        if !inner.arguments.is_empty() { continue }
+        let .Some(inner_recv) = inner.receiver else { continue }
+        let (rlo, rhi) = perf_range(ctx, scan, inner_recv.start, inner_recv.end)
+        if rlo >= rhi { continue }
+        if perf_is_int_literal(ctx, scan, rlo, rhi) is .Some(_) { continue }
+        let start = inner.selector.start
+        let end = call.span.end
+        out.push(perf_unsafe_edit(code, msg, start, end, start, end, "bytesize"))
+    }
+}
+
+priv fn perf_is_command_method(name: str) -> bool {
+    name == "alias_method" || name == "attr_accessor" || name == "attr_reader" ||
+    name == "attr_writer" || name == "autoload" || name == "autoload?" ||
+    name == "private" || name == "private_constant" || name == "protected" ||
+    name == "public" || name == "public_constant" || name == "module_function"
+}
+
+priv fn perf_is_multiple_arg_method(name: str) -> bool {
+    name == "attr_accessor" || name == "attr_reader" || name == "attr_writer" ||
+    name == "private" || name == "private_constant" || name == "protected" ||
+    name == "public" || name == "public_constant" || name == "module_function"
+}
+
+priv fn perf_is_string_identifier_method(name: str) -> bool {
+    if perf_is_command_method(name[0..name.len()]) { return true }
+    let names = ["class_variable_defined?", "const_set", "define_method", "instance_method",
+                 "method_defined?", "private_class_method?", "private_method_defined?",
+                 "protected_method_defined?", "public_class_method", "public_instance_method",
+                 "public_method_defined?", "remove_class_variable", "remove_method",
+                 "undef_method", "class_variable_get", "class_variable_set",
+                 "deprecate_constant", "remove_const", "ruby2_keywords", "define_singleton_method",
+                 "instance_variable_defined?", "instance_variable_get", "instance_variable_set",
+                 "method", "public_method", "public_send", "remove_instance_variable",
+                 "respond_to?", "send", "singleton_method", "__send__"]
+    for n in names { if name == n { return true } }
+    false
+}
+
+priv fn check_perfcore_string_identifier(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_STRING_IDENTIFIER
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let name = ctx.selector(call).to_owned()
+        if !perf_is_string_identifier_method(name[0..name.len()]) { continue }
+        let has_receiver = call.receiver is .Some(_)
+        if perf_is_command_method(name[0..name.len()]) && has_receiver { continue }
+        let arg_indices: Vec<u64> = []
+        if name == "alias_method" {
+            if call.arguments.len() > 0 { arg_indices.push(0) }
+            if call.arguments.len() > 1 { arg_indices.push(1) }
+        } else if perf_is_multiple_arg_method(name[0..name.len()]) {
+            for i in 0..call.arguments.len() { arg_indices.push(i) }
+        } else if call.arguments.len() > 0 {
+            arg_indices.push(0)
+        }
+        for ai in arg_indices {
+            let sp = call.arguments[ai]
+            let (lo, hi) = perf_range(ctx, scan, sp.start, sp.end)
+            let .Some(value) = perf_plain_string_value(ctx, scan, lo, hi) else { continue }
+            if value.contains(" ") || value.contains("::") { continue }
+            let replacement = perf_symbol_inspect(value[0..value.len()])
+            let arg_source = ctx.source[sp.start..sp.end]
+            let message = "Use `$replacement` instead of `$arg_source`."
+            out.push(perf_edit(code, message, sp.start, sp.end, sp.start, sp.end, replacement))
+        }
+    }
+}
+
+priv fn perf_regexp_constructor_source(ctx: RuleContext, scan: PerfScan, span: sweep.mainspring.Span) -> Option<str> {
+    let .Some(ci) = perf_find_call_span(ctx, span) else { return .None }
+    let ic = ctx.syntax.calls[ci]
+    if !(ic.kind is .Send) || ic.arguments.len() != 1 { return .None }
+    let sel = ctx.selector(ic)
+    if sel != "new" && sel != "compile" { return .None }
+    let .Some(recv) = ic.receiver else { return .None }
+    let rtext = ctx.source[recv.start..recv.end]
+    if rtext != "Regexp" { return .None }
+    let asp = ic.arguments[0]
+    let (alo, ahi) = perf_range(ctx, scan, asp.start, asp.end)
+    let ropt = perf_regex_at(ctx, scan, alo, ahi)
+    if ropt is .Some(r) {
+        if r.interpolated || r.options_end != r.options_start { return .None }
+        let raw = ctx.source[r.content_start..r.content_end].clone()
+        if raw.is_empty() || !perf_all_literal(raw[0..raw.len()], 0, raw.len()) { return .None }
+        return .Some(perf_interpret_escapes(raw[0..raw.len()]))
+    }
+    let vopt = perf_plain_string_value(ctx, scan, alo, ahi)
+    if vopt is .Some(v) {
+        if v.is_empty() || !perf_all_literal(v[0..v.len()], 0, v.len()) { return .None }
+        return .Some(perf_interpret_escapes(v[0..v.len()]))
+    }
+    .None
+}
+
+priv fn check_perfcore_string_replacement(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_STRING_REPLACEMENT
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel != "gsub" && sel != "gsub!" { continue }
+        if call.arguments.len() != 2 { continue }
+        let sp1 = call.arguments[0]
+        let sp2 = call.arguments[1]
+        let (a1lo, a1hi) = perf_range(ctx, scan, sp1.start, sp1.end)
+        let (a2lo, a2hi) = perf_range(ctx, scan, sp2.start, sp2.end)
+        let .Some(second_source) = perf_plain_string_value(ctx, scan, a2lo, a2hi) else { continue }
+        if perf_char_count(second_source[0..second_source.len()]) > 1 { continue }
+        let stype = perf_string_type(ctx, scan, a1lo, a1hi)
+        let first_is_str = stype == 1
+        let first_opt: Option<str> = .None
+        if first_is_str {
+            first_opt = perf_plain_string_value(ctx, scan, a1lo, a1hi)
+        } else {
+            let ropt = perf_regex_at(ctx, scan, a1lo, a1hi)
+            if ropt is .Some(r) {
+                if r.interpolated || r.options_end != r.options_start { continue }
+                let raw = ctx.source[r.content_start..r.content_end].clone()
+                if raw.is_empty() || !perf_all_literal(raw[0..raw.len()], 0, raw.len()) { continue }
+                first_opt = .Some(perf_interpret_escapes(raw[0..raw.len()]))
+            } else {
+                first_opt = perf_regexp_constructor_source(ctx, scan, sp1)
+            }
+        }
+        let .Some(first_source) = first_opt else { continue }
+        if perf_char_count(first_source[0..first_source.len()]) != 1 { continue }
+        let bang = sel == "gsub!"
+        let is_delete = second_source.is_empty()
+        let base = if is_delete { "delete" } else { "tr" }
+        let replacement_method = if bang { "${base}!" } else { base.clone() }
+        let message = "Use `$replacement_method` instead of `$sel`."
+        let first_repl = if first_is_str {
+            ctx.source[sp1.start..sp1.end].clone()
+        } else if first_source == "\\" {
+            "'\\\\'"
+        } else {
+            perf_to_string_literal(first_source[0..first_source.len()])
+        }
+        let between = ctx.source[call.selector.end..sp1.start].clone()
+        let corrected = if is_delete {
+            let suffix = if call.parenthesized { ")" } else { "" }
+            "$replacement_method$between$first_repl$suffix".clone()
+        } else {
+            let after = ctx.source[sp1.end..call.span.end].clone()
+            "$replacement_method$between$first_repl$after".clone()
+        }
+        let start = call.selector.start
+        let end = call.span.end
+        out.push(perf_edit(code, message, start, end, start, end, corrected))
+    }
+}
+
+priv fn check_perfcore_squeeze(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_SQUEEZE
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel != "gsub" && sel != "gsub!" { continue }
+        if call.arguments.len() != 2 { continue }
+        if call.receiver is .None { continue }
+        let sp1 = call.arguments[0]
+        let sp2 = call.arguments[1]
+        let (a1lo, a1hi) = perf_range(ctx, scan, sp1.start, sp1.end)
+        let (a2lo, a2hi) = perf_range(ctx, scan, sp2.start, sp2.end)
+        let .Some(r) = perf_regex_at(ctx, scan, a1lo, a1hi) else { continue }
+        if r.interpolated || r.options_end != r.options_start { continue }
+        if !perf_repeating_literal(ctx, r) { continue }
+        let raw = ctx.source[r.content_start..r.content_end - 1].clone()
+        let first_source = perf_interpret_escapes(raw[0..raw.len()])
+        let .Some(replace_str) = perf_plain_string_value(ctx, scan, a2lo, a2hi) else { continue }
+        if replace_str != first_source { continue }
+        let good = if sel == "gsub!" { "squeeze!" } else { "squeeze" }
+        let message = "Use `$good` instead of `$sel`."
+        let recv_src = ctx.receiver(call)
+        let dot = perf_dot_of(ctx, call)
+        let literal = perf_to_string_literal(replace_str[0..replace_str.len()])
+        let new_code = "$recv_src$dot$good($literal)"
+        out.push(perf_edit(code, message, call.selector.start, call.selector.end,
+                           call.span.start, call.span.end, new_code))
+    }
+}
+
+priv fn perf_delete_candidate(ctx: RuleContext, scan: PerfScan, call: sweep.mainspring.CallSite,
+                              is_prefix: bool, safe_multiline: bool) -> Option<(str, str, str)> {
+    if !(call.kind is .Send | .SafeSend) { return .None }
+    let sel = ctx.selector(call).to_owned()
+    if sel != "gsub" && sel != "gsub!" && sel != "sub" && sel != "sub!" { return .None }
+    if call.receiver is .None || call.arguments.len() != 2 { return .None }
+    let sp1 = call.arguments[0]
+    let sp2 = call.arguments[1]
+    let (a1lo, a1hi) = perf_range(ctx, scan, sp1.start, sp1.end)
+    let (a2lo, a2hi) = perf_range(ctx, scan, sp2.start, sp2.end)
+    let .Some(r) = perf_regex_at(ctx, scan, a1lo, a1hi) else { return .None }
+    if r.interpolated || r.options_end != r.options_start { return .None }
+    let .Some(replace) = perf_plain_string_value(ctx, scan, a2lo, a2hi) else { return .None }
+    if !replace.is_empty() { return .None }
+    let ok = if is_prefix { perf_literal_at_start(ctx, r, safe_multiline) }
+             else { perf_literal_at_end(ctx, r, safe_multiline) }
+    if !ok { return .None }
+    let which = if is_prefix { "prefix" } else { "suffix" }
+    let preferred_base = "delete_$which"
+    let preferred = if sel == "gsub!" || sel == "sub!" { "$preferred_base!" } else { preferred_base.clone() }
+    let raw = if is_prefix { perf_drop_start_anchor(ctx, r) } else { perf_drop_end_anchor(ctx, r) }
+    let interpreted = perf_interpret_escapes(raw[0..raw.len()])
+    let literal = perf_to_string_literal(interpreted[0..interpreted.len()])
+    let recv_src = ctx.receiver(call)
+    let dot = perf_dot_of(ctx, call)
+    let new_code = "$recv_src$dot$preferred($literal)"
+    .Some((sel, preferred, new_code))
+}
+
+priv fn check_perfcore_delete_prefix(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_DELETE_PREFIX
+    let safe = perf_option_flag(ctx, code, "SafeMultiline", true)
+    for call in ctx.syntax.calls {
+        let .Some((current, prefer, new_code)) = perf_delete_candidate(ctx, scan, call, true, safe) else { continue }
+        let message = "Use `$prefer` instead of `$current`."
+        out.push(perf_unsafe_edit(code, message, call.selector.start, call.selector.end,
+                                  call.span.start, call.span.end, new_code))
+    }
+}
+
+priv fn check_perfcore_delete_suffix(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_DELETE_SUFFIX
+    let safe = perf_option_flag(ctx, code, "SafeMultiline", true)
+    for call in ctx.syntax.calls {
+        let .Some((current, prefer, new_code)) = perf_delete_candidate(ctx, scan, call, false, safe) else { continue }
+        let message = "Use `$prefer` instead of `$current`."
+        out.push(perf_unsafe_edit(code, message, call.selector.start, call.selector.end,
+                                  call.span.start, call.span.end, new_code))
+    }
+}
+
+priv fn perf_is_enumerable_method(name: str) -> bool {
+    let names = ["all?", "any?", "chain", "chunk", "chunk_while", "collect", "collect_concat",
+                 "compact", "count", "cycle", "detect", "drop", "drop_while", "each", "each_cons",
+                 "each_entry", "each_slice", "each_with_index", "each_with_object", "entries",
+                 "filter", "filter_map", "find", "find_all", "find_index", "first", "flat_map",
+                 "grep", "grep_v", "group_by", "include?", "inject", "lazy", "map", "max", "max_by",
+                 "member?", "min", "min_by", "minmax", "minmax_by", "none?", "one?", "partition",
+                 "reduce", "reject", "reverse_each", "select", "slice_after", "slice_before",
+                 "slice_when", "sort", "sort_by", "sum", "take", "take_while", "tally", "to_a",
+                 "to_h", "to_set", "uniq", "zip"]
+    for n in names { if name == n { return true } }
+    false
+}
+
+priv fn check_perfcore_io_readlines(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_IO_READLINES
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let method_name = ctx.selector(call).to_owned()
+        if !perf_is_enumerable_method(method_name[0..method_name.len()]) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(inner_idx) = perf_find_call_span(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !(inner.kind is .Send) || ctx.selector(inner) != "readlines" { continue }
+        let class_case = false
+        let explicit_instance = false
+        if inner.receiver is .Some(ir) {
+            let irt = ctx.source[ir.start..ir.end]
+            if (irt == "IO" || irt == "File") && call.arguments.is_empty() {
+                class_case = true
+            } else {
+                let (rlo, rhi) = perf_range(ctx, scan, ir.start, ir.end)
+                if perf_is_constant_path(ctx, scan, rlo, rhi) { continue }
+                explicit_instance = true
+            }
+        }
+        let good = if method_name == "each" {
+            "each_line"
+        } else {
+            "each_line.$method_name".clone()
+        }
+        let bad = "readlines.$method_name"
+        let message = "Use `$good` instead of `$bad`."
+        let diag_start = inner.selector.start
+        let diag_end = call.selector.end
+        if explicit_instance && !class_case {
+            let edit_end = if method_name == "each" {
+                call.span.end
+            } else {
+                match call.operator {
+                    .Some(op) => op.start,
+                    .None => call.selector.start,
+                }
+            }
+            let replacement = if inner.arguments.is_empty() {
+                "each_line"
+            } else {
+                "each_line(${perf_call_args_join(ctx, inner)})".clone()
+            }
+            out.push(perf_edit(code, message, diag_start, diag_end, diag_start, edit_end, replacement))
+        } else {
+            out.push(Diagnostic.new(code, message, diag_start, diag_end))
+        }
+    }
+}
+
+priv fn check_perfcore_split_regexp(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_SPLIT_REGEXP
+    let msg = "Use string as argument instead of regexp."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) || ctx.selector(call) != "split" { continue }
+        if call.receiver is .None || call.arguments.len() != 1 { continue }
+        let sp = call.arguments[0]
+        let (lo, hi) = perf_range(ctx, scan, sp.start, sp.end)
+        let .Some(r) = perf_regex_at(ctx, scan, lo, hi) else { continue }
+        if perf_regex_has_option(ctx, r, "i") { continue }
+        let content = ctx.source[r.content_start..r.content_end]
+        if content == " " { continue }
+        let full_source = ctx.source[r.start..r.end].clone()
+        if full_source.is_empty() || !perf_all_literal(full_source[0..full_source.len()], 0, full_source.len()) { continue }
+        let new_arg = perf_split_replacement(content)
+        let replacement = "\"$new_arg\""
+        out.push(perf_edit(code, msg, sp.start, sp.end, sp.start, sp.end, replacement))
+    }
+}
+
+priv fn perf_split_segment_special(seg: view str) -> bool {
+    seg == "\\n" || seg == "\\\"" || seg == "\\'" || seg == "\\\\" ||
+    seg == "\\t" || seg == "\\b" || seg == "\\f" || seg == "\\r"
+}
+
+priv fn perf_split_replacement(content: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let limit = content.len()
+    while at < limit {
+        let b = content.byte(at)
+        if b == '\\' && at + 1 < limit {
+            let n = content.byte(at + 1)
+            let w = perf_utf8_width(n)
+            let stop = std.num.min(at + 1 + w, limit)
+            let seg = content[at..stop]
+            if perf_split_segment_special(seg) {
+                out.push_str(seg.clone())
+            } else {
+                let k = at + 1
+                while k < stop { out.push_byte(content.byte(k)); k += 1 }
+            }
+            at = stop
+            continue
+        }
+        let w = perf_utf8_width(b)
+        let stop = std.num.min(at + w, limit)
+        out.push_str(content[at..stop].clone())
+        at = stop
+    }
+    out.to_str() ?? ""
+}
+
+priv fn perf_args_sources(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Vec<str> {
+    let out: Vec<str> = []
+    for sp in call.arguments { out.push(ctx.source[sp.start..sp.end].clone()) }
+    out
+}
+
+priv fn check_perfcore_string_chars(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_STRING_CHARS
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .Index) { continue }
+        let method = if call.kind is .Index { "[]" } else { ctx.selector(call).to_owned() }
+        if !(method == "[]" || method == "slice" || method == "first" || method == "last" ||
+             method == "take" || method == "length" || method == "size" || method == "empty?") { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let .Some(inner_idx) = perf_find_call_span(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !(inner.kind is .Send) || ctx.selector(inner) != "chars" || !inner.arguments.is_empty() { continue }
+        if inner.receiver is .None { continue }
+        if method == "last" && !call.arguments.is_empty() { continue }
+        if call.arguments.len() == 2 { continue }
+        let args_join = perf_call_args_join(ctx, call)
+        let args = perf_args_sources(ctx, call)
+        let first_arg = if args.len() > 0 { args[0].clone() } else { "" }
+        let first_is_range = false
+        if call.arguments.len() > 0 {
+            let sp0 = call.arguments[0]
+            let (alo, ahi) = perf_range(ctx, scan, sp0.start, sp0.end)
+            if perf_top_range_op(ctx, scan, alo, ahi) is .Some(_) { first_is_range = true }
+        }
+        let good = ""
+        if method == "slice" {
+            good = "[$args_join].chars"
+        } else if method == "[]" || method == "first" {
+            if first_is_range {
+                good = "[$args_join].chars"
+            } else if method == "first" && !call.arguments.is_empty() {
+                good = "[0...$first_arg].chars"
+            } else if !call.arguments.is_empty() {
+                good = "[$first_arg]"
+            } else {
+                good = "[0]"
+            }
+        } else if method == "last" {
+            good = "[-1]"
+        } else if method == "take" {
+            good = "[0...$first_arg].chars"
+        } else {
+            good = ".$method"
+        }
+        let bad = if method == "[]" {
+            "chars[$args_join]"
+        } else if !call.arguments.is_empty() {
+            "chars.$method($args_join)"
+        } else {
+            "chars.$method"
+        }
+        let message = "Use `$good` instead of `$bad`."
+        let diag_start = inner.selector.start
+        let diag_end = call.span.end
+        let edit_start = match inner.operator {
+            .Some(op) => op.start,
+            .None => inner.selector.start,
+        }
+        out.push(perf_edit(code, message, diag_start, diag_end, edit_start, call.span.end, good))
+    }
+}
+
+priv fn perf_parent_is_send(ctx: RuleContext, scan: PerfScan, call: sweep.mainspring.CallSite,
+                            span: sweep.mainspring.Span) -> bool {
+    for other in ctx.syntax.calls {
+        if other.span == span { continue }
+        if other.receiver is .Some(r) && r == span { return true }
+        for arg in other.arguments { if arg == span { return true } }
+    }
+    let (lo, hi) = perf_range(ctx, scan, span.start, span.end)
+    if hi < perf_n(scan) {
+        let after = perf_text(ctx, scan, hi)
+        if perf_is_binary_op_text(after) || after == "." || after == "&." || after == "::" || after == "[" {
+            return true
+        }
+    }
+    if lo > 0 {
+        let before = perf_text(ctx, scan, lo - 1)
+        if before == "!" || before == "~" { return true }
+    }
+    false
+}
+
+priv fn perf_is_binary_op_text(text: view str) -> bool {
+    text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "**" ||
+    text == "==" || text == "!=" || text == "===" || text == "=~" || text == "!~" ||
+    text == "<" || text == ">" || text == "<=" || text == ">=" || text == "<=>" ||
+    text == "<<" || text == ">>" || text == "&" || text == "|" || text == "^" ||
+    text == "&&" || text == "||" || text == "and" || text == "or"
+}
+
+priv fn check_perfcore_unfreeze_string(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_UNFREEZE_STRING
+    let msg = "Use unary plus to get an unfrozen string literal."
+    let (major, minor) = perf_target_version(ctx)
+    let old_ruby = major < 3 || (major == 3 && minor <= 2)
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let sel = ctx.selector(call).to_owned()
+        let string_value = ""
+        let matched = false
+        if sel == "dup" && old_ruby && call.arguments.is_empty() {
+            if call.receiver is .Some(recv) {
+                let (lo, hi) = perf_range(ctx, scan, recv.start, recv.end)
+                if perf_string_type(ctx, scan, lo, hi) >= 1 {
+                    string_value = ctx.source[recv.start..recv.end].clone()
+                    matched = true
+                }
+            }
+        } else if sel == "new" && (call.kind is .Send) {
+            if call.receiver is .Some(recv) {
+                let rtext = ctx.source[recv.start..recv.end]
+                if rtext == "String" && (call.arguments.len() == 0 || call.arguments.len() == 1) {
+                    if call.arguments.len() == 0 {
+                        string_value = "''"
+                        matched = true
+                    } else {
+                        let sp = call.arguments[0]
+                        let (lo, hi) = perf_range(ctx, scan, sp.start, sp.end)
+                        if perf_string_type(ctx, scan, lo, hi) >= 1 {
+                            string_value = ctx.source[sp.start..sp.end].clone()
+                            matched = true
+                        }
+                    }
+                }
+            }
+        }
+        if !matched { continue }
+        let base = "+$string_value"
+        let replacement = if perf_parent_is_send(ctx, scan, call, call.span) {
+            "($base)".clone()
+        } else {
+            base
+        }
+        out.push(perf_unsafe_edit(code, msg, call.span.start, call.span.end,
+                                  call.span.start, call.span.end, replacement))
+    }
+}
+
+priv fn perf_methods_set(ctx: RuleContext, code: str) -> Vec<str> {
+    let aliases = ctx.flag(code, "IncludeActiveSupportAliases", false)
+    if aliases { return ["start_with?", "starts_with?", "end_with?", "ends_with?"] }
+    ["start_with?", "end_with?"]
+}
+
+priv fn perf_method_in(ctx: RuleContext, code: str, method: str) -> bool {
+    if method == "start_with?" || method == "end_with?" { return true }
+    if method == "starts_with?" || method == "ends_with?" {
+        return ctx.flag(code, "IncludeActiveSupportAliases", false)
+    }
+    false
+}
+
+priv fn perf_left_call_for_op(ctx: RuleContext, scan: PerfScan, op_idx: u64,
+                              code: str) -> Option<u64> {
+    let before = op_idx - 1
+    for j in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[j]
+        if !(c.kind is .Send | .SafeSend) { continue }
+        if c.receiver is .None { continue }
+        let sel = ctx.selector(c).to_owned()
+        if !perf_method_in(ctx, code, sel[0..sel.len()]) { continue }
+        let (lo, hi) = perf_range(ctx, scan, c.span.start, c.span.end)
+        if hi == op_idx && hi - 1 == before && lo < hi { return .Some(j) }
+    }
+    .None
+}
+
+priv fn perf_right_call_for_op(ctx: RuleContext, scan: PerfScan, start_idx: u64,
+                               code: str) -> Option<u64> {
+    for j in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[j]
+        if !(c.kind is .Send | .SafeSend) { continue }
+        if c.receiver is .None { continue }
+        let sel = ctx.selector(c).to_owned()
+        if !perf_method_in(ctx, code, sel[0..sel.len()]) { continue }
+        let (lo, _) = perf_range(ctx, scan, c.span.start, c.span.end)
+        if lo == start_idx { return .Some(j) }
+    }
+    .None
+}
+
+priv fn check_perfcore_double_start_end(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_DOUBLE_START_END
+    let n = perf_n(scan)
+    for op_idx in 1..n {
+        let op_text = perf_text(ctx, scan, op_idx).to_owned()
+        if op_text != "||" && op_text != "&&" { continue }
+        let negated = op_text == "&&"
+        let .Some(li) = perf_left_call_for_op(ctx, scan, op_idx, code) else { continue }
+        let left = ctx.syntax.calls[li]
+        let (llo, _) = perf_range(ctx, scan, left.span.start, left.span.end)
+        let left_operand_start = if negated {
+            if llo == 0 || perf_text(ctx, scan, llo - 1) != "!" { continue }
+            llo - 1
+        } else {
+            if llo > 0 && perf_text(ctx, scan, llo - 1) == "!" { continue }
+            llo
+        }
+        if left_operand_start > 0 && perf_is_binary_op_text(perf_text(ctx, scan, left_operand_start - 1)) { continue }
+        let rstart = if negated {
+            if op_idx + 2 >= perf_n(scan) || perf_text(ctx, scan, op_idx + 1) != "!" { continue }
+            op_idx + 2
+        } else {
+            if op_idx + 1 >= perf_n(scan) || perf_text(ctx, scan, op_idx + 1) == "!" { continue }
+            op_idx + 1
+        }
+        let .Some(ri) = perf_right_call_for_op(ctx, scan, rstart, code) else { continue }
+        let right = ctx.syntax.calls[ri]
+        let (_, rhi) = perf_range(ctx, scan, right.span.start, right.span.end)
+        if rhi < perf_n(scan) {
+            let after = perf_text(ctx, scan, rhi)
+            if after == "||" || after == "&&" {
+                // Left-associative chains allow the right call to continue only when
+                // the following operator has lower or equal precedence.
+                if op_text == "&&" && after == "||" { } else if after == op_text { } else { continue }
+            } else if perf_is_binary_op_text(after) || after == "." || after == "&." || after == "::" || after == "[" {
+                continue
+            }
+        }
+        // Receiver and method must match.
+        let .Some(lr) = left.receiver else { continue }
+        let .Some(rr) = right.receiver else { continue }
+        let lrecv = ctx.source[lr.start..lr.end].trim().clone()
+        let rrecv = ctx.source[rr.start..rr.end].trim().clone()
+        if lrecv != rrecv { continue }
+        let lsel = ctx.selector(left).to_owned()
+        let rsel = ctx.selector(right).to_owned()
+        if lsel != rsel { continue }
+        if left.arguments.is_empty() || right.arguments.is_empty() { continue }
+        let pure = true
+        for sp in right.arguments {
+            let (alo, ahi) = perf_range(ctx, scan, sp.start, sp.end)
+            if !perf_expr_pure(ctx, scan, alo, ahi) { pure = false }
+        }
+        if !pure { continue }
+        let mut_args = ""
+        let first = true
+        for sp in left.arguments {
+            if !first { mut_args.push(", ") }
+            first = false
+            mut_args.push(ctx.source[sp.start..sp.end])
+        }
+        for sp in right.arguments {
+            if !first { mut_args.push(", ") }
+            first = false
+            mut_args.push(ctx.source[sp.start..sp.end])
+        }
+        let dot = if left.kind is .SafeSend { "&." } else { "." }
+        let bang = if negated { "!" } else { "" }
+        let replacement = "$bang$lrecv$dot$lsel($mut_args)"
+        let node_start = perf_span(ctx, scan, left_operand_start).start
+        let node_end = right.span.end
+        let original = ctx.source[node_start..node_end]
+        let message = "Use `$replacement` instead of `$original`."
+        let edit_start = left.arguments[0].start
+        let last_left = left.arguments[left.arguments.len() - 1]
+        let last_right = right.arguments[right.arguments.len() - 1]
+        let _ = last_left
+        let edit_end = last_right.end
+        out.push(perf_edit(code, message, node_start, node_end, edit_start, edit_end, mut_args))
+    }
+}

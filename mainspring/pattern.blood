@@ -1,0 +1,674 @@
+namespace sweep.mainspring
+
+// Ruby pattern matching for `case ... in`, the `in` predicate and rightward
+// assignment. Patterns carry their own binding scope: duplicate names inside
+// one pattern (including across alternatives) are malformed, while ordinary
+// `_` and underscore-prefixed names may repeat. Pattern hashes are structural
+// and do not register semantic hash keys.
+
+priv fn pattern_magic_literal(text: str) -> bool {
+    match text {
+        "true" | "false" | "nil" | "self" | "__FILE__" | "__LINE__" | "__ENCODING__" => true,
+        _ => false,
+    }
+}
+
+priv fn pattern_label_at(tokens: [Token], at: u64) -> bool {
+    let key = tokens[at]
+    let bare = bare_name(key) || key.kind is .Keyword
+    let quoted = key.kind is .String && !key.dynamic && key.text.len() >= 2
+        && (key.text.byte(0) == '"' || key.text.byte(0) == '\'')
+    if !bare && !quoted { return false }
+    tokens[at + 1].text == ":" && key.span.end == tokens[at + 1].span.start
+}
+
+priv fn pattern_label_name(token: Token) -> str {
+    if token.kind is .String { token.value.clone() } else { token.text.clone() }
+}
+
+priv fn pattern_local_name_valid(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if !(first == '_' || (first >= 'a' && first <= 'z') || first >= 128) { return false }
+    if name.ends_with("?") || name.ends_with("!") || numbered(name) { return false }
+    let at: u64 = 1
+    while at < name.len() {
+        let b = name.byte(at)
+        if !is_ident_continue(b) { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn pattern_shorthand_name(token: Token) -> Option<str> {
+    if token.kind is .Identifier {
+        if !pattern_local_name_valid(token.text) { return .None }
+        return .Some(token.text.clone())
+    }
+    if token.kind is .Keyword { return .Some(token.text.clone()) }
+    if token.kind is .String {
+        let name = token.value
+        if pattern_local_name_valid(name) { return .Some(name.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn pattern_bind_name(token: Token) -> bool {
+    token.kind is .Identifier && bare_name(token) && !constant_name(token)
+        && !token.text.ends_with("?") && !token.text.ends_with("!")
+}
+
+priv fn pattern_pin_target(token: Token) -> bool {
+    if !(token.kind is .Identifier) { return false }
+    if token.text.starts_with("@") || token.text.starts_with("$") { return true }
+    pattern_bind_name(token) && !numbered(token.text)
+}
+
+priv struct PatternBindings {
+    in_clause: bool
+    version: RubyVersion
+    names: Set<str>
+    captures: Vec<Span>
+}
+
+priv fn register_pattern_var(name: str, span: Span, mut seen: PatternBindings) fails { ParseIssue } {
+    if numbered(name) { fail malformed(span, "Reserved numbered parameter name.") }
+    if name.starts_with("_") { return }
+    if !seen.names.insert(name.clone()) {
+        if !seen.version.at_least(3, 3) { fail malformed(span, "duplicate variable name $name") }
+        fail malformed(span, "duplicated variable name")
+    }
+    seen.captures.push(span)
+}
+
+priv fn pattern_top_boundary(token: Token) -> bool {
+    if token.kind is .Eof || token.kind is .Newline || separator(token) { return true }
+    match token.text {
+        "}" | "]" | ")" | "then" | "if" | "unless" | "else" | "in" | "when" | "end" => true,
+        _ => false,
+    }
+}
+
+priv fn pattern_start_token(token: Token) -> bool {
+    if token.kind is .String | .Symbol | .Number | .Identifier { return true }
+    if token.kind is .Keyword && pattern_magic_literal(token.text) { return true }
+    match token.text {
+        "(" | "[" | "{" | "^" | "::" | "->" | "*" | "**" | ".." | "..." | "+" | "-" => true,
+        _ => false,
+    }
+}
+
+priv fn pattern_starts_at(tokens: [Token], pos: u64) -> bool {
+    pattern_start_token(tokens[pos]) || pattern_label_at(tokens, pos)
+}
+
+priv fn pattern_primitive_start(tokens: [Token], pos: u64) -> bool {
+    let token = tokens[pos]
+    if token.kind is .String | .Symbol | .Number { return true }
+    if token.kind is .Keyword && pattern_magic_literal(token.text) { return true }
+    if token.text == "+" || token.text == "-" {
+        return tokens[pos + 1].kind is .Number
+    }
+    false
+}
+
+priv fn consume_pattern_primitive(tokens: [Token], mut st: ParseState) {
+    let token = tokens[st.pos]
+    if token.text == "+" || token.text == "-" { advance(tokens, mut st) }
+    if tokens[st.pos].kind is .String {
+        advance(tokens, mut st)
+        while tokens[st.pos].kind is .String { advance(tokens, mut st) }
+        return
+    }
+    advance(tokens, mut st)
+}
+
+priv fn pattern_endless_range_end(tokens: [Token], pos: u64) -> bool {
+    let token = tokens[pos]
+    if token.kind is .Eof { return true }
+    if token.text == "|" || token.text == "," || token.text == "=>" || token.text == "then"
+        || token.text == ";" || token.text == ")" || token.text == "]" || token.text == "}" {
+        return true
+    }
+    if token.kind is .Newline {
+        return tokens[next_line_token(tokens, pos + 1)].kind is .Eof
+    }
+    false
+}
+
+priv fn parse_pattern_beginless_range(tokens: [Token], mut st: ParseState, mark: Span) fails { ParseIssue } {
+    advance(tokens, mut st)
+    if !pattern_primitive_start(tokens, st.pos) {
+        fail malformed(mark, "Expected a pattern range endpoint.")
+    }
+    consume_pattern_primitive(tokens, mut st)
+}
+
+priv fn parse_pattern_trailing_range(tokens: [Token], mut st: ParseState, mark: Span) fails { ParseIssue } {
+    advance(tokens, mut st)
+    if pattern_primitive_start(tokens, st.pos) {
+        consume_pattern_primitive(tokens, mut st)
+        return
+    }
+    if pattern_endless_range_end(tokens, st.pos) { return }
+    fail malformed(mark, "Expected a pattern range endpoint.")
+}
+
+priv fn parse_pattern_splat(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings
+) fails { ParseIssue } {
+    let star = tokens[st.pos].span
+    advance(tokens, mut st)
+    let token = tokens[st.pos]
+    if pattern_bind_name(token) {
+        register_pattern_var(token.text, token.span, mut seen)?
+        bind_local(mut st, token.text, token.span, .Pattern)
+        advance(tokens, mut st)
+        return
+    }
+    if pattern_top_boundary(token) || token.text == "," { return }
+    fail malformed(star, "Expected a pattern variable after '*'.")
+}
+
+priv fn parse_pattern_capture_target(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings, arrow: Span
+) fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if !pattern_bind_name(token) {
+        fail malformed(Span { start: arrow.end, end: arrow.end }, "expected an identifier after the `=>` operator")
+    }
+    register_pattern_var(token.text, token.span, mut seen)?
+    bind_local(mut st, token.text, token.span, .Pattern)
+    advance(tokens, mut st)
+}
+
+priv fn parse_pattern_pin(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let mark = tokens[st.pos].span
+    advance(tokens, mut st)
+    if tokens[st.pos].text == "(" {
+        let open = tokens[st.pos].span
+        require_version(mut st, open, 3, 1, "Pinned expressions")
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == ")" {
+            fail malformed(open, "expected a pattern expression after the `^` pin operator")
+        }
+        let saved_right = st.allow_rightward
+        st.allow_rightward = false
+        let value = parse_expression_value(tokens, mut st, true)?
+        if value is .Void { fail malformed(mark, "Void value expression.") }
+        while consume(tokens, mut st, ",") {
+            skip_lines(tokens, mut st)
+            if tokens[st.pos].text == ")" {
+                fail malformed(mark, "Missing expression after ',' in pinned pattern.")
+            }
+            let next_value = parse_expression_value(tokens, mut st, true)?
+            if next_value is .Void { fail malformed(mark, "Void value expression.") }
+        }
+        st.allow_rightward = saved_right
+        skip_lines(tokens, mut st)
+        if !consume(tokens, mut st, ")") {
+            fail missing_pattern_end(open, ")")
+        }
+        return
+    }
+    let target = tokens[st.pos]
+    if pattern_pin_target(target) {
+        if bare_name(target) {
+            if resolve_local(st, target.text) is .Some(id) {
+                st.locals[id].reads.push(target.span)
+            } else {
+                st.parameter_issues.push(malformed(target.span, "${target.text}: no such local variable"))
+            }
+        }
+        advance(tokens, mut st)
+        return
+    }
+    fail malformed(mark, "expected a pattern expression after the `^` pin operator")
+}
+
+priv fn parse_pattern_constant(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings
+) fails { ParseIssue } {
+    if tokens[st.pos].text == "::" {
+        let root = tokens[st.pos].span
+        advance(tokens, mut st)
+        if !constant_name(tokens[st.pos]) {
+            fail malformed(root, "Expected a constant name after '::'.")
+        }
+        advance(tokens, mut st)
+    } else {
+        advance(tokens, mut st)
+    }
+    loop {
+        if tokens[st.pos].text != "::" { break }
+        let sep = tokens[st.pos].span
+        advance(tokens, mut st)
+        if !constant_name(tokens[st.pos]) {
+            fail malformed(sep, "Expected a constant name after '::'.")
+        }
+        advance(tokens, mut st)
+    }
+    let opener = tokens[st.pos]
+    if (opener.text == "(" || opener.text == "[") && opener.span.start == st.last_end {
+        let closer = if opener.text == "(" { ")" } else { "]" }
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == closer {
+            advance(tokens, mut st)
+            return
+        }
+        let hash_mode = tokens[st.pos].text == "**" || pattern_label_at(tokens, st.pos)
+        if hash_mode {
+            parse_pattern_hash_entries(tokens, mut st, closer, opener.span, mut seen, true)?
+        } else {
+            parse_pattern_array_entries(tokens, mut st, closer, opener.span, mut seen, true)?
+        }
+    }
+}
+
+priv fn pattern_hash_value_missing(
+    tokens: [Token], st: ParseState, closer: str
+) -> bool {
+    let token = tokens[st.pos]
+    if closer.is_empty() { return pattern_top_boundary(token) || token.text == "," }
+    token.kind is .Eof || token.text == closer || token.text == ","
+}
+
+priv fn pattern_hash_entry_start(tokens: [Token], st: ParseState) -> bool {
+    tokens[st.pos].text == "**" || pattern_label_at(tokens, st.pos)
+}
+
+priv fn pattern_hash_end(tokens: [Token], st: ParseState, closer: str) -> bool {
+    let token = tokens[st.pos]
+    if !closer.is_empty() { return token.text == closer }
+    pattern_top_boundary(token) || token.text == ","
+}
+
+priv fn missing_pattern_end(open: Span, closer: str) -> ParseIssue {
+    malformed(open, "expected a `$closer` to close the pattern expression")
+}
+
+priv fn pattern_clause_delimiter(offset: u64) -> ParseIssue {
+    malformed(point_at(offset), "expected a delimiter after the patterns of an `in` clause")
+}
+
+priv fn parse_pattern_hash_value(
+    tokens: [Token], mut st: ParseState, closer: str, key_token: Token, mut seen: PatternBindings
+) fails { ParseIssue } {
+    if pattern_hash_value_missing(tokens, st, closer) {
+        let Some(name) = pattern_shorthand_name(key_token) else {
+            fail malformed(key_token.span, "Key is not valid as a pattern variable.")
+        }
+        register_pattern_var(name, key_token.span, mut seen)?
+        bind_local(mut st, name, key_token.span, .Pattern)
+    } else {
+        if pattern_label_at(tokens, st.pos) {
+            let nested_label = Span { start: tokens[st.pos].span.start, end: tokens[st.pos + 1].span.end }
+            let after = next_significant(tokens, st.pos + 2)
+            if seen.in_clause && seen.version.at_least(3, 3) && tokens[after].text == "}" {
+                let comma = next_significant(tokens, after + 1)
+                if tokens[comma].text == "," && pattern_label_at(tokens, next_significant(tokens, comma + 1)) {
+                    st.related_issues.push(pattern_clause_delimiter(tokens[comma].span.end))
+                    pattern_after_comma(tokens, mut st, next_significant(tokens, comma + 1))
+                }
+            }
+            fail malformed(nested_label, "unexpected implicit hash in pattern; use '{' to delineate")
+        }
+        parse_pattern_single(tokens, mut st, mut seen)?
+    }
+}
+
+priv fn parse_pattern_hash_entries(
+    tokens: [Token], mut st: ParseState, closer: str, open: Span,
+    mut seen: PatternBindings, allow_trailing: bool
+) fails { ParseIssue } {
+    let keys: Set<str> = Set.new()
+    let rest_seen = false
+    if !closer.is_empty() && tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+    if !closer.is_empty() && tokens[st.pos].text == closer {
+        advance(tokens, mut st)
+        return
+    }
+    loop {
+        if rest_seen { fail malformed(tokens[st.pos].span, "Unexpected pattern after '**'.") }
+        if tokens[st.pos].text == "**" {
+            let rest_span = tokens[st.pos].span
+            advance(tokens, mut st)
+            if tokens[st.pos].kind is .Keyword && tokens[st.pos].text == "nil" {
+                advance(tokens, mut st)
+            } else if pattern_bind_name(tokens[st.pos]) {
+                let name = tokens[st.pos]
+                register_pattern_var(name.text, name.span, mut seen)?
+                bind_local(mut st, name.text, name.span, .Pattern)
+                advance(tokens, mut st)
+            } else if pattern_hash_end(tokens, st, closer) || tokens[st.pos].kind is .Eof | .Newline {
+                // Anonymous keyword rest.
+            } else {
+                fail malformed(rest_span, "Expected a pattern variable after '**'.")
+            }
+            rest_seen = true
+            if closer.is_empty() { return }
+            before_closer(tokens, mut st)?
+            if tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+            if tokens[st.pos].text != closer {
+                fail malformed(rest_span, "Unexpected pattern after '**'.")
+            }
+            advance(tokens, mut st)
+            return
+        }
+        let key_token = tokens[st.pos]
+        if !pattern_label_at(tokens, st.pos) {
+            if seen.version.at_least(3, 3) {
+                let issue = malformed(key_token.span, "${unexpected_token(key_token)}; expected a key in the hash pattern")
+                if key_token.text == "{" {
+                    st.related_issues.push(issue)
+                    if seen.in_clause { recover_unkeyed_hash(tokens, mut st) }
+                    fail missing_pattern_end(open, closer)
+                }
+                let arrow = st.pos + 1
+                if closer == "}" && !(key_token.kind is .Eof) && recover_pattern_capture(tokens, mut st, next_significant(tokens, arrow)) {
+                    st.related_issues.push(issue)
+                    fail missing_pattern_end(open, closer)
+                }
+                fail issue
+            }
+            fail malformed(key_token.span, "Expected a label in hash pattern.")
+        }
+        let key_name = pattern_label_name(key_token)
+        let label = Span { start: key_token.span.start, end: tokens[st.pos + 1].span.end }
+        let duplicate = !keys.insert(key_name.clone())
+        if duplicate && !seen.version.at_least(3, 3) {
+            fail malformed(key_token.span, "Duplicated key name in pattern.")
+        }
+        advance(tokens, mut st)
+        advance(tokens, mut st)
+        if !closer.is_empty() { skip_lines(tokens, mut st) }
+        let value_start = st.pos
+        try {
+            parse_pattern_hash_value(tokens, mut st, closer, key_token, mut seen)?
+        } catch {
+            ParseIssue { span, message, unsupported } => {
+                let issue = ParseIssue { span, message, unsupported }
+                if !duplicate && closer == "}" && seen.version.at_least(3, 3) {
+                    let i = st.pos
+                    if i == value_start && tokens[i].text == "=>" && recover_pattern_capture(tokens, mut st, i) {
+                        fail missing_pattern_end(open, closer)
+                    }
+                    if seen.in_clause && tokens[value_start].text == "[" && span == tokens[value_start].span
+                        && tokens[i].text == "*" && tokens[next_significant(tokens, i + 1)].text == "]" {
+                        st.related_issues.push(issue)
+                        recover_pattern_star(tokens, mut st, true)
+                        fail missing_pattern_end(open, closer)
+                    }
+                }
+                if !duplicate { fail issue }
+                st.related_issues.push(issue)
+            },
+        }
+        if duplicate { fail malformed(label, "duplicated key name") }
+        if closer.is_empty() {
+            if tokens[st.pos].text != "," { return }
+            let comma = tokens[st.pos].span
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if !pattern_hash_entry_start(tokens, st) {
+                if allow_trailing { return }
+                fail malformed(comma, "Missing label after comma in hash pattern.")
+            }
+            continue
+        }
+        let boundary = tokens[st.pos]
+        before_closer(tokens, mut st)?
+        if tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+        if tokens[st.pos].text == closer {
+            advance(tokens, mut st)
+            return
+        }
+        if tokens[st.pos].text != "," {
+            if seen.in_clause && boundary.kind is .Newline {
+                st.related_issues.push(pattern_clause_delimiter(boundary.span.end))
+            }
+            if closer == "}" && seen.version.at_least(3, 3) {
+                recover_pattern_separator(tokens, mut st, seen.in_clause)
+            }
+            fail missing_pattern_end(open, closer)
+        }
+        let comma = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == closer {
+            if !allow_trailing { fail malformed(comma, "Unexpected trailing comma in hash pattern.") }
+            advance(tokens, mut st)
+            return
+        }
+        if tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+        if !pattern_hash_entry_start(tokens, st) {
+            let issue = malformed(point_at(comma.end), "expected a label after the `,` in the hash pattern")
+            if closer == "}" && seen.version.at_least(3, 3) && tokens[st.pos].text == "*" && tokens[next_significant(tokens, st.pos + 1)].text == "]" {
+                st.related_issues.push(issue)
+                recover_pattern_star(tokens, mut st, false)
+                fail missing_pattern_end(open, closer)
+            }
+            fail issue
+        }
+    }
+}
+
+priv fn parse_pattern_array_entries(
+    tokens: [Token], mut st: ParseState, closer: str, open: Span,
+    mut seen: PatternBindings, allow_trailing: bool
+) fails { ParseIssue } {
+    let item_count: u64 = 0
+    let splat_count: u64 = 0
+    let first_is_splat = false
+    let last_is_splat = false
+    let first_splat_span = tokens[st.pos].span
+    if !closer.is_empty() && tokens[st.pos].text == closer {
+        advance(tokens, mut st)
+        return
+    }
+    if !closer.is_empty() && tokens[st.pos].text == "," {
+        let punct = if closer == ")" { "(" } else { "[" }
+        fail malformed(tokens[st.pos].span, "expected a pattern expression after the `$punct` operator")
+    }
+    if !closer.is_empty() && tokens[st.pos].kind is .Eof {
+        let punct = if closer == ")" { "(" } else { "[" }
+        st.related_issues.push(malformed(tokens[st.pos].span, "expected a pattern expression after the `$punct` operator"))
+        fail missing_pattern_end(open, closer)
+    }
+    loop {
+        let is_splat = tokens[st.pos].text == "*"
+        if is_splat {
+            if splat_count == 0 { first_splat_span = tokens[st.pos].span }
+            else if first_is_splat { require_version(mut st, tokens[st.pos].span, 3, 0, "Find patterns") }
+            parse_pattern_splat(tokens, mut st, mut seen)?
+            splat_count += 1
+            if item_count == 0 { first_is_splat = true }
+        } else {
+            parse_pattern_single(tokens, mut st, mut seen)?
+        }
+        item_count += 1
+        last_is_splat = is_splat
+        if closer.is_empty() {
+            if tokens[st.pos].text != "," { break }
+            let mark = tokens[st.pos].span
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if !pattern_start_token(tokens[st.pos]) {
+                if allow_trailing && !first_is_splat { break }
+                fail malformed(mark, "Missing pattern after comma.")
+            }
+            continue
+        }
+        let boundary = tokens[st.pos]
+        before_closer(tokens, mut st)?
+        if tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+        if tokens[st.pos].text == closer {
+            advance(tokens, mut st)
+            break
+        }
+        if tokens[st.pos].text != "," {
+            if seen.in_clause && boundary.kind is .Newline {
+                st.related_issues.push(pattern_clause_delimiter(boundary.span.end))
+            }
+            fail missing_pattern_end(open, closer)
+        }
+        let comma = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == closer {
+            if first_is_splat || !allow_trailing {
+                fail malformed(comma, "Unexpected trailing comma in pattern.")
+            }
+            advance(tokens, mut st)
+            break
+        }
+        if tokens[st.pos].kind is .Eof { fail missing_pattern_end(open, closer) }
+    }
+    if splat_count > 1 {
+        if splat_count != 2 || !first_is_splat || !last_is_splat || item_count < 3 {
+            fail malformed(first_splat_span, "Invalid find pattern.")
+        }
+    }
+}
+
+priv fn parse_pattern_primary(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings
+) fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.text == "->" {
+        let _ = primary(tokens, mut st)?
+        return
+    }
+    if token.text == "(" {
+        let open = token.span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == ")" {
+            fail malformed(open, "Expected a pattern inside parentheses.")
+        }
+        parse_pattern_single(tokens, mut st, mut seen)?
+        skip_lines(tokens, mut st)
+        if !consume(tokens, mut st, ")") {
+            fail malformed(open, "Missing ')' after pattern.")
+        }
+        return
+    }
+    if token.text == "[" {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        parse_pattern_array_entries(tokens, mut st, "]", token.span, mut seen, true)?
+        return
+    }
+    if token.text == "{" {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        parse_pattern_hash_entries(tokens, mut st, "}", token.span, mut seen, true)?
+        return
+    }
+    if token.text == "^" {
+        parse_pattern_pin(tokens, mut st)?
+        return
+    }
+    if token.text == "::" || (token.kind is .Identifier && constant_name(token)) {
+        parse_pattern_constant(tokens, mut st, mut seen)?
+        return
+    }
+    if token.text == ".." || token.text == "..." {
+        let mark = token.span
+        parse_pattern_beginless_range(tokens, mut st, mark)?
+        return
+    }
+    if pattern_primitive_start(tokens, st.pos) {
+        consume_pattern_primitive(tokens, mut st)
+        if tokens[st.pos].text == ".." || tokens[st.pos].text == "..." {
+            let mark = tokens[st.pos].span
+            parse_pattern_trailing_range(tokens, mut st, mark)?
+        }
+        return
+    }
+    if token.kind is .Identifier {
+        if !pattern_bind_name(token) {
+            fail malformed(token.span, "Expected a pattern.")
+        }
+        register_pattern_var(token.text, token.span, mut seen)?
+        bind_local(mut st, token.text, token.span, .Pattern)
+        advance(tokens, mut st)
+        return
+    }
+    fail malformed(token.span, "Expected a pattern.")
+}
+
+priv fn parse_pattern_alternation(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings
+) fails { ParseIssue } {
+    // The first arm is only known to be an alternative when we reach '|'.
+    // Include nested destructuring, but leave a following => capture outside.
+    let arm_start = st.pos
+    let first = seen.captures.len()
+    parse_pattern_primary(tokens, mut st, mut seen)?
+    if tokens[st.pos].text != "|" { return }
+    while tokens[st.pos].text == "|" {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if !pattern_start_token(tokens[st.pos]) {
+            // Prism reports the context that introduced the entire alternation.
+            let context = if previous_code(tokens, arm_start) is .Some(i) {
+                match tokens[i].text {
+                    "[" => "the `[` operator",
+                    "(" => "the `(` operator",
+                    ":" => "the key",
+                    "," => "`,`",
+                    "=>" => "`=>`",
+                    _ => "the `in` keyword",
+                }
+            } else { "the `in` keyword" }
+            fail malformed(tokens[st.pos].span, "expected a pattern expression after $context")
+        }
+        parse_pattern_primary(tokens, mut st, mut seen)?
+    }
+    for i in first..seen.captures.len() {
+        st.parameter_issues.push(malformed(seen.captures[i], "variable capture in alternative pattern"))
+    }
+    seen.captures.truncate(first)
+}
+
+priv fn parse_pattern_single(
+    tokens: [Token], mut st: ParseState, mut seen: PatternBindings
+) fails { ParseIssue } {
+    parse_pattern_alternation(tokens, mut st, mut seen)?
+    while tokens[st.pos].text == "=>" {
+        let arrow = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        parse_pattern_capture_target(tokens, mut st, mut seen, arrow)?
+    }
+}
+
+priv fn parse_pattern_top(
+    tokens: [Token], mut st: ParseState, allow_trailing: bool
+) fails { ParseIssue } {
+    let seen = PatternBindings { in_clause: !allow_trailing, version: st.version, names: Set.new(), captures: [] }
+    if tokens[st.pos].text == "**" || pattern_label_at(tokens, st.pos) {
+        parse_pattern_hash_entries(tokens, mut st, "", tokens[st.pos].span, mut seen, allow_trailing)?
+        return
+    }
+    parse_pattern_array_entries(tokens, mut st, "", tokens[st.pos].span, mut seen, allow_trailing)?
+}
+
+// Case `in` clauses reject a trailing comma after a bare pattern list, while
+// the predicate and rightward forms accept one as an implicit rest.
+priv fn parse_pattern_clause(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    parse_pattern_top(tokens, mut st, false)?
+    let next = tokens[st.pos]
+    if next.text == "}" || next.text == "]" || next.text == ")" {
+        st.related_issues.push(malformed(next.span, "unexpected token ${next.text}"))
+        fail pattern_clause_delimiter(st.last_end)
+    }
+}
+
+priv fn parse_pattern_predicate(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    parse_pattern_top(tokens, mut st, true)?
+}

@@ -1,0 +1,144 @@
+namespace sweep.vcs
+
+pub struct Selection {
+    pub paths: Set<str>
+    pub problem: str = ""
+}
+
+priv fn selection_error(problem: str) -> Selection {
+    Selection { paths: Set.new(), problem: problem.clone() }
+}
+
+priv struct Attributes {
+    text: str = ""
+    eol: bool = false
+    filter: bool = false
+    encoding: bool = false
+    ident: bool = false
+}
+
+priv fn attribute_flags(mut attr: Attributes, row: str, name: str) {
+    let fields = row.split_whitespace()
+    if fields.len() < 2 || fields[0].starts_with("#") { return }
+    let pattern = fields[0]
+    let target = if pattern.contains("/") { name.clone() } else { std.path.file_name(name) ?? return }
+    let glob = if pattern.starts_with("/") { pattern[1..].clone() } else { pattern.clone() }
+    if !sweep.discovery.glob_matches(glob, target) { return }
+    for i in 1..fields.len() {
+        let flag = fields[i]
+        if flag == "text" || flag == "crlf" || flag == "crlf=input" { attr.text = "on" }
+        else if flag == "text=auto" { attr.text = "auto" }
+        else if flag == "-text" || flag == "-crlf" || flag == "binary" { attr.text = "off" }
+        else if flag == "!text" { attr.text = "" }
+        else if flag.starts_with("eol=") { attr.eol = true }
+        else if flag == "-eol" || flag == "!eol" { attr.eol = false }
+        else if flag.starts_with("filter=") { attr.filter = true }
+        else if flag == "!filter" || flag == "-filter" { attr.filter = false }
+        else if flag.starts_with("working-tree-encoding=") { attr.encoding = true }
+        else if flag == "!working-tree-encoding" || flag == "-working-tree-encoding" { attr.encoding = false }
+        else if flag == "ident" { attr.ident = true }
+        else if flag == "!ident" || flag == "-ident" { attr.ident = false }
+    }
+}
+
+priv fn apply_attributes(mut attr: Attributes, path: str, name: str, mut cache: Map<str, str>)
+    -> Option<str> needs { std.sys.Fs } {
+    if !cache.contains(path) {
+        let contents = try {
+            let stat = std.sys.Fs.lstat(path)?
+            if !(stat.kind is .File) { return .Some("invalid Git attributes file: $path") }
+            repo_text(path, 4194304) ?? return .Some("cannot read Git attributes: $path")
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { return .Some("cannot inspect $path") }
+                ""
+            },
+        }
+        cache.insert(path.clone(), move contents)
+    }
+    if cache.get_view(path) is .Some(value) {
+        for line in value.lines() { attribute_flags(mut attr, line, name) }
+    }
+    .None
+}
+
+priv fn check_worktree(tree: Worktree, name: str, entry: Entry, mut attributes: Map<str, str>, mut result: Selection)
+    needs { std.sys.Fs } {
+    let file = std.path.join(tree.repo.root, name)
+    let stat = std.sys.Fs.lstat(file) ?? { result.problem = "cannot stat $file"; return }
+    if !(stat.kind is .File) { result.problem = "non-regular Git target: $file"; return }
+    let mode = if (stat.mode & 0o100) == 0 { "100644" } else { "100755" }
+    if (entry.mode != "100644" && entry.mode != "100755") || (tree.file_mode && entry.mode != mode) {
+        let _ = result.paths.insert(file)
+        return
+    }
+    let rules = Attributes {}
+    let dir = tree.repo.root.clone()
+    let rest = name.clone()
+    loop {
+        let attrs = std.path.join(dir, ".gitattributes")
+        if apply_attributes(mut rules, attrs, rest, mut attributes) is .Some(problem) {
+            result.problem = problem.clone()
+            return
+        }
+        let slash = rest.find("/") ?? break
+        dir = std.path.join(dir, rest[..slash].clone())
+        rest = rest[slash + 1..].clone()
+    }
+    let info = std.path.join(tree.repo.common_dir, "info/attributes")
+    if apply_attributes(mut rules, info, name, mut attributes) is .Some(problem) {
+        result.problem = problem.clone()
+        return
+    }
+    if rules.filter || rules.encoding || rules.ident {
+        result.problem = "unsupported Git content conversion for $name"
+        return
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 268435456) ?? {
+        result.problem = "cannot read tracked file within 256 MiB limit: $name"
+        return
+    }
+    let actual = object_id(tree.repo, "blob", bytes.view_of())
+    if actual == entry.oid { return }
+    if rules.text != "off" && (tree.autocrlf || rules.eol || !rules.text.is_empty()) {
+        let text = bytes.to_str() ?? { result.problem = "cannot normalize non-UTF8 source: $name"; return }
+        if text.contains("\r\n") && (rules.text == "on" || !text.contains("\0")) {
+            let clean = text.replace("\r\n", "\n")
+            if object_id(tree.repo, "blob", std.bytes.of_str(clean)) == entry.oid { return }
+        }
+    }
+    let _ = result.paths.insert(file)
+}
+
+// Compare the files selected by Sweep against a commit without launching
+// Git. Deleted files are absent from the caller's list. Tracked ignored
+// files are still compared, and all visible untracked files are included.
+pub fn changed_paths(cwd: str, revision: str, ambiguous: str, files: Vec<str>) -> Selection needs { std.sys.Fs } {
+    let tree = find_repo(cwd)
+    if !tree.problem.is_empty() { return selection_error(tree.problem) }
+    if !ambiguous.is_empty() && snapshot(tree.repo, ambiguous, []).problem.is_empty() {
+        return selection_error("--changed got `$ambiguous`, which is both a path and a git revision. Use ./$ambiguous for the path or --changed=$ambiguous^0 for the revision.")
+    }
+    let paths: Vec<str> = []
+    for file in files {
+        let name = std.path.relative(tree.repo.root, file)
+        if name.is_empty() || name == ".." || name.starts_with("../") || std.path.is_abs(name) { continue }
+        paths.push(name)
+    }
+    let commit = snapshot(tree.repo, revision, paths)
+    if !commit.problem.is_empty() { return selection_error("--changed: ${commit.problem}") }
+    let index = visible_paths(tree.repo, paths)
+    if !index.problem.is_empty() { return selection_error("--changed: ${index.problem}") }
+    let attributes: Map<str, str> = Map.new()
+    let result = Selection { paths: Set.new() }
+    for name in paths {
+        if index.untracked.contains(name) || (index.tracked.contains(name) && !commit.entries.contains(name)) {
+            let _ = result.paths.insert(std.path.join(tree.repo.root, name))
+        } else if index.tracked.contains(name) {
+            let .Some(entry) = commit.entries.get_view(name) else { continue }
+            check_worktree(tree, name, entry, mut attributes, mut result)
+            if !result.problem.is_empty() { return selection_error(result.problem) }
+        }
+    }
+    result
+}

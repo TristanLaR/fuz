@@ -1,0 +1,213 @@
+namespace sweep
+
+// File-wide rules cannot be run on each expression. For example, a string
+// interpolation is never a second file needing its own magic comment.
+priv fn in_expression(code: str) -> bool {
+    if code.starts_with("Metrics/") || code.starts_with("Gemspec/") ||
+        code.starts_with("Bundler/") || code.starts_with("Migration/") { return false }
+    if code.starts_with("Layout/") {
+        return code.starts_with("Layout/Space") || code == "Layout/ExtraSpacing" ||
+               code == "Layout/ClosingParenthesisIndentation" ||
+               (code.starts_with("Layout/Multiline") && code.ends_with("BraceLayout"))
+    }
+    match code {
+        "Style/FrozenStringLiteralComment" | "Style/StringLiterals" | "Style/Encoding"
+        | "Style/Documentation" | "Style/CommentedKeyword" | "Style/Copyright"
+        | "Style/OneClassPerFile" | "Naming/FileName" | "Lint/EmptyFile"
+        | "Lint/ScriptPermission" | "Lint/OutOfRangeRegexpRef"
+        | "Lint/UnusedBlockArgument" | "Lint/UnusedMethodArgument" | "Lint/UselessAssignment"
+        | "Lint/TopLevelReturnWithArgument" | "Lint/MissingCopEnableDirective" => false,
+        _ => true,
+    }
+}
+
+priv fn shift_diagnostic(mut d: Diagnostic, offset: u64) {
+    d.start += offset
+    d.end += offset
+    for i in 0..d.parts.len() {
+        d.parts[i].start += offset
+        d.parts[i].end += offset
+    }
+    if d.edit is .Some(edit) {
+        let shifted = edit.clone()
+        shifted.start += offset
+        shifted.end += offset
+        d.edit = .Some(move shifted)
+    }
+}
+
+// A closing delimiter moved before a trailing comment must take the
+// physical line's suffix with it. Leaving the quote behind comments it
+// out. Keep the fix unavailable when that would add text to a literal
+// which continues on the following line.
+priv fn fragment_closing_comment(ctx: RuleContext, span: sweep.mainspring.Span, mut d: Diagnostic) {
+    if !d.code.ends_with("BraceLayout") { return }
+    let .Some(edit) = d.edit else { return }
+    if edit.end != span.end || edit.start >= d.start || edit.end < d.end ||
+        !edit.replacement.contains("#") || !ctx.source[edit.start..d.start].contains("#") { return }
+    let line_end = span.end
+    while line_end < ctx.source.len() && ctx.source.byte(line_end) != '\n' &&
+        ctx.source.byte(line_end) != '\r' { line_end += 1 }
+    let at = ctx.syntax.token_at(span.start)
+    let tail = ctx.source[d.start..edit.end]
+    if at == 0 || ctx.syntax.tokens[at - 1].span.end > line_end ||
+        !edit.replacement.starts_with(tail) || !d.parts.is_empty() {
+        d.edit = .None
+        d.parts = []
+        return
+    }
+    let moved = edit.clone()
+    moved.end = line_end
+    moved.replacement = "$tail${ctx.source[edit.end..line_end]}${edit.replacement[tail.len()..]}"
+    d.edit = .Some(move moved)
+}
+
+priv fn fragment_position(ctx: RuleContext, start: u64, mut inner: RuleContext) {
+    if !inner.source.contains("\n") { return }
+    let line = start
+    while line > 0 && ctx.source.byte(line - 1) != '\n' { line -= 1 }
+    inner.fragment_column = std.text.char_count(ctx.source[line..start])
+    let before = line
+    while before < start && is_directive_space(ctx.source.byte(before)) { before += 1 }
+    inner.fragment_indent = before - line
+    // RuboCop's alignment corrector protects delimited strings and
+    // heredocs. An interpolation in a regexp remains correctable.
+    let next = ctx.syntax.token_at(start)
+    if next > 0 {
+        let container = ctx.syntax.tokens[next - 1]
+        inner.fragment_in_string = !container.text.starts_with("/") && !container.text.starts_with("%r")
+    }
+}
+
+// Validate the entire document before running any rules. A malformed
+// interpolation must also prevent edits to the surrounding source.
+priv fn fragment_errors(ctx: RuleContext) -> Vec<Diagnostic> {
+    let errors: Vec<Diagnostic> = []
+    let syntax_only = ctx.rubocop || (ctx.selected.len() == 1 && ctx.enabled("Lint/Syntax"))
+    for child in ctx.fragments {
+        if child.syntax.issues.is_empty() { continue }
+        let span = child.span
+        if syntax_only && !ctx.syntax.version.at_least(3, 3) &&
+            !child.syntax.issues[0].unsupported && span.end < ctx.source.len() && ctx.source.byte(span.end) == '}' &&
+            (child.syntax.stopped_at is .Some(at) && at.start == span.end - span.start) {
+            errors.push(syntax_finding(ctx, "unexpected token tSTRING_DEND", span.end, span.end + 1))
+            continue
+        }
+        if syntax_only && !ctx.syntax.version.at_least(3, 3) {
+            let inner = RuleContext { file: ctx.file.clone(), source: ctx.source[span.start..span.end].clone(),
+                                      syntax: child.syntax.clone(), selected: ctx.selected.clone(),
+                                      options: ctx.options.clone() }
+            let issues = incomplete_syntax(inner)
+            for d in move issues {
+                shift_diagnostic(mut d, span.start)
+                errors.push(move d)
+            }
+            continue
+        }
+        let raw = parse_diagnostics(child.syntax)
+        for d in move raw {
+            shift_diagnostic(mut d, span.start)
+            if syntax_only && d.code == "SyntaxError" {
+                // Each embedded stream stops immediately before the brace.
+                // The full Ruby stream sees that brace instead of EOF.
+                let prefix = "unexpected end-of-input"
+                if d.start == span.end && span.end < ctx.source.len() &&
+                    ctx.source.byte(span.end) == '}' && d.message.starts_with(prefix) {
+                    d.message = "unexpected '}'${d.message[prefix.len()..]}"
+                }
+                errors.push(syntax_finding(ctx, d.message, d.start, d.end))
+            } else { errors.push(d) }
+        }
+    }
+    if errors.len() > 1 { errors.sort_by(diagnostic_order) }
+    errors
+}
+
+// A string interpolation has a separate expression tree. Preserve
+// enclosing calls written without a dot for SafeNavigation's ancestor
+// check. Logical operators have no OperatorCall and do not count.
+priv fn fragment_in_non_dot_send(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    for op in ctx.syntax.operators {
+        if op.span.start <= span.start && op.span.end >= span.end { return true }
+    }
+    for call in ctx.syntax.calls {
+        if call.span.start > span.start || call.span.end < span.end { continue }
+        if call.kind is .Index { return true }
+        if call.operator is .Some(dot) && ctx.text(dot) != "::" { continue }
+        if call.receiver.is_none() && (ctx.text(call.selector) == "super" || ctx.text(call.selector) == "yield") { continue }
+        for arg in call.arguments {
+            if arg.start <= span.start && arg.end >= span.end { return true }
+        }
+    }
+    false
+}
+
+priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives: bool,
+                        mut raw: Vec<Diagnostic>) {
+    if ctx.syntax.interpolations.is_empty() { return }
+    let selected: Set<str> = Set.new()
+    let groups: Set<str> = Set.new()
+    for code in ctx.selected.items_view() {
+        if !in_expression(code) { continue }
+        let _ = selected.insert(code.clone())
+        if registry.groups.get_view(code) is .Some(group) { let _ = groups.insert(group.to_owned()) }
+    }
+    for child in ctx.fragments {
+        let span = child.span
+        if selected.is_empty() { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: ctx.source[span.start..span.end].clone(),
+                                  syntax: child.syntax.clone(), correcting: ctx.correcting,
+                                  selected: selected.clone(), options: ctx.options.clone() }
+        inner.options.insert("Sweep.Interpolation", ["true"])
+        if child.in_string { inner.options.insert("Sweep.InString", ["true"]) }
+        if inner.enabled("Style/SafeNavigation") && fragment_in_non_dot_send(ctx, span) {
+            inner.options.insert("Sweep.InNonDotSend", ["true"])
+        }
+        if inner.enabled("Layout/ClosingParenthesisIndentation") { fragment_position(ctx, span.start, mut inner) }
+        let ds: Vec<Diagnostic> = []
+        if inner.enabled(DUPLICATE_HASH_KEY) { check_duplicate_keys(inner, mut ds) }
+        run_groups(inner, groups, mut ds)
+        run_indexed(inner, registry, groups, mut ds)
+        let switches = if ignore_directives { [] } else { collect_switches(inner) }
+        let cache: Map<str, Vec<Disabled>> = Map.new()
+        let used: Set<u64> = Set.new()
+        for d in move ds {
+            if !inner.enabled(d.code) || hidden_by(inner, mut d, switches, mut cache, mut used) { continue }
+            if !valid_offsets(inner.source, d.start, d.end) {
+                raw.push(Diagnostic.new("InternalError", "invalid interpolation range from ${d.code}", span.start, span.end))
+                continue
+            }
+            if d.edit is .Some(edit) {
+                if !valid_offsets(inner.source, edit.start, edit.end) {
+                    raw.push(Diagnostic.new("InternalError", "invalid interpolation edit from ${d.code}", span.start, span.end))
+                    continue
+                }
+            }
+            shift_diagnostic(mut d, span.start)
+            fragment_closing_comment(ctx, span, mut d)
+            raw.push(d)
+        }
+    }
+}
+
+test "duplicate hash keys in nested interpolations point to the original file" {
+    let source = r####"message = "é#{format("#{ { a: 1, a: 2 } }")}""####
+    let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY])
+    let items = analyze_context(move ctx, build_registry(), Set.new(), false)
+    assert items.len() == 1 && items[0].code == DUPLICATE_HASH_KEY
+    assert source[items[0].start..items[0].end] == "a"
+    assert items[0].start == (source.find("a: 2") ?? 0)
+}
+
+test "a malformed expression in a well terminated string is incomplete" {
+    let source = r###"answer = "value: #{ 1 + }""###
+    let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY])
+    let items = analyze_context(move ctx, build_registry(), Set.new(), false)
+    assert items.any(is_error_diagnostic)
+}
+
+test "literal-looking Ruby and disabled interpolations do not leak findings" {
+    let source = r###"x = "{ a: 1, a: 2 } #{ { k: 1, k: 2 } }" # rubocop:disable Lint/DuplicateHashKey"###
+    let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY])
+    assert analyze_context(move ctx, build_registry(), Set.new(), false).is_empty()
+}

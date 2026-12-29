@@ -1,0 +1,389 @@
+namespace sweep
+
+priv fn validate_selectors(registry: Registry, selectors: Vec<str>, patterns: bool) -> Option<str> {
+    for rule in selectors {
+        if patterns && rule.contains("*") { continue }
+        if !known_selector(registry, rule) { return .Some("unsupported rule: $rule") }
+    }
+    .None
+}
+
+priv fn validate_rules(rules: Vec<str>) -> Option<str> {
+    validate_selectors(build_registry(), rules, false)
+}
+
+priv fn inspect_target(target: Target, project: Project, registry: Registry, opts: CheckOptions, plan: CachePlan)
+    -> CheckedFile needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try { read_source_bytes(target.file, opts.stdin)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = std.sys.IoKind.message(kind)
+            return failed_file(target.file, "IOError", "cannot read file: ${target.file}: $reason")
+        },
+    }
+    let directive = sweep.mainspring.encoding_directive(raw)
+    let source = try { sweep.mainspring.decode_source(raw, directive)? } catch {
+        sweep.mainspring.ParseIssue { message, unsupported, .. } => {
+            let code = if opts.rubocop && !unsupported { "Lint/Syntax" } else { "EncodingError" }
+            return failed_file(target.file, code, message)
+        },
+    }
+    let policy = policy_for(project, target.absolute, registry, opts)
+    if opts.stdin {
+        let overlay = inspect_overlay(target.file, target.absolute, move source, registry, project, policy, opts.fixes)
+        if opts.fixes is .None || opts.dry_run || opts.diff { return overlay }
+        return prepare_write(move overlay, move raw, directive, true)
+    }
+    if policy.selected.contains("Lint/ScriptPermission") {
+        let stat = std.sys.Fs.lstat(target.file) ?? return failed_file(target.file, "IOError", "cannot stat file")
+        let mode = stat.mode & 0o777
+        policy.options.insert("Sweep.FileMode", ["$mode"])
+    }
+    let slot = ResultSlot {}
+    if cache_read(plan, target, policy, opts.engine_identity, source, mut slot) is .Some(diagnostics) {
+        if opts.debug { let _ = std.sys.Stdio.write_err_bytes("Cache hit: ${target.file}\n") ?? () }
+        return CheckedFile { file: target.file.clone(), source: move source, diagnostics }
+    }
+    if opts.debug && plan.limit > 0 { let _ = std.sys.Stdio.write_err_bytes("Cache miss: ${target.file}\n") ?? () }
+    let result = inspect_source(target.file, move source, registry, policy, opts.fixes)
+    cache_store(slot, result)
+    if policy.options.contains("Sweep.FileMode") && (opts.fixes is .Safe | .Unsafe) && !is_incomplete(result) {
+        project_script_mode(mut result, policy, opts.fixes)
+    }
+    prepare_write(move result, move raw, directive, false)
+}
+
+// Workers share only the resolved policy, cache plans and immutable index.
+// Their results retain target order. All source writes and report limits are
+// applied on the caller after every inspection has finished.
+priv fn inspect_files(ws: Workspace, registry: Registry, opts: CheckOptions, plans: Map<str, CachePlan>)
+    -> Vec<CheckedFile> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(ws.targets, 1) { (target: Target) -> CheckedFile =>
+        let .Some(project) = ws.projects.get_view(target.config) else {
+            return failed_file(target.file, "InternalError", "cannot resolve file configuration")
+        }
+        let .Some(plan) = plans.get_view(target.config) else {
+            return failed_file(target.file, "InternalError", "cannot resolve cache policy")
+        }
+        inspect_target(target, project, registry, opts, plan)
+    }
+}
+
+// RuboCop starts formatters with the full target count, then finishes only
+// files preceding the missing argument. Never route partial reports to disk.
+priv fn missing_report(opts: CheckOptions, files: Vec<CheckedFile>, total: u64, path: str, ruby: str) -> Outcome {
+    let result = compatibility_error("Error: No such file or directory: $path")
+    let current = opts.clone()
+    let targets = report_targets(opts)
+    let formats = console_formatters(opts, targets)
+    let totals = FormatTotals {}
+    result.stdout.push(format_file_events(opts, formats, files, "", total, mut totals))
+    for report in targets {
+        if !report.output.is_empty() && report.output != "-" { continue }
+        current.format = report.format
+        if !formats.is_empty() && file_formatter(current.format) {
+            result.stdout.push(format_finish(current, files, "", totals))
+        } else {
+            let rendered = render_results(current, files, false, total, 2, ruby)
+            result.stdout.push(rendered.stdout)
+        }
+    }
+    result
+}
+
+priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOptions) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let phase = TodoPhase {}
+    let second: Option<Workspace> = .None
+    if opts.command is .Todo && opts.rubocop {
+        phase.reason = todo_skip_reason(original, opts)
+        if phase.reason.is_empty() {
+            second = .Some(todo_first_pass(original, registry, opts, mut phase))
+            for file in phase.files {
+                if is_incomplete(file) { return render_reports(opts, original, phase.files, 2, opts.target_ruby) }
+            }
+        }
+    }
+    let ws: view Workspace = if second is .Some(updated) { updated } else { original }
+    let files: Vec<CheckedFile> = []
+    let limit = ReportLimit { counts: Map.new() }
+    let status: u8 = 0
+    let invalid = false
+    let pending = false
+    let ruby = opts.target_ruby.clone()
+    let plans: Map<str, CachePlan> = Map.new()
+    for key in ws.projects.keys_view() {
+        let .Some(project) = ws.projects.get_view(key) else { continue }
+        plans.insert(key.clone(), cache_plan(project, opts))
+    }
+    let concurrent = opts.parallel && ws.targets.len() > 1 && !opts.stdin && !opts.fail_fast && !opts.debug
+    if concurrent { files = inspect_files(ws, registry, opts, plans) }
+    for index in 0..ws.targets.len() {
+        let target = ws.targets[index]
+        if ws.missing_argument is .Some(stop) && target.argument >= stop { break }
+        let .Some(project) = ws.projects.get_view(target.config) else {
+            return error_outcome(opts.format, target.file, "InternalError", "cannot resolve file configuration")
+        }
+        if !concurrent {
+            let .Some(plan) = plans.get_view(target.config) else {
+                return error_outcome(opts.format, target.file, "InternalError", "cannot resolve cache policy")
+            }
+            files.push(inspect_target(target, project, registry, opts, plan))
+        }
+        if ruby.is_empty() { ruby = setting(project.options, "AllCops.TargetRubyVersion", "2.7") }
+        pending = pending || files[index].updated.is_some()
+        for i in 0..files[index].diagnostics.len() {
+            if files[index].diagnostics[i].code != "Lint/Syntax" { continue }
+            invalid = true
+            // A fatal parse error must not vanish behind a display filter.
+            if opts.diff || opts.fix_only || opts.command is .Todo ||
+                !reportable(files[index].diagnostics[i], opts, project.fail_level) {
+                files[index].diagnostics[i].code = "SyntaxError"
+                files[index].diagnostics[i].severity = "error"
+            }
+        }
+        status = std.num.max(status, file_status(files[index], opts, project.fail_level))
+        filter_report(mut files[index].corrected, opts, project.fail_level, mut limit)
+        filter_report(mut files[index].diagnostics, opts, project.fail_level, mut limit)
+        annotate_findings(mut files[index].diagnostics, project, opts)
+        annotate_findings(mut files[index].corrected, project, opts)
+        if status != 0 && opts.fail_fast { break }
+    }
+    if ws.missing_argument.is_some() {
+        return missing_report(opts, files, ws.targets.len() + 1, absolute_path(ws.cwd, ws.errors[0].file), ruby)
+    }
+    if opts.command is .Todo && status != 2 { return route_output(opts, generate_todo(ws, opts, files, phase)) }
+    let writes = !(opts.fixes is .None) && !opts.stdin && !opts.dry_run && !opts.diff
+    // A single-file compatibility report can describe a syntax offense.
+    // A project rewrite cannot commit partial edits around a broken file.
+    if writes && invalid && pending { status = 2 }
+    if writes && status == 2 {
+        // No writes on a partial project scan. Discard projected corrections.
+        for i in 0..files.len() {
+            if files[i].updated.is_some() {
+                files[i] = failed_file(files[i].file, "CorrectionError", "changes withheld because the check was incomplete")
+            }
+        }
+    } else if writes {
+        for i in 0..files.len() {
+            if store_source(files[i]) is .Some(problem) {
+                files[i] = failed_file(files[i].file, "IOError", problem)
+                status = 2
+            }
+        }
+    }
+    let outcome = render_reports(opts, ws, files, status, ruby)
+    outcome.stderr.push(limit_warning(limit, opts.max_offenses))
+    for warning in ws.warnings { outcome.stderr.push(warning) }
+    outcome
+}
+
+priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let registry = build_registry()
+    let cwd = std.sys.Fs.resolve(".") ?? return error_outcome(opts.format, opts.file, "IOError", "cannot resolve working directory")
+    if opts.command is .Init { return init_project(opts, cwd) }
+    if opts.rubocop && !opts.config.is_empty() {
+        let path = absolute_path(cwd, opts.config)
+        try {
+            let _ = std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { return compatibility_error("Configuration file not found: $path") }
+            },
+        }
+    }
+    if opts.force_default && !opts.config.is_empty() {
+        // RuboCop validates -c before applying the default configuration.
+        let path = absolute_path(cwd, opts.config)
+        let explicit = load_project(path, cwd, registry, opts)
+        if !explicit.issues.is_empty() {
+            return error_outcome(opts.format, path, "ConfigurationError", std.text.join(explicit.issues, "\n"))
+        }
+    }
+    if !(opts.command is .DocsUrl | .Explain) {
+        if validate_selectors(registry, opts.rules, opts.command is .ShowCops) is .Some(problem) {
+            return selector_error(opts, registry, cwd, problem)
+        }
+    }
+    if validate_selectors(registry, opts.except, false) is .Some(problem) {
+        return selector_error(opts, registry, cwd, problem)
+    }
+    if opts.command is .ShowCops | .Explain | .DocsUrl | .ListEnabled {
+        let base = if opts.command is .ListEnabled { absolute_path(cwd, opts.file) } else { cwd.clone() }
+        let path = if opts.isolated { "" } else if !opts.config.is_empty() { absolute_path(cwd, opts.config) }
+                   else { sweep.discovery.nearest_config(base) ?? "" }
+        let p = load_project(path, cwd, registry, opts)
+        if !p.issues.is_empty() {
+            return error_outcome(opts.format, path, "ConfigurationError", std.text.join(p.issues, "\n"))
+        }
+        let result = match opts.command {
+            .Explain | .DocsUrl => explain_rules(opts, registry, p, cwd, opts.command is .DocsUrl),
+            .ListEnabled => list_enabled_rules(opts, registry, p),
+            _ => show_rules(opts, registry, p, cwd),
+        }
+        if !opts.output.is_empty() {
+            let ws = Workspace { cwd: cwd.clone(), projects: Map.new(), directories: Map.new() }
+            ws.projects.insert(path.clone(), move p)
+            if check_output_path(opts, ws) is .Some(problem) {
+                return error_outcome(opts.format, opts.file, "IOError", problem)
+            }
+        }
+        return route_output(opts, move result)
+    }
+    if !(opts.command is .ListFiles | .ShowSettings) {
+        for name in opts.rules {
+            if registry.cops.contains(name) && !registry.groups.contains(name) && !selected_by(name, opts.except) {
+                return error_outcome(opts.format, opts.file, "UnsupportedRule", "no native implementation for $name")
+            }
+        }
+    }
+    let ws = find_targets(opts, registry, cwd)
+    if opts.rubocop && opts.parallel_explicit && opts.parallel && !opts.fail_fast &&
+        !(opts.cache_explicit && !opts.cache) {
+        // Explicit parallelism is checked against the configuration for
+        // the working directory, including when inspecting nested trees.
+        let path = if opts.isolated { "" } else if !opts.config.is_empty() { absolute_path(cwd, opts.config) }
+            else { sweep.discovery.nearest_config(cwd) ?? "" }
+        let enabled = if ws.projects.get_view(path) is .Some(project) {
+            setting(project.options, "AllCops.UseCache", "true") == "true"
+        } else {
+            let project = load_project(path, cwd, registry, opts)
+            setting(project.options, "AllCops.UseCache", "true") == "true"
+        }
+        if !enabled {
+            return compatibility_error("-P/--parallel uses caching to speed up execution, so combining with AllCops: UseCache: false is not allowed.")
+        }
+    }
+    let partial = ws.errors.len() == 1 && ws.missing_argument.is_some() && opts.command is .Check
+    if !ws.errors.is_empty() && !partial {
+        if opts.rubocop && ws.errors.len() == 1 && ws.missing_argument.is_some() {
+            let path = absolute_path(cwd, ws.errors[0].file)
+            return compatibility_error("Error: No such file or directory: $path")
+        }
+        return render_results(opts, ws.errors, ws.errors.len() == 1, ws.errors.len(), 2, opts.target_ruby)
+    }
+    if !partial && !(opts.rubocop && opts.command is .ListFiles) {
+        if check_output_path(opts, ws) is .Some(problem) {
+            return error_outcome(opts.format, opts.file, "IOError", problem)
+        }
+    }
+    if !opts.stdin && !(opts.command is .ListFiles | .ShowSettings) {
+        for key in ws.projects.keys_view() {
+            let .Some(project) = ws.projects.get_view(key) else { continue }
+            if prepare_project_index(project, mut registry, "", "") is .Some(problem) {
+                return error_outcome(opts.format, opts.file, "ProjectIndexError", problem)
+            }
+        }
+    }
+    let pending = pending_warning(opts, registry, ws)
+    if opts.command is .ListFiles | .ShowSettings {
+        let listing = list_targets(ws, registry, opts)
+        if !pending.is_empty() { listing.stderr = "$pending${listing.stderr}" }
+        if opts.rubocop && opts.command is .ListFiles { return listing }
+        return route_output(opts, move listing)
+    }
+    let active = opts.clone()
+    if partial {
+        active.parallel = false
+        active.cache = false
+    }
+    if !ws.targets.is_empty() {
+        if ws.projects.get_view(ws.targets[0].config) is .Some(first) {
+            if active.rubocop && !active.explicit_format {
+                let name = setting(first.options, "AllCops.DefaultFormatter", "progress")
+                active.format = format_named(name, true) ?? return error_outcome(opts.format, opts.file, "ConfigurationError", "unknown formatter: $name")
+            }
+            if !active.names_explicit && !active.debug {
+                active.display_names = setting(first.options, "AllCops.DisplayCopNames", "true") == "true"
+            }
+        }
+    }
+    if active.rubocop && !active.names_explicit && !active.debug && active.json_without_names {
+        active.display_names = false
+    }
+    let ignored: Vec<str> = []
+    if active.parallel && active.parallel_explicit {
+        if active.fail_fast { ignored.push("-F/--fail-fast") }
+        if active.rubocop && active.cache_explicit && !active.cache { ignored.push("--cache false") }
+        if !ignored.is_empty() { active.parallel = false }
+    }
+    let checked = check_workspace(ws, registry, active)
+    if active.rubocop {
+        let warnings = selector_warnings(registry, active.rules, "--only")
+        warnings.push(selector_warnings(registry, active.except, "--except"))
+        if !warnings.is_empty() { checked.stderr = "$warnings${checked.stderr}" }
+    }
+    if !ignored.is_empty() {
+        let conflicts = std.text.join(ignored, ", ")
+        checked.stderr = "-P/--parallel is being ignored because it is not compatible with $conflicts.\n${checked.stderr}"
+    }
+    if !pending.is_empty() { checked.stderr = "$pending${checked.stderr}" }
+    if opts.audit_todo && checked.exit_code != 2 { audit_todo(opts, cwd, registry, mut checked) }
+    checked
+}
+
+priv fn run(original: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    if default_arguments(original, mut args) is .Some(problem) {
+        return write_outcome(compatibility_error(problem))
+    }
+    let outcome = match parse(args) {
+        .Help => Outcome { exit_code: 0, stdout: help_text() },
+        .Version => Outcome { exit_code: 0, stdout: version_text() },
+        .VerboseVersion => Outcome { exit_code: 0, stdout: "sweep 0.1.0 (native Blood, Mainspring parser, RuboCop $RUBOCOP_VERSION compatibility target)\n" },
+        .Invalid { message, format, file } => {
+            if compatibility_invocation(args) { option_error(message) }
+            else { error_outcome(format, file, "UsageError", message) }
+        },
+        .Check(opts) => {
+            if !opts.isolated { opts.database = rails_url_database(std.os.env("DATABASE_URL") ?? "") }
+            if !opts.isolated && opts.target_ruby.is_empty() {
+                let environment = std.os.env("RUBOCOP_TARGET_RUBY_VERSION") ?? ""
+                if !environment.is_empty() { opts.target_ruby = ruby_line_version(environment) ?? environment.clone() }
+            }
+            configure_cache(mut opts)
+            if opts.command is .Clean {
+                cache_clean(opts)
+            } else if opts.command is .Server | .Mcp {
+                let registry = build_registry()
+                if validate_selectors(registry, opts.rules, false) is .Some(problem) {
+                    error_outcome(.Human, opts.file, "UnsupportedRule", problem)
+                } else if validate_selectors(registry, opts.except, false) is .Some(problem) {
+                    error_outcome(.Human, opts.file, "UnsupportedRule", problem)
+                } else {
+                    if opts.command is .Mcp { return serve_mcp(opts, registry) }
+                    return serve(opts, registry)
+                }
+            } else {
+                let timer = std.time.Timer.start()
+                if opts.regenerate {
+                    if restore_todo_options(mut opts, args) is .Some(problem) {
+                        return write_outcome(error_outcome(opts.format, opts.file, "ConfigurationError", problem))
+                    }
+                }
+                if opts.timestamp_enabled && (opts.command is .Todo || opts.format is .AutoGenConf) {
+                    let now = std.sys.Clock.wall()
+                    let date = std.time.local(now) ?? std.time.utc(now)
+                    opts.todo_timestamp = std.time.format_civil(date, "%Y-%m-%d %H:%M:%S")
+                }
+                let result = run_check(opts)
+                if opts.display_time {
+                    let elapsed = elapsed_message(timer.elapsed_ns())
+                    if opts.to_stderr { result.stderr.push(elapsed) } else { result.stdout.push(elapsed) }
+                }
+                result
+            }
+        },
+    }
+    write_outcome(move outcome)
+}
+
+priv fn write_outcome(move outcome: Outcome) -> u8 needs { std.sys.Stdio } {
+    try {
+        if !outcome.stdout.is_empty() { std.sys.Stdio.write_out(outcome.stdout)? }
+        if !outcome.source_bytes.is_empty() { std.sys.Stdio.write_out(outcome.source_bytes)? }
+        if !outcome.stderr.is_empty() { std.sys.Stdio.write_err_bytes(outcome.stderr)? }
+        outcome.exit_code
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}

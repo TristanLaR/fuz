@@ -1,0 +1,238 @@
+# Sweep
+
+Fuz is a Ruby linter and formatter. It runs as one native
+Blood executable. It reads Ruby source and RuboCop project settings directly.
+No Ruby installation is needed to use the executable.
+
+Sweep targets **RuboCop 1.93.0**. The native registry covers 613 core cops
+and 424 cops from nine bundled extensions. Matching a rule name is only the
+first check. See [compatibility and verification](COMPATIBILITY.md) for
+the comparisons, known differences, and runtime limits.
+
+## Check a file
+
+[Build the executable](#develop) and run it from the package root. Use
+`--only` when you want to check a single rule.
+
+```sh
+./sweep check settings.rb
+./sweep check --only Lint/DuplicateHashKey settings.rb
+./sweep check --only Lint/DuplicateHashKey --format json settings.rb
+```
+
+For `{ timeout: 5, timeout: 30 }` the second command reports the second key.
+
+```text
+settings.rb:1:15: warning: Lint/DuplicateHashKey: Duplicated key in hash literal.
+  { timeout: 5, timeout: 30 }
+                ^^^^^^^
+```
+
+`timeout:` and `:timeout =>` name the same symbol. `"timeout" =>` is a
+string key. Each nested hash has its own keys. The label separator falls
+outside the diagnostic range.
+
+## Inspect a project
+
+```sh
+./sweep check .
+./sweep check --changed --format json-lines
+./sweep check --show-settings lib/user.rb --format json
+./sweep check --list-target-files lib
+./sweep rule Lint/DuplicateHashKey
+./sweep rubocop --only Lint,Layout --format json lib
+```
+
+`check` uses concise human output by default. Passing `rubocop` or omitting
+the subcommand selects RuboCop-style options and reports. A project scan
+discovers configuration for each path, applies file filters, and can check
+files concurrently. Use `--no-cache` to bypass the result cache and
+`--no-parallel` to run serially. For a one-off CI check with no persisted
+cache, `--no-cache` can save the cost of writing results. See the
+[release measurements](COMPATIBILITY.md#release-timings).
+
+`--changed` reads the local Git repository and includes untracked source
+files. `--changed=REVISION` changes the base.
+
+Use the project's `.rubocop.yml` to set the target Ruby version, enable
+bundled extensions, exclude files, or override individual cops.
+
+```yaml
+plugins:
+  - rubocop-rails
+
+AllCops:
+  TargetRubyVersion: 3.4
+  NewCops: disable
+
+Layout/LineLength:
+  Max: 100
+
+Lint/DuplicateHashKey:
+  Enabled: true
+```
+
+Use `--config PATH` to select a configuration or `--isolated` to ignore
+the project's settings. `--only` and `--except` accept comma-separated
+names or departments. `--explain NAME` shows rule examples and settings.
+
+A trailing `# rubocop:disable Lint/DuplicateHashKey` suppresses a finding
+on that line. A standalone directive covers subsequent lines until the
+matching `# rubocop:enable Lint/DuplicateHashKey`. Sweep also recognizes
+`todo`, next-statement directives, and `push`/`pop`. Use
+`--display-suppressed` to inspect suppressed findings.
+
+## Preview or apply changes
+
+```sh
+./sweep check --diff lib
+./sweep check --fix lib
+./sweep rubocop -A lib
+./sweep format --check lib
+./sweep format --diff lib
+./sweep format lib
+```
+
+`--diff` and `format --check` leave files untouched. `--fix` or `-a` applies
+safe corrections. **`-A` includes unsafe corrections** that can change
+behavior. Review these in version control. `format` without a preview flag
+applies layout corrections. Some findings have no automatic fix.
+
+Sweep treats removing `self.` as unsafe when the bare name could read
+a local variable instead of calling the method. In Ruby 3.4 it also
+preserves `self.it` when removing the receiver would make a block with
+explicit parameters invalid.
+
+Sweep reparses after each batch of edits. An incomplete scan, invalid
+rewritten source, or a correction cycle prevents a successful write.
+For a gradual rollout, `--auto-gen-config` and `--regenerate-todo` manage
+RuboCop TODO exclusions. These commands write project configuration.
+
+## Editors and coding agents
+
+Read an unsaved buffer under its intended project path with `--stdin`.
+
+```sh
+printf '%s\n' '{ timeout: 5, timeout: 30 }' |
+  ./sweep check --stdin settings.rb --only Lint/DuplicateHashKey --format json
+```
+
+The native single-document response uses one-based lines and Unicode
+character columns. The end position is exclusive.
+
+```json
+{
+  "file": "settings.rb",
+  "complete": true,
+  "diagnostics": [
+    {
+      "code": "Lint/DuplicateHashKey",
+      "severity": "warning",
+      "message": "Duplicated key in hash literal.",
+      "start": { "line": 1, "column": 15 },
+      "end": { "line": 1, "column": 22 }
+    }
+  ]
+}
+```
+
+Use `--format json-lines` for one document per line in a project.
+`sweep rubocop --format json` emits `metadata`, `files` and `summary`
+with RuboCop's inclusive `last_column`. The metadata identifies Sweep.
+Check the process status as well as the report. A partial result can
+contain useful findings.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | The check completed and no remaining finding reached the failure threshold. |
+| 1 | Findings reached the threshold, or a format check found changes. |
+| 2 | An error or unsupported input prevented a complete check. |
+
+A native document is clean when `complete` is true and `diagnostics` is
+empty. With `--only Lint/Syntax`, a recognized syntax error is itself a
+finding. An ordinary lint run on malformed code reports an incomplete check.
+
+`sweep server` starts the foreground language server over stdio.
+`sweep --lsp` selects the RuboCop-compatible protocol. `sweep --mcp`
+serves inspection, explanation and correction requests over stdio. An MCP
+correction previews the change unless the request explicitly sets
+`apply: true`.
+
+## Runtime
+
+Keep all production logic in Blood, including Ruby parsing, configuration,
+rules, fixes, formatting and diagnostics. Ship a single native process
+using the Blood runtime and platform system libraries. It must work without
+a VM, subprocess, daemon, foreign parser or Ruby launcher. A future gem
+should install the native executable directly.
+
+[Mainspring](mainspring/parser.blood) is the reusable Ruby syntax layer.
+`sweep.mainspring.parse_ruby(source)` returns
+[tokens and syntax](mainspring/syntax.blood) with zero-based, end-exclusive
+byte ranges in the UTF-8 text passed to the parser. The token stream
+preserves whitespace, comments and unparsed input. Sweep owns file
+discovery, rule policy, suppressions and rendering.
+
+[Mainspring's source decoder](mainspring/encoding.blood) reads an encoding
+comment on the first line, or the second after a shebang. An initial UTF-8
+BOM takes precedence. The CLI accepts UTF-8, US-ASCII, ASCII-8BIT and
+[53 single-byte code pages](mainspring/encoding_tables.blood), plus
+[20 multibyte encodings](benchmarks/compatibility/multibyte_tables.rb).
+These include Shift_JIS, Windows-31J, EUC-JP, GBK, GB18030, Big5 and EUC-KR.
+The native decoder accepts only mappings that round-trip without losing
+bytes. It validates the entire file, including the `__END__` data section.
+Corrections preserve the declared encoding and the original data section.
+Unsupported encodings, lossy mappings and unrepresentable edits produce an
+incomplete result. Open editor documents and inline MCP requests already
+supply Unicode text.
+
+Treat source and configuration as data. Never execute project code or
+fall back to a Ruby parser or RuboCop at runtime. Unknown extensions,
+unsupported syntax and dynamic configuration that Sweep cannot resolve must
+produce explicit errors. The development-only comparison tools live under
+[benchmarks](benchmarks/).
+
+## Develop
+
+Use Blood 0.0.19. On macOS with the standalone Command Line Tools wrapper,
+set the compiler before testing or building.
+
+```sh
+export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
+blood check
+blood test
+blood lint
+blood build --release -o sweep
+./sweep --help
+```
+
+The black-box test driver uses Ruby with Minitest. It copies the executable
+into a temporary directory and runs it with an empty `PATH`. It does not
+need the reference gems.
+
+```sh
+ruby tests/cli.rb
+ruby tests/multibyte.rb
+```
+
+When adding or renaming a rule group, regenerate
+[the dispatcher](rules/groups.blood) with
+`ruby benchmarks/compatibility/register.rb` before rebuilding.
+
+## Benchmarks
+
+Use Ruby 3.4 or later and Bundler for the reference commands. The launchers
+keep locked dependencies under `benchmarks/vendor/`. Compare positions,
+messages and exit behavior before comparing speed.
+
+```sh
+./benchmarks/duplicate_hash_key/parity --sweep-bin "$PWD/sweep"
+RUNS=30 ./benchmarks/duplicate_hash_key/bench --sweep-bin "$PWD/sweep" --output /tmp/sweep-single.json
+./benchmarks/compatibility/corpus --eight --sweep-bin "$PWD/sweep"
+SWEEP_BIN="$PWD/sweep" RUNS=20 ./benchmarks/bench > /tmp/sweep-eight.json
+```
+
+The [single-rule workload](benchmarks/duplicate_hash_key/README.md) times
+launch through JSON output and exit. The [original eight-rule baseline](benchmarks/README.md)
+is a separate workload. Save new results to a new file and leave
+[the baseline](benchmarks/baseline.json) unchanged.

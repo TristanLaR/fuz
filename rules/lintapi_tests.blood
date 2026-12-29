@@ -1,0 +1,104 @@
+namespace sweep
+
+priv fn lintapi_diagnostics(source: str, code: str) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, [code.clone()])
+    assert ctx.syntax.issues.is_empty()
+    let rows: Vec<Diagnostic> = []
+    check_lintapi(ctx, mut rows)
+    rows
+}
+
+test "lintapi matches rooted deprecated calls and excludes unrelated receivers" {
+    let source = r#"msg = "é"; ::BigDecimal.new('1'); X::BigDecimal.new(3); big.new(4)"#
+    let rows = lintapi_diagnostics(source, "Lint/BigDecimalNew")
+    assert rows.len() == 1
+    assert source[rows[0].start..rows[0].end] == "new"
+    assert rows[0].edit.is_some()
+    if rows[0].edit is .Some(edit) {
+        assert source[edit.start..edit.end] == "::BigDecimal.new" && edit.replacement == "BigDecimal"
+    }
+    let old = lintapi_diagnostics("File.exists?('x'); ENV.dup; attr(:x, false); iterator?; ENV.clone(1)", "Lint/DeprecatedClassMethods")
+    assert old.len() == 4
+    assert old[2].message == "`attr(:x, false)` is deprecated in favor of `attr_reader :x`."
+    assert old[2].edit.is_some()
+    if old[2].edit is .Some(edit) { assert edit.replacement == "attr_reader(:x)" }
+}
+
+test "lintapi keeps member names and distinct API receivers separate" {
+    let rows = lintapi_diagnostics("Struct.new('name', :size, :age, 'members'); Data.define(:clone)", "Lint/StructNewOverride")
+    assert rows.len() == 2
+    assert rows[0].message == "`:size` member overrides `Struct#size` and it may be unexpected."
+    let data = lintapi_diagnostics("Data.define('members', :id, :with)", "Lint/DataDefineOverride")
+    assert data.len() == 2
+    assert lintapi_diagnostics("rand 1; Kernel.rand(-1); ::Kernel.rand(1.0); prng.rand(1); rand(2)", "Lint/RandOne").len() == 3
+    assert lintapi_diagnostics("URI.encode('x'); u.escape('x'); ::URI.unescape(url)", "Lint/UriEscapeUnescape").len() == 2
+}
+
+test "lintapi indexes and hash constructors use argument syntax" {
+    let source = "cache[item.object_id] = :ok\ncache.key?(x.object_id)\ncache[inc(x.object_id)]"
+    let rows = lintapi_diagnostics(source, "Lint/HashCompareByIdentity")
+    assert rows.len() == 2
+    assert source[rows[0].start..rows[0].end] == "cache[item.object_id] = :ok"
+    assert lintapi_diagnostics("Hash.new([]); Hash.new({}); Hash.new(Array.new); Hash.new(Hash.new)", "Lint/SharedMutableDefault").len() == 4
+    assert lintapi_diagnostics("Hash.new([].freeze); Hash.new { [] }; My::Hash.new({}); Hash.new(capacity: 3)", "Lint/SharedMutableDefault").is_empty()
+    assert lintapi_diagnostics("IO.select([a,b]); IO.select([], [io], [], timeout); IO.select([io], [out])", "Lint/IncompatibleIoSelectWithFiberScheduler").len() == 1
+}
+
+test "lintapi methods and constants are scoped to their actual forms" {
+    let defs = lintapi_diagnostics("def to_json; end\ndef self.to_json(); end\ndef to_json(x); end", "Lint/ToJSON")
+    assert defs.len() == 2 && defs[1].edit.is_some()
+    if defs[1].edit is .Some(e) { assert e.replacement == "*_args" }
+    let refs = lintapi_diagnostics("NIL; ::TRUE; Net::HTTPServerException; My::NIL; x.TRUE; FALSE = 1", "Lint/DeprecatedConstants")
+    assert refs.len() == 3
+    let attrs = lintapi_diagnostics("class X\nattr_accessor :a,\n def run; end\nend", "Lint/TrailingCommaInAttributeDeclaration")
+    assert attrs.len() == 1 && attrs[0].end - attrs[0].start == 1
+    let ssl = lintapi_diagnostics("OpenSSL::Digest::SHA256.new; OpenSSL::Digest.new('SHA256'); user.new", "Lint/DeprecatedOpenSSLConstant")
+    assert ssl.len() == 1 && ssl[0].message == "Use `OpenSSL::Digest.new('SHA256')` instead of `OpenSSL::Digest::SHA256.new`."
+}
+
+test "lintapi atomic file checks require matching path and single guarded action" {
+    let source = "if File.exist?(path)\n File.delete(path)\nend\nFileUtils.mkdir_p(dir) unless Dir.exist?(dir)"
+    let rows = lintapi_diagnostics(source, "Lint/NonAtomicFileOperation")
+    assert rows.len() == 3
+    let clean = "if File.exist?(a)\n File.delete(b)\nend\nif File.exist?(a)\n log(a)\n File.delete(a)\nend"
+    assert lintapi_diagnostics(clean, "Lint/NonAtomicFileOperation").is_empty()
+}
+
+test "lintapi script permissions only apply to on-disk files with shebangs" {
+    let ctx = rule_test_context("#!/usr/bin/env ruby\nrun\n", ["Lint/ScriptPermission"])
+    let rows: Vec<Diagnostic> = []
+    check_lintapi(ctx, mut rows)
+    assert rows.is_empty()
+    ctx.options.insert("Sweep.FileMode", ["493"])
+    check_lintapi(ctx, mut rows)
+    assert rows.is_empty()
+    ctx.options.insert("Sweep.FileMode", ["420"])
+    check_lintapi(ctx, mut rows)
+    assert rows.len() == 1 && rows[0].start == 0 && rows[0].end == 19
+}
+
+test "lintapi limits OpenSSL replacements to the algorithm constructor" {
+    let source = "OpenSSL::Digest::SHA256.new.digest('foo')"
+    let rows = lintapi_diagnostics(source, "Lint/DeprecatedOpenSSLConstant")
+    assert rows.len() == 1
+    assert source[rows[0].start..rows[0].end] == "OpenSSL::Digest::SHA256.new"
+}
+
+test "lintapi guards embedded file operations and preserves comments" {
+    let code = "Lint/NonAtomicFileOperation"
+    let nested = "foo(if File.exist?(p)\n  File.delete(p)\nend, arg)"
+    let rows = lintapi_diagnostics(nested, code)
+    assert rows.len() == 2 && rows[1].edit.is_some()
+    if rows[1].edit is .Some(e) {
+        assert nested[e.start..e.end] == "if File.exist?(p)\n  File.delete(p)\nend"
+        assert e.replacement == "\n  FileUtils.rm_f(p)"
+    }
+    let commented = "foo(if File.exist?(p)\n  File.delete(p) # keep\nend, arg)"
+    let embedded = lintapi_diagnostics(commented, code)
+    assert embedded.len() == 2 && embedded[1].edit.is_none()
+    let guarded = "if File.exist?(p)\n  File.delete(p) # keep\nend"
+    let simple = lintapi_diagnostics(guarded, code)
+    assert simple.len() == 2 && simple[1].edit.is_some()
+    if simple[1].edit is .Some(e) { assert e.replacement == "\n  FileUtils.rm_f(p) # keep\n" }
+    assert lintapi_diagnostics("if File.exist?(p)\n File.delete(p)\nelse\n log(p)\nend", code).is_empty()
+}

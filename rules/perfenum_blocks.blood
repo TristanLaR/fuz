@@ -1,0 +1,592 @@
+namespace sweep
+
+priv fn pe_check_blocks(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    pe_check_case_when_splat(ctx, mut out)
+    pe_check_collection_literal_in_loop(ctx, mut out)
+    pe_check_flat_map(ctx, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// Performance/FlatMap
+// ---------------------------------------------------------------------------
+
+priv const PE_FLATTEN_MULTIPLE: str = " Beware, `flat_map` only flattens 1 level and `flatten` can be used to flatten multiple levels."
+
+priv fn pe_check_flat_map(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/FlatMap"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let allow_bare = ctx.flag(code, "EnabledForFlattenWithoutParams", false)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(outer) { continue }
+        let flatten = ctx.selector(outer).to_owned()
+        if flatten != "flatten" && flatten != "flatten!" { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let .Some(inner_idx) = pe_find_call_receiver(ctx, recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        let method = ctx.selector(inner).to_owned()
+        if method != "map" && method != "collect" { continue }
+        let inner_ok = false
+        if inner.block is .Some(_) {
+            if inner.arguments.is_empty() &&
+                inner.span.start == recv.start && pe_call_full_end(inner) == recv.end {
+                inner_ok = true
+            }
+        } else {
+            if inner.arguments.len() == 1 &&
+                pe_call_is_block_pass(ctx, inner.arguments[0]) &&
+                inner.span == recv {
+                inner_ok = true
+            }
+        }
+        if !inner_ok { continue }
+        let level_none = false
+        let level_one = false
+        if outer.arguments.is_empty() {
+            level_none = true
+        } else {
+            let first = outer.arguments[0]
+            let k = pe_literal_kind(ctx, m, first)
+            if k == "nil" {
+                level_none = true
+            } else if k == "int" {
+                if pe_int_literal(ctx, m, first) is .Some(v) {
+                    if v == 1 { level_one = true }
+                }
+            }
+        }
+        if level_none && !allow_bare { continue }
+        if !level_none && !level_one { continue }
+        let start = inner.selector.start
+        let end = outer.span.end
+        let message = "Use `flat_map` instead of `$method...$flatten`."
+        if level_none {
+            message = "Use `flat_map` instead of `$method...$flatten`.$PE_FLATTEN_MULTIPLE"
+            out.push(pe_diag(code, message, start, end))
+            continue
+        }
+        let inner_full_end = pe_call_full_end(inner)
+        let edits: Vec<PeEdit> = []
+        edits.push(pe_seed(inner.selector.start, inner.selector.end, "flat_map", true))
+        edits.push(pe_seed(inner_full_end, outer.span.end, "", true))
+        out.push(pe_combine(ctx, code, message, start, end, edits))
+        let _ = m
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/CollectionLiteralInLoop
+// ---------------------------------------------------------------------------
+
+priv const PE_ENUMERABLE_METHODS: str = " all? any? chain chunk chunk_while collect collect_concat compact count cycle detect drop drop_while each each_cons each_entry each_slice each_with_index each_with_object entries filter filter_map find find_all find_index first flat_map grep grep_v group_by include? inject lazy map max max_by member? min min_by minmax minmax_by none? one? partition reduce reject reverse_each select slice_after slice_before slice_when sort sort_by sum take take_while tally to_a to_h to_set uniq zip "
+
+priv const PE_NONMUTATING_ARRAY_METHODS: str = " & * + - <=> == [] all? any? assoc at bsearch bsearch_index collect combination compact count cycle deconstruct difference dig drop drop_while each each_index empty? eql? fetch filter find_index first flatten hash include? index inspect intersection join last length map max min minmax none? one? pack permutation product rassoc reject repeated_combination repeated_permutation reverse reverse_each rindex rotate sample select shuffle size slice sort sum take take_while to_a to_ary to_h to_s transpose union uniq values_at zip | "
+
+priv const PE_NONMUTATING_HASH_METHODS: str = " < <= == > >= [] any? assoc compact dig each each_key each_pair each_value empty? eql? fetch fetch_values filter flatten has_key? has_value? hash include? inspect invert key key? keys? length member? merge rassoc rehash reject select size slice to_a to_h to_hash to_proc to_s transform_keys transform_values value? values values_at "
+
+priv fn pe_word_member(list: str, name: str) -> bool {
+    list.contains(" $name ")
+}
+
+priv fn pe_loop_method_word(name: str) -> bool {
+    pe_word_member(PE_ENUMERABLE_METHODS, name)
+}
+
+priv fn pe_array_method_word(name: str) -> bool {
+    pe_word_member(PE_ENUMERABLE_METHODS, name) || pe_word_member(PE_NONMUTATING_ARRAY_METHODS, name)
+}
+
+priv fn pe_hash_method_word(name: str) -> bool {
+    pe_word_member(PE_ENUMERABLE_METHODS, name) || pe_word_member(PE_NONMUTATING_HASH_METHODS, name)
+}
+
+// Split the contents of an explicit array/hash literal into top-level element
+// spans. For hashes, pairs are returned as single spans.
+priv fn pe_literal_item_spans(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> Vec<sweep.mainspring.Span> {
+    let out: Vec<sweep.mainspring.Span> = []
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind != "array" && kind != "hash" { return out }
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return out }
+    let tokens = ctx.syntax.tokens
+    if to == from + 1 && tokens[m.sig[from]].kind is .String { return out }
+    let open = pe_tok_text(ctx, m, from)
+    let close = if open == "[" { "]" } else { "}" }
+    if to - from < 2 || pe_tok_text(ctx, m, to - 1) != close { return out }
+    if to - from == 2 { return out }
+    let depth: u64 = 0
+    let start = from + 1
+    let i = from + 1
+    while i < to - 1 {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        else if t == "," && depth == 0 {
+            if i > start {
+                out.push(sweep.mainspring.Span { start: pe_tok_start(ctx, m, start), end: pe_tok_end(ctx, m, i - 1) })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < to - 1 {
+        out.push(sweep.mainspring.Span { start: pe_tok_start(ctx, m, start), end: pe_tok_end(ctx, m, to - 2) })
+    }
+    out
+}
+
+priv fn pe_hash_pair_parts(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> (bool, u64, u64, u64, u64) {
+    // returns (ok, key_start, key_end, value_start, value_end)
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return (false, 0, 0, 0, 0) }
+    if pe_tok_text(ctx, m, from) == "**" { return (false, 0, 0, 0, 0) }
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if t == "=>" {
+                if i <= from || i + 1 >= to { return (false, 0, 0, 0, 0) }
+                return (true,
+                    pe_tok_start(ctx, m, from), pe_tok_end(ctx, m, i - 1),
+                    pe_tok_start(ctx, m, i + 1), pe_tok_end(ctx, m, to - 1))
+            }
+            if t == ":" && i > from {
+                let prev_tok = ctx.syntax.tokens[m.sig[i - 1]]
+                let colon_tok = ctx.syntax.tokens[m.sig[i]]
+                if (prev_tok.kind is .Identifier | .Keyword | .String) &&
+                    prev_tok.span.end == colon_tok.span.start {
+                    if i + 1 >= to { return (false, 0, 0, 0, 0) }
+                    return (true,
+                        prev_tok.span.start, prev_tok.span.end,
+                        pe_tok_start(ctx, m, i + 1), pe_tok_end(ctx, m, to - 1))
+                }
+            }
+        }
+        i += 1
+    }
+    (false, 0, 0, 0, 0)
+}
+
+priv fn pe_recursive_basic_literal(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> bool {
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind == "array" {
+        let (from, to) = pe_span_sig(ctx, m, span)
+        if to == from + 1 && ctx.syntax.tokens[m.sig[from]].kind is .String {
+            let text = ctx.syntax.tokens[m.sig[from]].text
+            if text.starts_with("%w") || text.starts_with("%i") { return true }
+            if text.contains("#{") || text.contains("#@") || text.contains("#$") { return false }
+            return true
+        }
+        if pe_literal_has_splat(ctx, m, span, false) { return false }
+        let items = pe_literal_item_spans(ctx, m, span)
+        for it in items {
+            if !pe_recursive_basic_literal(ctx, m, it) { return false }
+        }
+        return true
+    }
+    if kind == "hash" {
+        if pe_literal_has_splat(ctx, m, span, true) { return false }
+        let items = pe_literal_item_spans(ctx, m, span)
+        for it in items {
+            let (ok, ks, ke, vs, ve) = pe_hash_pair_parts(ctx, m, it)
+            if !ok { return false }
+            if !pe_hash_pair_is_label(ctx, m, it) {
+                if !pe_recursive_basic_literal(ctx, m, sweep.mainspring.Span { start: ks, end: ke }) { return false }
+            }
+            if !pe_recursive_basic_literal(ctx, m, sweep.mainspring.Span { start: vs, end: ve }) { return false }
+        }
+        return true
+    }
+    if kind == "str" || kind == "int" || kind == "float" || kind == "sym" ||
+        kind == "bool" || kind == "nil" { return true }
+    false
+}
+
+priv fn pe_optimized_include_arg(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> bool {
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind == "str" { return true }
+    if kind != "other" { return false }
+    if pe_find_call_exact(ctx, span) is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        if c.kind is .SafeSend || c.kind is .Index || c.kind is .Invoke { return false }
+        if c.block is .Some(_) { return false }
+        if pe_logical_arg_count(ctx, c) != 0 { return false }
+        if c.receiver is .Some(r) { return pe_optimized_include_arg(ctx, m, r) }
+        // Receiverless call with no arguments (send type).
+        return true
+    }
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to != from + 1 { return false }
+    let tok = ctx.syntax.tokens[m.sig[from]]
+    if tok.text == "self" { return true }
+    if tok.kind is .Identifier {
+        if tok.text.is_empty() { return false }
+        if tok.text.starts_with("@@") || tok.text.starts_with("$") { return false }
+        if tok.text.starts_with("@") { return true }
+        let b = tok.text.byte(0)
+        if std.text.is_ascii_upper(b) { return false }
+        return true
+    }
+    false
+}
+
+priv fn pe_in_loop(ctx: RuleContext, m: PeModel, node_span: sweep.mainspring.Span) -> bool {
+    // Keyword loops and post-condition begin loops.
+    for b in ctx.syntax.bodies {
+        let open_pos = ctx.syntax.token_at(b.opener.start)
+        if open_pos >= ctx.syntax.tokens.len() { continue }
+        let opener = ctx.syntax.tokens[open_pos].text
+        if opener == "while" || opener == "until" || opener == "for" {
+            if b.opener.start <= node_span.start && b.closing.end >= node_span.end { return true }
+        }
+        if opener == "begin" {
+            let close_pos = ctx.syntax.token_at(b.closing.start)
+            if close_pos < ctx.syntax.tokens.len() {
+                let next_raw = close_pos + 1
+                let nxt = next_raw
+                while nxt < ctx.syntax.tokens.len() {
+                    let k = ctx.syntax.tokens[nxt].kind
+                    if k is .Whitespace | .Comment | .Newline | .Data { nxt += 1 } else { break }
+                }
+                if nxt < ctx.syntax.tokens.len() {
+                    let t = ctx.syntax.tokens[nxt].text
+                    if t == "while" || t == "until" {
+                        if b.opener.start <= node_span.start && b.closing.end >= node_span.end { return true }
+                    }
+                }
+            }
+        }
+    }
+    // Statement modifier loops.
+    for b in ctx.syntax.bodies {
+        for st in b.statements {
+            if !st.repeated { continue }
+            if st.span.start <= node_span.start && st.span.end >= node_span.end { return true }
+        }
+    }
+    // Block loops: Kernel.loop and Enumerable methods.
+    for call in ctx.syntax.calls {
+        let .Some(block_span) = call.block else { continue }
+        let name = ctx.selector(call).to_owned()
+        if name == "loop" {
+            let kernel_ok = false
+            if call.receiver is .None {
+                kernel_ok = true
+            } else if call.receiver is .Some(r) {
+                kernel_ok = ctx.source[r.start..r.end].trim() == "Kernel"
+            }
+            if kernel_ok && call.arguments.is_empty() &&
+                block_span.start <= node_span.start && block_span.end >= node_span.end {
+                return true
+            }
+            continue
+        }
+        if !pe_loop_method_word(name) { continue }
+        if !(block_span.start <= node_span.start && block_span.end >= node_span.end) { continue }
+        if call.receiver is .Some(r) {
+            if r.start <= node_span.start && r.end >= node_span.end { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn pe_check_collection_literal_in_loop(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/CollectionLiteralInLoop"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let min_size = ctx.number(code, "MinSize", 1)
+    let target = pe_target_version(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        let name = ctx.selector(call).to_owned()
+        if call.kind is .Index { name = "[]" }
+        else if !(call.kind is .Send) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let kind = pe_literal_kind(ctx, m, recv)
+        if kind != "array" && kind != "hash" { continue }
+        let method_ok = if kind == "array" { pe_array_method_word(name) } else { pe_hash_method_word(name) }
+        if !method_ok { continue }
+        if pe_literal_element_count(ctx, m, recv) < min_size { continue }
+        if !pe_recursive_basic_literal(ctx, m, recv) { continue }
+        if target >= 30400 && kind == "array" && name == "include?" {
+            if pe_logical_arg_count(ctx, call) == 1 {
+                if call.arguments.len() >= 1 {
+                    let arg = call.arguments[0]
+                    if pe_optimized_include_arg(ctx, m, arg) { continue }
+                }
+            }
+        }
+        if !pe_in_loop(ctx, m, recv) { continue }
+        let literal_class = if kind == "array" { "Array" } else { "Hash" }
+        let message = "Avoid immutable $literal_class literals in loops. It is better to extract it into a local variable or a constant."
+        out.push(pe_diag(code, message, recv.start, recv.end))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/CaseWhenSplat
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PeCaseCond {
+    branch: u64
+    start: u64
+    end: u64
+    is_splat: bool
+    array_splat: bool
+}
+
+priv struct PeCaseBranch {
+    when_start: u64
+    when_end: u64
+    branch_end: u64
+    cond_from: u64
+    cond_to: u64
+    source_end: u64
+    has_body: bool
+    body_start: u64
+    body_end: u64
+}
+
+priv fn pe_cond_non_splat(c: PeCaseCond) -> bool {
+    !c.is_splat || c.array_splat
+}
+
+priv fn pe_reordered_conditions(ctx: RuleContext, conds: Vec<PeCaseCond>, indices_from: u64, indices_to: u64) -> str {
+    let non_splats: Vec<str> = []
+    let splats: Vec<str> = []
+    for i in indices_from..indices_to {
+        let c = conds[i]
+        let src = ctx.source[c.start..c.end].clone()
+        if c.is_splat { splats.push(src) } else { non_splats.push(src) }
+    }
+    let all: Vec<str> = []
+    for s in non_splats { all.push(s.clone()) }
+    for s in splats { all.push(s.clone()) }
+    std.text.join(all, ", ")
+}
+
+priv fn pe_case_indent(ctx: RuleContext, m: PeModel, offset: u64) -> str {
+    let start = pe_line_start(ctx, m, offset)
+    std.text.repeat(" ", offset - start)
+}
+
+priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/CaseWhenSplat"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    // Group when branches by their enclosing case opener.
+    let branches: Vec<PeCaseBranch> = []
+    let conds: Vec<PeCaseCond> = []
+    let group_keys: Vec<(u64, u64)> = []
+    let group_from: Vec<u64> = []
+    let group_to: Vec<u64> = []
+    for bi in 0..ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[bi]
+        let header_pos = ctx.syntax.token_at(b.header.start)
+        if header_pos >= ctx.syntax.tokens.len() { continue }
+        if ctx.syntax.tokens[header_pos].text != "when" { continue }
+        let opener_pos = ctx.syntax.token_at(b.opener.start)
+        if opener_pos >= ctx.syntax.tokens.len() { continue }
+        if ctx.syntax.tokens[opener_pos].text != "case" { continue }
+        let key = (b.opener.start, b.opener.end)
+        let gi: Option<u64> = .None
+        for k in 0..group_keys.len() {
+            if group_keys[k].0 == key.0 && group_keys[k].1 == key.1 { gi = .Some(k) }
+        }
+        if gi is .None {
+            group_keys.push(key)
+            group_from.push(branches.len())
+            group_to.push(branches.len())
+            gi = .Some(group_keys.len() - 1)
+        }
+        let g = gi ?? 0
+        let bf = if !b.statements.is_empty() { b.statements[0].span.start } else { b.closing.start }
+        // Parse the when branch conditions and body.
+        let when_start = b.header.start
+        let when_end = b.header.end
+        let close_start = b.closing.start
+        let raw_start = ctx.syntax.token_at(when_end)
+        let pos = raw_start
+        let depth: u64 = 0
+        let last_sig = ""
+        let cond_end = close_start
+        let found_end = false
+        let tokens = ctx.syntax.tokens
+        while pos < tokens.len() && !found_end {
+            let tok = tokens[pos]
+            if tok.span.start >= close_start { break }
+            if tok.span.start >= bf && bf < close_start { cond_end = bf; found_end = true; break }
+            if tok.kind is .Whitespace | .Comment | .Data { pos += 1; continue }
+            if tok.kind is .Newline {
+                if depth == 0 && last_sig != "," { cond_end = tok.span.start; found_end = true; break }
+                pos += 1
+                continue
+            }
+            if depth == 0 && (tok.text == "then" || tok.text == ";") {
+                cond_end = tok.span.start
+                found_end = true
+                break
+            }
+            if tok.text == "(" || tok.text == "[" || tok.text == "{" { depth += 1 }
+            else if tok.text == ")" || tok.text == "]" || tok.text == "}" { if depth > 0 { depth -= 1 } }
+            last_sig = tok.text.clone()
+            pos += 1
+        }
+        if !found_end {
+            if bf < close_start { cond_end = bf } else { cond_end = close_start }
+        }
+        let cond_region = sweep.mainspring.Span { start: when_end, end: cond_end }
+        let (from, to) = pe_span_sig(ctx, m, cond_region)
+        let cond_spans: Vec<sweep.mainspring.Span> = []
+        if to > from {
+            let cdepth: u64 = 0
+            let start = from
+            let i = from
+            while i < to {
+                let t = pe_tok_text(ctx, m, i)
+                if t == "(" || t == "[" || t == "{" { cdepth += 1 }
+                else if t == ")" || t == "]" || t == "}" { if cdepth > 0 { cdepth -= 1 } }
+                else if t == "," && cdepth == 0 {
+                    if i > start {
+                        cond_spans.push(sweep.mainspring.Span { start: pe_tok_start(ctx, m, start), end: pe_tok_end(ctx, m, i - 1) })
+                    }
+                    start = i + 1
+                }
+                i += 1
+            }
+            if start < to {
+                cond_spans.push(sweep.mainspring.Span { start: pe_tok_start(ctx, m, start), end: pe_tok_end(ctx, m, to - 1) })
+            }
+        }
+        let branch_idx = branches.len()
+        let cfrom = conds.len()
+        for cs in cond_spans {
+            let (cf, ct) = pe_span_sig(ctx, m, cs)
+            let is_splat = ct > cf && pe_tok_text(ctx, m, cf) == "*"
+            let array_splat = false
+            if is_splat && cf + 1 < ct {
+                let var_span = sweep.mainspring.Span { start: pe_tok_start(ctx, m, cf + 1), end: pe_tok_end(ctx, m, ct - 1) }
+                if pe_literal_kind(ctx, m, var_span) == "array" { array_splat = true }
+            }
+            conds.push(PeCaseCond { branch: branch_idx, start: cs.start, end: cs.end, is_splat, array_splat })
+        }
+        let cto = conds.len()
+        let source_end = if cto > cfrom { conds[cto - 1].end } else { when_end }
+        let has_body = !b.statements.is_empty()
+        let body_start: u64 = 0
+        let body_end: u64 = 0
+        if has_body {
+            body_start = b.statements[0].span.start
+            body_end = b.statements[b.statements.len() - 1].span.end
+            source_end = body_end
+        }
+        branches.push(PeCaseBranch { when_start, when_end, branch_end: close_start,
+            cond_from: cfrom, cond_to: cto, source_end, has_body, body_start, body_end })
+        group_to[g] = branches.len()
+        let _ = bf
+    }
+    // Remove empty groups.
+    for g in 0..group_keys.len() {
+        let from_b = group_from[g]
+        let to_b = group_to[g]
+        if to_b <= from_b { continue }
+        let bti = from_b
+        while bti < to_b {
+            let br = branches[bti]
+            // Select the leftmost qualifying condition in this branch.
+            let chosen: Option<u64> = .None
+            let ci = br.cond_from
+            while ci < br.cond_to {
+                let c = conds[ci]
+                let later_non = false
+                let j = ci + 1
+                while j < conds.len() {
+                    if conds[j].branch >= from_b && conds[j].branch < to_b {
+                        if pe_cond_non_splat(conds[j]) { later_non = true }
+                    }
+                    j += 1
+                }
+                if !pe_cond_non_splat(c) && later_non && chosen.is_none() {
+                    chosen = .Some(ci)
+                }
+                ci += 1
+            }
+            if chosen is .None { bti += 1; continue }
+            let cond_idx = chosen ?? 0
+            let cond = conds[cond_idx]
+            let message = "Reordering `when` conditions with a splat to the end of the `when` branches can improve performance."
+            let off_start = br.when_start
+            let off_end = cond.end
+            // Determine whether a later branch contains a non-splat condition.
+            let needs_reorder = false
+            let bj = bti + 1
+            while bj < to_b {
+                let nbr = branches[bj]
+                let k = nbr.cond_from
+                while k < nbr.cond_to {
+                    if pe_cond_non_splat(conds[k]) { needs_reorder = true }
+                    k += 1
+                }
+                bj += 1
+            }
+            if needs_reorder && bti + 1 < to_b {
+                let next_br = branches[bti + 1]
+                let last_br = branches[to_b - 1]
+                let new_condition = pe_reordered_conditions(ctx, conds, br.cond_from, br.cond_to)
+                let insertion = ""
+                let same_line = br.has_body &&
+                    pe_line_for(ctx, m, br.when_start) == pe_line_for(ctx, m, br.body_start)
+                let indent_when = pe_case_indent(ctx, m, br.when_start)
+                let body_src = if br.has_body {
+                    ctx.source[br.body_start..br.body_end].clone()
+                } else { "" }
+                if same_line {
+                    insertion = "\n${indent_when}when $new_condition then $body_src"
+                } else {
+                    let new_branch = "\n${indent_when}when $new_condition\n"
+                    if br.has_body {
+                        let indent_body = pe_case_indent(ctx, m, br.body_start)
+                        insertion = "$new_branch$indent_body$body_src"
+                    } else {
+                        // A comment-only branch has no statement span. Preserve
+                        // the original lines, including indentation and blank lines.
+                        insertion = new_branch
+                        let line_end = pe_line_start(ctx, m, next_br.when_start)
+                        if br.source_end < line_end {
+                            let tail = ctx.source[br.source_end..line_end]
+                            if tail.contains("#") {
+                                insertion = "\n${indent_when}when $new_condition"
+                                insertion.push(ctx.source[br.source_end..line_end - 1])
+                            }
+                        }
+                    }
+                }
+                let remove_start = br.when_start
+                let remove_end = next_br.when_start
+                let insert_pos = last_br.source_end
+                let edits: Vec<PeEdit> = []
+                edits.push(pe_seed(remove_start, remove_end, "", false))
+                edits.push(pe_seed(insert_pos, insert_pos, insertion, false))
+                let d = pe_combine(ctx, code, message, off_start, off_end, edits)
+                if d.edit is .Some(e) {
+                    d.edit = .Some(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+                }
+                out.push(d)
+            } else {
+                let new_condition = pe_reordered_conditions(ctx, conds, br.cond_from, br.cond_to)
+                let first = conds[br.cond_from]
+                let last = conds[br.cond_to - 1]
+                out.push(pe_edit(code, message, off_start, off_end,
+                    first.start, last.end, new_condition, false))
+            }
+            bti += 1
+        }
+    }
+}

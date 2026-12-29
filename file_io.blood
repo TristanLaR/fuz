@@ -1,0 +1,130 @@
+namespace sweep
+
+priv fn read_source_bytes(path: str, stdin: bool) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !stdin { return std.sys.Fs.read(path)? }
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Disk-only readers (project indexing, TODO audit and closed editor
+// documents) must inspect the same decoded text as a normal CLI scan.
+priv fn read_ruby_document(path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, sweep.mainspring.ParseIssue } {
+    let raw = std.sys.Fs.read(path)?
+    sweep.mainspring.decode_source(raw, sweep.mainspring.encoding_directive(raw))?
+}
+
+// Only corrections to a transcoded file retain a second representation.
+// Prepare every replacement before committing the first file in a batch.
+priv struct EncodedWrite {
+    original: Vec<u8>
+    replacement: Vec<u8>
+}
+
+priv fn prepare_write(move result: CheckedFile, move raw: Vec<u8>, directive: sweep.mainspring.EncodingDirective,
+                      stdin: bool) -> CheckedFile {
+    if result.updated.is_none() && !stdin { return result }
+    if is_incomplete(result) { return result }
+    let text = final_source(result)
+    if !std.text.is_ascii(text) {
+        let after = sweep.mainspring.encoding_directive(text)
+        if after.kind != directive.kind || ((directive.kind is .SingleByte | .Multibyte) &&
+                std.text.ascii_lower_str(after.name) != std.text.ascii_lower_str(directive.name)) {
+            return failed_file(result.file, "EncodingError", "correction would change the source encoding")
+        }
+    }
+    if directive.kind is .Binary | .SingleByte | .Multibyte {
+        let .Some(replacement) = sweep.mainspring.encode_source(text, directive) else {
+            return failed_file(result.file, "EncodingError", "correction cannot be represented in ${directive.name}")
+        }
+        result.encoded = .Some(EncodedWrite { original: move raw, replacement })
+    }
+    result
+}
+
+// Refuse to replace a symlink (or a special file) and re-read the path
+// immediately before committing a change. In particular, an editor may have
+// saved a newer buffer while a large project was being inspected.
+priv fn store_source(result: CheckedFile) -> Option<str>
+    needs { std.sys.Fs } {
+    let .Some(text) = result.updated else { return .None }
+    let path = result.file
+    try {
+        let stat = std.sys.Fs.lstat(path)?
+        if !(stat.kind is .File) { return .Some("refusing to replace a symlink or non-regular file: $path") }
+        if stat.mode != 0 && (stat.mode & 0o222) == 0 { return .Some("file is read-only: $path") }
+        let mode = if stat.mode == 0 { 0o644u32 } else { stat.mode.to_u32() & 0o777 }
+        if result.executable_from is .Some(previous) {
+            if mode != previous || (stat.mode & 0o7000) != 0 {
+                return .Some("cannot change permissions on modified or special file: $path")
+            }
+            mode |= 0o111
+        }
+        let staged = std.sys.AtomicFile.create(path, mode)?
+        let abort = try {
+            if result.encoded is .Some(bytes) { staged.write_all(bytes.replacement)? }
+            else { staged.write_all(text)? }
+            let temp = std.sys.Fs.stat_os(staged.temp_path())?
+            if stat.mode != 0 && (mode != (temp.mode.to_u32() & 0o7777) || (stat.mode & 0o7000) != 0) {
+                std.sys.AtomicFile.abort(move staged)
+                return .Some("cannot preserve permissions on $path")
+            }
+            let changed = if result.encoded is .Some(bytes) {
+                std.sys.Fs.read(path)? != bytes.original
+            } else {
+                std.sys.Fs.read_text(path)? != result.source
+            }
+            let now = std.sys.Fs.lstat(path)?
+            changed || stat != now
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.AtomicFile.abort(move staged)
+                return .Some("cannot write $path: ${std.sys.IoKind.message(kind)}")
+            },
+            std.Malformed { .. } => true,
+        }
+        if abort {
+            std.sys.AtomicFile.abort(move staged)
+            return .Some("file changed during inspection: $path")
+        }
+        std.sys.AtomicFile.commit(move staged)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("cannot update $path: ${std.sys.IoKind.message(kind)}"),
+    }
+}
+
+// Permissions are projected like text edits, so a dry run, failed parse, or
+// failed scan of a sibling file can never grant execute permission.
+priv fn project_script_mode(mut result: CheckedFile, policy: FilePolicy, mode: FixMode) {
+    let code = "Lint/ScriptPermission"
+    if mode is .Safe && (setting(policy.options, "$code.Safe", "") == "false" ||
+                        setting(policy.options, "$code.SafeAutoCorrect", "") == "false") { return }
+    let current = std.num.parse_u32(setting(policy.options, "Sweep.FileMode", "")) ?? return
+    if current > 0o777 || (current & 0o111) != 0 { return }
+    let remaining: Vec<Diagnostic> = []
+    for d in result.diagnostics {
+        if d.make_executable && d.code == code {
+            // RuboCop chmods during inspection without recording a text edit.
+            // Only a text rewrite triggers a new pass that sees the new mode.
+            if policy.rubocop {
+                if result.updated.is_none() { remaining.push(d.clone()) }
+            } else {
+                let fixed = d.clone()
+                fixed.corrected = true
+                result.corrected.push(move fixed)
+            }
+            result.executable_from = .Some(current)
+        } else { remaining.push(d.clone()) }
+    }
+    if result.executable_from.is_none() { return }
+    result.diagnostics = move remaining
+    if result.updated.is_none() { result.updated = .Some(result.source.clone()) }
+    result.corrected.sort_by(diagnostic_order)
+}
+
+priv fn permission_digits(mode: u32) -> str {
+    "${(mode >> 6) & 7}${(mode >> 3) & 7}${mode & 7}"
+}

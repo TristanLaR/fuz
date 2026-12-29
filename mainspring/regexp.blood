@@ -1,0 +1,193 @@
+namespace sweep.mainspring
+
+priv fn unterminated_regexp(span: Span) -> ParseIssue {
+    malformed(span, "unterminated regexp meets end of file; expected a closing delimiter")
+}
+
+// Positions are offsets into the original literal body. Only construct a
+// printable pattern when reporting an error.
+priv fn regexp_error(body: str, flags: str, base: u64, start: u64, end: u64, reason: str) -> ParseIssue {
+    let options = ""
+    if flags.contains("m") { options.push("m") }
+    if flags.contains("i") { options.push("i") }
+    if flags.contains("x") { options.push("x") }
+    malformed(Span { start: base + start, end: base + end }, "$reason: /$body/$options")
+}
+
+@derive(Copy)
+priv struct RegexpGroup { start: u64, extended: bool }
+
+// Control and meta escapes consume their operand even when it is punctuation.
+priv fn regexp_escape_end(body: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < body.len() {
+        let b = body.byte(i)
+        i += 1
+        if b != 'c' {
+            if !(b == 'C' || b == 'M') || i == body.len() || body.byte(i) != '-' { return i }
+            i += 1
+        }
+        if i >= body.len() { break }
+        if body.byte(i) != '\\' { return i + 1 }
+        i += 1
+    }
+    i
+}
+
+priv fn validate_regexp(source: str, base: u64, end: u64, after: u64) fails { ParseIssue } {
+    let ignored: Vec<u64> = []
+    scan_regexp(source, base, end, after, false, mut ignored)?
+}
+
+// Offsets within a literal where a physical line starts in free-spacing
+// mode. Interpolation can change the regexp grammar at runtime. Never infer
+// ignorable whitespace for a dynamic or incomplete pattern.
+pub fn regexp_free_lines(literal: str) -> Vec<u64> {
+    let base: u64 = if literal.starts_with("/") { 1 } else if literal.starts_with("%r") { 3 } else { return [] }
+    if literal.len() <= base || literal.contains("#{") || literal.contains("#@") || literal.contains("#$") { return [] }
+    let at = literal.len()
+    while at > base && std.text.is_ascii_alpha(literal.byte(at - 1)) { at -= 1 }
+    if at <= base { return [] }
+    let lines: Vec<u64> = []
+    try {
+        scan_regexp(literal, base, at - 1, literal.len(), true, mut lines)?
+    } catch {
+        ParseIssue { .. } => return [],
+    }
+    lines
+}
+
+priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool, mut lines: Vec<u64>) fails { ParseIssue } {
+    let body: view str = source[base..end]
+    let flags: view str = source[end + 1..after]
+    let extended = flags.contains("x")
+    let groups: Vec<RegexpGroup> = []
+    let names: Vec<str> = []
+    let classes: Vec<u64> = []
+    let simple_ranges = true
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '\\' {
+            if i + 1 < body.len() && body.byte(i + 1) == 'x' {
+                let c = if i + 2 < body.len() { body.byte(i + 2) } else { 0 }
+                if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                    fail malformed(Span { start: base + i, end: base + i + 2 }, "invalid hex escape sequence")
+                }
+            }
+            if !classes.is_empty() { simple_ranges = false }
+            if i + 1 < body.len() && body.byte(i + 1) == 'u' {
+                let opener: u64 = if base >= 3 && source.byte(base - 3) == '%' && source.byte(base - 2) == 'r' { 3 } else { 1 }
+                i = regexp_unicode_end(body, flags, Span { start: base - opener, end: after }, i)?
+                continue
+            }
+            if classes.is_empty() && i + 2 < body.len() && body.byte(i + 1) == 'k' {
+                regexp_reference(body, flags, base, i + 2, names)?
+            }
+            i = regexp_escape_end(body, i)
+            continue
+        }
+        if b == '[' {
+            if classes.is_empty() { simple_ranges = true }
+            classes.push(i)
+            i += 1
+            if i < body.len() && body.byte(i) == '^' { i += 1 }
+            // An initial ] is a member if another ] closes the class.
+            if i < body.len() && body.byte(i) == ']' {
+                if !body[i + 1..].contains("]") {
+                    fail regexp_error(body, flags, base, i, i + 1, "empty char-class")
+                }
+                i += 1
+            }
+            continue
+        }
+        if !classes.is_empty() {
+            // Consume a whole simple range so its right endpoint cannot
+            // become the left endpoint of another range in [a-z-a].
+            if simple_ranges && std.text.is_ascii_alnum(b) && i + 2 < body.len() && body.byte(i + 1) == '-' &&
+                std.text.is_ascii_alnum(body.byte(i + 2)) {
+                if b > body.byte(i + 2) {
+                    fail regexp_error(body, flags, base, i, i + 3, "empty range in char class")
+                }
+                i += 3
+                continue
+            }
+            if b == ']' { let _ = classes.try_pop() }
+            i += 1
+            continue
+        }
+        if collect && extended && b == '\n' { lines.push(base + i + 1) }
+        if extended && b == '#' {
+            i = body.find_from("\n", i) ?? body.len()
+            continue
+        }
+        if b == '{' { regexp_repeat(body, flags, base, i)? }
+        if b == ')' {
+            let .Some(group) = groups.try_pop() else {
+                fail regexp_error(body, flags, base, i, i + 1, "unmatched close parenthesis")
+            }
+            extended = group.extended
+        }
+        if b != '(' {
+            i += 1
+            continue
+        }
+        i += 1
+        let group = RegexpGroup { start: i, extended }
+        if i < body.len() && body.byte(i) == '?' {
+            i += 1
+            if i == body.len() {
+                fail regexp_error(body, flags, base, group.start, i, "end pattern in group")
+            }
+            if body.byte(i) == '#' {
+                i += 1
+                while i < body.len() && body.byte(i) != ')' {
+                    if body.byte(i) == '\\' && i + 1 < body.len() { i += 1 }
+                    i += 1
+                }
+                if i == body.len() {
+                    fail regexp_error(body, flags, base, group.start, i, "end pattern in group")
+                }
+                i += 1
+                continue
+            }
+            // (?x) changes this scope. (?x:...) restores it on exit.
+            let enable = true
+            let options = i
+            while i < body.len() {
+                let opt = body.byte(i)
+                if opt == '-' { enable = false }
+                else if opt == 'x' { extended = enable }
+                else if !(opt == 'i' || opt == 'm' || opt == 'a' || opt == 'd' || opt == 'u') { break }
+                i += 1
+            }
+            if i == body.len() {
+                fail regexp_error(body, flags, base, group.start, i, "end pattern in group")
+            }
+            if i > options && body.byte(i) == ')' {
+                i += 1
+                continue
+            }
+            let marker = body.byte(i)
+            // A capture is visible inside its own body, but not before it.
+            if marker == 39 || (marker == '<' && i + 1 < body.len() && body.byte(i + 1) != '=' && body.byte(i + 1) != '!') {
+                let close = if marker == '<' { ">" } else { "'" }
+                let name_end = body.find_from(close, i + 1) ?? body.len()
+                if name_end < body.len() {
+                    names.push(body[i + 1..name_end].clone())
+                    i = name_end + 1
+                }
+            }
+            if std.text.is_ascii_alpha(marker) {
+                fail regexp_error(body, flags, base, i, i + 1, "undefined group option")
+            }
+        }
+        groups.push(group)
+    }
+    if classes.try_pop() is .Some(start) {
+        fail regexp_error(body, flags, base, start, i, "premature end of char-class")
+    }
+    if groups.try_pop() is .Some(group) {
+        fail regexp_error(body, flags, base, group.start, i, "end pattern with unmatched parenthesis")
+    }
+}

@@ -1,0 +1,220 @@
+namespace sweep.mainspring
+
+// A missing separator ends the header. A lambda still needs its block,
+// while a method can resume with an expression at the unexpected token.
+priv fn broken_parameter_list(
+    tokens: [Token], mut st: ParseState, opening: u64, end: u64,
+    trailing: Option<Span>, method: bool, defaulted: bool
+) -> ParseIssue {
+    let token = tokens[st.pos]
+    if !method {
+        let paren = previous_code(tokens, opening) ?? opening
+        let arrow = previous_code(tokens, paren) ?? paren
+        if trailing is .Some(mark) { st.related_issues.push(malformed(mark, "unexpected `,` in parameters")) }
+        st.related_issues.push(malformed(point_at(end), "expected a matching `)`"))
+        if token.text == "*" { stray_splat(tokens, mut st) }
+        if token.text == "{" {
+            let start = st.pos
+            recover_signature_block(tokens, mut st, start, true)
+        } else {
+            recover_parameter_tail(tokens, mut st, true)
+        }
+        return malformed(tokens[arrow].span, "expected a lambda block beginning with `do` to end with `end`")
+    }
+    let what = if token.kind is .Keyword { "unexpected '${token.text}'" } else { unexpected_token(token) }
+    let span = token.span
+    let close = "expected a `)` to close the parameters"
+    if token.kind is .String | .Symbol { span.end = span.start + 1 }
+    if defaulted && token.text == "rescue" { what = "unexpected 'rescue' modifier" }
+    if token.text.starts_with("@@") { what = "unexpected class variable" }
+    else if token.text.starts_with("@") { what = "unexpected instance variable" }
+    else if token.text == "**" || token.text == "*" { what = "unexpected ${token.text}" }
+    if token.text == "," && trailing is .Some(_) { close = "expected a `]` to close the array" }
+    let next = next_significant(tokens, st.pos + 1)
+    if label_at(tokens, st.pos) {
+        if defaulted {
+            st.related_issues.push(malformed(tokens[next].span, "unexpected ':', expecting end-of-input"))
+        } else {
+            what = "unexpected label"
+            span.end = tokens[next].span.end
+        }
+        st.pos = next
+    }
+    let issue = malformed(span, "$what; $close")
+    if defaulted && recover_default_splat(tokens, mut st) { return issue }
+    if token.text == "*" { stray_splat(tokens, mut st) }
+    if trailing is .Some(mark) {
+        st.related_issues.push(issue)
+        recover_parameter_tail(tokens, mut st, false)
+        return malformed(mark, "unexpected `,` in parameters")
+    }
+    if token.text == "**" || token.text == "&" {
+        st.pos = next
+        if tokens[next].text == ")" {
+            st.related_issues.push(malformed(tokens[next].span, "unexpected token )"))
+            return issue
+        }
+    }
+    if token.text != "yield" { recover_parameter_tail(tokens, mut st, false) }
+    issue
+}
+
+// An invalid method header cannot introduce a forwarding binding.
+// Related bare forwarding arguments before its end are invalid too.
+priv fn unbound_forwarding(tokens: [Token], mut st: ParseState, start: u64) {
+    for i in start..tokens.len() {
+        let token = tokens[i]
+        if token.text == "def" || token.text == "end" { break }
+        if token.text != "..." || tokens[next_significant(tokens, i + 1)].text != ")" { continue }
+        let before = previous_code(tokens, i) ?? continue
+        if tokens[before].text == "," || tokens[before].text == "(" {
+            st.related_issues.push(malformed(token.span, "unexpected ... when the parent method is not forwarding"))
+        }
+    }
+}
+
+priv fn missing_param_value(
+    tokens: [Token], mut st: ParseState, mark: Span, closer: str, method: bool, split: bool
+) -> ParseIssue {
+    let next = tokens[st.pos]
+    let bare = closer.is_empty() && method
+    let issue = malformed(mark, "expected a default value for the parameter")
+    if bare {
+        if next.text == ";" { return issue }
+        if !(next.kind is .Eof) || split {
+            st.related_issues.push(malformed(point_at(mark.end), "expected a delimiter to close the parameters"))
+        }
+        if next.text == "end" { return issue }
+    }
+    if next.text == ";" && method && closer == ")" {
+        st.related_issues.push(malformed(next.span, "unexpected ';'; expected a `)` to close the parameters"))
+        let after = st.pos + 1
+        if tokens[after].text == ")" {
+            st.related_issues.push(malformed(tokens[after].span, "unexpected token )"))
+        } else if stray_list_closer(tokens, after, ")") is .Some(close) {
+            st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+        }
+        return issue
+    }
+    // A comma in place of a default terminates the parameter parse.
+    // The method body can no longer supply the closing keyword.
+    if method && closer == ")" && next.text == "," && st.scopes[st.scope].definition is .Some(index) {
+        let open = st.definitions[index].span
+        unfinished_signature(tokens, mut st, open)
+    }
+    let parent = if next.kind is .Eof && method && (closer == ")" || (bare && split)) {
+        "method parameters"
+    } else { "parameter default value" }
+    st.related_issues.push(malformed(next.span,
+        "${unexpected_token(next)}, assuming it is closing the parent $parent"))
+    issue
+}
+
+// A parameter default takes one expression. A leading splat is not a
+// rest parameter here. Let the surrounding list recover at its operand.
+priv fn parse_default_value(tokens: [Token], mut st: ParseState, closer: str, equals: Option<Span>)
+    fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.text == "*" || token.text == "**" || token.text == "&" || token.text == "^" {
+        if equals is .Some(mark) {
+            if token.text == "*" {
+                mark = token.span
+                advance(tokens, mut st)
+                if tokens[st.pos].kind is .Eof { fail malformed(mark, "expected a default value for the parameter") }
+            }
+            st.related_issues.push(malformed(mark, "expected a default value for the parameter"))
+        }
+        if closer != ")" {
+            if token.text == "*" && equals.is_none() { stray_splat(tokens, mut st) }
+            if token.text == "**" || token.text == "&" {
+                st.related_issues.push(malformed(token.span, "unexpected token ${token.text}"))
+            }
+        }
+        return
+    }
+    // In Ruby 3.0–3.2 the parenthesized lambda header still lexes
+    // this ellipsis as forwarding. Grouping the range disambiguates it.
+    if token.text == "..." && closer == ")" && st.scopes[st.scope].kind is .Lambda &&
+        st.version.at_least(3, 0) && !st.version.at_least(3, 3) {
+        st.version_issues.push(malformed(token.span, "Ambiguous beginless range in a lambda default."))
+    }
+    if closer == "|" && (token.text == "..." || token.text == "..") {
+        if stray_list_closer(tokens, st.pos, "}") is .Some(close) {
+            let last = previous_code(tokens, token_lower_bound(tokens, close.start)) ?? st.pos
+            st.related_issues.push(malformed(point_at(tokens[last].span.end), "expected the block parameters to end with `|`"))
+        }
+        fail malformed(token.span, "unexpected beginless range; expected a default value for a parameter")
+    }
+    if token.text == "+" || token.text == "-" || token.text == "!" || token.text == "~" {
+        let after = tokens[next_line_token(tokens, st.pos + 1)]
+        if after.text == ")" {
+            st.related_issues.push(malformed(after.span, "unexpected ')', assuming it is closing the parent parameter default value"))
+            fail malformed(token.span, "unexpected ')', expected a receiver for unary `${token.text}`")
+        }
+    }
+    // The parameter is bound immediately before its default starts.
+    // Nested blocks and assignments can introduce additional locals.
+    let binding = st.locals.len() - 1
+    let _ = parse_expression_value(tokens, mut st, false)?
+    let value = Span { start: token.span.start, end: st.last_end }
+    st.locals[binding].default_value = .Some(value)
+    if st.version.at_least(3, 4) { return }
+    let local = st.locals[binding]
+    if st.version.at_least(3, 3) && (!local.reads.is_empty() || !local.writes.is_empty()) {
+        st.related_issues.push(circular_reference(local, local.declaration))
+    } else {
+        for read in local.reads {
+            if read.start >= value.start && read.end <= value.end {
+                st.related_issues.push(circular_reference(local, read))
+            }
+        }
+    }
+}
+
+priv fn circular_reference(local: LocalBinding, span: Span) -> ParseIssue {
+    malformed(span, "circular argument reference ${local.name}")
+}
+
+// After an invalid default splat the remaining input is interpreted as
+// a statement. A comma may continue that statement's target list.
+priv fn recover_default_splat(tokens: [Token], mut st: ParseState) -> bool {
+    let at = st.pos
+    let prefix = tokens[at].text == "*"
+    if !prefix {
+        let before = previous_code(tokens, at) ?? return false
+        if tokens[before].text != "*" { return false }
+    }
+    let first = if prefix { next_significant(tokens, at + 1) } else { at }
+    if prefix && !operand_boundary(tokens[first]) {
+        let target = invalid_splat_target(tokens, mut st)
+        st.related_issues.push(target)
+    } else if trailing_target_list(tokens, first) is .Some(list) {
+        st.related_issues.push(malformed(list, "unexpected write target"))
+    }
+    if stray_list_closer(tokens, at, ")") is .Some(close) {
+        st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+        let after = token_lower_bound(tokens, close.start) + 1
+        let body = next_line_token(tokens, after)
+        if tokens[body].kind is .Eof {
+            st.pos = body
+            if tokens[next_significant(tokens, after)].kind is .Newline {
+                st.related_issues.push(unexpected_eof(tokens[body].span))
+            }
+        } else if tokens[body].text == "=" {
+            st.related_issues.push(malformed(tokens[body].span, "unexpected token ="))
+            let last = tokens.len() - 1
+            if previous_code(tokens, last) is .Some(tail) && tokens[tail].text != "end" {
+                st.pos = last
+                st.related_issues.push(unexpected_eof(tokens[last].span))
+            }
+        }
+    } else {
+        let i = first
+        while !(tokens[i].kind is .Eof) && !separator(tokens[i]) && tokens[i].text != "end" { i += 1 }
+        if tokens[i].kind is .Eof {
+            st.pos = i
+            st.related_issues.push(unexpected_eof(tokens[i].span))
+        }
+    }
+    true
+}

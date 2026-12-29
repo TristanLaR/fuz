@@ -1,0 +1,150 @@
+namespace sweep.mainspring
+
+// Read one Ruby escape from a double-quoted literal. The backslash was
+// consumed by the caller. Return the next byte offset, or fail closed.
+priv fn double_escape(source: str, start: u64, mut bytes: std.bytes.Bytes) -> Option<u64> {
+    if start >= source.len() { return .None }
+    let c = source.byte(start)
+    if c >= 128 {
+        let end = start + std.text.decode_char(source, start).len
+        bytes.push_str(source[start..end])
+        return .Some(end)
+    }
+    if c == 'u' { return .Some(unicode_escape(source, start + 1, mut bytes, RubyVersion {}) ?? return .None) }
+    if c == 'x' || (c >= '0' && c <= '7') {
+        let first = if c == 'x' { start + 1 } else { start }
+        let radix: u64 = if c == 'x' { 16 } else { 8 }
+        let end = first
+        let value: u64 = 0
+        while end < source.len() && end < start + 3 {
+            let digit = std.num.digit_value(source.byte(end)).to_u64()
+            if digit >= radix { break }
+            value = value * radix + digit
+            end += 1
+        }
+        if end == first { return .None }
+        bytes.push_byte((value & 255).to_u8())
+        return .Some(end)
+    }
+    if c == '\n' { return .Some(start + 1) }
+    if c == '\r' && start + 1 < source.len() && source.byte(start + 1) == '\n' {
+        return .Some(start + 2)
+    }
+    let b: u8 = match c {
+        'a' => 7,
+        'b' => 8,
+        't' => '\t',
+        'n' => '\n',
+        'v' => 11,
+        'f' => 12,
+        'r' => '\r',
+        'e' => 27,
+        's' => ' ',
+        'C' | 'c' | 'M' => return modifier_escape(source, start, mut bytes),
+        _ => c,
+    }
+    bytes.push_byte(b)
+    .Some(start + 1)
+}
+
+priv fn unicode_escape(source: str, start: u64, mut bytes: std.bytes.Bytes, version: RubyVersion) -> u64 fails { ParseIssue } {
+    let grouped = start < source.len() && source.byte(start) == '{'
+    let at = if grouped { start + 1 } else { start }
+    let slash = if start >= 2 { start - 2 } else { 0 }
+    loop {
+        if grouped {
+            let empty = at == start + 1
+            at = source.skip_bytes(at) { b => b == ' ' || b == '\t' }
+            if at == source.len() {
+                let raw = source[slash..at]
+                fail malformed(Span { start: slash, end: at }, "invalid Unicode list: $raw")
+            }
+            if source.byte(at) == '}' {
+                if empty && !version.at_least(3, 3) {
+                    fail malformed(Span { start: slash, end: at + 1 }, "empty Unicode escape sequence")
+                }
+                return at + 1
+            }
+        }
+        let first = at
+        let scalar: u32 = 0
+        while at < source.len() && (grouped || at - first < 4) {
+            let digit = std.num.digit_value(source.byte(at))
+            if digit >= 16 { break }
+            if at - first < 6 { scalar = scalar * 16 + digit.to_u32() }
+            at += 1
+        }
+        let span = Span { start: first, end: at }
+        if at - first > 6 {
+            fail malformed(span, "invalid Unicode escape sequence; maximum length is 6 digits")
+        }
+        if !grouped && at - first != 4 {
+            if at == first && version.at_least(3, 3) {
+                fail malformed(Span { start: slash, end: at }, "too short escape sequence: \\u")
+            }
+            fail malformed(Span { start: slash, end: at }, "invalid Unicode escape sequence")
+        }
+        if at == first || (scalar >= 0xd800 && scalar <= 0xdfff) || scalar > 0x10ffff {
+            fail malformed(span, "invalid Unicode escape sequence")
+        }
+        let _ = bytes.push_scalar(scalar)
+        if !grouped { return at }
+    }
+}
+
+// Ruby permits a control modifier, a meta modifier, or both in either
+// order. Read these iteratively so repeated prefixes cannot grow the stack.
+priv fn modifier_escape(source: str, start: u64, mut bytes: std.bytes.Bytes) -> Option<u64> {
+    let control = false
+    let meta = false
+    let at = start
+    let value: u8 = 0
+    loop {
+        if at >= source.len() { return .None }
+        let prefix = source.byte(at)
+        if prefix == 'M' {
+            if meta { return .None }
+            meta = true
+        } else if prefix == 'C' || prefix == 'c' {
+            if control { return .None }
+            control = true
+        } else {
+            let inner = std.bytes.Bytes.new()
+            if prefix == 'u' { return .None }
+            let after = double_escape(source, at, mut inner) ?? return .None
+            if inner.len() != 1 { return .None }
+            at = after
+            value = inner.byte(0)
+            break
+        }
+        at += 1
+        if prefix != 'c' {
+            if at >= source.len() || source.byte(at) != '-' { return .None }
+            at += 1
+        }
+        if at >= source.len() { return .None }
+        value = source.byte(at)
+        if value >= 128 { return .None }
+        at += 1
+        if value != '\\' { break }
+    }
+    if control {
+        value = if value == '?' { 127 } else { value & 31 }
+    }
+    if meta { value = value | 128 }
+    bytes.push_byte(value)
+    .Some(at)
+}
+
+// Literal scanners know the backslash offset and can propagate exact errors.
+priv fn literal_escape(source: str, slash: u64, mut bytes: std.bytes.Bytes, version: RubyVersion) -> u64 fails { ParseIssue } {
+    let at = slash + 2
+    let code = source.byte(slash + 1)
+    if code == 'u' { return unicode_escape(source, at, mut bytes, version)? }
+    if double_escape(source, slash + 1, mut bytes) is .Some(end) { return end }
+    if code == 'x' {
+        fail malformed(Span { start: slash, end: at }, "invalid hex escape sequence")
+    }
+    let end = if at < source.len() { at + std.text.decode_char(source, at).len } else { at }
+    fail malformed(Span { start: slash, end }, "Invalid escape character syntax")
+}

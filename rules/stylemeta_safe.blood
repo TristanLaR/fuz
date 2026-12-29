@@ -1,0 +1,583 @@
+namespace sweep
+
+priv const SM_SAFE_MSG: str = "Use safe navigation (`&.`) instead of checking if an object exists before calling the method."
+
+priv struct SmxSafeChain {
+    ok: bool = false
+    recv_s: u64 = 0
+    recv_e: u64 = 0
+    matched: u64 = 0
+    chain_len: u64 = 0
+    has_block: bool = false
+    dot_s: Vec<(u64, u64, u64)> = []
+    methods: Vec<str> = []
+}
+
+priv fn smx_norm_range(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "&." { out.push(".") } else { out.push(t) }
+        i += 1
+    }
+    out
+}
+
+priv fn smx_span_tokens_is_nil(ctx: RuleContext, model: SmModel, span: sweep.mainspring.Span) -> bool {
+    let (f, t) = smo_sig_range(ctx, model, span.start, span.end)
+    if t != f + 1 { return false }
+    let tok = ctx.syntax.tokens[model.sig[f]]
+    tok.kind is .Keyword && sm_text(ctx, model, f) == "nil"
+}
+
+priv fn smx_safe_analyze(ctx: RuleContext, model: SmModel, bf: u64, bt: u64,
+                         chk_bf: u64, chk_bt: u64) -> SmxSafeChain {
+    let bad = SmxSafeChain { ok: false }
+    if bf >= bt || chk_bf >= chk_bt { return bad }
+    let dots: Vec<(u64, u64, u64)> = []
+    let methods: Vec<str> = []
+    let mut_has_block = false
+    let mut_extra = false
+    let depth: u64 = 0
+    let mut_i = bf
+    while mut_i < bt {
+        let t = sm_text(ctx, model, mut_i)
+        if depth == 0 && t == "{" {
+            mut_has_block = true
+            let after = sm_match_close_pos(ctx, model, mut_i) + 1
+            if after >= bt || (sm_text(ctx, model, after) != "." && sm_text(ctx, model, after) != "&.") { break }
+            mut_has_block = false
+            mut_i = after
+            continue
+        }
+        if depth == 0 && t == "do" && sm_kind(ctx, model, mut_i) is .Keyword { mut_has_block = true; break }
+        if t == "(" {
+            depth += 1
+            mut_i += 1
+            continue
+        }
+        if t == "[" {
+            // Indexing is valid inside the checked receiver, but not after it.
+            if depth == 0 && mut_i - bf >= chk_bt - chk_bf { mut_extra = true }
+            depth += 1
+            mut_i += 1
+            continue
+        }
+        if t == "{" {
+            depth += 1
+            mut_i += 1
+            continue
+        }
+        if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+            mut_i += 1
+            continue
+        }
+        if depth > 0 { mut_i += 1; continue }
+        if t == "." || t == "&." {
+            if mut_i + 1 < bt {
+                dots.push((mut_i, sm_start(ctx, model, mut_i), sm_end(ctx, model, mut_i)))
+                // The lexer splits the explicit index writer selector into three tokens.
+                if t == "&." && mut_i + 4 < bt && sm_text(ctx, model, mut_i + 1) == "[" &&
+                    sm_text(ctx, model, mut_i + 2) == "]" && sm_text(ctx, model, mut_i + 3) == "=" &&
+                    sm_text(ctx, model, mut_i + 4) == "(" && sm_end(ctx, model, mut_i + 2) == sm_start(ctx, model, mut_i + 3) {
+                    methods.push("[]=")
+                    mut_i += 4
+                    continue
+                }
+                methods.push(sm_text(ctx, model, mut_i + 1).to_owned())
+                mut_i += 2
+                continue
+            }
+            mut_i += 1
+            continue
+        }
+        if sm_is_assign_op(t) || sm_is_binary_op(t) || t == "?" || t == "," { mut_extra = true }
+        mut_i += 1
+    }
+    if mut_extra || dots.is_empty() { return bad }
+    let checked_norm = smx_norm_range(ctx, model, chk_bf, chk_bt)
+    let mut_k = dots.len()
+    while mut_k > 0 {
+        mut_k -= 1
+        let dot_pos = dots[mut_k].0
+        let prefix_norm = smx_norm_range(ctx, model, bf, dot_pos)
+        if prefix_norm == checked_norm {
+            let recv_s = sm_start(ctx, model, bf)
+            let recv_e = sm_end(ctx, model, dot_pos - 1)
+            return SmxSafeChain { ok: true, recv_s: recv_s, recv_e: recv_e, matched: mut_k,
+                chain_len: dots.len() - mut_k, has_block: mut_has_block,
+                dot_s: dots, methods: methods }
+        }
+    }
+    bad
+}
+
+priv fn smx_nil_methods(ctx: RuleContext, code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let base = [
+        "nil?", "to_s", "to_i", "to_f", "to_a", "to_h", "to_r", "to_c", "inspect", "hash",
+        "eql?", "===", "=~", "!~", "&", "|", "^", "class", "clone", "dup", "freeze", "frozen?",
+        "object_id", "__id__", "send", "__send__", "public_send", "respond_to?", "is_a?",
+        "kind_of?", "instance_of?", "methods", "public_methods", "private_methods",
+        "protected_methods", "singleton_methods", "instance_variables", "instance_variable_get",
+        "instance_variable_set", "tap", "then", "yield_self", "itself", "equal?", "!",
+        "instance_eval", "instance_exec", "method", "public_method", "singleton_class",
+        "define_singleton_method", "extend", "display", "to_enum", "enum_for", "to_d",
+        "pretty_inspect", "pretty_print", "pretty_print_cycle", "pretty_print_inspect",
+        "Rational", "Integer", "String", "Array", "Hash", "format", "p"
+    ]
+    for m in base { out.push(m.clone()) }
+    let allowed: Vec<str> = if ctx.options.contains("$code.AllowedMethods") {
+        ctx.values(code, "AllowedMethods")
+    } else {
+        let d: Vec<str> = []
+        d.push("present?")
+        d.push("blank?")
+        d.push("presence")
+        d.push("try")
+        d.push("try!")
+        d
+    }
+    for m in allowed { if !out.contains(m.clone()) { out.push(m.clone()) } }
+    out
+}
+
+priv fn smx_safe_valid(ctx: RuleContext, code: str, info: SmxSafeChain) -> bool {
+    if !info.ok { return false }
+    let max = ctx.number(code, "MaxChainLength", 2)
+    if info.chain_len > max { return false }
+    let lint_on = ctx.enabled("Lint/SafeNavigationChain")
+    if !lint_on && info.chain_len > 1 { return false }
+    // Final method empty? on a plain send.
+    if !info.has_block && info.methods.len() > 0 && info.methods[info.methods.len() - 1] == "empty?" {
+        return false
+    }
+    if lint_on {
+        let nilm = smx_nil_methods(ctx, code)
+        let mut_i = info.matched + 1
+        while mut_i < info.methods.len() {
+            if nilm.contains(info.methods[mut_i].clone()) { return false }
+            mut_i += 1
+        }
+    }
+    true
+}
+
+priv fn smx_safe_emit(ctx: RuleContext, model: SmModel, code: str, mut out: Vec<Diagnostic>,
+                      mode: u64, diag_s: u64, diag_e: u64,
+                      body_s: u64, body_e: u64, chk_s: u64, chk_e: u64,
+                      clause_s: u64, clause_e: u64, op_s: u64, op_e: u64,
+                      info: SmxSafeChain) {
+    // Ternaries allow non-dot sends only when the chain cop permits enclosing sends.
+    let default_on = !ctx.flag("AllCops", "DisabledByDefault", false)
+    let check_sends = mode != 2 || !ctx.flag("Lint/SafeNavigationChain", "Enabled", ctx.flag("Lint", "Enabled", default_on))
+    // A setter is an enclosing send, including when its value contains a block.
+    for assignment in ctx.syntax.assignments {
+        if assignment.value.start > diag_s || assignment.value.end < diag_e { continue }
+        let target = ctx.text(assignment.target)
+        if check_sends && (target.contains(".") || target.ends_with("]")) { return }
+    }
+    // RuboCop walks enclosing sends until it reaches the last method in
+    // the chain. A single method or a trailing block keeps walking outward.
+    let check_outer = info.chain_len == 1 || info.has_block
+    let low_precedence = mode == 1 && ctx.source[op_s..op_e] == "and"
+    if check_sends && (check_outer || low_precedence) {
+        for call in ctx.syntax.calls {
+            if call.selector.end > diag_s { continue }
+            for arg in call.arguments {
+                if arg.start > diag_s { continue }
+                // In `p user and user.name` the entire command is the left operand.
+                if low_precedence && arg.end == clause_e && !call.parenthesized { return }
+                if !check_outer || arg.end < diag_e { continue }
+                let .Some(operator) = call.operator else { return }
+                if ctx.text(operator) == "&." { continue }
+                if ctx.text(operator) != "." || !ctx.enabled("Lint/SafeNavigationChain") { return }
+                if smx_nil_methods(ctx, code).contains(ctx.text(call.selector).to_owned()) { return }
+            }
+        }
+    }
+    // An enclosing binary send (including an append to a string) would
+    // receive the newly nullable result.
+    if check_sends && check_outer {
+        if ctx.options.contains("Sweep.InNonDotSend") { return }
+        for op in ctx.syntax.operators {
+            if op.argument.is_some() && op.span.start <= diag_s && op.span.end >= diag_e { return }
+        }
+    }
+    let edits: Vec<SmEdit> = []
+    if mode == 1 {
+        let (la, lb) = sm_surrounding_space(ctx.source, clause_s, clause_e, false, true, true, false)
+        if lb > la { edits.push(SmEdit { start: la, end: lb, replacement: "" }) }
+        let (oa, ob) = sm_surrounding_space(ctx.source, op_s, op_e, false, true, true, false)
+        if ob > oa { edits.push(SmEdit { start: oa, end: ob, replacement: "" }) }
+        let lhs_src = ctx.source[chk_s..chk_e].trim().clone()
+        edits.push(SmEdit { start: info.recv_s, end: info.recv_e, replacement: lhs_src })
+    } else {
+        if body_s > diag_s {
+            let comments = ""
+            for c in ctx.syntax.comments {
+                if c.start >= diag_s && c.end <= diag_e && (c.end <= body_s || c.start >= body_e) {
+                    comments.push(ctx.text(c))
+                    comments.push("\n")
+                }
+            }
+            edits.push(SmEdit { start: diag_s, end: body_s, replacement: comments })
+        }
+        if diag_e > body_e { edits.push(SmEdit { start: body_e, end: diag_e, replacement: "" }) }
+        let chk_src = ctx.source[chk_s..chk_e]
+        let (first, limit) = smo_sig_range(ctx, model, chk_s, chk_e)
+        for i in first..limit {
+            if sm_text(ctx, model, i) != "&." { continue }
+            edits.push(SmEdit { start: info.recv_s, end: info.recv_e, replacement: chk_src.trim().clone() })
+            break
+        }
+    }
+    // Insert `&` before each plain dot in the chain from the matching receiver on.
+    let mut_i = info.matched
+    while mut_i < info.dot_s.len() {
+        let dot = info.dot_s[mut_i]
+        if dot.1 < ctx.source.len() && ctx.source.byte(dot.1) == '.' {
+            edits.push(SmEdit { start: dot.1, end: dot.1, replacement: "&" })
+        }
+        mut_i += 1
+    }
+    let d = sm_combined_diag(code, SM_SAFE_MSG, diag_s, diag_e, ctx.source, edits, false)
+    // Leave call arguments and block contents available to other corrections.
+    edits.sort_by(sm_edit_order)
+    for e in edits {
+        d.parts.push(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+    }
+    out.push(d)
+}
+
+// Returns (ok, checked_from, checked_to) for a condition.
+priv fn smx_cond_nil_receiver(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> (bool, u64, u64) {
+    // Matches <base>.nil? (tokens end with '.' 'nil?').
+    if to < from + 3 { return (false, 0, 0) }
+    if sm_text(ctx, model, to - 1) != "nil?" { return (false, 0, 0) }
+    if sm_text(ctx, model, to - 2) != "." { return (false, 0, 0) }
+    let base_to = to - 2
+    if base_to <= from { return (false, 0, 0) }
+    (true, from, base_to)
+}
+
+priv fn smx_cond_not_nil(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> (bool, u64, u64) {
+    // Matches !<base>.nil?.
+    if from >= to { return (false, 0, 0) }
+    if sm_text(ctx, model, from) != "!" { return (false, 0, 0) }
+    let r = smx_cond_nil_receiver(ctx, model, from + 1, to)
+    if !r.0 { return (false, 0, 0) }
+    (true, r.1, r.2)
+}
+
+priv fn smx_cond_plain_single(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    // Reject conditions with top-level logical/comparison/assignment operators.
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && (sm_is_binary_op(t) || sm_is_assign_op(t) || t == "?") { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn smx_parse_cond(ctx: RuleContext, model: SmModel, cf: u64, ct: u64, is_if: bool) -> (bool, u64, u64) {
+    if cf >= ct { return (false, 0, 0) }
+    if is_if {
+        let nn = smx_cond_not_nil(ctx, model, cf, ct)
+        if nn.0 { return (true, nn.1, nn.2) }
+        // The plain `$_` condition alternative accepts any single expression.
+        if smx_cond_plain_single(ctx, model, cf, ct) { return (true, cf, ct) }
+        return (false, 0, 0)
+    }
+    // Unless: `!x`, `x.nil?`, and (plain) are matched; plain is rejected
+    // later by use_var_only_in_unless_modifier?.
+    if sm_text(ctx, model, cf) == "!" {
+        // `!x` (but not `!x.nil?`, which captures x.nil? as the variable).
+        return (true, cf + 1, ct)
+    }
+    let nr = smx_cond_nil_receiver(ctx, model, cf, ct)
+    if nr.0 { return (true, nr.1, nr.2) }
+    (false, 0, 0)
+}
+
+priv fn smx_cond_range_after(ctx: RuleContext, model: SmModel, after_byte: u64, before_byte: u64) -> (u64, u64) {
+    let from = sm_pos_at_or_after(ctx, model, after_byte)
+    let to = sm_pos_at_or_after(ctx, model, before_byte)
+    if from >= to { return (from, from) }
+    let mut_to = to
+    loop {
+        if mut_to <= from { break }
+        let last = sm_text(ctx, model, mut_to - 1)
+        if last == "then" || last == ";" { mut_to -= 1; continue }
+        break
+    }
+    (from, mut_to)
+}
+
+priv fn smx_safe_try_modifier(ctx: RuleContext, model: SmModel, code: str, mut out: Vec<Diagnostic>,
+                              stmt: sweep.mainspring.StatementSite) {
+    let (ef, et) = smo_sig_range(ctx, model, stmt.expression.start, stmt.expression.end)
+    let (uf, ut) = smo_sig_range(ctx, model, stmt.span.start, stmt.span.end)
+    if et >= ut { return }
+    let kw = sm_text(ctx, model, et).clone()
+    if kw != "if" && kw != "unless" { return }
+    if !(sm_kind(ctx, model, et) is .Keyword) { return }
+    let cond_from = et + 1
+    if cond_from >= ut { return }
+    // Stop at the next modifier keyword at top level.
+    let mut_cond_to = ut
+    let depth: u64 = 0
+    let mut_k = cond_from
+    while mut_k < ut {
+        let t = sm_text(ctx, model, mut_k)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && mut_k > cond_from && (t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue") {
+            if sm_kind(ctx, model, mut_k) is .Keyword { mut_cond_to = mut_k; break }
+        }
+        mut_k += 1
+    }
+    if cond_from >= mut_cond_to { return }
+    let cp = smx_parse_cond(ctx, model, cond_from, mut_cond_to, kw == "if")
+    if !cp.0 { return }
+    let chk_f = cp.1
+    let chk_t = cp.2
+    let bf = ef
+    let bt = et
+    let info = smx_safe_analyze(ctx, model, bf, bt, chk_f, chk_t)
+    if !smx_safe_valid(ctx, code, info) { return }
+    let node_s = stmt.expression.start
+    let node_e = sm_end(ctx, model, mut_cond_to - 1)
+    let body_s = sm_start(ctx, model, bf)
+    let body_e = sm_end(ctx, model, bt - 1)
+    let chk_s = sm_start(ctx, model, chk_f)
+    let chk_e = sm_end(ctx, model, chk_t - 1)
+    smx_safe_emit(ctx, model, code, mut out, 0, node_s, node_e, body_s, body_e,
+                  chk_s, chk_e, 0, 0, 0, 0, info)
+}
+
+priv fn smx_safe_try_block(ctx: RuleContext, model: SmModel, code: str, mut out: Vec<Diagnostic>,
+                           bi: u64) {
+    let b = ctx.syntax.bodies[bi]
+    if b.primary != bi { return }
+    if b.next_branch is .Some(_) { return }
+    let opener = b.opener
+    if opener.start >= opener.end { return }
+    let kw = ctx.source[opener.start..opener.end].clone()
+    if kw != "if" && kw != "unless" { return }
+    if b.statements.len() != 1 { return }
+    let stmt = b.statements[0]
+    if stmt.span.start != stmt.expression.start || stmt.span.end != stmt.expression.end { return }
+    let body_s = stmt.expression.start
+    let body_e = stmt.expression.end
+    // Condition between keyword and first statement.
+    let (cf, ct) = smx_cond_range_after(ctx, model, opener.end, body_s)
+    if cf >= ct { return }
+    let cp = smx_parse_cond(ctx, model, cf, ct, kw == "if")
+    if !cp.0 { return }
+    let (bf, bt) = smo_sig_range(ctx, model, body_s, body_e)
+    let info = smx_safe_analyze(ctx, model, bf, bt, cp.1, cp.2)
+    if !smx_safe_valid(ctx, code, info) { return }
+    let node_s = opener.start
+    let node_e = b.closing.end
+    let chk_s = sm_start(ctx, model, cp.1)
+    let chk_e = sm_end(ctx, model, cp.2 - 1)
+    smx_safe_emit(ctx, model, code, mut out, 0, node_s, node_e, body_s, body_e,
+                  chk_s, chk_e, 0, 0, 0, 0, info)
+}
+
+priv fn smx_safe_try_ternary(ctx: RuleContext, model: SmModel, code: str, mut out: Vec<Diagnostic>,
+                             t: sweep.mainspring.TernarySite) {
+    let (pf, pt) = smo_sig_range(ctx, model, t.predicate.start, t.predicate.end)
+    if pf >= pt { return }
+    let pos_nil = smx_span_tokens_is_nil(ctx, model, t.positive)
+    let neg_nil = smx_span_tokens_is_nil(ctx, model, t.negative)
+    let starts_bang = sm_text(ctx, model, pf) == "!"
+    let not_nil = smx_cond_not_nil(ctx, model, pf, pt)
+    let nil_recv = smx_cond_nil_receiver(ctx, model, pf, pt)
+    let mut_ok = false
+    let mut_chk_f: u64 = 0
+    let mut_chk_t: u64 = 0
+    let mut_body = t.positive
+    if not_nil.0 {
+        // !x.nil? : body : nil
+        if !pos_nil && neg_nil {
+            mut_ok = true
+            mut_chk_f = not_nil.1
+            mut_chk_t = not_nil.2
+            mut_body = t.positive
+        }
+    } else if nil_recv.0 {
+        // x.nil? ? nil : body
+        if pos_nil && !neg_nil {
+            mut_ok = true
+            mut_chk_f = nil_recv.1
+            mut_chk_t = nil_recv.2
+            mut_body = t.negative
+        }
+    } else if starts_bang {
+        // !x ? nil : body
+        if pos_nil && !neg_nil && pf + 1 < pt {
+            mut_ok = true
+            mut_chk_f = pf + 1
+            mut_chk_t = pt
+            mut_body = t.negative
+        }
+    } else {
+        // x ? body : nil
+        if !pos_nil && neg_nil {
+            mut_ok = true
+            mut_chk_f = pf
+            mut_chk_t = pt
+            mut_body = t.positive
+        }
+    }
+    if !mut_ok { return }
+    let (bf, bt) = smo_sig_range(ctx, model, mut_body.start, mut_body.end)
+    let info = smx_safe_analyze(ctx, model, bf, bt, mut_chk_f, mut_chk_t)
+    if !smx_safe_valid(ctx, code, info) { return }
+    let diag_s = t.span.start
+    let diag_e = t.span.end
+    let body_s = mut_body.start
+    let body_e = mut_body.end
+    let chk_s = sm_start(ctx, model, mut_chk_f)
+    let chk_e = sm_end(ctx, model, mut_chk_t - 1)
+    smx_safe_emit(ctx, model, code, mut out, 2, diag_s, diag_e, body_s, body_e,
+                  chk_s, chk_e, 0, 0, 0, 0, info)
+}
+
+priv fn smx_safe_try_and(ctx: RuleContext, model: SmModel, code: str, mut out: Vec<Diagnostic>,
+                         op_i: u64) {
+    let t = sm_text(ctx, model, op_i)
+    if t != "&&" && t != "and" { return }
+    if t == "and" && !(sm_kind(ctx, model, op_i) is .Keyword) { return }
+    let prec = sm_binary_prec(t)
+    let left_start = sm_binary_left_start(ctx, model, op_i, prec)
+    let right_end = sm_binary_right_end(ctx, model, op_i, prec)
+    if left_start == SM_NONE || right_end == SM_NONE || left_start >= op_i || right_end < op_i + 1 { return }
+    // A negated group has an unsafe unary send above the guarded call.
+    if left_start >= 2 && sm_text(ctx, model, left_start - 1) == "(" &&
+        sm_text(ctx, model, left_start - 2) == "!" { return }
+    // Left clause checked variable.
+    let lhs_f = left_start
+    let previous = smx_logical_root(ctx, model, left_start, op_i)
+    if previous != SM_NONE && sm_text(ctx, model, previous) == t {
+        // RuboCop does not flatten descendant conjunctions inside blocks.
+        let offset = sm_start(ctx, model, previous)
+        for scope in ctx.syntax.scopes {
+            if scope.kind is .Block && scope.span.start <= offset && offset < scope.span.end { return }
+        }
+        lhs_f = previous + 1
+    }
+    let lhs_t = op_i
+    let mut_chk_f = lhs_f
+    let mut_chk_t = lhs_t
+    let not_nil = smx_cond_not_nil(ctx, model, lhs_f, lhs_t)
+    if not_nil.0 {
+        if !ctx.flag(code, "ConvertCodeThatCanStartToReturnNil", false) { return }
+        mut_chk_f = not_nil.1
+        mut_chk_t = not_nil.2
+    }
+    // Right chain, including an attached block when present.
+    let rf = op_i + 1
+    let mut_rt = right_end + 1
+    let rhs_start_byte = sm_start(ctx, model, rf)
+    for call in ctx.syntax.calls {
+        if call.span.start == rhs_start_byte {
+            if t == "and" && !call.parenthesized && !call.arguments.is_empty() {
+                let after = sm_pos_at_or_after(ctx, model, call.arguments[call.arguments.len() - 1].end)
+                if after > mut_rt { mut_rt = after }
+            }
+            if call.block is .Some(blk) {
+                if blk.end > 0 {
+                    let end_pos = sm_pos_at_or_after(ctx, model, blk.end)
+                    if end_pos > mut_rt { mut_rt = end_pos }
+                }
+            }
+        }
+    }
+    let rt = mut_rt
+    let inner = rf
+    let limit = rt
+    let disjunction = false
+    while inner + 1 < limit && sm_text(ctx, model, inner) == "(" && sm_match_close_pos(ctx, model, inner) == limit - 1 {
+        inner += 1
+        limit -= 1
+        let root = smx_logical_root(ctx, model, inner, limit)
+        if root != SM_NONE {
+            if sm_text(ctx, model, root) == "||" {
+                if root + 2 >= limit || sm_text(ctx, model, root + 1) != "(" { return }
+                let nested = smx_logical_root(ctx, model, root + 2, limit - 1)
+                if nested == SM_NONE || sm_text(ctx, model, nested) != "&&" { return }
+                disjunction = true
+                rt = nested
+            } else { rt = root }
+            limit = root
+        }
+    }
+    let info = smx_safe_analyze(ctx, model, inner, limit, mut_chk_f, mut_chk_t)
+    if !smx_safe_valid(ctx, code, info) { return }
+    let lhs_s = sm_start(ctx, model, lhs_f)
+    let lhs_e = sm_end(ctx, model, lhs_t - 1)
+    let rhs_e = sm_end(ctx, model, rt - 1)
+    let chk_s = sm_start(ctx, model, mut_chk_f)
+    let chk_e = sm_end(ctx, model, mut_chk_t - 1)
+    let op_s = sm_start(ctx, model, op_i)
+    let op_e = sm_end(ctx, model, op_i)
+    if disjunction {
+        out.push(Diagnostic.new(code, SM_SAFE_MSG, lhs_s, rhs_e))
+        return
+    }
+    smx_safe_emit(ctx, model, code, mut out, 1, lhs_s, rhs_e, 0, 0,
+                  chk_s, chk_e, lhs_s, lhs_e, op_s, op_e, info)
+}
+
+priv fn check_stylemeta_safe_navigation(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/SafeNavigation"
+    if !ctx.enabled(code) { return }
+    let model = sm_build(ctx)
+    // Modifier and block if/unless.
+    for body in ctx.syntax.bodies {
+        for stmt in body.statements {
+            if stmt.span.end > stmt.expression.end {
+                smx_safe_try_modifier(ctx, model, code, mut out, stmt)
+            }
+        }
+    }
+    for bi in 0..ctx.syntax.bodies.len() {
+        smx_safe_try_block(ctx, model, code, mut out, bi)
+    }
+    // A grouped expression can contain a modifier without a body entry.
+    for group in ctx.syntax.groupings {
+        if !group.modifier || group.statements.is_empty() { continue }
+        let span = group.statements[0]
+        for cond in ctx.syntax.conditions {
+            if !cond.modifier || cond.keyword.start <= span.start || cond.predicate.end != span.end { continue }
+            let (first, after) = smo_sig_range(ctx, model, span.start, cond.keyword.start)
+            if first >= after { continue }
+            smx_safe_try_modifier(ctx, model, code, mut out, sweep.mainspring.StatementSite {
+                span, expression: sm_slice_span(ctx, model, first, after)
+            })
+        }
+    }
+    // Ternaries.
+    for t in ctx.syntax.ternaries {
+        smx_safe_try_ternary(ctx, model, code, mut out, t)
+    }
+    // `&&` / `and` expressions.
+    let mut_i: u64 = 0
+    while mut_i < model.sig.len() {
+        let t = sm_text(ctx, model, mut_i)
+        if t == "&&" || t == "and" { smx_safe_try_and(ctx, model, code, mut out, mut_i) }
+        mut_i += 1
+    }
+}
+
+// SM_SAFE_APPEND

@@ -1,0 +1,234 @@
+namespace sweep.mainspring
+
+// Canonical, typed structural identities for expressions composed entirely of
+// literals. An identity compares syntax trees, without evaluating Ruby. Length
+// prefixes keep arbitrary string contents distinct from the surrounding tree.
+priv fn identity_part(mut out: str, kind: str, value: str) {
+    out.push(kind)
+    std.text.push_u64(mut out, value.len())
+    out.push(":")
+    out.push(value)
+}
+
+priv fn literal_words(text: str, spans: [Span], depth: u64, mut out: str) -> bool {
+    let symbols = text.byte(1) == 'i' || text.byte(1) == 'I'
+    let escapes = text.byte(1) == 'W' || text.byte(1) == 'I'
+    let open = text.byte(2)
+    let end = text.len() - 1
+    let close = text.byte(end)
+    let at: u64 = 3
+    let part: u64 = 0
+    let first = true
+    out.push("[")
+    while at < end {
+        if std.text.is_ascii_space(text.byte(at)) { at += 1; continue }
+        let word = std.bytes.Bytes.new()
+        let body = ""
+        let segment = at
+        while at < end && !std.text.is_ascii_space(text.byte(at)) {
+            if part < spans.len() && spans[part].start == at + 2 {
+                let span = spans[part]
+                if span.end >= end || text.byte(at + 1) != '{' { return false }
+                identity_part(mut body, "t", text[segment..at])
+                if !embedded_identity(text, span, depth, mut body) { return false }
+                at = span.end + 1
+                segment = at
+                part += 1
+                continue
+            }
+            let c = text.byte(at)
+            if c == '\\' && at + 1 < end && close != '\\' {
+                let escaped = text.byte(at + 1)
+                if escapes {
+                    at = double_escape(text, at + 1, mut word) ?? return false
+                    continue
+                }
+                if escaped == open || escaped == close || escaped == '\\' || std.text.is_ascii_space(escaped) {
+                    word.push_byte(escaped)
+                    at += 2
+                    continue
+                }
+            }
+            word.push_byte(c)
+            at += 1
+        }
+        if !first { out.push(",") }
+        first = false
+        if !body.is_empty() {
+            identity_part(mut body, "t", text[segment..at])
+            identity_part(mut out, if symbols { "Y" } else { "S" }, body)
+            continue
+        }
+        let value = decoded_literal(move word, at, .String)
+        if value.binary { out.push("b") }
+        identity_part(mut out, if symbols { "y" } else { "s" }, value.value)
+    }
+    out.push("]")
+    part == spans.len()
+}
+
+priv fn embedded_identity(text: str, span: Span, depth: u64, mut body: str) -> bool {
+    let inner = lex(text[span.start..span.end])
+    if !inner.issues.is_empty() { return false }
+    let subtree = ""
+    if !identity_tokens(inner.tokens, depth + 1, mut subtree) { return false }
+    identity_part(mut body, "e", subtree)
+    true
+}
+
+// Interpolated strings count only when every embedded expression is itself
+// a literal. Lex the isolated token to get the exact interpolation boundaries,
+// including nested braces and escaped '#'. Never run a command literal.
+priv fn composite_text(t: Token, label: bool, depth: u64, mut out: str) -> bool {
+    let text = t.text
+    if text.len() < 2 || text.starts_with("<<") || depth >= LEX_MAX_DEPTH { return false }
+    let parts = lex(text)
+    if !parts.issues.is_empty() { return false }
+    if text.starts_with("%w") || text.starts_with("%i") || text.starts_with("%W") || text.starts_with("%I") {
+        if text.len() < 4 { return false }
+        return literal_words(text, parts.interpolations, depth, mut out)
+    }
+    let regex = text.starts_with("/") || text.starts_with("%r")
+    let command = text.starts_with("`") || text.starts_with("%x")
+    let kind = if regex { "r" } else if command { "x" } else if label || t.kind is .Symbol { "Y" } else { "S" }
+    let start: u64 = if text.starts_with(":") || text.starts_with("%") { 2 } else { 1 }
+    if text.len() >= 3 && text.starts_with("%") && std.text.is_ascii_alpha(text.byte(1)) { start = 3 }
+    let stop = text.len()
+    let flags: Vec<str> = []
+    if regex {
+        while stop > start && std.text.is_ascii_alpha(text.byte(stop - 1)) {
+            stop -= 1
+            let flag = text[stop..stop + 1].clone()
+            if !flags.contains(flag) { flags.push(flag.clone()) }
+        }
+        flags.sort()
+    }
+    if stop <= start || !text.is_char_boundary(start) || !text.is_char_boundary(stop - 1) { return false }
+    stop -= 1
+    let body = ""
+    let at = start
+    for span in parts.interpolations {
+        if span.start < at + 2 || span.end >= stop || text.byte(span.start - 1) != '{' { return false }
+        identity_part(mut body, "t", text[at..span.start - 2])
+        if !embedded_identity(text, span, depth, mut body) { return false }
+        at = span.end + 1
+    }
+    if at > stop { return false }
+    let suffix = text[at..stop].clone()
+    if regex && text.starts_with("/") { suffix = suffix.replace("\\/", "/") }
+    identity_part(mut body, "t", suffix)
+    if regex { identity_part(mut body, "o", std.text.join(flags, "")) }
+    identity_part(mut out, kind, body)
+    true
+}
+
+priv fn identity_next(tokens: [Token], index: u64) -> u64 {
+    let at = index
+    while at < tokens.len() && (tokens[at].kind is .Whitespace | .Newline | .Comment | .Data) { at += 1 }
+    at
+}
+
+priv struct IdentityFrame {
+    array: bool
+    element: u64
+    implicit: bool
+}
+
+priv fn identity_tokens(tokens: [Token], depth: u64, mut out: str) -> bool {
+    let i = identity_next(tokens, 0)
+    // Only array elements can start an implicit trailing hash. Save the
+    // element boundary because a rocket can follow a composite key.
+    let frames: Vec<IdentityFrame> = []
+    let value_before = false
+    while i < tokens.len() {
+        let t = tokens[i]
+        let next = identity_next(tokens, i + 1)
+        let follows = if next < tokens.len() { tokens[next].text.clone() } else { "" }
+        let label = follows == ":" && t.span.end == tokens[next].span.start &&
+                    (t.kind is .Identifier | .Keyword | .String)
+        let level = frames.len()
+        if (label || t.text == "=>") && level > 0 && frames[level - 1].array && !frames[level - 1].implicit {
+            let start = frames[level - 1].element
+            let tail = out[start..out.len()].clone()
+            out = out[0..start].clone()
+            out.push("{")
+            out.push(tail)
+            frames[level - 1].implicit = true
+        }
+        if label || t.kind is .String | .Symbol {
+            if t.dynamic {
+                if !composite_text(t, label, depth, mut out) { return false }
+            } else {
+                if t.binary { out.push("b") }
+                let kind = if label || t.kind is .Symbol { "y" } else { "s" }
+                identity_part(mut out, kind, if t.kind is .String | .Symbol { t.value.clone() } else { t.text.clone() })
+            }
+            if label {
+                out.push("=>")
+                i = identity_next(tokens, next + 1)
+                value_before = false
+                if i == tokens.len() || tokens[i].text == "}" || tokens[i].text == "," { return false }
+                continue
+            }
+            value_before = true
+        } else if t.kind is .Number || ((t.text == "-" || t.text == "+") && !value_before &&
+                   next < tokens.len() && tokens[next].kind is .Number && tokens[next].span.start == t.span.end) {
+            let number_at = if t.kind is .Number { i } else { next }
+            let number = tokens[number_at]
+            let value = signed_value(number.value, t.text == "-")
+            identity_part(mut out, if number.floating { "f" } else { "n" }, value)
+            i = identity_next(tokens, number_at + 1)
+            value_before = true
+            continue
+        } else {
+            match t.text {
+                "nil" | "true" | "false" => { out.push(t.text); value_before = true },
+                "]" | "}" | ")" => {
+                    let frame = frames.pop() ?? return false
+                    if frame.implicit { out.push("}") }
+                    out.push(t.text)
+                    value_before = true
+                },
+                "[" | "{" | "(" => {
+                    // A subscript or call is not an array or grouping node.
+                    if value_before { return false }
+                    out.push(t.text)
+                    frames.push(IdentityFrame { array: t.text == "[", element: out.len(), implicit: false })
+                    value_before = false
+                },
+                "," | ";" => {
+                    if follows != "]" && follows != "}" && follows != ")" { out.push(t.text) }
+                    if level > 0 { frames[level - 1].element = out.len() }
+                    value_before = false
+                },
+                "*" | "==" | "===" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" => {
+                    if !value_before { return false }
+                    identity_part(mut out, "op", t.text)
+                    value_before = false
+                },
+                "=>" | ".." | "..." | "!" | "and" | "or" | "&&" | "||" => {
+                    out.push(t.text)
+                    value_before = false
+                },
+                _ => return false,
+            }
+        }
+        i = next
+    }
+    true
+}
+
+pub fn literal_identity(syntax: RubySyntax, span: Span) -> Option<str> {
+    if span.end <= span.start { return .None }
+    let start = token_lower_bound(syntax.tokens, span.start)
+    let stop = token_lower_bound(syntax.tokens, span.end)
+    if start >= stop || syntax.tokens[start].span.start != span.start || syntax.tokens[stop - 1].span.end != span.end {
+        return .None
+    }
+    let out = ""
+    if stop == start + 1 && stop < syntax.tokens.len() && syntax.tokens[stop].text == ":" &&
+        syntax.tokens[stop].span.start == span.end {
+        if !composite_text(syntax.tokens[start], true, 0, mut out) { return .None }
+    } else if !identity_tokens(syntax.tokens[start..stop], 0, mut out) { return .None }
+    .Some(out)
+}

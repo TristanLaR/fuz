@@ -1,0 +1,132 @@
+# frozen_string_literal: true
+
+# Git is a development-only fixture builder and reference. invoke runs the
+# standalone Sweep binary with an empty environment and an empty PATH.
+class SweepCliTest
+  def fixture_git(*args)
+    env = { "GIT_CONFIG_NOSYSTEM" => "1", "GIT_CONFIG_GLOBAL" => File::NULL, "HOME" => @dir,
+            "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil, "GIT_OBJECT_DIRECTORY" => nil }
+    out, err, status = Open3.capture3(env, "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                      "-c", "commit.gpgSign=false", "-c", "core.hooksPath=#{File::NULL}",
+                                      *args, chdir: @dir)
+    assert status.success?, "fixture git #{args.inspect}: #{err}"
+    out
+  end
+
+  def git_project(*init_flags)
+    project_config
+    fixture_git("init", "-q", "-b", "trunk", *init_flags)
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/hello.rb", "puts 'hello'\n")
+    write("lib/café.rb", "puts 'bonjour'\n")
+    write("lib/gone.rb", "puts 'remove me'\n")
+    write("lib/hidden.rb", "puts 'tracked'\n")
+    write("lib/script.rb", "#!/usr/bin/env ruby\nputs 'hello'\n")
+    fixture_git("add", ".rubocop.yml", "edit.rb", "lib")
+  end
+
+  def git_save(message = "Initial")
+    fixture_git("commit", "-qm", message)
+  end
+
+  def git_paths_since(rev = "HEAD")
+    paths = [fixture_git("diff", "--name-only", "--diff-filter=d", "-z", rev),
+             fixture_git("ls-files", "--others", "--exclude-standard", "-z", "--", ":/")]
+    paths.flat_map { |s| s.split("\0") }.select { |s| s.end_with?(".rb") }.uniq.sort
+  end
+
+  def test_changed_without_repo_or_with_stdin_is_an_error
+    refute_empty invoke(2, "--changed", "-L").join
+    invoke(2, "--changed=", "-L")
+    assert_includes invoke(2, "--changed", "--stdin", "edit.rb", input: SAMPLE).last, "--stdin"
+  end
+
+  def test_changed_unborn_modified_untracked_staged_deleted_ignored_and_mode_bits
+    git_project
+    write(".gitignore", "lib/hidden.rb\n*.generated.rb\nignored/\n")
+    write(".git/info/exclude", "local.rb\n")
+    write("ignored.generated.rb", SAMPLE)
+    write("local.rb", SAMPLE)
+    write("new.rb", SAMPLE)
+    unborn = %w[edit.rb lib/café.rb lib/gone.rb lib/hello.rb lib/hidden.rb lib/script.rb new.rb]
+    assert_equal unborn, invoke(0, "--changed", "-L").first.lines(chomp: true)
+    git_save
+    assert_equal ["new.rb"], invoke(0, "-L", "--changed").first.lines(chomp: true)
+    write("lib/hidden.rb", SAMPLE)
+    write("lib/café.rb", "puts :edited\n")
+    write("lib/name with spaces.rb", SAMPLE)
+    write("lib/.gitignore", "*.rb\n!café.rb\n!new*.rb\n")
+    fixture_git("add", "--force", "lib/name with spaces.rb")
+    write("lib/ignore.rb", SAMPLE)
+    write("lib/new1.rb", SAMPLE)
+    File.unlink(File.join(@dir, "lib/gone.rb"))
+    File.chmod(0o755, File.join(@dir, "lib/script.rb"))
+    expected = git_paths_since
+    assert_equal expected, invoke(0, "--changed", "-L", ".").first.lines(chomp: true)
+    assert_equal expected.grep(%r{^lib/}), invoke(0, "-L", "--changed", "lib").first.lines(chomp: true)
+    assert_empty invoke(0, "-L", "--changed", "edit.rb").first
+    report = JSON.parse(invoke(1, "--changed", "-fjson", ".").first)
+    assert_equal expected, report.fetch("files").map { |row| row.fetch("path") }
+    assert_equal 4, report.dig("summary", "offense_count")
+    fixture_git("update-index", "--index-version=4")
+    assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+  end
+
+  def test_changed_loose_packed_and_annotated_revisions
+    git_project
+    git_save
+    fixture_git("tag", "-a", "-m", "Baseline", "base")
+    fixture_git("branch", "topic/first")
+    oid = fixture_git("rev-parse", "HEAD").strip
+    write("edit.rb", "puts 'clean'\n")
+    fixture_git("add", "edit.rb")
+    git_save("Second")
+    write("lib/café.rb", "puts 'coucou'\n")
+    2.times do |i|
+      if i.positive?
+        fixture_git("repack", "-adq")
+        fixture_git("prune-packed")
+        fixture_git("pack-refs", "--all", "--prune")
+      end
+      assert_equal ["lib/café.rb"], invoke(0, "-L", "--changed=HEAD").first.lines(chomp: true)
+      expected = git_paths_since("base")
+      %W[HEAD~ HEAD^ HEAD~1 HEAD^1 topic/first refs/heads/topic/first base base^0 #{oid} #{oid[0, 9]}].each do |rev|
+        assert_equal expected, invoke(0, "--changed=#{rev}", "-L").first.lines(chomp: true), rev
+      end
+      assert_equal expected, invoke(0, "-L", "--changed", "HEAD~1", ".").first.lines(chomp: true)
+      assert_equal ["edit.rb"], invoke(0, "--changed=HEAD~1", "-L", "edit.rb").first.lines(chomp: true)
+    end
+    fixture_git("branch", "lib")
+    assert_equal ["lib/café.rb"], invoke(0, "-L", "--changed=lib").first.lines(chomp: true)
+    assert_includes invoke(2, "-L", "--changed", "lib").join, "both a path"
+    assert_equal ["lib/café.rb"], invoke(0, "-L", "--changed", "./lib").first.lines(chomp: true)
+    refute_empty invoke(2, "-L", "--changed=unknown_revision").join
+    refute_empty invoke(2, "-L", "--changed=HEAD~2").join
+    refute_empty invoke(2, "-L", "--changed=../../outside").join
+  end
+
+  def test_unchanged_sources_and_git_state_cannot_be_overwritten_by_reports
+    git_project
+    git_save
+    write("lib/other.rb", SAMPLE)
+    original = read_output(".git/HEAD")
+    assert_includes invoke(2, "--changed", "-o", "edit.rb", ".").join, "source file"
+    assert_equal SAMPLE, read_output("edit.rb")
+    assert_includes invoke(2, "--changed", "-o", ".git/HEAD", ".").join, "Git metadata"
+    assert_equal original, read_output(".git/HEAD")
+    refute_empty invoke(2, "--changed=lib", "-L").join
+  end
+
+  def test_changed_sha256_and_attributes
+    git_project("--object-format=sha256")
+    write(".gitattributes", "*.rb text eol=lf\n")
+    fixture_git("add", ".gitattributes")
+    git_save
+    write("lib/hello.rb", "puts 'hello'\r\n")
+    write("edit.rb", "puts 'replaced'\r\n")
+    assert_equal ["edit.rb"], git_paths_since
+    assert_equal ["edit.rb"], invoke(0, "--changed", "-L").first.lines(chomp: true)
+    write(".gitattributes", "edit.rb filter=example\n")
+    assert_includes invoke(2, "--changed", "-L").join, "conversion"
+  end
+end

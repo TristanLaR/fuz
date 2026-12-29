@@ -1,0 +1,88 @@
+namespace sweep
+
+// Tail positions propagate only through expression-valued branches. For
+// example, a return inside the final "if" may supply the method value, but
+// the same "if" used as an assignment or a call argument cannot.
+priv fn flow_tail_position(ctx: RuleContext, site: sweep.mainspring.ReturnSite) -> bool {
+    let index = site.body
+    let span = site.span
+    loop {
+        let body = ctx.syntax.bodies[index]
+        let .Some(tail) = body.tail() else { return false }
+        if tail.repeated || tail.expression != span { return false }
+        if ctx.text(body.header) == "ensure" || body.has_rescue_else { return false }
+        let .Some(parent) = body.parent else { return false }
+        let owner = ctx.syntax.bodies[body.primary]
+        if owner.lambda || ctx.text(body.opener) == "def" { return true }
+        if owner.block_call is .Some(id) {
+            let name = ctx.selector(ctx.syntax.calls[id])
+            return name == "lambda" || name == "define_method" || name == "define_singleton_method"
+        }
+        let open = ctx.text(body.opener)
+        if open != "begin" && open != "if" && open != "unless" && open != "case" && open != "(" {
+            return false
+        }
+        span = sweep.mainspring.Span { start: body.opener.start, end: ctx.syntax.body_end(index).end }
+        index = parent
+    }
+}
+
+priv fn flow_return_edit(ctx: RuleContext, site: sweep.mainspring.ReturnSite, multiple: bool) -> str {
+    if site.arguments.is_empty() { return "nil" }
+    let first = site.arguments[0]
+    let last = site.arguments[site.arguments.len() - 1]
+    let index = ctx.syntax.token_at(first.start)
+    if ctx.syntax.tokens[index].text == "(" {
+        let next = ctx.after(index)
+        if next < ctx.syntax.tokens.len() && ctx.syntax.tokens[next].text == ")" && !multiple {
+            return "nil"
+        }
+    }
+    let start = first.start
+    if ctx.syntax.tokens[index].text == "*" { start += 1 }
+    let content = ctx.source[start..last.end]
+    let value = if multiple { "[$content]" }
+        else if site.implicit_hash { "{$content}" }
+        else { content.clone() }
+    let keep = site.keyword.end
+    while keep < first.start && (ctx.source.byte(keep) == ' ' || ctx.source.byte(keep) == '\t') {
+        keep += 1
+    }
+    if keep == first.start { return value }
+    let prefix = ctx.source[keep..first.start]
+    "$prefix$value"
+}
+
+priv fn flow_check_redundant_return(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if ctx.syntax.returns.is_empty() { return }
+    let code = "Style/RedundantReturn"
+    let allow_multiple = ctx.flag(code, "AllowMultipleReturnValues", false)
+    for site in ctx.syntax.returns {
+        let multiple = !site.implicit_hash && site.arguments.len() > 1
+        if allow_multiple && multiple { continue }
+        if !flow_tail_position(ctx, site) { continue }
+        let message = if multiple {
+            "Redundant `return` detected. To return multiple values, use an array."
+        } else { "Redundant `return` detected." }
+        let replacement = flow_return_edit(ctx, site, multiple)
+        let plain = !site.arguments.is_empty() && !multiple && !site.implicit_hash
+        let first = if site.arguments.is_empty() { site.span.end } else { site.arguments[0].start }
+        let right = ctx.source.skip_bytes(site.keyword.end) { b => b == ' ' || b == '\t' }
+        if plain && right <= first && ctx.source[right..site.span.end] == replacement {
+            // Deleting the keyword does not reserve the entire expression.
+            // Nested return-value edits can be applied in the same pass.
+            out.push(Diagnostic.edit(code, message, site.keyword.start, site.keyword.end,
+                site.keyword.start, right, ""))
+            continue
+        }
+        let finding = Diagnostic.edit(code, message, site.keyword.start, site.keyword.end,
+            site.span.start, site.span.end, replacement)
+        if !site.arguments.is_empty() && (multiple || site.implicit_hash) && right <= first {
+            let last = site.arguments[site.arguments.len() - 1].end
+            finding.parts.push(Edit { start: site.keyword.start, end: right, replacement: "" })
+            finding.parts.push(Edit { start: first, end: first, replacement: if multiple { "[" } else { "{" } })
+            finding.parts.push(Edit { start: last, end: last, replacement: if multiple { "]" } else { "}" } })
+        }
+        out.push(finding)
+    }
+}

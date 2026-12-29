@@ -1,0 +1,752 @@
+namespace sweep
+
+priv fn flow_test_order(a: Diagnostic, b: Diagnostic) -> Ordering {
+    if a.start != b.start { return a.start.cmp(b.start) }
+    if a.end != b.end { return a.end.cmp(b.end) }
+    if a.code != b.code { return a.code.cmp(b.code) }
+    a.message.cmp(b.message)
+}
+
+priv fn flow_test_check(source: str, codes: Vec<str>) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, codes)
+    let out: Vec<Diagnostic> = []
+    check_flow(ctx, mut out)
+    out.sort_by(flow_test_order)
+    out
+}
+
+priv fn flow_test_check_option(source: str, code: str, key: str, move values: Vec<str>) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, [code.clone()])
+    ctx.options.insert("$code.$key", values)
+    let out: Vec<Diagnostic> = []
+    check_flow(ctx, mut out)
+    out.sort_by(flow_test_order)
+    out
+}
+
+priv fn flow_test_apply(source: str, rows: Vec<Diagnostic>) -> str {
+    let history: Vec<Vec<Revision>> = []
+    let done: Vec<Diagnostic> = []
+    return rewrite_pass(source, rows, candidates(source, rows, .Unsafe), mut done, mut history)
+}
+
+priv fn flow_test_safe(d: Diagnostic) -> bool {
+    let .Some(e) = d.edit else { return false }
+    e.safe
+}
+
+test "flow assignment in condition wraps nested assignments" {
+    let source = r####"if x = y && z = w
+  a
+end
+"####
+    let rows = flow_test_check(source, ["Lint/AssignmentInCondition"])
+    assert rows.len() == 2
+    assert rows[0].message == "Use `==` if you meant to do a comparison or wrap the expression in parentheses to indicate you meant to assign in a condition."
+    assert rows[0].start == 5 && rows[0].end == 6
+    assert rows[1].start == 14 && rows[1].end == 15
+    assert !flow_test_safe(rows[0]) && !flow_test_safe(rows[1])
+    assert flow_test_apply(source, rows) == r####"if (x = y && (z = w))
+  a
+end
+"####
+    let safe = r####"if (x = value)
+  a
+end
+"####
+    assert flow_test_check(safe, ["Lint/AssignmentInCondition"]).is_empty()
+    let strict = flow_test_check_option(safe, "Lint/AssignmentInCondition", "AllowSafeAssignment", ["false"])
+    assert strict.len() == 1
+    assert strict[0].message == "Use `==` if you meant to do a comparison or move the assignment up out of the condition."
+    assert strict[0].edit.is_none()
+}
+
+test "flow debugger defaults, groups, requires, and default arguments" {
+    let source = r####"def f(a = binding.pry)
+  binding.console
+  MyDebugger.debug_this
+end
+"####
+    let rows = flow_test_check(source, ["Lint/Debugger"])
+    assert rows.len() == 2
+    assert rows[0].message == "Remove debugger entry point `binding.pry`."
+    assert rows[1].message == "Remove debugger entry point `binding.console`."
+    let ctx = rule_test_context(source, ["Lint/Debugger"])
+    ctx.options.insert("Lint/Debugger.DebuggerMethods", ["WebConsole", "MyDebugger"])
+    ctx.options.insert("Lint/Debugger.DebuggerMethods.WebConsole", [])
+    ctx.options.insert("Lint/Debugger.DebuggerMethods.MyDebugger", ["MyDebugger.debug_this"])
+    let nested: Vec<Diagnostic> = []
+    check_flow(ctx, mut nested)
+    nested.sort_by(flow_test_order)
+    assert nested.len() == 2
+    assert nested[0].message == "Remove debugger entry point `binding.pry`."
+    assert nested[1].message == "Remove debugger entry point `MyDebugger.debug_this`."
+    let require_rules = r####"require 'debug/start'
+require 'my_debugger/start'
+"####
+    let ctx2 = rule_test_context(require_rules, ["Lint/Debugger"])
+    ctx2.options.insert("Lint/Debugger.DebuggerRequires", ["MyDebugger"])
+    ctx2.options.insert("Lint/Debugger.DebuggerRequires.MyDebugger", ["my_debugger/start"])
+    let req: Vec<Diagnostic> = []
+    check_flow(ctx2, mut req)
+    req.sort_by(flow_test_order)
+    assert req.len() == 2
+    assert req[0].message == "Remove debugger entry point `require 'debug/start'`."
+    assert req[1].message == "Remove debugger entry point `require 'my_debugger/start'`."
+    assert flow_test_check("foo(binding.pry)\n", ["Lint/Debugger"]).is_empty()
+}
+
+test "flow empty blocks respect comments and lambda settings" {
+    let source = r####"items.each { |x| }
+items.each do |x|
+  # later
+end
+obj.lambda {}
+"####
+    let rows = flow_test_check(source, ["Lint/EmptyBlock"])
+    assert rows.len() == 1
+    assert rows[0].message == "Empty block detected."
+    assert rows[0].start == 0 && rows[0].end == 18
+    let strict = flow_test_check_option("lambda do\nend\n", "Lint/EmptyBlock",
+        "AllowEmptyLambdas", ["false"])
+    assert strict.len() == 1
+    let comments = flow_test_check_option(r####"items.each do |x|
+  # later
+end
+"####, "Lint/EmptyBlock", "AllowComments", ["false"])
+    assert comments.len() == 1
+}
+
+test "flow empty classes skip superclasses and honor comments" {
+    let source = r####"class Foo
+end
+
+class Bar < Baz
+end
+
+class << self
+end
+"####
+    let rows = flow_test_check(source, ["Lint/EmptyClass"])
+    assert rows.len() == 2
+    assert rows[0].message == "Empty class detected."
+    assert rows[0].start == 0 && rows[0].end == 13
+    assert rows[1].message == "Empty metaclass detected."
+    let commented = r####"class Foo
+  # later
+end
+"####
+    assert flow_test_check(commented, ["Lint/EmptyClass"]).len() == 1
+    assert flow_test_check_option(commented, "Lint/EmptyClass", "AllowComments", ["true"]).is_empty()
+}
+
+test "flow empty conditional bodies flip else and keep comments" {
+    let source = r####"if condition
+  # note
+else
+  body
+end
+"####
+    let rows = flow_test_check_option(source, "Lint/EmptyConditionalBody", "AllowComments", ["false"])
+    assert rows.len() == 1
+    assert rows[0].message == "Avoid `if` branches without a body."
+    assert rows[0].start == 0 && rows[0].end == 22
+    assert flow_test_safe(rows[0])
+    assert flow_test_apply(source, rows) == r####"  # note
+unless condition
+  body
+end
+"####
+    let unless_source = r####"unless condition
+else
+  body
+end
+"####
+    let flipped = flow_test_check(unless_source, ["Lint/EmptyConditionalBody"])
+    assert flipped.len() == 1
+    assert flipped[0].message == "Avoid `unless` branches without a body."
+    assert flow_test_apply(unless_source, flipped) == r####"if condition
+  body
+end
+"####
+    let elsif_source = r####"if condition
+  a
+elsif other
+end
+"####
+    let elsif_rows = flow_test_check(elsif_source, ["Lint/EmptyConditionalBody"])
+    assert elsif_rows.len() == 1
+    assert elsif_rows[0].message == "Avoid `elsif` branches without a body."
+    assert elsif_rows[0].edit.is_none()
+}
+
+test "flow empty ensure, expression, and file checks" {
+    let ensure_source = r####"begin
+  a
+ensure
+end
+"####
+    let ensure_rows = flow_test_check(ensure_source, ["Lint/EmptyEnsure"])
+    assert ensure_rows.len() == 1
+    assert ensure_rows[0].start == 10 && ensure_rows[0].end == 16
+    assert ensure_rows[0].message == "Empty `ensure` block detected."
+    assert flow_test_apply(ensure_source, ensure_rows) == "begin\n  a\n\nend\n"
+    let expr_rows = flow_test_check("foo = ()\n", ["Lint/EmptyExpression"])
+    assert expr_rows.len() == 1
+    assert expr_rows[0].start == 6 && expr_rows[0].end == 8
+    assert expr_rows[0].message == "Avoid empty expressions."
+    let empty_file = flow_test_check("", ["Lint/EmptyFile"])
+    assert empty_file.len() == 1
+    assert empty_file[0].start == 0 && empty_file[0].end == 0
+    let comments = "# only\n\n# comments\n"
+    assert flow_test_check(comments, ["Lint/EmptyFile"]).is_empty()
+    assert flow_test_check_option(comments, "Lint/EmptyFile", "AllowComments", ["false"]).len() == 1
+}
+
+test "flow empty when and in pattern allow comments per cop" {
+    let when_source = r####"case foo
+when bar
+  x
+when baz
+  # noop
+end
+"####
+    let in_source = r####"case foo
+in [a]
+  x
+in [b]
+  # noop
+end
+"####
+    let both = [when_source, in_source]
+    assert flow_test_check(both[0], ["Lint/EmptyWhen", "Lint/EmptyInPattern"]).is_empty()
+    assert flow_test_check(both[1], ["Lint/EmptyWhen", "Lint/EmptyInPattern"]).is_empty()
+    let when_cfg = flow_test_check_option(both[0], "Lint/EmptyWhen", "AllowComments", ["false"])
+    assert when_cfg.len() == 1
+    assert when_cfg[0].message == "Avoid `when` branches without a body."
+    let in_ctx = rule_test_context(both[1], ["Lint/EmptyInPattern", "Lint/EmptyWhen"])
+    in_ctx.options.insert("Lint/EmptyInPattern.AllowComments", ["false"])
+    let in_rows: Vec<Diagnostic> = []
+    check_flow(in_ctx, mut in_rows)
+    assert in_rows.len() == 1
+    assert in_rows[0].message == "Avoid `in` branches without a body."
+    assert in_rows[0].start == 20 && in_rows[0].end == 26
+}
+
+test "flow ensure return skips inner scopes but follows procs" {
+    let source = r####"def foo
+ensure
+  lambda { return 1 }
+  obj.lambda { return 2 }
+  proc { return 3 }
+  return 4
+end
+"####
+    let rows = flow_test_check(source, ["Lint/EnsureReturn"])
+    assert rows.len() == 2
+    assert rows[0].message == "Do not return from an `ensure` block."
+    assert rows[0].start == 72 && rows[0].end == 80
+    assert rows[1].start == 85 && rows[1].end == 93
+}
+
+test "flow literal as condition corrections and condition forms" {
+    let if_rows = flow_test_check("if true\n  a\nend\n", ["Lint/LiteralAsCondition"])
+    assert if_rows.len() == 1
+    assert if_rows[0].message == "Literal `true` appeared as a condition."
+    assert if_rows[0].start == 3 && if_rows[0].end == 7
+    assert flow_test_apply("if true\n  a\nend\n", if_rows) == "a\n"
+    let and_source = r####"if true && x
+  a
+end
+"####
+    let and_rows = flow_test_check(and_source, ["Lint/LiteralAsCondition"])
+    assert and_rows.len() == 1
+    assert and_rows[0].start == 3 && and_rows[0].end == 7
+    assert flow_test_apply(and_source, and_rows) == "if x\n  a\nend\n"
+    let post_break = "begin\n  break\nend while false\n"
+    let post_rows = flow_test_check(post_break, ["Lint/LiteralAsCondition"])
+    assert post_rows.len() == 1
+    assert post_rows[0].edit.is_none()
+    assert flow_test_check("if /re/\n  a\nend\n", ["Lint/LiteralAsCondition"]).is_empty()
+    assert flow_test_check("while 1..2\n  a\nend\n", ["Lint/LiteralAsCondition"]).is_empty()
+    assert flow_test_check("if \"a#{x}\"\n  a\nend\n", ["Lint/LiteralAsCondition"]).len() == 1
+    let when_rows = flow_test_check("case\nwhen 1, 2\n  a\nend\n", ["Lint/LiteralAsCondition"])
+    assert when_rows.len() == 1
+    assert when_rows[0].message == "Literal `1, 2` appeared as a condition."
+    assert when_rows[0].start == 10 && when_rows[0].end == 14
+}
+
+test "flow literal assignment in condition ignores dynamic literals" {
+    let source = r####"if x = 42
+  a
+end
+"####
+    let rows = flow_test_check(source, ["Lint/LiteralAssignmentInCondition"])
+    assert rows.len() == 1
+    assert rows[0].message == "Don't use literal assignment `= 42` in conditional, should be `==` or non-literal operand."
+    assert rows[0].start == 5 && rows[0].end == 9
+    assert rows[0].edit.is_none()
+    assert flow_test_check("if x = \"a#{y}\"\n  a\nend\n", ["Lint/LiteralAssignmentInCondition"]).is_empty()
+    assert flow_test_check("if x = `ls`\n  a\nend\n", ["Lint/LiteralAssignmentInCondition"]).is_empty()
+    assert flow_test_check("if x = [*a]\n  a\nend\n", ["Lint/LiteralAssignmentInCondition"]).is_empty()
+    assert flow_test_check("if x = [1, 2]\n  a\nend\n", ["Lint/LiteralAssignmentInCondition"]).len() == 1
+}
+
+test "flow loop corrections compose for nested post loops" {
+    let source = r####"begin
+  begin
+    a
+  end while x
+end while cond
+"####
+    let rows = flow_test_check(source, ["Lint/Loop"])
+    assert rows.len() == 2
+    assert rows[0].message == "Use `Kernel#loop` with `break` rather than `begin/end/until`(or `while`)."
+    assert !flow_test_safe(rows[0])
+    assert flow_test_apply(source, rows) == r####"loop do
+  loop do
+    a
+  break unless x
+  end
+break unless cond
+end
+"####
+}
+
+test "flow next without accumulator flags only bare direct next" {
+    let source = r####"(1..4).reduce(0) do |acc, i|
+  next if i.odd?
+  acc + i
+end
+"####
+    let rows = flow_test_check(source, ["Lint/NextWithoutAccumulator"])
+    assert rows.len() == 1
+    assert rows[0].message == "Use `next` with an accumulator argument in a `reduce`."
+    assert rows[0].start == 31 && rows[0].end == 35
+    assert flow_test_check("[1].reduce(0) { |a, b| next a }\n", ["Lint/NextWithoutAccumulator"]).is_empty()
+    assert flow_test_check("[1].reduce(0) { |a, b| [2].each { next }; a }\n", ["Lint/NextWithoutAccumulator"]).is_empty()
+    assert flow_test_check("[1].reduce(:+) { |a, b| next }\n", ["Lint/NextWithoutAccumulator"]).is_empty()
+}
+
+test "flow no return in begin end blocks honors scope" {
+    let source = r####"@some_variable ||= begin
+  return some_value if condition_is_met
+
+  do_something
+end
+"####
+    let rows = flow_test_check(source, ["Lint/NoReturnInBeginEndBlocks"])
+    assert rows.len() == 1
+    assert rows[0].message == "Do not `return` in `begin..end` blocks in assignment contexts."
+    assert rows[0].start == 27 && rows[0].end == 44
+    let lambda_source = r####"x = begin
+  -> { return 1 }
+end
+"####
+    assert flow_test_check(lambda_source, ["Lint/NoReturnInBeginEndBlocks"]).is_empty()
+}
+
+test "flow non local exit checks iterator chains and block arguments" {
+    let source = r####"items.map do |item|
+  return if item.empty?
+  return item
+end
+"####
+    let rows = flow_test_check(source, ["Lint/NonLocalExitFromIterator"])
+    assert rows.len() == 1
+    assert rows[0].message == "Non-local exit from iterator, without return value. `next`, `break`, `Array#find`, `Array#any?`, etc. is preferred."
+    assert rows[0].start == 22 && rows[0].end == 28
+    assert flow_test_check("define_method(:f) do |x|\n  return if x\nend\n", ["Lint/NonLocalExitFromIterator"]).is_empty()
+    assert flow_test_check("items.map { return if _1 }\n", ["Lint/NonLocalExitFromIterator"]).len() == 1
+}
+
+test "flow return in void context covers initialize and setters" {
+    let source = r####"def initialize
+  return :qux if bar?
+end
+
+def foo=(bar)
+  return 42
+end
+
+def []=(k, v)
+  return v if k
+end
+"####
+    let rows = flow_test_check(source, ["Lint/ReturnInVoidContext"])
+    assert rows.len() == 3
+    assert rows[0].message == "Do not return a value in `initialize`."
+    assert rows[1].message == "Do not return a value in `foo=`."
+    assert rows[2].message == "Do not return a value in `[]=`."
+    assert flow_test_check("def initialize\n  obj.lambda { return 1 }\nend\n", ["Lint/ReturnInVoidContext"]).is_empty()
+    assert flow_test_check("def initialize\n  proc { return 1 }\nend\n", ["Lint/ReturnInVoidContext"]).len() == 1
+}
+
+test "flow top level return with argument ignores empty parens" {
+    assert flow_test_check("def f\n  x = catch :outer do\n    y = catch :inner do\n      return [nil, value]\n    end\n    return [:inner, y]\n  end\nend\n", ["Lint/TopLevelReturnWithArgument"]).is_empty()
+    let source = "return 1\n"
+    let rows = flow_test_check(source, ["Lint/TopLevelReturnWithArgument"])
+    assert rows.len() == 1
+    assert rows[0].message == "Top level return with argument detected."
+    assert rows[0].start == 0 && rows[0].end == 8
+    assert flow_test_apply(source, rows) == "return\n"
+    assert flow_test_check("return()\n", ["Lint/TopLevelReturnWithArgument"]).is_empty()
+    assert flow_test_check("def f\n  return 1\nend\n", ["Lint/TopLevelReturnWithArgument"]).is_empty()
+}
+
+test "flow unreachable code handles branches, redefinitions, and instance_eval" {
+    let source = r####"def f
+  if x
+    return
+  else
+    raise
+  end
+  a
+  b
+end
+"####
+    let rows = flow_test_check(source, ["Lint/UnreachableCode"])
+    assert rows.len() == 2
+    assert rows[0].message == "Unreachable code detected."
+    assert rows[0].start == 49 && rows[0].end == 50
+    assert rows[1].start == 53 && rows[1].end == 54
+    let redefined = r####"def f
+  def raise; end
+  raise 'x'
+  a
+end
+"####
+    assert flow_test_check(redefined, ["Lint/UnreachableCode"]).is_empty()
+    let eval_source = r####"obj.instance_eval do
+  raise 'x'
+  Kernel.raise 'y'
+  a
+end
+"####
+    let eval_rows = flow_test_check(eval_source, ["Lint/UnreachableCode"])
+    assert eval_rows.len() == 1
+    assert eval_rows[0].start == 54 && eval_rows[0].end == 55
+}
+
+test "flow unreachable loop honors allowed patterns and break flow" {
+    let source = "while node\n  do_something(node)\n  break\nend\n"
+    let rows = flow_test_check(source, ["Lint/UnreachableLoop"])
+    assert rows.len() == 1
+    assert rows[0].message == "This loop will have at most one iteration."
+    assert rows[0].start == 0 && rows[0].end == 43
+    assert flow_test_check("exactly(2).times { raise StandardError }\n", ["Lint/UnreachableLoop"]).is_empty()
+    assert flow_test_check_option("exactly(2).times { raise StandardError }\n",
+        "Lint/UnreachableLoop", "AllowedPatterns", []).len() == 1
+    assert flow_test_check_option("foo.bar { raise }\n",
+        "Lint/UnreachableLoop", "AllowedPatterns", ["foo\\.bar"]).is_empty()
+    assert flow_test_check("while x\n  next if a\n  break\nend\n", ["Lint/UnreachableLoop"]).is_empty()
+    assert flow_test_check("while x\n  if a\n    break\n  end\nend\n", ["Lint/UnreachableLoop"]).is_empty()
+}
+
+test "flow unreachable pattern branches detect catch-alls and guards" {
+    let source = r####"case value
+in Integer
+  a
+in x
+  b
+in String
+  c
+else
+  d
+end
+"####
+    let rows = flow_test_check(source, ["Lint/UnreachablePatternBranch"])
+    assert rows.len() == 2
+    assert rows[0].message == "Unreachable `in` pattern branch detected."
+    assert rows[0].start == 35 && rows[0].end == 48
+    assert rows[1].message == "Unreachable `else` branch detected."
+    assert rows[1].start == 49 && rows[1].end == 53
+    let guarded = r####"case value
+in x if x.positive?
+  a
+in Integer
+  b
+else
+  c
+end
+"####
+    assert flow_test_check(guarded, ["Lint/UnreachablePatternBranch"]).is_empty()
+    assert flow_test_check("case x\nin _ | Integer\n  a\nin String\n  b\nend\n",
+        ["Lint/UnreachablePatternBranch"]).len() == 1
+}
+
+test "flow useless else without rescue honors target ruby version" {
+    let source = "begin\n  a\nelse\n  b\nend\n"
+    let ctx = rule_test_context(source, ["Lint/UselessElseWithoutRescue"])
+    ctx.options.insert("AllCops.TargetRubyVersion", ["2.5"])
+    let rows: Vec<Diagnostic> = []
+    check_flow(ctx, mut rows)
+    assert rows.len() == 1
+    assert rows[0].message == "`else` without `rescue` is useless."
+    assert rows[0].start == 10 && rows[0].end == 14
+    assert flow_test_check(source, ["Lint/UselessElseWithoutRescue"]).is_empty()
+}
+
+test "flow void corrections cover operators, variables, and side effects" {
+    let source = r####"def some_method(some_var)
+  some_num * 10
+  some_var
+  do_something
+end
+"####
+    let rows = flow_test_check(source, ["Lint/Void"])
+    assert rows.len() == 2
+    assert rows[0].message == "Operator `*` used in void context."
+    assert rows[0].start == 37 && rows[0].end == 38
+    assert rows[1].message == "Variable `some_var` used in void context."
+    assert rows[1].start == 44 && rows[1].end == 52
+    assert flow_test_apply(source, rows) == r####"def some_method(some_var)
+  some_num
+10
+  do_something
+end
+"####
+    let sort_source = "def f(a)\n  a.sort\n  y\nend\n"
+    let sort_rows = flow_test_check_option(sort_source, "Lint/Void",
+        "CheckForMethodsWithNoSideEffects", ["true"])
+    assert sort_rows.len() == 1
+    assert sort_rows[0].message == "Method `#sort` used in void context. Did you mean `#sort!`?"
+    assert flow_test_apply(sort_source, sort_rows) == "def f(a)\n  a.sort!\n  y\nend\n"
+    let dstr_rows = flow_test_check("def f\n  \"a#{b}\"\n  y\nend\n", ["Lint/Void"])
+    assert dstr_rows.len() == 1 && dstr_rows[0].edit.is_none()
+    assert flow_test_check("def f\n  `ls`\n  y\nend\n", ["Lint/Void"]).is_empty()
+    let dot = "def f\n  a.+(b)\n  y\nend\n"
+    let dot_rows = flow_test_check(dot, ["Lint/Void"])
+    assert dot_rows.len() == 1
+    assert dot_rows[0].message == "Operator `+` used in void context."
+    assert flow_test_apply(dot, dot_rows) == "def f\n  a\n(b)\n  y\nend\n"
+}
+
+test "flow parser reaches rules after operator calls, forwarding, and open ranges" {
+    let source = r####"def f(...)
+  bar(...)
+  x[1..]
+  'str'
+  y
+end
+"####
+    let rows = flow_test_check(source, ["Lint/Void"])
+    assert rows.len() == 1
+    assert rows[0].message == "Literal `'str'` used in void context."
+}
+
+test "flow redundant return covers values, multiple values, splat, and blocks" {
+    let source = "def test\n  return x, y\nend\n"
+    let rows = flow_test_check(source, ["Style/RedundantReturn"])
+    assert rows.len() == 1
+    assert rows[0].message == "Redundant `return` detected. To return multiple values, use an array."
+    assert rows[0].start == 11 && rows[0].end == 17
+    assert flow_test_apply(source, rows) == "def test\n  [x, y]\nend\n"
+    let allowed = flow_test_check_option(source, "Style/RedundantReturn",
+        "AllowMultipleReturnValues", ["true"])
+    assert allowed.is_empty()
+    let splat = "def test\n  return *x\nend\n"
+    let splat_rows = flow_test_check(splat, ["Style/RedundantReturn"])
+    assert flow_test_apply(splat, splat_rows) == "def test\n  x\nend\n"
+    let bare = "def test\n  return\nend\n"
+    let bare_rows = flow_test_check(bare, ["Style/RedundantReturn"])
+    assert flow_test_apply(bare, bare_rows) == "def test\n  nil\nend\n"
+    let block = "define_method(:f) do\n  return 1\nend\n"
+    assert flow_test_check(block, ["Style/RedundantReturn"]).len() == 1
+    assert flow_test_check("proc do\n  return 1\nend\n", ["Style/RedundantReturn"]).is_empty()
+}
+
+test "flow return nil styles skip iterator exits" {
+    let source = "def foo(arg)\n  return nil if arg\nend\n"
+    let rows = flow_test_check(source, ["Style/ReturnNil"])
+    assert rows.len() == 1
+    assert rows[0].message == "Use `return` instead of `return nil`."
+    assert flow_test_apply(source, rows) == "def foo(arg)\n  return if arg\nend\n"
+    let bare = "def foo(arg)\n  return if arg\nend\n"
+    let bare_rows = flow_test_check_option(bare, "Style/ReturnNil", "EnforcedStyle", ["return_nil"])
+    assert bare_rows.len() == 1
+    assert bare_rows[0].message == "Use `return nil` instead of `return`."
+    assert flow_test_apply(bare, bare_rows) == "def foo(arg)\n  return nil if arg\nend\n"
+    assert flow_test_check("return\n", ["Style/ReturnNil"]).is_empty()
+    assert flow_test_check("items.map do |x|\n  return nil if x\nend\n", ["Style/ReturnNil"]).is_empty()
+}
+
+test "flow return nil in predicate methods checks configs and implicit values" {
+    let source = "def foo?\n  return nil if condition\n  do_something?\nend\n"
+    let rows = flow_test_check(source, ["Style/ReturnNilInPredicateMethodDefinition"])
+    assert rows.len() == 1
+    assert rows[0].message == "Return `false` instead of `nil` in predicate methods."
+    assert rows[0].start == 11 && rows[0].end == 21
+    assert !flow_test_safe(rows[0])
+    assert flow_test_apply(source, rows) == "def foo?\n  return false if condition\n  do_something?\nend\n"
+    assert flow_test_check_option(source, "Style/ReturnNilInPredicateMethodDefinition",
+        "AllowedMethods", ["foo?"]).is_empty()
+    assert flow_test_check_option(source, "Style/ReturnNilInPredicateMethodDefinition",
+        "AllowedPatterns", ["/foo/"]).len() == 1
+    assert flow_test_check_option(source, "Style/ReturnNilInPredicateMethodDefinition",
+        "AllowedPatterns", ["^foo\\?$"]).is_empty()
+    let implicit = "def foo?\n  if condition\n    nil\n  else\n    true\n  end\nend\n"
+    let implicit_rows = flow_test_check(implicit, ["Style/ReturnNilInPredicateMethodDefinition"])
+    assert implicit_rows.len() == 1
+    assert implicit_rows[0].start == 28 && implicit_rows[0].end == 31
+    assert flow_test_check("def foo?\n  return\nend\n", ["Style/ReturnNilInPredicateMethodDefinition"]).is_empty()
+}
+
+test "flow uses actual tail branches of methods, lambdas and rescue clauses" {
+    let src = "def f; begin; return 1; rescue; return 2; else; return 3; ensure; return 4; end; end"
+    assert flow_test_apply(src, flow_test_check(src, ["Style/RedundantReturn"])) ==
+        "def f; begin; return 1; rescue; 2; else; 3; ensure; return 4; end; end"
+    let multi = "def f; case x; in {id:} if id > 0; return id; in []; return nil; else; return :bad, why; end; end"
+    assert flow_test_apply(multi, flow_test_check(multi, ["Style/RedundantReturn"])) ==
+        "def f; case x; in {id:} if id > 0; id; in []; nil; else; [:bad, why]; end; end"
+    let lambda = "run = ->(xs) { return *xs if x }"
+    assert flow_test_apply(lambda, flow_test_check(lambda, ["Style/RedundantReturn"])) == "run = ->(xs) { xs if x }"
+    let hash = "def f; return :a => 1, :b => 2; end"
+    assert flow_test_apply(hash, flow_test_check(hash, ["Style/RedundantReturn"])) == "def f; {:a => 1, :b => 2}; end"
+    let bare = "def f; return(); end"
+    assert flow_test_apply(bare, flow_test_check(bare, ["Style/RedundantReturn"])) == "def f; nil; end"
+    assert flow_test_check("def f; return val while cond; end", ["Style/RedundantReturn"]).is_empty()
+    assert flow_test_check("def f; if x; return 1; end; later; end", ["Style/RedundantReturn"]).is_empty()
+    assert flow_test_check("def f; x = if y; return 1; else; 2; end; end", ["Style/RedundantReturn"]).is_empty()
+}
+
+test "flow checks unreachable statements, not arguments or conditional exits" {
+    let args = "def f; raise paint(%(Error: #{detail})).red; end"
+    assert flow_test_check(args, ["Lint/UnreachableCode"]).is_empty()
+    assert flow_test_check("def f; begin; raise; rescue; return 2; end; later; end", ["Lint/UnreachableCode"]).is_empty()
+    let src = "def f; flag ? raise('a') : raise('b'); later; end"
+    let rows = flow_test_check(src, ["Lint/UnreachableCode"])
+    assert rows.len() == 1 && rows[0].start == 39 && rows[0].end == 44
+    let keyword = "def f; if q; return 1; elsif r; return 2; else; raise 'boom'; end; nope; end"
+    let reports = flow_test_check(keyword, ["Lint/UnreachableCode"])
+    assert reports.len() == 1 && reports[0].start == 67 && reports[0].end == 71
+}
+
+test "flow debugger uses ruby scope and source chains rather than method spelling alone" {
+    let source = r###"::Kernel.binding().pry
+Kernel::byebug
+binding&.pry
+debugger = 42
+debugger
+debugger()
+def f(binding)
+  binding.pry
+end
+foo { |byebug| byebug }
+require %q(debug/start)
+require "debug/" "open"
+"###
+    let hits = flow_test_check(source, ["Lint/Debugger"])
+    assert hits.len() == 4
+    assert hits[0].message == "Remove debugger entry point `::Kernel.binding().pry`."
+    assert hits[1].message == "Remove debugger entry point `Kernel::byebug`."
+    assert hits[2].message == "Remove debugger entry point `debugger()`."
+    assert hits[3].message == "Remove debugger entry point `require %q(debug/start)`."
+}
+
+test "flow debugger distinguishes arguments, receivers, operators and executable blocks" {
+    let source = r###"foo(binding.pry)
+binding.pry.to_s
+p([debugger])
+if !debugger then 1 end
+binding.pry == true
+puts foo { [debugger] }
+[byebug]
+puts foo { debugger }
+puts(binding.pry(1))
+byebug && true
+"###
+    let hits = flow_test_check(source, ["Lint/Debugger"])
+    assert hits.len() == 4
+    assert hits[0].message == "Remove debugger entry point `byebug`."
+    assert hits[1].message == "Remove debugger entry point `debugger`."
+    assert hits[2].message == "Remove debugger entry point `binding.pry(1)`."
+    assert hits[3].message == "Remove debugger entry point `byebug`."
+}
+
+test "flow conditional assignments use Mainspring scopes and exact operators" {
+    let code = "Lint/AssignmentInCondition"
+    let src = "list.each do |item|\n  next unless f = files.call(item)\nend\nif err = check(path) || fallback(path)\n  fail err\nend\n"
+    let findings = flow_test_check(src, [code.clone()])
+    assert findings.len() == 2 && findings[0].start == (src.find("= files") ?? 0)
+    assert findings[1].start == (src.find("= check") ?? 0)
+    assert flow_test_apply(src, findings).contains("if (err = check(path) || fallback(path))")
+    for source in ["if check(x = 1); end", "if defined?(y = foo); end", "if (x = 1; y = 2); end",
+                   "next if ok || list.any? { |x| found = x }", "if (obj.item = foo); end"] {
+        assert flow_test_check(source, [code.clone()]).is_empty()
+    }
+    let strict = flow_test_check_option("(x = thing) ? x : nil", code, "AllowSafeAssignment", ["false"])
+    assert strict.len() == 1 && strict[0].edit.is_none()
+}
+
+test "flow discarded collections distinguish nested frozen literals from calls with side effects" {
+    let source = r####"def example
+  [1, ['foo'.freeze]]
+  [:"#{name}"]
+  [nil, { state: true }]
+  [consume().freeze]
+  [x, y]
+  [*items]
+  { value: fetch() }
+  -> { work }.call
+  done
+end
+"####
+    let rows = flow_test_check(source, ["Lint/Void"])
+    assert rows.len() == 3
+    assert source[rows[0].start..rows[0].end] == "[1, ['foo'.freeze]]" && rows[0].edit.is_some()
+    assert source[rows[1].start..rows[1].end] == r###"[:"#{name}"]"### && rows[1].edit.is_none()
+    assert source[rows[2].start..rows[2].end] == "[nil, { state: true }]"
+}
+
+test "flow distinguishes a discarded lambda, setter arguments and assignment to a local" {
+    let rows = flow_test_check("def f\n  -> { work }\n  -> { work }.call\n  done\nend\n", ["Lint/Void"])
+    assert rows.len() == 1 && rows[0].message == "`-> { work }` used in void context."
+    let uses = "x.y = custom_debugger\nobj[0] = custom_debugger\nx = custom_debugger\n"
+    let ds = flow_test_check_option(uses, "Lint/Debugger", "DebuggerMethods", ["custom_debugger"])
+    assert ds.len() == 1 && ds[0].start == (uses.rfind("custom_debugger") ?? 0)
+}
+
+test "flow unions inside captures and empty elsif separators have complete spans" {
+    let source = "case value\nin (_ | Integer) => y\n  any(y)\nin String\n  other\nend"
+    let rows = flow_test_check(source, ["Lint/UnreachablePatternBranch"])
+    assert rows.len() == 1 && source[rows[0].start..rows[0].end] == "in String\n  other"
+    let guarded = "case value\nin [_ | Integer]\n  array\nin String\n  other\nend"
+    assert flow_test_check(guarded, ["Lint/UnreachablePatternBranch"]).is_empty()
+    let empty = "if cond_a\n  do_a\nelsif cond_b;end"
+    let ds = flow_test_check(empty, ["Lint/EmptyConditionalBody"])
+    assert ds.len() == 1 && empty[ds[0].start..ds[0].end] == "elsif cond_b;"
+}
+
+test "flow void heredoc edit consumes the body and preserves CRLF and neighboring code" {
+    let src = "def test\r\n  <<~CSS\r\n    content\r\n  CSS\r\n  1\r\nend\r\n"
+    let rows = flow_test_check(src, ["Lint/Void"])
+    assert rows.len() == 1
+    assert src[rows[0].start..rows[0].end] == "<<~CSS"
+    assert flow_test_apply(src, rows) == "def test\r\n  1\r\nend\r\n"
+    for unsafe in ["<<TEXT # keep\nx\nTEXT\ndone\n", "<<TEXT\n#{side_effect}\nTEXT\ndone\n"] {
+        let warnings = flow_test_check(unsafe, ["Lint/Void"])
+        assert warnings.len() == 1 && warnings[0].edit.is_none()
+    }
+}
+
+test "flow redundant return can be corrected alongside edits to its expression" {
+    let source = "def status\n  return [a,b]\nend\n"
+    let rows = flow_test_check(source, ["Style/RedundantReturn"])
+    assert rows.len() == 1
+    let .Some(edit) = rows[0].edit else { assert false; return }
+    assert source[edit.start..edit.end] == "return " && edit.replacement.is_empty()
+    let pair = "def status\n  return a, b\nend\n"
+    let multi = flow_test_check(pair, ["Style/RedundantReturn"])
+    let .Some(whole) = multi[0].edit else { assert false; return }
+    assert equivalent_parts(pair, whole, multi[0].parts)
+}
+
+test "assignment condition corrections reserve parentheses without covering their contents" {
+    let src = "while index = text.index(\"\\n\".freeze, index)\n  visit(index)\nend\n"
+    let rows = flow_test_check(src, ["Lint/AssignmentInCondition"])
+    assert rows.len() == 1 && rows[0].parts.len() == 2
+    let .Some(edit) = rows[0].edit else { assert false; return }
+    assert equivalent_parts(src, edit, rows[0].parts)
+    assert !edit.safe && rows[0].parts[0].replacement == "(" && rows[0].parts[1].replacement == ")"
+}

@@ -1,0 +1,322 @@
+namespace sweep
+
+// Positions inside a replacement map back to the original span. This lets
+// corrections from later passes be reported against the user's input, even
+// after other cops have inserted or deleted lines.
+@derive(Copy)
+priv struct Revision {
+    old_start: u64
+    old_end: u64
+    start: u64
+    end: u64
+}
+
+priv fn original_offset(history: Vec<Vec<Revision>>, offset: u64, right: bool) -> u64 {
+    let pos = offset
+    let step = history.len()
+    while step > 0 {
+        step -= 1
+        let edits = history[step]
+        let low: u64 = 0
+        let high = edits.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            if edits[middle].start <= pos { low = middle + 1 } else { high = middle }
+        }
+        if low == 0 { continue }
+        let edit = edits[low - 1]
+        if right && pos == edit.start {
+            pos = edit.old_start
+        } else if pos >= edit.end {
+            pos = edit.old_end + (pos - edit.end)
+        } else if right && pos > edit.start {
+            pos = edit.old_end
+        } else {
+            pos = edit.old_start
+        }
+    }
+    pos
+}
+
+@derive(Copy)
+priv struct Candidate {
+    index: u64
+    start: u64
+    end: u64
+    part: Option<u64> = .None
+    first: bool = true
+    prepend: bool = false
+    before: u64 = 0
+    after: u64 = 0
+}
+
+priv fn candidate_order(a: Candidate, b: Candidate) -> Ordering {
+    if a.start != b.start { return a.start.cmp(b.start) }
+    if a.end != b.end { return a.end.cmp(b.end) }
+    if a.prepend != b.prepend { return if a.prepend { .Less } else { .Greater } }
+    // A suffix on the inner range precedes the suffix on its parent.
+    // A point insertion (such as indent) precedes a node's leading text.
+    if a.start == a.end {
+        if (a.after > 0) != (b.after > 0) { return if a.after > 0 { .Less } else { .Greater } }
+        if a.after != b.after { return a.after.cmp(b.after) }
+        if (a.before > 0) != (b.before > 0) { return if a.before == 0 { .Less } else { .Greater } }
+        if a.before != b.before { return b.before.cmp(a.before) }
+    }
+    // A standalone file prefix wraps the statement prefixes of grouped edits.
+    if a.prepend && a.part.is_none() != b.part.is_none() {
+        return if a.part.is_none() { .Less } else { .Greater }
+    }
+    // RuboCop inserts each moved definition immediately before the anchor.
+    // Two moves to the same anchor therefore appear in reverse visit order.
+    if a.part.is_some() && b.part.is_some() && a.start == a.end { return b.index.cmp(a.index) }
+    a.index.cmp(b.index)
+}
+
+// Check both representations against the original bytes before splitting
+// a replacement. Malformed or redundant parts fall back to the single edit.
+priv fn equivalent_parts(source: str, edit: Edit, parts: [Edit]) -> bool {
+    if parts.len() < 2 { return false }
+    let text = ""
+    let cursor = edit.start
+    for p in parts {
+        if p.start < cursor || p.end > edit.end || !valid_offsets(source, p.start, p.end) { return false }
+        text.push(source[cursor..p.start])
+        text.push(p.replacement)
+        cursor = p.end
+    }
+    text.push(source[cursor..edit.end])
+    text == edit.replacement
+}
+
+priv fn candidate_conflict(a: Candidate, b: Candidate) -> bool {
+    if a.start == b.start {
+        if (a.start == a.end) != (b.start == b.end) { return false }
+        return !(a.part.is_some() && b.part.is_some() && a.start == a.end && b.start == b.end)
+    }
+    a.start < b.end && b.start < a.end
+}
+
+priv fn already_reserved(diagnostics: Vec<Diagnostic>, reserved: [Candidate], part: Edit) -> bool {
+    for other in reserved {
+        if other.start != part.start || other.end != part.end { continue }
+        let .Some(n) = other.part else { continue }
+        let prior = diagnostics[other.index].parts[n]
+        if prior.shared && prior.replacement == part.replacement { return true }
+    }
+    false
+}
+
+// Reserve all parts of a move or none of them. Regular passes consisting
+// entirely of single replacements use the linear scan in rewrite_pass.
+priv fn reserve_moves(source: str, diagnostics: Vec<Diagnostic>, envelopes: [Candidate]) -> Vec<Candidate> {
+    let reserved: Vec<Candidate> = []
+    for item in envelopes {
+        let d = diagnostics[item.index]
+        let .Some(edit) = d.edit else { continue }
+        let checkpoint = reserved.len()
+        if equivalent_parts(source, edit, d.parts) {
+            for n in 0..d.parts.len() {
+                let p = d.parts[n]
+                if p.shared && already_reserved(diagnostics, reserved[..checkpoint], p) { continue }
+                let first = reserved.len() == checkpoint
+                reserved.push(Candidate { index: item.index, start: p.start, end: p.end, part: .Some(n), first,
+                                          prepend: p.start == p.end && p.prepend,
+                                          before: if p.before > 0 { p.before }
+                                              else if p.start == p.end && p.start == edit.start { d.insertion_anchor_length } else { 0 },
+                                          after: if p.after > 0 { p.after }
+                                              else if p.start == p.end && p.end == edit.end { d.append_anchor_length } else { 0 } })
+            }
+        } else { reserved.push(item) }
+        let collision = false
+        for a in checkpoint..reserved.len() {
+            for b in 0..checkpoint {
+                if candidate_conflict(reserved[a], reserved[b]) { collision = true; break }
+            }
+            if collision { break }
+        }
+        if collision {
+            while reserved.len() > checkpoint { let _ = reserved.try_pop() }
+        }
+    }
+    reserved.sort_by(candidate_order)
+    reserved
+}
+
+priv fn correction_envelopes(source: str, diagnostics: Vec<Diagnostic>, mode: FixMode) -> Vec<Candidate> {
+    let edits: Vec<Candidate> = []
+    if mode is .None { return edits }
+    let redundant: Vec<Candidate> = []
+    for i in 0..diagnostics.len() {
+        let d = diagnostics[i]
+        let .Some(edit) = d.edit else { continue }
+        if !edit.safe && !(mode is .Unsafe) { continue }
+        if mode is .Layout && !d.code.starts_with("Layout/") { continue }
+        if !valid_offsets(source, edit.start, edit.end) { continue }
+        if source[edit.start..edit.end] == edit.replacement { continue }
+        let change = Candidate { index: i, start: edit.start, end: edit.end,
+                                 prepend: edit.start == edit.end && edit.prepend,
+                                 before: if edit.start == edit.end { d.insertion_anchor_length } else { 0 },
+                                 after: if edit.start == edit.end { d.append_anchor_length } else { 0 } }
+        if d.code == UNUSED_DISABLE { redundant.push(change) } else { edits.push(change) }
+    }
+    // RuboCop checks for unused disables after the ordinary correction loop.
+    // A different cop can still introduce a finding covered by the comment.
+    if edits.is_empty() { edits = move redundant }
+    edits.sort_by(candidate_order)
+    edits
+}
+
+priv fn split_corrections(source: str, diagnostics: Vec<Diagnostic>, move items: Vec<Candidate>) -> Vec<Candidate> {
+    for item in items {
+        if !diagnostics[item.index].parts.is_empty() { return reserve_moves(source, diagnostics, items) }
+    }
+    items
+}
+
+priv fn rewrite_pass(source: str, diagnostics: Vec<Diagnostic>, edits: Vec<Candidate>,
+                     mut corrected: Vec<Diagnostic>, mut history: Vec<Vec<Revision>>) -> str {
+    let text = ""
+    let changes: Vec<Revision> = []
+    let cursor: u64 = 0
+    let last: Option<u64> = .None
+    for position in 0..edits.len() {
+        let candidate = edits[position]
+        // Recheck overlapping edits in the next parse. A second insertion
+        // at the same offset could duplicate an already-applied change.
+        if candidate.start < cursor { continue }
+        if last is .Some(previous) && edits[previous].start == candidate.start && candidate.start == candidate.end &&
+            !edits[previous].prepend && candidate.part.is_none() &&
+            !compatible_insertions(diagnostics, edits[previous], candidate) {
+            continue
+        }
+        let d = diagnostics[candidate.index]
+        let .Some(edit) = d.edit else { continue }
+        text.push(source[cursor..candidate.start])
+        let start = text.len()
+        if candidate.part is .Some(n) { text.push(d.parts[n].replacement) }
+        else { text.push(edit.replacement) }
+        changes.push(Revision { old_start: candidate.start, old_end: candidate.end, start, end: text.len() })
+        cursor = candidate.end
+        last = .Some(position)
+        if !candidate.first { continue }
+        let fixed = d.clone()
+        fixed.parts = []
+        fixed.corrected = true
+        fixed.start = original_offset(history, d.start, false)
+        fixed.end = std.num.max(fixed.start, original_offset(history, d.end, true))
+        if !history.is_empty() {
+            let from = original_offset(history, edit.start, false)
+            let to = std.num.max(from, original_offset(history, edit.end, true))
+            fixed.edit = .Some(Edit { start: from, end: to, replacement: edit.replacement.clone(), safe: edit.safe })
+        }
+        corrected.push(fixed)
+    }
+    text.push(source[cursor..])
+    history.push(changes)
+    text
+}
+
+priv fn correction_error(file: str, source: str, problem: str) -> CheckedFile {
+    CheckedFile { file: file.clone(), source: source.clone(),
+                  diagnostics: [Diagnostic.new("CorrectionError", problem, 0, 0)] }
+}
+
+// Only a lexer can tell a real DATA marker from a string or a heredoc.
+// Keep the ordinary file path free of a second lex.
+priv fn correction_data_start(source: str) -> u64 {
+    if source.contains("__END__") && sweep.mainspring.parse_ruby(source).data_section is .Some(span) {
+        return span.start
+    }
+    source.len()
+}
+
+// RuboCop rewrites a normalized source buffer. Normalize only after a
+// correction is actually selected and retain a map to the original CRLF
+// coordinates for any findings from the following passes.
+priv fn normalize_corrected(move source: str, mut history: Vec<Vec<Revision>>) -> str {
+    if !source.contains("\r\n") { return source }
+    let text = ""
+    let changes: Vec<Revision> = []
+    let at: u64 = 0
+    let limit = correction_data_start(source)
+    loop {
+        let cr = source.find_from("\r\n", at) ?? break
+        if cr >= limit { break }
+        text.push(source[at..cr])
+        changes.push(Revision { old_start: cr, old_end: cr + 1, start: text.len(), end: text.len() })
+        at = cr + 1
+    }
+    text.push(source[at..])
+    history.push(move changes)
+    text
+}
+
+// The output is provisional until every pass has parsed and all changes
+// have converged. An error in a later pass discards the entire transaction.
+priv fn inspect_source(file: str, move source: str, registry: Registry, policy: FilePolicy,
+                       mode: FixMode) -> CheckedFile {
+    let initial = analyze(file, source, registry, policy, !(mode is .None))
+    if mode is .None || initial.any(is_error_diagnostic) || initial.is_empty() {
+        return CheckedFile { file: file.clone(), source, diagnostics: initial }
+    }
+    let choices = correction_envelopes(source, initial, mode)
+    if choices.is_empty() { return CheckedFile { file: file.clone(), source, diagnostics: initial } }
+    let corrected: Vec<Diagnostic> = []
+    let history: Vec<Vec<Revision>> = []
+    let seen: Set<str> = Set.new()
+    let report = CorrectionReport { observed: Set.new() }
+    if policy.rubocop { record_corrections(source, initial, choices, 0, mut report) }
+    let scheduled = schedule_corrections(registry, source, initial, move choices)
+    let first = rewrite_pass(source, initial, scheduled, mut corrected, mut history)
+    let current = normalize_corrected(move first, mut history)
+    // Match the runner's pass limit. A run can take one pass per nested
+    // construct or line of a comment. Bound retained text as well, so a
+    // pathological file cannot multiply its original size by 200 in memory.
+    let retained: u64 = 0
+    let pass: u64 = 1
+    loop {
+        if current == source || seen.contains(current) || report.snapshots.contains(current) {
+            return correction_error(file, source, "autocorrection cycle detected, no changes written")
+        }
+        if pass >= 200 || current.len() > source.len() * 4 + 1048576 || retained > 134217728 {
+            return correction_error(file, source, "autocorrection did not converge, no changes written")
+        }
+        let prior = if policy.rubocop && !policy.ignore_directives && policy.selected.contains(UNUSED_DISABLE) &&
+                !policy.options.contains("Sweep.Only") && current.contains("rubocop:") {
+            corrected_locations(source, report, false)
+        } else { [] }
+        let findings = analyze_with_annotations(file, current, registry, policy, true, move prior)
+        for d in findings {
+            if is_error_diagnostic(d) || d.code == "Lint/Syntax" {
+                return correction_error(file, source, "correction produced invalid Ruby, no changes written: ${d.message}")
+            }
+        }
+        let next = correction_envelopes(current, findings, mode)
+        if next.is_empty() {
+            if source.contains("__END__") || current.contains("__END__") {
+                let before = correction_data_start(source)
+                let after = correction_data_start(current)
+                if source[before..] != current[after..] {
+                    return correction_error(file, source, "correction would change Ruby DATA, no changes written")
+                }
+            }
+            if policy.rubocop {
+                recheck_annotations(file, source, current, registry, policy, mode, mut report)
+                corrected = std.mem.take(mut report.completed)
+            } else { corrected.sort_by(diagnostic_order) }
+            return CheckedFile { file: file.clone(), source, diagnostics: findings,
+                                 updated: .Some(current), corrected, snapshots: report.snapshots }
+        }
+        if policy.rubocop {
+            let edition = report.snapshots.len() + 1
+            record_corrections(current, findings, next, edition, mut report)
+        }
+        pass += 1
+        retained += current.len()
+        let batch = schedule_corrections(registry, current, findings, move next)
+        let updated = rewrite_pass(current, findings, batch, mut corrected, mut history)
+        if policy.rubocop { report.snapshots.push(move current) }
+        else { let _ = seen.insert(move current) }
+        current = updated
+    }
+}

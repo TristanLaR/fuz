@@ -1,0 +1,1932 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the structural conditionals
+// ---------------------------------------------------------------------------
+
+priv fn sic_max_line_length_opt(ctx: RuleContext) -> Option<u64> {
+    let enabled = ctx.flag("Layout/LineLength", "Enabled", !ctx.flag("AllCops", "DisabledByDefault", false))
+        || ctx.options.contains("Layout/LineLength.Max")
+    if !enabled { return .None }
+    .Some(ctx.number("Layout/LineLength", "Max", 120))
+}
+
+priv fn sic_condition_multiline(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    model.lines[from] != model.lines[to - 1]
+}
+
+priv fn sic_direct_statement_spans(ctx: RuleContext, model: SicModel, seg: SicSegment) -> Vec<sweep.mainspring.Span> {
+    if seg.body_start >= seg.body_end { return [] }
+    sic_direct_statements(ctx, sic_start_byte(ctx, model, seg.body_start),
+        sic_end_byte(ctx, model, seg.body_end - 1))
+}
+
+priv fn sic_node_is_direct_statement(ctx: RuleContext, block_idx: u64, model: SicModel) -> bool {
+    let span = sic_block_span(ctx, model, block_idx)
+    for s in ctx.syntax.statements {
+        if s.start == span.0 && s.end == span.1 { return true }
+    }
+    false
+}
+
+priv fn sic_line_span_including_newline(ctx: RuleContext, model: SicModel, offset: u64) -> (u64, u64) {
+    let line = sic_line_of(model, offset)
+    let s = sic_line_start(model, line)
+    let e = if line < model.line_starts.len() { model.line_starts[line] } else { ctx.source.len() }
+    (s, e)
+}
+
+// ---------------------------------------------------------------------------
+// Style/IfInsideElse
+// ---------------------------------------------------------------------------
+
+priv fn sic_find_nested_if_block(ctx: RuleContext, model: SicModel, outer: u64,
+                                 body_start: u64, body_end: u64) -> u64 {
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if i != outer && model.blocks[i].kind is .If && model.blocks[i].parent == outer {
+            let b = model.blocks[i]
+            if b.open >= body_start && b.open < body_end && b.close != SIC_NONE
+                && b.close < body_end {
+                return i
+            }
+        }
+        i += 1
+    }
+    SIC_NONE
+}
+
+priv fn sic_if_inside_else_allow_modifier(ctx: RuleContext, code: str) -> bool {
+    ctx.flag(code, "AllowIfModifier", false)
+}
+
+priv fn styleconditional_check_if_inside_else(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/IfInsideElse"
+    if !ctx.enabled(code) { return }
+    let allow_modifier = sic_if_inside_else_allow_modifier(ctx, code)
+    let ignored_until: u64 = 0
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if model.blocks[i].kind is .If && model.blocks[i].close != SIC_NONE {
+            let segs = sic_segments(ctx, model, i)
+            let els = sic_segment_with_kind(ctx, model, segs.clone(), "else")
+            if els is .Some(else_seg) {
+                let stmts = sic_direct_statement_spans(ctx, model, else_seg)
+                if stmts.len() == 1 {
+                    let stmt = stmts[0]
+                    let else_tok = ctx.syntax.tokens[model.sig[else_seg.keyword]]
+                    let ignored = model.blocks[i].span_start < ignored_until
+                    let nested = sic_find_nested_if_block(ctx, model, i, else_seg.body_start, else_seg.body_end)
+                    if nested != SIC_NONE {
+                        let nb = model.blocks[nested]
+                        let nkw = ctx.syntax.tokens[model.sig[nb.open]]
+                        // The else expression itself must be the if, not an assignment or send wrapping it.
+                        if nb.open != else_seg.body_start || nb.close + 1 != else_seg.body_end { i += 1; continue }
+                        if sic_comments_in(ctx, else_tok.span.end, nkw.span.start) { i += 1; continue }
+                        let nsegs = sic_segments(ctx, model, nested)
+                        if nsegs.len() > 0 {
+                            if ignored {
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    nkw.span.start, nkw.span.end, ctx.source, []))
+                                i += 1
+                                continue
+                            }
+                            ignored_until = model.blocks[i].span_end
+                            let nfirst = nsegs[0].clone()
+                            let cond = sic_slice(ctx, model, nfirst.cond_start, nfirst.cond_end)
+                            let edits: Vec<SicEdit> = []
+                            if nfirst.cond_end < nb.close && sic_mtext(ctx, model, nfirst.cond_end) == "then" {
+                                let indent = sic_leading_indent(ctx, model, nkw.span.start)
+                                let replacement = ""
+                                for branch in nsegs {
+                                    if !replacement.is_empty() { replacement.push("\n$indent") }
+                                    replacement.push(branch.kind)
+                                    if branch.kind != "else" {
+                                        replacement.push(" ")
+                                        replacement.push(sic_slice(ctx, model, branch.cond_start, branch.cond_end))
+                                    }
+                                    if branch.body_start < branch.body_end {
+                                        replacement.push("\n$indent")
+                                        replacement.push(sic_segment_body_text(ctx, model, branch))
+                                    }
+                                }
+                                replacement.push("\n${indent}end")
+                                if !sic_comments_in(ctx, nb.span_start, nb.span_end) {
+                                    edits.push(sic_edit(nb.span_start, nb.span_end, replacement))
+                                }
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    nkw.span.start, nkw.span.end, ctx.source, edits))
+                                i += 1
+                                continue
+                            }
+                            edits.push(sic_edit(else_tok.span.start, else_tok.span.end, "elsif $cond"))
+                            let cond_end_byte = sic_end_byte(ctx, model, nfirst.cond_end - 1)
+                            if nfirst.body_start < nfirst.body_end {
+                                let br_start = sic_start_byte(ctx, model, nfirst.body_start)
+                                let br_end = sic_end_byte(ctx, model, nfirst.body_end - 1)
+                                let start = br_start
+                                let end = br_end
+                                // On a single expression, the node's attached
+                                // comments move with it. A statement sequence
+                                // owns only the bytes between its expressions.
+                                if sic_direct_statement_spans(ctx, model, nfirst).len() == 1 {
+                                    for comment in ctx.syntax.comments {
+                                        if comment.start > cond_end_byte && comment.start < start
+                                            && sic_line_of(model, comment.start) > sic_line_of(model, cond_end_byte) { start = comment.start }
+                                        if comment.start > br_end && sic_line_of(model, comment.start) == sic_line_of(model, br_end) { end = comment.end }
+                                    }
+                                }
+                                let branch_text = ctx.source[start..end].clone()
+                                edits.push(sic_edit(nkw.span.start, cond_end_byte, branch_text))
+                                let ls = sic_line_start(model, sic_line_of(model, start))
+                                let (_, le) = sic_line_span_including_newline(ctx, model, end - 1)
+                                edits.push(sic_edit(ls, le, ""))
+                            } else {
+                                let (ls, le) = sic_line_span_including_newline(ctx, model, nkw.span.start)
+                                edits.push(sic_edit(ls, le, ""))
+                            }
+                            let nend = ctx.syntax.tokens[model.sig[nb.close]]
+                            let (es, ee) = sic_line_span_including_newline(ctx, model, nend.span.start)
+                            edits.push(sic_edit(es, ee, ""))
+                            out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                nkw.span.start, nkw.span.end, ctx.source, edits))
+                        }
+                    } else {
+                        // A modifier if as the sole else expression.
+                        let mk: u64 = SIC_NONE
+                        let q = 0
+                        while q < model.sig.len() {
+                            if sic_is_modifier_keyword(ctx, model, q)
+                                && sic_mtext(ctx, model, q) == "if" {
+                                let bstart = sic_start_byte(ctx, model, sic_modifier_body_start(ctx, model, q))
+                                if bstart == stmt.start && sic_end_byte(ctx, model, sic_modifier_cond_end(ctx, model, q)) == stmt.end { mk = q; break }
+                            }
+                            q += 1
+                        }
+                        if mk != SIC_NONE {
+                            if allow_modifier { i += 1; continue }
+                            let kw_tok = ctx.syntax.tokens[model.sig[mk]]
+                            if ignored || model.lines[else_seg.keyword] == model.lines[mk] {
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    kw_tok.span.start, kw_tok.span.end, ctx.source, []))
+                                i += 1
+                                continue
+                            }
+                            ignored_until = model.blocks[i].span_end
+                            let ce = sic_modifier_cond_end(ctx, model, mk)
+                            let cond = sic_slice(ctx, model, mk + 1, ce + 1)
+                            let body_end_byte = if mk > 0 { sic_end_byte(ctx, model, mk - 1) }
+                                else { kw_tok.span.start }
+                            let cond_end_byte = sic_end_byte(ctx, model, ce)
+                            let edits: Vec<SicEdit> = [
+                                sic_edit(else_tok.span.start, else_tok.span.end, "elsif $cond"),
+                                sic_edit(body_end_byte, cond_end_byte, ""),
+                            ]
+                            out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/IfUnlessModifier
+// ---------------------------------------------------------------------------
+
+priv fn sic_block_header_comment(ctx: RuleContext, model: SicModel, kw_pos: u64) -> str {
+    let line = model.lines[kw_pos]
+    for c in ctx.syntax.comments {
+        if sic_line_of(model, c.start) == line {
+            return ctx.source[c.start..c.end].clone()
+        }
+    }
+    ""
+}
+
+priv fn sic_if_body_source(ctx: RuleContext, model: SicModel, seg: SicSegment) -> str {
+    sic_segment_body_text(ctx, model, seg).trim().clone()
+}
+
+priv fn sic_if_modifier_form(ctx: RuleContext, model: SicModel, seg: SicSegment, kw_pos: u64) -> str {
+    let body = sic_if_body_source(ctx, model, seg)
+    let kw = seg.kind.clone()
+    let cond = sic_slice(ctx, model, seg.cond_start, seg.cond_end)
+    let comment = sic_block_header_comment(ctx, model, kw_pos)
+    if body.ends_with(":") && seg.body_start < seg.body_end {
+        let start = sic_start_byte(ctx, model, seg.body_start)
+        let end = sic_end_byte(ctx, model, seg.body_end - 1)
+        for call in ctx.syntax.calls {
+            if call.span.start < start || call.selector.end >= end || call.parenthesized || call.arguments.is_empty() { continue }
+            let arg = call.arguments[0].start
+            if arg <= call.selector.end || arg >= end || !ctx.source[call.selector.end..arg].trim().is_empty() { continue }
+            let head = ctx.source[start..call.selector.end]
+            let args = ctx.source[arg..end]
+            body = "$head($args)"
+            break
+        }
+    }
+    let base = "$body $kw $cond"
+    if comment.is_empty() { return base }
+    "$base $comment".clone()
+}
+
+priv fn sic_if_modifier_line_length(ctx: RuleContext, model: SicModel, seg: SicSegment,
+                                    kw_pos: u64, block_span: (u64, u64)) -> u64 {
+    let kw_tok = ctx.syntax.tokens[model.sig[kw_pos]]
+    let line = model.lines[kw_pos]
+    let code_before = ctx.source[sic_line_start(model, line)..kw_tok.span.start].clone()
+    let modifier = sic_if_modifier_form(ctx, model, seg, kw_pos)
+    let end_line = sic_line_of(model, block_span.1)
+    let code_after = ctx.source[block_span.1..sic_line_end(ctx, model, end_line)]
+    std.text.char_count(code_before) + std.text.char_count(modifier) + std.text.char_count(code_after)
+}
+
+priv fn sic_modifier_tail_line_length(ctx: RuleContext, model: SicModel, kw_pos: u64) -> u64 {
+    let line = model.lines[kw_pos]
+    sic_line_text(ctx, model, line).len()
+}
+
+// A modifier in a nested expression is still a conditional descendant.
+// Collapsing the outer if would also let the nested-modifier cop expand
+// the result back to this block on the next pass.
+priv fn sic_nested_conditional(ctx: RuleContext, model: SicModel, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if !ctx.fragments.is_empty() {
+        let from = sic_start_byte(ctx, model, start)
+        let to = sic_end_byte(ctx, model, end - 1)
+        for child in ctx.fragments {
+            if child.span.start < from || child.span.end > to { continue }
+            for condition in child.syntax.conditions {
+                let keyword = ctx.source[child.span.start + condition.keyword.start..child.span.start + condition.keyword.end]
+                if keyword == "if" || keyword == "unless" || keyword == "?" { return true }
+            }
+        }
+    }
+    for i in start..end {
+        let text = sic_mtext(ctx, model, i)
+        if text == "?" { return true }
+        if (text == "if" || text == "unless") && !sic_is_member_or_label(ctx, model, i) &&
+            (model.open_block[i] != SIC_NONE || sic_is_modifier_keyword(ctx, model, i)) { return true }
+    }
+    false
+}
+
+// Moving a branch before defined?(name) can turn a send into a local
+// variable read. RuboCop only relies on an earlier assignment that is a
+// direct sibling of this conditional, never one in another scope or branch.
+priv fn sic_assigned_sibling(ctx: RuleContext, start: u64, name: str) -> bool {
+    for site in ctx.syntax.assignments {
+        if site.target.start >= start || site.multiple || ctx.text(site.operator) != "="
+            || ctx.text(site.target) != name || site.body >= ctx.syntax.bodies.len() { continue }
+        let sibling = false
+        for stmt in ctx.syntax.bodies[site.body].statements {
+            if stmt.span.start == start { return sibling }
+            if stmt.span == site.span() { sibling = true }
+        }
+    }
+    false
+}
+
+priv fn sic_unsafe_defined(ctx: RuleContext, model: SicModel, start: u64, from: u64, to: u64) -> bool {
+    if ctx.syntax.defined_expressions.is_empty() || from >= to { return false }
+    let first = sic_start_byte(ctx, model, from)
+    let last = sic_end_byte(ctx, model, to - 1)
+    for expr in ctx.syntax.defined_expressions {
+        if expr.start < first || expr.end > last { continue }
+        let a = ctx.after(ctx.syntax.token_at(expr.start))
+        let b = ctx.before(ctx.syntax.token_at(expr.end))
+        if a >= ctx.syntax.tokens.len() || b >= ctx.syntax.tokens.len() { continue }
+        if ctx.syntax.tokens[a].text == "(" && ctx.syntax.tokens[b].text == ")" {
+            a = ctx.after(a)
+            b = ctx.before(b)
+        }
+        if a > b || b >= ctx.syntax.tokens.len() { continue }
+        let token = ctx.syntax.tokens[a]
+        if a == b && (sic_is_constant_token(ctx, token) || token.text.starts_with("@") || token.text.starts_with("$")) { continue }
+        let operand = sweep.mainspring.Span { start: token.span.start, end: ctx.syntax.tokens[b].span.end }
+        for call in ctx.syntax.calls {
+            if call.span != operand || call.kind is .SafeSend { continue }
+            if call.receiver.is_none() && (token.text == "yield" || token.text == "super") { continue }
+            if call.local.is_some() && sic_assigned_sibling(ctx, start, token.text) { continue }
+            return true
+        }
+    }
+    false
+}
+
+// A regexp on the left of =~ is a match-with-assignment node in Ruby,
+// even when none of its capture groups are named.
+priv fn sic_regexp_match_predicate(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    if seg.cond_start + 2 >= seg.cond_end ||
+        !sic_span_is_regexp(ctx, model, seg.cond_start, seg.cond_end) ||
+        sic_mtext(ctx, model, seg.cond_start + 1) != "=~" { return false }
+    let start = sic_start_byte(ctx, model, seg.cond_start)
+    let end = sic_end_byte(ctx, model, seg.cond_end - 1)
+    for op in ctx.syntax.operators {
+        if op.span.start == start && op.span.end == end && ctx.text(op.operator) == "=~" {
+            return true
+        }
+    }
+    false
+}
+
+// Two modifiers sharing a collection line can both be too long. Expanding
+// just one rewrites the other's indentation and can invalidate its edit.
+priv fn sic_modifier_shares_collection(ctx: RuleContext, model: SicModel, pos: u64) -> bool {
+    let line = model.lines[pos]
+    let start = sic_line_start(model, line)
+    let end = sic_line_end(ctx, model, line)
+    let at = sic_start_byte(ctx, model, pos)
+    for cond in ctx.syntax.conditions {
+        if !cond.modifier || cond.keyword.start == at || cond.keyword.start < start || cond.keyword.end > end { continue }
+        let kind = ctx.text(cond.keyword)
+        if kind != "if" && kind != "unless" { continue }
+        let between = if cond.keyword.start > at { ctx.source[at..cond.keyword.start] }
+                      else { ctx.source[cond.keyword.start..at] }
+        if !between.contains(",") { continue }
+        let before = std.num.min(at, cond.keyword.start)
+        let after = std.num.max(at, cond.keyword.start)
+        let i = sic_sig_index_at(ctx, model, before)
+        if i == SIC_NONE { continue }
+        let depth: u64 = 0
+        while i > 0 {
+            i -= 1
+            let t = sic_mtext(ctx, model, i)
+            if t == ";" && depth == 0 { break }
+            if t == ")" || t == "]" || t == "}" { depth += 1 }
+            if t != "(" && t != "[" && t != "{" { continue }
+            if depth > 0 { depth -= 1; continue }
+            let close = sic_match_close(ctx, model.sig, i)
+            if close < model.sig.len() && sic_start_byte(ctx, model, close) > after { return true }
+            // Step out of grouping parentheses, but not out of a nested call.
+            if t != "(" || (i > 0 && sic_end_byte(ctx, model, i - 1) == sic_start_byte(ctx, model, i) &&
+                ctx.syntax.tokens[model.sig[i - 1]].kind is .Identifier) { break }
+        }
+    }
+    false
+}
+
+priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/IfUnlessModifier"
+    if !ctx.enabled(code) || ctx.flag("Sweep", "InString", false) { return }
+    let max_len = sic_max_line_length_opt(ctx)
+    // Block forms.
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        if kind is .If | .Unless {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let direct = sic_node_is_direct_statement(ctx, i, model)
+                let before = if b.open > 0 { sic_mtext(ctx, model, b.open - 1).to_owned() } else { "" }
+                let after = if b.close + 1 < model.sig.len() { sic_mtext(ctx, model, b.close + 1).to_owned() } else { "" }
+                let grouped = before == "(" && after == ")" && (b.open < 2
+                    || sic_end_byte(ctx, model, b.open - 2) != sic_start_byte(ctx, model, b.open - 1)
+                    || sic_mtext(ctx, model, b.open - 2) == "[")
+                let wrap = !direct && !grouped
+                if !direct {
+                    let shared_line = false
+                    for other in model.blocks {
+                        if !(other.kind is .If | .Unless) || other.close == SIC_NONE { continue }
+                        if (other.close < b.open && model.lines[other.close] == model.lines[b.open])
+                            || (other.open > b.close && model.lines[other.open] == model.lines[b.close]) {
+                            shared_line = true
+                            break
+                        }
+                    }
+                    if shared_line { i += 1; continue }
+                }
+                if wrap && before != "(" && before != "," && before != ":" && before != "?"
+                    && before != "||" && before != "&&" && before != "||=" && before != "&&="
+                    && after != "||" && after != "&&" && before != "=" {
+                    i += 1
+                    continue
+                }
+                let segs = sic_segments(ctx, model, i)
+                let has_elsif = false
+                let has_else = false
+                for s in segs {
+                    if s.kind == "elsif" { has_elsif = true }
+                    if s.kind == "else" { has_else = true }
+                }
+                let first = segs[0].clone()
+                let stmts = sic_direct_statement_spans(ctx, model, first)
+                let condition = sic_slice(ctx, model, first.cond_start, first.cond_end)
+                let body = sic_segment_body_text(ctx, model, first)
+                let single = stmts.len() == 1 || (!direct && stmts.is_empty() && !body.contains("\n") && !body.contains(";"))
+                let body_ok = first.body_start < first.body_end && single && !body.starts_with("def ")
+                    && !condition.contains("(?<") && !sic_expr_has_top_token(ctx, model, first.cond_start, first.cond_end, "in")
+                    && !body.starts_with("in ") && !sic_unsafe_defined(ctx, model, b.span_start, first.cond_start, first.cond_end)
+                    && !has_elsif && !has_else
+                    && !sic_nested_conditional(ctx, model, first.body_start, first.body_end)
+                    && !sic_comments_in(ctx, sic_end_byte(ctx, model, first.body_end - 1), b.span_end)
+
+                let nonempty = sic_nonempty_lines(ctx, b.span_start, b.span_end) <= 3
+                let body_start_byte = if first.body_start < first.body_end {
+                    sic_start_byte(ctx, model, first.body_start)
+                } else { 0 }
+                let body_end_byte = if first.body_start < first.body_end {
+                    sic_end_byte(ctx, model, first.body_end - 1)
+                } else { 0 }
+                let body_has_comment = body_ok
+                    && sic_comments_in(ctx, body_start_byte, body_end_byte)
+                let cond_assign = sic_condition_local_assignment(ctx, model, first) ||
+                    sic_regexp_match_predicate(ctx, model, first)
+                let cond_multiline = sic_condition_multiline(ctx, model, first.cond_start, first.cond_end)
+                let last_line_comment = sic_line_text(ctx, model, sic_line_of(model, b.span_end - 1)).contains("#")
+                if body_ok && nonempty && !body_has_comment
+                    && !cond_assign && !cond_multiline && !last_line_comment {
+                    let ok_len = if max_len is .Some(cap) {
+                        sic_if_modifier_line_length(ctx, model, first.clone(), first.keyword, (b.span_start, b.span_end)) + (if wrap { 2 } else { 0 }) <= cap
+                    } else { true }
+                    if ok_len {
+                        let kw = first.kind.clone()
+                        let kw_tok = ctx.syntax.tokens[model.sig[first.keyword]]
+                        let replacement = sic_if_modifier_form(ctx, model, first, first.keyword)
+                        if wrap { replacement = "($replacement)" }
+                        let msg = if wrap {
+                            "Favor modifier `$kw` usage when having a single-line body. Wrap the expression in parentheses to keep the current behavior, as it is part of a larger expression."
+                        } else { "Favor modifier `$kw` usage when having a single-line body. Another good alternative is the usage of control flow `&&`/`||`." }
+                        let edits: Vec<SicEdit> = [sic_edit(b.span_start, b.span_end, replacement)]
+                        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Modifier forms that became too long.
+    let j: u64 = 0
+    while j < model.sig.len() {
+        if sic_is_modifier_keyword(ctx, model, j) {
+            let kw = sic_mtext(ctx, model, j).to_owned()
+            if kw == "if" || kw == "unless" {
+                let span = sic_modifier_span(ctx, model, j)
+                if max_len is .Some(cap) {
+                    let line = model.lines[j]
+                    let text = sic_line_text(ctx, model, line)
+                    if text.len() > cap && std.text.char_count(text) > cap && span.0 < span.1 && !ctx.source[span.0..span.1].contains("\n")
+                        && !sic_expr_has_top_token(ctx, model, sic_modifier_body_start(ctx, model, j), j, ";")
+                        && !(text.contains("#") && span.1 <= sic_line_start(model, line) + cap) {
+                        let cond_end = sic_modifier_cond_end(ctx, model, j)
+                        if sic_unsafe_defined(ctx, model, span.0, j + 1, cond_end + 1) { j += 1; continue }
+                        let kw_tok = ctx.syntax.tokens[model.sig[j]]
+                        let msg = "Modifier form of `$kw` makes the line too long."
+                        if sic_modifier_shares_collection(ctx, model, j) {
+                            out.push(Diagnostic.new(code, msg, kw_tok.span.start, kw_tok.span.end))
+                            j += 1
+                            continue
+                        }
+                        // Body source from statement start through the token before the keyword.
+                        let body_start_idx = sic_modifier_body_start(ctx, model, j)
+                        let body = sic_slice(ctx, model, body_start_idx, j).trim().clone()
+                        let cond = sic_slice(ctx, model, j + 1, cond_end + 1)
+                        // Indent from the start of the statement. The text
+                        // before the modifier also contains its entire body.
+                        let line_no = model.lines[body_start_idx]
+                        let prefix = ctx.source[sic_line_start(model, line_no)..span.0]
+                        let offset = if prefix.trim_view().is_empty() { prefix.clone() }
+                                     else { std.text.repeat(" ", std.text.char_count(prefix)) }
+                        let body_indent = "$offset  "
+                        let replacement = "$kw $cond\n$body_indent$body\n${offset}end"
+                        let edits: Vec<SicEdit> = [sic_edit(span.0, span.1, replacement)]
+                        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/Next
+// ---------------------------------------------------------------------------
+
+priv fn sic_is_enumerator_method(name: str) -> bool {
+    if name.starts_with("each_") { return true }
+    match name {
+        "collect" | "collect_concat" | "detect" | "downto" | "each" | "find" | "find_all"
+        | "find_index" | "inject" | "loop" | "map!" | "map" | "reduce" | "reject" | "reject!"
+        | "reverse_each" | "select" | "select!" | "times" | "upto" => true,
+        _ => false,
+    }
+}
+
+priv fn sic_segment_tail_if(ctx: RuleContext, model: SicModel, seg: SicSegment) -> Option<u64> {
+    // Returns model.block index when the branch body's last (or only)
+    // statement is an if block without else.
+    let stmts = sic_direct_statement_spans(ctx, model, seg)
+    if stmts.is_empty() { return .None }
+    let last = stmts[stmts.len() - 1]
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if (model.blocks[i].kind is .If | .Unless) && model.blocks[i].span_start == last.start
+            && model.blocks[i].span_end == last.end {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sic_if_has_else_segment(ctx: RuleContext, model: SicModel, block_idx: u64) -> bool {
+    let segs = sic_segments(ctx, model, block_idx)
+    sic_segment_with_kind(ctx, model, segs, "else").is_some()
+}
+
+priv fn sic_next_offense_node(ctx: RuleContext, model: SicModel, owner_kind: str, owner_idx: u64,
+                              modifier_pos_opt: Option<u64>) -> (bool, u64, str) {
+    // Returns (check, offense_block_or_modifier_id, kind). For blocks, the
+    // body can be a single if or a list whose last statement is an if.
+    if owner_kind == "block" {
+        let b = model.blocks[owner_idx]
+        if b.close == SIC_NONE { return (false, 0, "") }
+        let body_start = sic_start_byte(ctx, model, b.body_start)
+        let body_end = sic_start_byte(ctx, model, b.close)
+        let stmts = sic_direct_statements(ctx, body_start, body_end)
+        if stmts.is_empty() { return (false, 0, "") }
+        let last = stmts[stmts.len() - 1]
+        let i: u64 = 0
+        while i < model.blocks.len() {
+            if (model.blocks[i].kind is .If | .Unless) && model.blocks[i].span_start == last.start
+                && model.blocks[i].span_end == last.end {
+                return (true, i, "block")
+            }
+            i += 1
+        }
+        return (false, 0, "")
+    }
+    if owner_kind == "loop" {
+        let segs = sic_segments(ctx, model, owner_idx)
+        if segs.len() == 0 { return (false, 0, "") }
+        let found = sic_segment_tail_if(ctx, model, segs[0])
+        if found is .Some(if_idx) { return (true, if_idx, "block") }
+        return (false, 0, "")
+    }
+    // Modifier if nested in a block can be the last statement directly.
+    if modifier_pos_opt is .Some(pos) {
+        return (true, pos, "modifier")
+    }
+    (false, 0, "")
+}
+
+priv fn sic_block_body_range(ctx: RuleContext, model: SicModel, block_idx: u64) -> (u64, u64) {
+    let b = model.blocks[block_idx]
+    if b.close == SIC_NONE { return (0, 0) }
+    (sic_start_byte(ctx, model, b.body_start), sic_start_byte(ctx, model, b.close))
+}
+
+priv fn styleconditional_check_next(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/Next"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "skip_modifier_ifs")
+    let min_body = ctx.number(code, "MinBodyLength", 3)
+    let allow_consecutive = ctx.flag(code, "AllowConsecutiveConditionals", false)
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        let is_owner = false
+        let owner_kind = ""
+        if kind is .DoBlock || kind is .BraceBlock {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let call_opt = sic_model_call_for_block(ctx, b.span_start, b.span_end)
+                if call_opt is .Some(ci) {
+                    let name = ctx.selector(ctx.syntax.calls[ci]).to_owned()
+                    if sic_is_enumerator_method(name) { is_owner = true; owner_kind = "block" }
+                }
+            }
+        } else if kind is .While | .Until | .For {
+            if model.blocks[i].close != SIC_NONE { is_owner = true; owner_kind = "loop" }
+        }
+        if is_owner {
+            let found = sic_next_offense_node(ctx, model, owner_kind, i, .None)
+            if found.0 {
+                let if_idx = found.1
+                let if_b = model.blocks[if_idx]
+                let segs = sic_segments(ctx, model, if_idx)
+                // The conditional must have no else and no break/return body.
+                let has_else = sic_if_has_else_segment(ctx, model, if_idx)
+                if !has_else && segs.len() == 1 {
+                    let first = segs[0].clone()
+                    // A predicate's do/end belongs to the condition, unlike a loop's do.
+                    while first.cond_end < if_b.close && sic_mtext(ctx, model, first.cond_end) == "do" {
+                        let idx = model.open_block[first.cond_end]
+                        if idx == SIC_NONE || !(model.blocks[idx].kind is .DoBlock) { break }
+                        let close = model.blocks[idx].close
+                        if close >= if_b.close { break }
+                        first.body_start = std.num.min(if_b.close, sic_header_body_start(ctx, model, close))
+                        first.cond_end = sic_trim_header(ctx, model, first.cond_start, first.body_start)
+                    }
+                    let body_stmts = sic_direct_statement_spans(ctx, model, first)
+                    let body_is_exit = body_stmts.len() > 0 && {
+                        let txt = ctx.source[body_stmts[0].start..body_stmts[0].end].clone();
+                        let trimmed = txt.trim();
+                        trimmed.starts_with("break") || trimmed.starts_with("return")
+                    }
+                    let line_diff = model.lines[if_b.close] - model.lines[if_b.open]
+                    let nested_else = false
+                    if body_stmts.len() == 1 && sic_segment_tail_if(ctx, model, first) is .Some(child) {
+                        nested_else = sic_segments(ctx, model, child).len() > 1
+                    }
+                    let min_ok = line_diff > min_body && !nested_else
+                    let is_modifier = false
+                    let allowed_mod = !min_ok
+                    let _ = is_modifier
+                    if !body_is_exit && !allowed_mod {
+                        // Configurable consecutive conditionals check.
+                        let skip_consecutive = false
+                        if allow_consecutive {
+                            let ob = model.blocks[i]
+                            let body_start = sic_start_byte(ctx, model, ob.body_start)
+                            let body_end = sic_start_byte(ctx, model, ob.close)
+                            let list = sic_direct_statements(ctx, body_start, body_end)
+                            let k: u64 = 0
+                            while k < list.len() {
+                                if list[k].start == if_b.span_start {
+                                    if k > 0 {
+                                        let prev = list[k - 1]
+                                        let pj: u64 = 0
+                                        while pj < model.blocks.len() {
+                                            if model.blocks[pj].kind is .If
+                                                && model.blocks[pj].span_start == prev.start
+                                                && model.blocks[pj].span_end == prev.end {
+                                                skip_consecutive = true
+                                            }
+                                            pj += 1
+                                        }
+                                    }
+                                    break
+                                }
+                                k += 1
+                            }
+                        }
+                        if !skip_consecutive {
+                            let span = (if_b.span_start, if_b.span_end)
+                            let kw_tok = ctx.syntax.tokens[model.sig[if_b.open]]
+                            let kw = sic_mtext(ctx, model, first.keyword).to_owned()
+                            let inverse = if kw == "if" { "unless" } else { "if" }
+                            let cond = sic_slice(ctx, model, first.cond_start, first.cond_end)
+                            let edits: Vec<SicEdit> = []
+                            // For a block if, prepend next and remove end.
+                            edits.push(sic_edit(span.0, span.0, "next $inverse $cond"))
+                            let cond_end_byte = if first.body_start > 0
+                                && sic_mtext(ctx, model, first.body_start - 1) == "then" {
+                                sic_end_byte(ctx, model, first.body_start - 1)
+                            } else {
+                                sic_end_byte(ctx, model, first.cond_end - 1)
+                            }
+                            edits.push(sic_edit(span.0, cond_end_byte, ""))
+                            let end_tok = ctx.syntax.tokens[model.sig[if_b.close]]
+                            let (ls, le) = sic_line_span_including_newline(ctx, model, end_tok.span.start)
+                            // Keep literal contents byte-for-byte while removing the branch indentation.
+                            let first_line = model.lines[first.cond_end - 1]
+                            let last_line = model.lines[if_b.close]
+                            let token_index = model.sig[if_b.open]
+                            let starts: Vec<u64> = []
+                            let target = sic_line_text(ctx, model, model.lines[first.cond_start])
+                            let indent = target.len() - target.trim_start().len()
+                            let minimum = ctx.source.len()
+                            for line in first_line + 1..last_line {
+                                let start = sic_line_start(model, line)
+                                while token_index < ctx.syntax.tokens.len() && ctx.syntax.tokens[token_index].span.end <= start { token_index += 1 }
+                                if token_index >= ctx.syntax.tokens.len() { break }
+                                let token = ctx.syntax.tokens[token_index]
+                                if model.lines[first.cond_start] != model.lines[if_b.open] { continue }
+                                if token.kind is .Data {
+                                    if sic_line_of(model, token.span.end - 1) != line { continue }
+                                } else if token.span.start < start { continue }
+                                let text = sic_line_text(ctx, model, line)
+                                let body = text.trim_start()
+                                if body.is_empty() { continue }
+                                let width = text.len() - body.len()
+                                if width < minimum { minimum = width }
+                                starts.push(start)
+                            }
+                            // A continuation at or left of the guard anchors the entire body.
+                            if minimum > indent {
+                                for start in starts {
+                                    edits.push(sic_edit(start, start + (minimum - indent), ""))
+                                }
+                            }
+                            if sic_comments_in(ctx, end_tok.span.end, le) {
+                                edits.push(sic_edit(ls, end_tok.span.end, ""))
+                            } else if ls > cond_end_byte && ctx.source[ls..end_tok.span.start].trim().is_empty() {
+                                // Keep the newline after end available to adjacent corrections.
+                                if le == end_tok.span.end + 1 && ctx.source.byte(ls - 1) == '\n'
+                                    && (ls < 2 || ctx.source.byte(ls - 2) != '\r') {
+                                    edits.push(sic_edit(ls - 1, end_tok.span.end, ""))
+                                } else {
+                                    edits.push(sic_edit(ls, le, ""))
+                                }
+                            } else {
+                                edits.push(sic_edit(end_tok.span.start, end_tok.span.end, ""))
+                            }
+                            out.push(sic_diag(code, "Use `next` to skip iteration.",
+                                kw_tok.span.start, sic_end_byte(ctx, model, first.cond_end - 1), ctx.source, edits))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Modifier ifs at the end of enumerator/loop bodies.
+    let j: u64 = 0
+    while j < model.sig.len() {
+        if sic_is_modifier_keyword(ctx, model, j) {
+            let kw = sic_mtext(ctx, model, j).to_owned();
+            if kw == "if" || kw == "unless" {
+                let span = sic_modifier_span(ctx, model, j);
+                let mod_kw = ctx.syntax.tokens[model.sig[j]]
+                // Check this modifier is the last statement of an enumerator/loop body.
+                let stmt_span = ctx.syntax.statement_containing(mod_kw.span)
+                let owner_ok = false
+                let owner_kind = ""
+                let owner_idx: u64 = 0
+                if stmt_span is .Some(stmt) {
+                    let bi = sic_enclosing_block(model, j)
+                    if bi != SIC_NONE {
+                        let bk = model.blocks[bi].kind
+                        if bk is .DoBlock || bk is .BraceBlock {
+                            let call_opt = sic_model_call_for_block(ctx, model.blocks[bi].span_start, model.blocks[bi].span_end)
+                            if call_opt is .Some(ci) {
+                                let name = ctx.selector(ctx.syntax.calls[ci]).to_owned();
+                                if sic_is_enumerator_method(name) {
+                                    let br = sic_block_body_range(ctx, model, bi)
+                                    let stmts = sic_direct_statements(ctx, br.0, br.1)
+                                    if stmts.len() > 0 {
+                                        let last = stmts[stmts.len() - 1]
+                                        if last.start <= stmt.start && stmt.end <= last.end {
+                                            owner_ok = true; owner_kind = "block"; owner_idx = bi
+                                        }
+                                    }
+                                }
+                            }
+                        } else if bk is .While | .Until | .For {
+                            let br = sic_block_body_range(ctx, model, bi)
+                            let stmts = sic_direct_statements(ctx, br.0, br.1)
+                            if stmts.len() > 0 {
+                                let last = stmts[stmts.len() - 1]
+                                if last.start <= stmt.start && stmt.end <= last.end {
+                                    owner_ok = true; owner_kind = "loop"; owner_idx = bi
+                                }
+                            }
+                        }
+                    }
+                }
+                if owner_ok {
+                    // skip_modifier_ifs leaves modifier ifs alone.
+                    if style == "always" {
+                        // check for exit body: simple if branch source starting break/return.
+                        let body_start_idx = sic_modifier_body_start(ctx, model, j)
+                        let body_text = sic_slice(ctx, model, body_start_idx, j).trim().clone()
+                        let exit_body = body_text.starts_with("break") || body_text.starts_with("return")
+                        let ce = sic_modifier_cond_end(ctx, model, j)
+                        let cond = sic_slice(ctx, model, j + 1, ce + 1)
+                        let inverse = if kw == "if" { "unless" } else { "if" }
+                        let body_end_byte = if j > 0 { sic_end_byte(ctx, model, j - 1) } else { span.0 }
+                        let cond_end_byte = sic_end_byte(ctx, model, ce)
+                        let col = span.0 - sic_line_start(model, sic_line_of(model, span.0))
+                        let pad = ""
+                        let p: u64 = 0
+                        while p < col { pad.push(" "); p += 1 }
+                        let next_code = "next $inverse $cond\n$pad"
+                        let edits: Vec<SicEdit> = [
+                            sic_edit(span.0, span.0, next_code),
+                            sic_edit(body_end_byte, cond_end_byte, ""),
+                        ]
+                        if !exit_body {
+                            out.push(sic_diag(code, "Use `next` to skip iteration.",
+                                span.0, span.1, ctx.source, edits))
+                        }
+                    }
+                    let _ = (owner_kind, owner_idx)
+                }
+            }
+        }
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/IdenticalConditionalBranches
+// ---------------------------------------------------------------------------
+
+priv fn sic_removal_range(ctx: RuleContext, model: SicModel, span: sweep.mainspring.Span) -> (u64, u64) {
+    let expr = ctx.source[span.start..span.end].clone()
+    let (ls, le) = sic_line_span_including_newline(ctx, model, span.start)
+    let line_text = ctx.source[ls..le].clone()
+    if line_text.trim() == expr { return (ls, le) }
+    // Include a leading or trailing semicolon separator if present.
+    let e = span.end
+    while e < ctx.source.len() {
+        let b = ctx.source.byte(e)
+        if b == ' ' || b == '\t' { e += 1 } else { break }
+    }
+    if e < ctx.source.len() && ctx.source.byte(e) == ';' {
+        e += 1
+        while e < ctx.source.len() {
+            let b = ctx.source.byte(e)
+            if b == ' ' || b == '\t' { e += 1 } else { break }
+        }
+        return (span.start, e)
+    }
+    let s = span.start
+    while s > 0 {
+        let b = ctx.source.byte(s - 1)
+        if b == ' ' || b == '\t' { s -= 1 } else { break }
+    }
+    if s > 0 && ctx.source.byte(s - 1) == ';' { return (s - 1, span.end) }
+    // Surrounding right space.
+    let right = span.end
+    while right < ctx.source.len() {
+        let b = ctx.source.byte(right)
+        if b == ' ' || b == '\t' { right += 1 } else { break }
+    }
+    (span.start, right)
+}
+
+priv fn sic_indent_of_offset(ctx: RuleContext, model: SicModel, offset: u64) -> str {
+    let line = sic_line_of(model, offset)
+    ctx.source[sic_line_start(model, line)..offset].clone()
+}
+
+priv fn sic_hoist_node_span(ctx: RuleContext, model: SicModel, block_idx: u64) -> (u64, u64) {
+    sic_block_span(ctx, model, block_idx)
+}
+
+priv fn sic_emit_branch_expression(ctx: RuleContext, model: SicModel, code: str,
+                                   node_span: (u64, u64), node_indent: str,
+                                   stmt: sweep.mainspring.Span, insert_before_cond: bool,
+                                   hoistable: bool, first: bool,
+                                   mut out: Vec<Diagnostic>) {
+    let expr = ctx.source[stmt.start..stmt.end].clone()
+    let msg = "Move `$expr` out of the conditional."
+    let edits: Vec<SicEdit> = []
+    if hoistable {
+        let rr = sic_removal_range(ctx, model, stmt)
+        edits.push(sic_edit(rr.0, rr.1, ""))
+        if first {
+            if insert_before_cond {
+                edits.push(sic_edit(node_span.0, node_span.0, "$expr\n$node_indent"))
+            } else {
+                edits.push(sic_edit(node_span.1, node_span.1, "\n$node_indent$expr"))
+            }
+        }
+    }
+    out.push(sic_diag(code, msg, stmt.start, stmt.end, ctx.source, edits))
+}
+
+// A jump cannot become an assignment value. Jumps inside a block or
+// method belong to that nested scope and can move with it.
+priv fn sic_void_assignment_tail(ctx: RuleContext, model: SicModel, tail: sweep.mainspring.Span) -> bool {
+    let pos = sic_sig_index_at(ctx, model, tail.start)
+    while pos < model.sig.len() && sic_start_byte(ctx, model, pos) < tail.end {
+        let block = model.open_block[pos]
+        if block != SIC_NONE {
+            let nested = model.blocks[block]
+            if nested.close != SIC_NONE && nested.kind is .BraceBlock | .DoBlock | .Def {
+                pos = nested.close + 1
+                continue
+            }
+        }
+        let token = ctx.syntax.tokens[model.sig[pos]]
+        if token.kind is .Keyword {
+            match token.text {
+                "return" | "break" | "next" | "redo" | "retry" => return true,
+                _ => (),
+            }
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn sic_check_branch_list(ctx: RuleContext, model: SicModel, node_span: (u64, u64),
+                              branches: Vec<Vec<sweep.mainspring.Span>>, mut out: Vec<Diagnostic>,
+                              node_is_last: bool) {
+    let code = "Style/IdenticalConditionalBranches"
+    if branches.is_empty() { return }
+    for b in branches { if b.is_empty() { return } }
+    let node_indent = sic_indent_of_offset(ctx, model, node_span.0)
+    // Fragments omit the opening interpolation delimiter and its column.
+    // The closing keyword retains the original indentation.
+    if ctx.flag("Sweep", "Interpolation", false) && node_span.1 >= 3 && node_indent.is_empty() {
+        let closing_indent = sic_indent_of_offset(ctx, model, node_span.1 - 3)
+        if closing_indent.trim().is_empty() { node_indent = closing_indent }
+    }
+    let assignment_start = node_span.0
+    for assignment in ctx.syntax.assignments {
+        if assignment.value.start == node_span.0 && assignment.value.end == node_span.1 && !assignment.multiple {
+            assignment_start = assignment.target.start
+            break
+        }
+    }
+    if assignment_start == node_span.0 && !node_indent.trim().is_empty() {
+        let padding = ""
+        for column in 0..node_indent.len() { padding.push(" ") }
+        node_indent = padding
+    }
+    let open = sic_sig_index_at(ctx, model, node_span.0)
+    if open == SIC_NONE { return }
+    let header_end = sic_header_body_start(ctx, model, open + 1)
+    let hoistable = (assignment_start == node_span.0 || sic_indent_of_offset(ctx, model, assignment_start).trim().is_empty())
+        && header_end > open && sic_mtext(ctx, model, header_end - 1) != "then"
+        && (assignment_start < node_span.0 || open == 0 || !sic_mtext(ctx, model, open - 1).ends_with("="))
+    // Tails: last statement of each branch.
+    let tails: Vec<sweep.mainspring.Span> = []
+    for b in branches { tails.push(b[b.len() - 1]) }
+    let all_tail_equal = true
+    let first_tail_text = ctx.source[tails[0].start..tails[0].end].clone()
+    if first_tail_text == "()" { return }
+    for t in tails {
+        let tt = ctx.source[t.start..t.end].clone()
+        if tt.contains("<<~") || tt.contains("<<-") || sic_call_shape(tt) != sic_call_shape(first_tail_text) { all_tail_equal = false }
+    }
+    if all_tail_equal {
+        let move_tail = hoistable && (assignment_start == node_span.0 || !sic_void_assignment_tail(ctx, model, tails[0]))
+        let count = branches.len()
+        let idx: u64 = 0
+        while idx < count {
+            let b = branches[idx].clone()
+            let t = b[b.len() - 1]
+            // A parenthesized call and a command can have the same AST.
+            // RuboCop moves the source spelling from the first branch.
+            let attach_insert = idx == 0
+            if move_tail && assignment_start < node_span.0 && idx == 0 {
+                let edits: Vec<SicEdit> = [sic_edit(assignment_start, node_span.0, "")]
+                let rr = sic_removal_range(ctx, model, t)
+                edits.push(sic_edit(rr.0, rr.1, ""))
+                let expr = ctx.source[t.start..t.end]
+                let assignment = ctx.source[assignment_start..node_span.0]
+                let indent = sic_indent_of_offset(ctx, model, assignment_start)
+                edits.push(sic_edit(node_span.1, node_span.1, "\n$indent$assignment$expr"))
+                out.push(sic_diag(code, "Move `$expr` out of the conditional.", t.start, t.end, ctx.source, edits))
+                idx += 1
+                continue
+            }
+            sic_emit_branch_expression(ctx, model, code, node_span, node_indent, t,
+                false, move_tail, attach_insert, mut out)
+            idx += 1
+        }
+    }
+    // Heads: first statement of each branch, skipped when the node is last and
+    // any branch has a single statement.
+    let any_single = false
+    for b in branches { if b.len() == 1 { any_single = true } }
+    if node_is_last && any_single { return }
+    let heads: Vec<sweep.mainspring.Span> = []
+    for b in branches { heads.push(b[0]) }
+    let all_head_equal = true
+    let first_head_text = ctx.source[heads[0].start..heads[0].end].clone()
+    for h in heads {
+        let ht = ctx.source[h.start..h.end].clone()
+        if ht.contains("<<~") || ht.contains("<<-") || ht != first_head_text { all_head_equal = false }
+    }
+    if all_head_equal {
+        // Moving a write ahead of a condition that reads its target changes the branch chosen.
+        for assignment in ctx.syntax.assignments {
+            if assignment.target.start != heads[0].start { continue }
+            let target = ctx.source[assignment.target.start..assignment.target.end]
+            let header = ctx.source[node_span.0..heads[0].start]
+            if header.contains(target) { return }
+        }
+        // Avoid duplicate when tails and heads are the same single statement.
+        if branches[0].len() == 1 && all_tail_equal { return }
+        let first = true
+        for b in branches {
+            let h = b[0]
+            let indent = if assignment_start < node_span.0 { sic_indent_of_offset(ctx, model, assignment_start) } else { node_indent.clone() }
+            sic_emit_branch_expression(ctx, model, code, (assignment_start, node_span.1), indent, h,
+                true, hoistable, first, mut out)
+            first = false
+        }
+    }
+}
+
+priv fn styleconditional_check_identical_conditional_branches(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/IdenticalConditionalBranches"
+    if !ctx.enabled(code) { return }
+    for t in model.ternaries {
+        let lhs = sic_slice(ctx, model, t.true_start, t.true_end + 1)
+        let rhs = sic_slice(ctx, model, t.false_start, t.false_end + 1)
+        if lhs.is_empty() || lhs != rhs || lhs == "()" { continue }
+        let message = "Move `$lhs` out of the conditional."
+        out.push(Diagnostic.new(code, message, sic_start_byte(ctx, model, t.true_start), sic_end_byte(ctx, model, t.true_end)))
+        out.push(Diagnostic.new(code, message, sic_start_byte(ctx, model, t.false_start), sic_end_byte(ctx, model, t.false_end)))
+    }
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        if kind is .If {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let segs = sic_segments(ctx, model, i)
+                let has_else = sic_segment_with_kind(ctx, model, segs.clone(), "else").is_some()
+                if has_else {
+                    let branches: Vec<Vec<sweep.mainspring.Span>> = []
+                    let ok = true
+                    for seg in segs {
+                        if seg.kind == "else" || seg.kind == "if" || seg.kind == "elsif" || seg.kind == "unless" {
+                            let stmts = sic_direct_statement_spans(ctx, model, seg)
+                            // RuboCop expands an else containing a modifier into two branches.
+                            // The implicit nil branch prevents a shared tail.
+                            if seg.kind == "else" && stmts.len() == 1 {
+                                for pos in seg.body_start..seg.body_end {
+                                    if sic_is_modifier_keyword(ctx, model, pos)
+                                        && (sic_mtext(ctx, model, pos) == "if" || sic_mtext(ctx, model, pos) == "unless") { ok = false }
+                                }
+                            }
+                            if stmts.is_empty() { ok = false } else { branches.push(stmts) }
+                        }
+                    }
+                    if ok && branches.len() >= 2 {
+                        // Skip if any branch body is nil/comment-only; covered above.
+                        let span = sic_block_span(ctx, model, i)
+                        let node_is_last = true
+                        sic_check_branch_list(ctx, model, span, branches, mut out, node_is_last)
+                    }
+                }
+            }
+        } else if kind is .Case {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let segs = sic_segments(ctx, model, i)
+                let has_else = sic_segment_with_kind(ctx, model, segs.clone(), "else").is_some()
+                if has_else {
+                    let branches: Vec<Vec<sweep.mainspring.Span>> = []
+                    let ok = true
+                    let seen = false
+                    for seg in segs {
+                        if seg.kind == "when" || seg.kind == "in" || seg.kind == "else" {
+                            seen = true
+                            let stmts = sic_direct_statement_spans(ctx, model, seg)
+                            if stmts.is_empty() { ok = false } else { branches.push(stmts) }
+                        }
+                    }
+                    if ok && seen && branches.len() >= 2 {
+                        let span = sic_block_span(ctx, model, i)
+                        sic_check_branch_list(ctx, model, span, branches, mut out, true)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/GuardClause
+// ---------------------------------------------------------------------------
+
+priv fn sic_guard_clause_statement(ctx: RuleContext, model: SicModel, stmt: sweep.mainspring.Span) -> str {
+    let text = ctx.source[stmt.start..stmt.end].clone()
+    let multiline = sic_line_of(model, stmt.start) != sic_line_of(model, stmt.end - 1)
+    let first_tok = ctx.syntax.token_at(stmt.start)
+    let pos = sic_sig_index_at(ctx, model, stmt.start)
+    if pos != SIC_NONE {
+        // An exit inside a nested case or loop does not guard this branch.
+        if model.open_block[pos] != SIC_NONE { return "" }
+        let j = pos + 1
+        let depth: u64 = 0
+        while j < model.sig.len() && sic_start_byte(ctx, model, j) < stmt.end {
+            // A call's block can contain exits unrelated to the outer expression.
+            let block = model.open_block[j]
+            if block != SIC_NONE && model.blocks[block].close != SIC_NONE {
+                j = model.blocks[block].close + 1
+                continue
+            }
+            let t = sic_mtext(ctx, model, j)
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
+            if depth > 0 { j += 1; continue }
+            if sic_is_modifier_keyword(ctx, model, j) { return "" }
+            let op = sic_mtext(ctx, model, j - 1)
+            let word = sic_mtext(ctx, model, j)
+            if (op == "||" || op == "&&" || op == "and" || op == "or")
+                && (word == "return" || word == "raise" || word == "fail" || word == "next" || word == "break") {
+                return text
+            }
+            j += 1
+        }
+    }
+    if multiline { return "" }
+    if first_tok < ctx.syntax.tokens.len() {
+        let tok = ctx.syntax.tokens[first_tok]
+        let w = tok.text.clone()
+        if w == "raise" || w == "fail" || w == "return" || w == "break" || w == "next" {
+            return text
+        }
+    }
+    ""
+}
+
+priv fn sic_guard_condition_not_multiline(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    !sic_condition_multiline(ctx, model, seg.cond_start, seg.cond_end)
+}
+
+priv fn sic_guard_accepted_if(ctx: RuleContext, model: SicModel, block_idx: u64, ending: bool) -> bool {
+    let segs = sic_segments(ctx, model, block_idx)
+    let has_else = sic_segment_with_kind(ctx, model, segs.clone(), "else").is_some()
+    let has_elsif = false
+    for s in segs { if s.kind == "elsif" { has_elsif = true } }
+    if has_elsif { return true }
+    if ending { return has_else }
+    !has_else
+}
+
+priv fn sic_guard_assigned_condition_used(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    // Only descendant assignments count. A bare assignment is the condition itself.
+    for q in seg.cond_start..seg.cond_end {
+        if q <= seg.cond_start || sic_mtext(ctx, model, q) != "=" { continue }
+        if q == seg.cond_start + 1 { continue }
+        if seg.body_start >= seg.body_end { continue }
+        let lo = sic_start_byte(ctx, model, seg.body_start)
+        let hi = sic_start_byte(ctx, model, seg.body_end)
+        for token in seg.body_start..seg.body_end {
+            if sic_mtext(ctx, model, token) == sic_mtext(ctx, model, q - 1)
+                && !sic_member_before(ctx, model.sig, token) { return true }
+        }
+        for binding in ctx.syntax.locals {
+            if binding.name != sic_mtext(ctx, model, q - 1) { continue }
+            for read in binding.reads {
+                if read.start >= lo && read.end <= hi { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn sic_guard_statement_candidate(ctx: RuleContext, model: SicModel, block_idx: u64) -> bool {
+    if sic_node_is_direct_statement(ctx, block_idx, model) { return true }
+    false
+}
+
+priv fn sic_guard_min_body_ok(ctx: RuleContext, model: SicModel, block_idx: u64, min_body: u64) -> bool {
+    let b = model.blocks[block_idx]
+    if b.close == SIC_NONE { return false }
+    let diff = model.lines[b.close] - model.lines[b.open]
+    diff > min_body
+}
+
+priv fn sic_guard_consecutive_ok(ctx: RuleContext, model: SicModel, parent_block: u64,
+                                 child_start: u64, mut out: Vec<Diagnostic>) -> bool {
+    if parent_block == SIC_NONE { return false }
+    let pb = model.blocks[parent_block]
+    if pb.close == SIC_NONE { return false }
+    let list: Vec<sweep.mainspring.Span> = []
+    let body_start = sic_start_byte(ctx, model, pb.body_start)
+    let body_end = sic_start_byte(ctx, model, pb.close)
+    list = sic_direct_statements(ctx, body_start, body_end)
+    // For method bodies, direct statements are the body statements.
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k].start == child_start {
+            if k == 0 { return false }
+            let prev = list[k - 1]
+            let pj: u64 = 0
+            while pj < model.blocks.len() {
+                if model.blocks[pj].kind is .If && model.blocks[pj].span_start == prev.start
+                    && model.blocks[pj].span_end == prev.end { return true }
+                pj += 1
+            }
+            return false
+        }
+        k += 1
+    }
+    let _ = out.len()
+    false
+}
+
+// RuboCop unwraps a sequence to its first statement before looking for a heredoc.
+priv fn sic_guard_has_heredoc(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    if ctx.syntax.heredocs.is_empty() { return false }
+    let statements = sic_direct_statement_spans(ctx, model, seg)
+    if statements.is_empty() { return false }
+    // The reference follows calls and their arguments, stopping at assignments.
+    for assignment in ctx.syntax.assignments {
+        if assignment.target.start == statements[0].start { return false }
+    }
+    for site in ctx.syntax.heredocs {
+        if site.opener.start >= statements[0].start && site.opener.end <= statements[0].end { return true }
+    }
+    false
+}
+
+priv fn sic_emit_guard_offense(ctx: RuleContext, model: SicModel, code: str, block_idx: u64,
+                               scope_exiting: str, conditional_kw: str, condition_text: str,
+                               guard: str, mut out: Vec<Diagnostic>) {
+    let b = model.blocks[block_idx]
+    let segs = sic_segments(ctx, model, block_idx)
+    let first = segs[0].clone()
+    if condition_text.contains("\n") { return }
+    let example_base = "$scope_exiting $conditional_kw $condition_text"
+    let max_len = sic_max_line_length_opt(ctx)
+    let kw_tok = ctx.syntax.tokens[model.sig[b.open]]
+    let line = model.lines[b.open]
+    let col = sic_start_byte(ctx, model, b.open) - sic_line_start(model, line)
+    let too_long = if max_len is .Some(cap) { col + example_base.len() > cap } else { false }
+    if too_long && segs.len() == 1 && sic_direct_statement_spans(ctx, model, first).len() == 1
+        && !sic_nested_conditional(ctx, model, first.body_start, first.body_end) { return }
+    let example = if too_long {
+        "$conditional_kw $condition_text; $scope_exiting; end".clone()
+    } else { example_base.clone() };
+    let msg = "Use a guard clause (`$example`) instead of wrapping the code inside a conditional expression."
+    let edits: Vec<SicEdit> = []
+    if !guard.is_empty() && !scope_exiting.starts_with("raise") && !scope_exiting.starts_with("fail")
+        && !scope_exiting.starts_with("return") && !scope_exiting.starts_with("next") && !scope_exiting.starts_with("break") {
+        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+        return
+    }
+    let closing = ctx.syntax.tokens[model.sig[b.close]].span
+    let followed = b.close + 1 < model.sig.len() && model.lines[b.close + 1] == model.lines[b.close]
+    let other = sic_segment_with_kind(ctx, model, segs.clone(), "else")
+    if other is .Some(es) && sic_guard_has_heredoc(ctx, model, if guard == "else" { es.clone() } else { first.clone() }) {
+        let kept = if guard == "else" { first.clone() } else { es.clone() }
+        let body = sic_segment_body_text(ctx, model, kept)
+        let data = ""
+        let count: u64 = 0
+        for token in ctx.syntax.tokens {
+            if token.span.start >= closing.start { break }
+            if token.span.start > kw_tok.span.start && token.kind is .Data {
+                data = token.text.clone()
+                count += 1
+            }
+        }
+        // RuboCop moves only the expression and removes its original whole lines.
+        // Keep standalone comments out of the replacement range.
+        let standalone = false
+        for comment in ctx.syntax.comments {
+            if comment.start < b.span_start || comment.start >= b.span_end { continue }
+            let line = sic_line_of(model, comment.start)
+            if ctx.source[sic_line_start(model, line)..comment.start].trim_view().is_empty() {
+                standalone = true
+                break
+            }
+        }
+        if count == 1 && (!followed || sic_mtext(ctx, model, b.close + 1) == ";")
+            && !standalone && data.ends_with("\n") {
+            let result = "$example_base\n$data"
+            if too_long { result = "$conditional_kw $condition_text\n$scope_exiting\n${data}end\n" }
+            if !body.is_empty() { result.push("$body\n") }
+            let end = closing.end
+            if followed { result.push(sic_leading_indent(ctx, model, closing.start)) }
+            else if end < ctx.source.len() && ctx.source.byte(end) == '\n' { end += 1 }
+            edits.push(sic_edit(b.span_start, end, result))
+        }
+        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+        return
+    }
+    if model.lines[b.open] == model.lines[b.close] && other is .Some(es) {
+        let kept = if guard == "else" { first.clone() } else { es.clone() }
+        let body = sic_segment_body_text(ctx, model, kept)
+        if !too_long && first.cond_end < b.close && sic_mtext(ctx, model, first.cond_end) == "then" {
+            let then_tok = ctx.syntax.tokens[model.sig[first.cond_end]].span
+            let gap = ctx.source[sic_end_byte(ctx, model, first.cond_end - 1)..then_tok.start]
+            let rest = ctx.source[then_tok.end..closing.start]
+            let tail = ""
+            for tok in ctx.syntax.tokens {
+                if tok.span.start < then_tok.end || tok.span.end > closing.start { continue }
+                if tok.kind is .Whitespace { tail.push(tok.text) }
+            }
+            if rest.starts_with(" ") && tail.starts_with(" ") && !body.is_empty() {
+                let suffix = tail[1..]
+                edits.push(sic_edit(b.span_start, b.span_end, "$example$gap\n $body$suffix"))
+            }
+        }
+        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+        return
+    }
+    if first.cond_start < first.cond_end {
+        let cond_end_byte = sic_end_byte(ctx, model, first.cond_end - 1)
+        let kw_start = kw_tok.span.start
+        let replacement = if too_long {
+            // The guard is a new conditional. The old closing keyword
+            // is removed below, so the guard needs its own terminator.
+            "$conditional_kw $condition_text\n  $scope_exiting\nend".clone()
+        } else { example.clone() }
+        edits.push(sic_edit(kw_start, cond_end_byte, replacement))
+        if sic_mtext(ctx, model, first.cond_end) == "then" {
+            let marker = ctx.syntax.tokens[model.sig[first.cond_end]].span
+            edits.push(sic_edit(marker.start, marker.end, "\n"))
+        }
+    }
+    // Which branch is the guard and which remains.
+    let seg_else = sic_segment_with_kind(ctx, model, segs.clone(), "else")
+    if seg_else is .Some(es) {
+        if guard == "else" {
+            let stmts = sic_direct_statement_spans(ctx, model, es)
+            if stmts.len() > 0 { edits.push(sic_edit(stmts[0].start, stmts[0].end, "")) }
+        } else {
+            let stmts = sic_direct_statement_spans(ctx, model, first)
+            if stmts.len() > 0 { edits.push(sic_edit(stmts[0].start, stmts[0].end, "")) }
+        }
+    }
+    let end_tok = ctx.syntax.tokens[model.sig[b.close]]
+    let line_span = sic_line_span_including_newline(ctx, model, closing.start)
+    if guard.is_empty() && sic_guard_has_heredoc(ctx, model, first)
+        && ctx.source[line_span.0..line_span.1].trim_view() == "end" {
+        edits.push(sic_edit(line_span.0, line_span.1, ""))
+    } else {
+        edits.push(sic_edit(end_tok.span.start, end_tok.span.end, ""))
+    }
+    if seg_else is .Some(es2) {
+        let else_tok = ctx.syntax.tokens[model.sig[es2.keyword]]
+        edits.push(sic_edit(else_tok.span.start, else_tok.span.end, ""))
+    }
+    let _ = code
+    out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+}
+
+priv fn sic_check_ending_if(ctx: RuleContext, model: SicModel, code: str, block_idx: u64,
+                            min_body: u64, allow_consecutive: bool, mut out: Vec<Diagnostic>) {
+    if block_idx == SIC_NONE || block_idx >= model.blocks.len() { return }
+    if !(model.blocks[block_idx].kind is .If | .Unless) { return }
+    let segs = sic_segments(ctx, model, block_idx)
+    if segs.len() == 0 { return }
+    let first = segs[0].clone()
+    if !sic_guard_min_body_ok(ctx, model, block_idx, min_body) { return }
+    if sic_guard_accepted_if(ctx, model, block_idx, true) { return }
+    if sic_condition_multiline(ctx, model, first.cond_start, first.cond_end) { return }
+    if sic_guard_assigned_condition_used(ctx, model, first.clone()) { return }
+    if !sic_guard_statement_candidate(ctx, model, block_idx) { return }
+    if allow_consecutive {
+        let b = model.blocks[block_idx]
+        if sic_guard_consecutive_ok(ctx, model, b.parent, b.span_start, mut out) { return }
+    }
+    let kw = first.kind.clone()
+    let inverse = if kw == "if" { "unless" } else { "if" }
+    let cond = sic_slice(ctx, model, first.cond_start, first.cond_end)
+    sic_emit_guard_offense(ctx, model, code, block_idx, "return", inverse, cond,
+        "", mut out)
+    // Recurse into the ending if-branch.
+    let stmts = sic_direct_statement_spans(ctx, model, first)
+    if stmts.len() > 0 {
+        let last = stmts[stmts.len() - 1]
+        let j: u64 = 0
+        while j < model.blocks.len() {
+            if model.blocks[j].kind is .If | .Unless && model.blocks[j].span_start == last.start
+                && model.blocks[j].span_end == last.end {
+                sic_check_ending_if(ctx, model, code, j, min_body, allow_consecutive, mut out)
+            }
+            j += 1
+        }
+    }
+}
+
+priv fn styleconditional_check_guard_clause(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/GuardClause"
+    if !ctx.enabled(code) { return }
+    let min_body = ctx.number(code, "MinBodyLength", 1)
+    let allow_consecutive = ctx.flag(code, "AllowConsecutiveConditionals", false)
+    // A setter or unparenthesized default argument can look like an endless
+    // definition to the token model. Recover its final statement from the parser.
+    for site in ctx.syntax.definitions {
+        if !(site.kind is .Method) || site.endless { continue }
+        let open = sic_sig_index_at(ctx, model, site.span.start)
+        if open == SIC_NONE || model.open_block[open] != SIC_NONE { continue }
+        for idx in 0..model.blocks.len() {
+            let child = model.blocks[idx]
+            if !(child.kind is .If | .Unless) || child.close == SIC_NONE || child.span_start <= site.span.start { continue }
+            if child.close + 1 < model.sig.len() && sic_end_byte(ctx, model, child.close + 1) == site.span.end {
+                sic_check_ending_if(ctx, model, code, idx, min_body, allow_consecutive, mut out)
+            }
+        }
+    }
+    // Method definitions and define_method blocks.
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if sic_block_is_def_like(ctx, model, i) {
+            let b = model.blocks[i]
+            let protected_body = false
+            for marker in b.branches {
+                if sic_mtext(ctx, model, marker) != "rescue" || !sic_prev_on_line(model.lines, marker) { protected_body = true }
+            }
+            if protected_body { i += 1; continue }
+            if b.close != SIC_NONE {
+                let (body_start, body_end) = sic_block_body_range(ctx, model, i)
+                let stmts = sic_direct_statements(ctx, body_start, body_end)
+                if stmts.len() > 0 {
+                    let last = stmts[stmts.len() - 1]
+                    let j: u64 = 0
+                    while j < model.blocks.len() {
+                        if model.blocks[j].kind is .If | .Unless
+                            && model.blocks[j].span_start == last.start
+                            && model.blocks[j].span_end == last.end {
+                            sic_check_ending_if(ctx, model, code, j, min_body, allow_consecutive, mut out)
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Ordinary if nodes with a guard-clause branch.
+    let k: u64 = 0
+    while k < model.blocks.len() {
+        if (model.blocks[k].kind is .If | .Unless) && model.blocks[k].close != SIC_NONE {
+            let segs = sic_segments(ctx, model, k)
+            let has_elsif = false
+            for s in segs { if s.kind == "elsif" { has_elsif = true } }
+            if !has_elsif && segs.len() > 0 {
+                let first = segs[0].clone()
+                if !sic_guard_accepted_if(ctx, model, k, false)
+                    && !sic_condition_multiline(ctx, model, first.cond_start, first.cond_end)
+                    && (sic_guard_statement_candidate(ctx, model, k)
+                        || (model.blocks[k].close + 1 < model.sig.len() && sic_is_modifier_keyword(ctx, model, model.blocks[k].close + 1)
+                            && ctx.source[model.blocks[k].span_start..model.blocks[k].span_end].contains("<<")))
+                    && !sic_guard_assigned_condition_used(ctx, model, first.clone()) {
+                    let first_stmts = sic_direct_statement_spans(ctx, model, first)
+                    let if_guard = if first_stmts.len() == 1 {
+                        sic_guard_clause_statement(ctx, model, first_stmts[0])
+                    } else { "" }
+                    let els = sic_segment_with_kind(ctx, model, segs.clone(), "else")
+                    let else_guard = if els is .Some(es) {
+                        let es_stmts = sic_direct_statement_spans(ctx, model, es)
+                        if es_stmts.len() == 1 { sic_guard_clause_statement(ctx, model, es_stmts[0]) }
+                        else { "" }
+                    } else { "" }
+                    if !if_guard.is_empty() {
+                        let kw = first.kind.clone()
+                        let cond = sic_slice(ctx, model, first.cond_start, first.cond_end)
+                        sic_emit_guard_offense(ctx, model, code, k, if_guard, kw, cond,
+                            "if", mut out)
+                    } else if !else_guard.is_empty() {
+                        let kw = first.kind.clone()
+                        let inverse = if kw == "if" { "unless" } else { "if" }
+                        let cond = sic_slice(ctx, model, first.cond_start, first.cond_end)
+                        sic_emit_guard_offense(ctx, model, code, k, else_guard, inverse, cond,
+                            "else", mut out)
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/CaseLikeIf
+// ---------------------------------------------------------------------------
+
+priv fn sic_split_or_alternatives(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let s = from
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = sic_mtext(ctx, model, i)
+        if depth == 0 && (t == "||" || t == "or") {
+            out.push((s, i))
+            s = i + 1
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    out.push((s, to))
+    out
+}
+
+priv fn sic_case_like_value(ctx: RuleContext, model: SicModel, from: u64, to: u64,
+                            target: str) -> Option<str> {
+    let a = from
+    let b = to
+    while a + 1 < b && sic_mtext(ctx, model, a) == "(" && sic_mtext(ctx, model, b - 1) == ")"
+        && sic_match_close(ctx, model.sig, a) == b - 1 {
+        a += 1
+        b -= 1
+    }
+    if sic_expr_has_top_token(ctx, model, a, b, "&&") || sic_expr_has_top_token(ctx, model, a, b, "and") { return .None }
+    // Find a top-level == / eql? / equal? / is_a? / === call.
+    let i = a
+    let depth: u64 = 0
+    while i < b {
+        let t = sic_mtext(ctx, model, i)
+        if depth == 0 {
+            if t == "==" || t == "===" || t == "=~" {
+                let lhs = sic_slice(ctx, model, a, i)
+                let rhs = sic_slice(ctx, model, i + 1, b)
+                if t == "===" { return if rhs == target { .Some(lhs) } else { .None } }
+                if lhs != target && rhs != target { return .None }
+                let value = if lhs == target { rhs.clone() } else { lhs.clone() }
+                if t == "==" && !value.is_empty() && std.text.is_ascii_upper(value.byte(0)) {
+                    if value.len() < 2 { return .None }
+                    for j in 1..value.len() { if std.text.is_ascii_lower(value.byte(j)) { return .None } }
+                }
+                return .Some(value)
+            }
+            if i < a + 2 { i += 1; continue }
+            if t == "match?" && i + 2 < b && sic_mtext(ctx, model, i + 1) == "(" {
+                let recv = sic_slice(ctx, model, a, i - 1)
+                let arg = sic_slice(ctx, model, i + 2, b - 1)
+                if recv == target { return .Some(arg) }
+                if arg == target { return .Some(recv) }
+                return .None
+            }
+            if t == "is_a?" || t == "eql?" || t == "equal?" {
+                // receiver.method?(argument)
+                let recv = sic_slice(ctx, model, a, i - 1).trim().clone()
+                if recv == target && i + 1 < b && sic_mtext(ctx, model, i + 1) == "(" {
+                    let close = sic_match_close(ctx, model.sig, i + 1)
+                    if close != SIC_NONE && close == b - 1 {
+                        return .Some(sic_slice(ctx, model, i + 2, close).trim().clone())
+                    }
+                }
+                return .None
+            }
+            if t == "include?" || t == "cover?" {
+                // range.include?(target)
+                let recv_end = i - 2
+                let recv_start = a
+                let recv_text = sic_slice(ctx, model, recv_start, recv_end + 1).trim().clone()
+                if recv_text.starts_with("(") && recv_text.ends_with(")")
+                    && i + 1 < b && sic_mtext(ctx, model, i + 1) == "(" {
+                    let close = sic_match_close(ctx, model.sig, i + 1)
+                    if close == b - 1 {
+                        let arg = sic_slice(ctx, model, i + 2, close).trim().clone()
+                        if arg == target && recv_text.contains("..") { return .Some(sic_strip_paren_source(recv_text)) }
+                    }
+                }
+                return .None
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    .None
+}
+
+priv fn sic_strip_paren_source(text: str) -> str {
+    if text.starts_with("(") && text.ends_with(")") && text.len() >= 2 {
+        return text[1..text.len() - 1].trim().clone()
+    }
+    text.clone()
+}
+
+priv fn sic_case_like_collect(ctx: RuleContext, model: SicModel, from: u64, to: u64,
+                              target: str) -> Option<Vec<str>> {
+    let alts = sic_split_or_alternatives(ctx, model, from, to)
+    let out: Vec<str> = []
+    for alt in alts {
+        if alt.1 > alt.0 + 2 && sic_mtext(ctx, model, alt.0) == "(" && sic_match_close(ctx, model.sig, alt.0) == alt.1 - 1
+            && sic_expr_has_top_token(ctx, model, alt.0 + 1, alt.1 - 1, "||") {
+            let nested = sic_split_or_alternatives(ctx, model, alt.0 + 1, alt.1 - 1)
+            for sub in nested {
+                let .Some(value) = sic_case_like_value(ctx, model, sub.0, sub.1, target) else { return .None }
+                out.push(value)
+            }
+            continue
+        }
+        let v = sic_case_like_value(ctx, model, alt.0, alt.1, target)
+        if v is .Some(value) { out.push(value) } else { return .None }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn sic_case_regexp(text: str) -> bool {
+    text.starts_with("/") || text.starts_with("%r")
+}
+
+priv fn styleconditional_check_case_like_if(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/CaseLikeIf"
+    if !ctx.enabled(code) { return }
+    let min_branches = ctx.number(code, "MinBranchesCount", 3)
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if model.blocks[i].kind is .If && model.blocks[i].close != SIC_NONE {
+            let segs = sic_segments(ctx, model, i)
+            let cond_segs: Vec<SicSegment> = []
+            let has_elsif = false
+            for seg in segs {
+                if seg.kind == "elsif" { has_elsif = true; cond_segs.push(seg.clone()) }
+                else if seg.kind == "if" { cond_segs.push(seg.clone()) }
+            }
+            if has_elsif && cond_segs.len() >= min_branches {
+                let first = cond_segs[0].clone();
+                // Target from the first condition (simple equality).
+                let target_text = "";
+                let first_alt = sic_split_or_alternatives(ctx, model, first.cond_start, first.cond_end);
+                if first_alt.len() > 0 {
+                    let alt = first_alt[0];
+                    let i2 = alt.0;
+                    let depth: u64 = 0;
+                    let q = alt.0;
+                    while q < alt.1 {
+                        let t = sic_mtext(ctx, model, q);
+                        if depth == 0 && (t == "===" || t == "=~") {
+                            let lhs = sic_slice(ctx, model, alt.0, q)
+                            let rhs = sic_slice(ctx, model, q + 1, alt.1)
+                            if t == "===" || (sic_case_regexp(lhs) && !lhs.contains("(?<")) { target_text = rhs }
+                            else if sic_case_regexp(rhs) { target_text = lhs }
+                            break
+                        }
+                        if depth == 0 && q >= alt.0 + 2 && q + 2 < alt.1 && sic_mtext(ctx, model, q + 1) == "("
+                            && (t == "is_a?" || t == "match?" || t == "include?" || t == "cover?") {
+                            let recv = sic_slice(ctx, model, alt.0, q - 1)
+                            let arg = sic_slice(ctx, model, q + 2, alt.1 - 1)
+                            if t == "is_a?" || (t == "match?" && sic_case_regexp(arg)) { target_text = recv }
+                            else if (t == "match?" && sic_case_regexp(recv)) || recv.contains("..") { target_text = arg }
+                            break
+                        }
+                        if depth == 0 && t == "==" {
+                            let lhs = sic_slice(ctx, model, alt.0, q).trim().clone();
+                            let rhs = sic_slice(ctx, model, q + 1, alt.1).trim().clone();
+                            let rhs_lit = sic_span_is_literal(ctx, model, q + 1, alt.1)
+                                || sic_span_is_constant(ctx, model, q + 1, alt.1);
+                            if rhs_lit && !lhs.is_empty() { target_text = lhs; }
+                            else if sic_span_is_literal(ctx, model, alt.0, q) { target_text = rhs; }
+                            break
+                        }
+                        if t == "(" || t == "[" || t == "{" { depth += 1 }
+                        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                        q += 1
+                    }
+                    let _ = i2;
+                }
+                if !target_text.is_empty() {
+                    let convertible = true;
+                    let replacements: Vec<str> = [];
+                    let branch_edits: Vec<SicEdit> = [];
+                    let cond_texts: Vec<Vec<str>> = [];
+                    for seg in cond_segs {
+                        let values = sic_case_like_collect(ctx, model, seg.cond_start, seg.cond_end,
+                            target_text.clone());
+                        if values is .None { convertible = false; break }
+                        if values is .Some(vals) {
+                            cond_texts.push(vals);
+                        }
+                    }
+                    if convertible {
+                        let all_values: Vec<Vec<str>> = [];
+                        for vals in cond_texts { all_values.push(vals.clone()) }
+                        let idx: u64 = 0;
+                        while idx < cond_segs.len() {
+                            let seg = cond_segs[idx].clone();
+                            let kw_tok = ctx.syntax.tokens[model.sig[seg.keyword]];
+                            let cond_end_byte = sic_end_byte(ctx, model, seg.cond_end - 1);
+                            let elements = std.text.join(all_values[idx].clone(), ", ");
+                            let replacement = "when $elements";
+                            branch_edits.push(sic_edit(kw_tok.span.start, cond_end_byte, replacement));
+                            idx += 1;
+                        }
+                        let span = sic_block_span(ctx, model, i);
+                        let prefix = sic_leading_indent(ctx, model, span.0)
+                        let indent = std.text.repeat(" ", std.text.char_count(prefix))
+                        let edits: Vec<SicEdit> = [sic_edit(span.0, span.0, "case $target_text\n$indent")];
+                        for be in branch_edits { edits.push(be.clone()) }
+                        out.push(sic_diag(code, "Convert `if-elsif` to `case-when`.",
+                            span.0, span.1, ctx.source, edits));
+                        let _ = (replacements, cond_texts, first.clone());
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/ConditionalAssignment
+// ---------------------------------------------------------------------------
+
+priv fn sic_assignment_tail_info(ctx: RuleContext, model: SicModel, stmt: sweep.mainspring.Span)
+    -> Option<(str, str, u64, u64, str)> {
+    // A comparison or shovel send must occupy the entire branch tail.
+    // An operator in an argument, modifier or longer expression cannot
+    // be moved outside the conditional independently.
+    for send in ctx.syntax.operators {
+        if send.span != stmt { continue }
+        let .Some(value) = send.argument else { continue }
+        let op = ctx.text(send.operator)
+        if !(op == "<<" || op == "=~" || op == "!~" || op == "<=>" || op == "==" ||
+             op == "===" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") { continue }
+        if !ctx.source[send.operator.end..value.start].trim_view().is_empty() { return .None }
+        let prefix = "${ctx.text(send.receiver)} $op "
+        return .Some((prefix, "send", value.start, value.end, ctx.text(value).to_owned()))
+    }
+    for site in ctx.syntax.assignments {
+        if site.multiple || site.target.start != stmt.start || site.value.end != stmt.end { continue }
+        let target = ctx.text(site.target)
+        let op = ctx.text(site.operator)
+        if target.contains("&.") || target.contains("\n") || site.value.start < site.operator.end ||
+            !ctx.source[site.operator.end..site.value.start].trim_view().is_empty() { return .None }
+        let rhs = ctx.text(site.value).to_owned()
+        let from = sic_sig_index_at(ctx, model, site.value.start)
+        let to = sic_sig_index_at(ctx, model, site.value.end - 1)
+        if from != SIC_NONE && to != SIC_NONE && sic_expr_has_top_token(ctx, model, from, to + 1, ",") {
+            rhs = "[$rhs]"
+        }
+        let prefix = "$target $op "
+        return .Some((prefix, "assignment", site.value.start, site.value.end, rhs))
+    }
+    .None
+}
+
+priv fn sic_conditional_branch_bodies(ctx: RuleContext, model: SicModel, block_idx: u64)
+    -> (bool, Vec<SicSegment>, Option<SicSegment>) {
+    let segs = sic_segments(ctx, model, block_idx)
+    let else_seg = sic_segment_with_kind(ctx, model, segs.clone(), "else")
+    let branches: Vec<SicSegment> = []
+    let has_elsif = false
+    for s in segs {
+        if s.kind == "elsif" { has_elsif = true }
+        if s.kind == "if" || s.kind == "unless" || s.kind == "elsif"
+            || s.kind == "when" || s.kind == "in" {
+            branches.push(s.clone())
+        }
+    }
+    (has_elsif, branches, else_seg)
+}
+
+priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
+                              code: str, mut out: Vec<Diagnostic>) -> bool {
+    let branch_info = sic_conditional_branch_bodies(ctx, model, block_idx)
+    let branches = branch_info.1
+    let else_opt = branch_info.2
+    if else_opt is .None { return false }
+    if branches.len() == 0 { return false }
+    let .Some(else_seg) = else_opt else { return false }
+    let single_line_only = ctx.flag(code, "SingleLineConditionsOnly", true)
+    let all_segs: Vec<SicSegment> = []
+    for b in branches { all_segs.push(b.clone()) }
+    all_segs.push(else_seg.clone())
+    let tails: Vec<sweep.mainspring.Span> = []
+    let infos: Vec<(str, str, u64, u64, str)> = []
+    let expected_lhs = ""
+    let expected_kind = ""
+    for seg in all_segs {
+        let stmts = sic_direct_statement_spans(ctx, model, seg)
+        if stmts.is_empty() { return false }
+        if single_line_only && stmts.len() > 1 { return false }
+        let tail = stmts[stmts.len() - 1]
+        let info_opt = sic_assignment_tail_info(ctx, model, tail)
+        if info_opt is .None { return false }
+        if info_opt is .Some(info) {
+            if expected_lhs.is_empty() {
+                expected_lhs = info.0.clone()
+                expected_kind = info.1.clone()
+            } else if expected_lhs != info.0 || expected_kind != info.1 {
+                return false
+            }
+            tails.push(tail)
+            infos.push(info)
+        }
+    }
+    if tails.len() < 2 { return false }
+    let span = sic_block_span(ctx, model, block_idx)
+    let first_lhs = infos[0].0.clone()
+    if sic_max_line_length_opt(ctx) is .Some(limit) {
+        let width = std.text.char_count(first_lhs)
+        for line in ctx.source[span.0..span.1].clone().split("\n") {
+            let body = line.trim_start()
+            let remaining = if body.starts_with(first_lhs) { body[first_lhs.len()..] } else { line }
+            if width + std.text.char_count(remaining) > limit { return false }
+        }
+    }
+    let edits: Vec<SicEdit> = []
+    // Insert the lhs before the conditional.
+    let insert_lhs = if model.blocks[block_idx].kind is .Case {
+        infos[infos.len() - 1].0.clone()
+    } else { first_lhs };
+    edits.push(sic_edit(span.0, span.0, insert_lhs));
+    // Replace each branch tail with the RHS source.
+    let idx: u64 = 0
+    while idx < tails.len() {
+        let info = infos[idx].clone();
+        edits.push(sic_edit(tails[idx].start, tails[idx].end, info.4));
+        idx += 1;
+    }
+    // Indent end keyword when EndAlignment aligns with keyword.
+    let align = ctx.option("Layout/EndAlignment", "EnforcedStyleAlignWith", "keyword");
+    let end_tok = ctx.syntax.tokens[model.sig[model.blocks[block_idx].close]];
+    let indent_text = if align == "keyword" {
+        let pad = ""
+        let p: u64 = 0
+        let width = std.text.char_count(insert_lhs)
+        while p < width { pad.push(" "); p += 1 }
+        pad
+    } else { "" };
+    edits.push(sic_edit(end_tok.span.start, end_tok.span.start, indent_text));
+    out.push(sic_diag(code,
+        "Use the return of the conditional for variable assignment and comparison.",
+        span.0, span.1, ctx.source, edits));
+    true
+}
+
+priv fn continue_branch() -> SicSegment {
+    SicSegment { keyword: 0, kind: "", cond_start: 0, cond_end: 0, body_start: 0, body_end: 0 }
+}
+
+priv fn sic_move_inside_replacement(ctx: RuleContext, model: SicModel, block_idx: u64, code: str)
+    -> Option<(u64, u64, str)> {
+    let span = sic_block_span(ctx, model, block_idx)
+    let block_span = sweep.mainspring.Span { start: span.0, end: span.1 }
+    let strict = ctx.syntax.statement_containing(block_span)
+    let .Some(stmt) = strict else { return .None }
+    if stmt.start >= span.0 { return .None }
+    if stmt.end != span.1 { return .None }
+    let .Some(lhs) = sic_inside_prefix(ctx, stmt, span.0) else { return .None }
+    let branches = sic_conditional_branch_bodies(ctx, model, block_idx)
+    let segments = branches.1.clone()
+    if branches.2 is .Some(other) { segments.push(other) }
+    else if !branches.0 { return .None }
+    if segments.len() < 2 { return .None }
+    let column = sic_leading_indent(ctx, model, stmt.start).len()
+    let edits: Vec<SicEdit> = [sic_edit(stmt.start, span.0, "")]
+    for seg in segments {
+        let stmts = sic_direct_statement_spans(ctx, model, seg)
+        if stmts.is_empty() { return .None }
+        if stmts.len() > 1 && ctx.flag(code, "SingleLineConditionsOnly", true) { return .None }
+        if seg.keyword != model.blocks[block_idx].open {
+            sic_inside_indent(ctx, model, sic_start_byte(ctx, model, seg.keyword), column, mut edits)
+        }
+        for part in stmts {
+            sic_inside_indent(ctx, model, part.start, column + 2, mut edits)
+        }
+        let tail = stmts[stmts.len() - 1]
+        let first = sic_sig_index_at(ctx, model, tail.start)
+        if first == SIC_NONE { return .None }
+        match sic_mtext(ctx, model, first) {
+            "return" | "next" | "break" | "redo" | "retry" => return .None,
+            _ => (),
+        }
+        edits.push(sic_edit(tail.start, tail.start, lhs))
+    }
+    sic_inside_indent(ctx, model, sic_start_byte(ctx, model, model.blocks[block_idx].close), column, mut edits)
+    let combined = sic_combined_edit(ctx.source, edits)
+    .Some((stmt.start, span.1, "${combined.2}${ctx.source[combined.1..span.1]}"))
+}
+
+priv fn styleconditional_check_conditional_assignment(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ConditionalAssignment"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "assign_to_condition")
+    let include_ternary = ctx.flag(code, "IncludeTernaryExpressions", true)
+    let i: u64 = 0
+    if style == "assign_to_condition" {
+        while i < model.blocks.len() {
+            let kind = model.blocks[i].kind
+            let close = model.blocks[i].close
+            if (kind is .If | .Unless | .Case) && close != SIC_NONE
+                && (sic_node_is_direct_statement(ctx, i, model)
+                    || (close + 1 < model.sig.len() && sic_is_modifier_keyword(ctx, model, close + 1))) {
+                // The conditional must not have an elsif node as parent itself.
+                let _ = sic_move_outside_edit(ctx, model, i, code, mut out)
+            }
+            i += 1
+        }
+
+    } else {
+        while i < model.blocks.len() {
+            let kind = model.blocks[i].kind
+            if (kind is .If | .Unless | .Case) && model.blocks[i].close != SIC_NONE {
+                let info = sic_move_inside_replacement(ctx, model, i, code)
+                if info is .Some(spot) {
+                    out.push(sic_diag(code, "Assign variables inside of conditionals.",
+                        spot.0, spot.1, ctx.source, [sic_edit(spot.0, spot.1, spot.2)]))
+                }
+            }
+            i += 1
+        }
+    }
+    if include_ternary {
+        for t in model.ternaries {
+            sic_assignment_ternary(ctx, model, t, code, style, mut out)
+        }
+    }
+}
+
+priv fn sic_condition_local_assignment(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    for p in seg.cond_start..seg.cond_end {
+        if p > seg.cond_start && sic_expr_has_assignment_top(ctx, model, p, p + 1)
+            && ctx.syntax.tokens[model.sig[p - 1]].kind is .Identifier {
+            if p >= 2 && sic_mtext(ctx, model, p - 2) == "." { continue }
+            let name = ctx.syntax.tokens[model.sig[p - 1]]
+            if name.text.starts_with("@") || name.text.starts_with("$$") || sic_is_constant_token(ctx, name) { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn sic_call_shape(text: str) -> str {
+    let open = text.find("(") ?? return text.clone()
+    if !text.ends_with(")") || open == 0 { return text.clone() }
+    let method = text[0..open].clone()
+    for i in 0..method.len() {
+        let c = method.byte(i)
+        if !(c >= 'a' && c <= 'z') && c != '_' { return text.clone() }
+    }
+    let args = text[open + 1..text.len() - 1].clone()
+    "$method $args"
+}

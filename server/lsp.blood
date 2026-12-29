@@ -1,0 +1,669 @@
+namespace sweep
+
+// Native foreground LSP server for Sweep. It never writes to disk: edits are
+// offered back to the client as workspace edits, and only stdio is used.
+// lsp_document owns rule execution; this file owns framing and document state.
+
+priv struct LspDocument {
+    uri: str
+    path: str
+    source: str
+    version: i64
+    actions: Map<str, str> = Map.new()
+}
+
+priv struct LspState {
+    documents: Map<str, LspDocument>
+    initialized: bool
+    departments: Vec<str> = []
+    format_mode: FixMode = .Safe
+    shutdown: bool
+}
+
+priv struct LspDidOpen {
+    uri: str
+    version: i64
+    text: str
+}
+
+priv struct LspContentChange {
+    range: Option<LspRange>
+    text: str
+}
+
+priv struct LspDidChange {
+    uri: str
+    version: i64
+    changes: Vec<LspContentChange>
+}
+
+priv struct LspDidSave {
+    uri: str
+    has_text: bool
+    text: str
+}
+
+priv struct LspCodeActionQuery {
+    uri: str
+    range: LspRange
+    only: Vec<str>
+}
+
+priv enum LspSource {
+    Open { source: str },
+    Disk { source: str },
+    Missing { message: str },
+}
+
+priv fn lsp_initialize_result() -> str {
+    "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"diagnosticProvider\":{\"identifier\":\"sweep\",\"interFileDependencies\":false,\"workspaceDiagnostics\":false},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll.sweep\"],\"resolveProvider\":false},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"sweep\",\"version\":\"0.1.0\"}}"
+}
+
+priv fn lsp_severity(d: Diagnostic) -> u64 {
+    match effective_level(d) {
+        "error" | "fatal" => 1,
+        "warning" => 2,
+        "info" | "convention" | "refactor" => 3,
+        _ => 2,
+    }
+}
+
+priv fn lsp_diagnostic_json(d: Diagnostic, source: str, starts: Vec<u64>) -> str {
+    "{\"range\":${lsp_range_json(lsp_range_for_offsets(source, starts, d.start, d.end))},\"severity\":${lsp_severity(d)},\"code\":${lsp_json_quote(d.code)},\"source\":\"sweep\",\"message\":${lsp_json_quote(d.message)}}"
+}
+
+priv fn lsp_diagnostics_json(diagnostics: Vec<Diagnostic>, source: str) -> str {
+    let starts = lsp_line_starts(source)
+    let out = "["
+    let first = true
+    for d in diagnostics {
+        if !first { out.push(",") }
+        first = false
+        out.push(lsp_diagnostic_json(d, source, starts))
+    }
+    out.push("]")
+    out
+}
+
+priv fn lsp_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    let a_lo = std.num.min(a_start, a_end)
+    let a_hi = std.num.max(a_start, a_end)
+    let b_lo = std.num.min(b_start, b_end)
+    let b_hi = std.num.max(b_start, b_end)
+    if b_lo == b_hi { b_lo >= a_lo && b_lo <= a_hi }
+    else { a_lo <= b_hi && b_lo <= a_hi }
+}
+
+priv fn lsp_kind_matches(kind: str, requested: str) -> bool {
+    if kind == requested { return true }
+    if kind.starts_with(requested) && requested.len() < kind.len() {
+        return kind.byte(requested.len()) == '.'
+    }
+    false
+}
+
+priv fn lsp_kind_requested(only: Vec<str>, kind: str) -> bool {
+    if only.is_empty() { return true }
+    for requested in only {
+        if !requested.is_empty() && lsp_kind_matches(kind, requested) { return true }
+    }
+    false
+}
+
+priv fn lsp_code_actions_json(source: str, uri: str, diagnostics: Vec<Diagnostic>,
+                              query_range: LspRange, only: Vec<str>,
+                              fixed: Option<str>) -> Option<str> {
+    let starts = lsp_line_starts(source)
+    let q_start_opt = lsp_offset_at(source, starts, query_range.start)
+    let .Some(q_start) = q_start_opt else { return .None }
+    let q_end_opt = lsp_offset_at(source, starts, query_range.end)
+    let .Some(q_end) = q_end_opt else { return .None }
+    if q_start > q_end { return .None }
+    let out = "["
+    let first = true
+    if lsp_kind_requested(only, "quickfix") {
+        for d in diagnostics {
+            let .Some(edit) = d.edit else { continue }
+            if !edit.safe { continue }
+            if !valid_offsets(source, edit.start, edit.end) { continue }
+            if source[edit.start..edit.end] == edit.replacement { continue }
+            if !lsp_overlap(d.start, d.end, q_start, q_end) &&
+                !lsp_overlap(edit.start, edit.end, q_start, q_end) { continue }
+            if !first { out.push(",") }
+            first = false
+            let title = "Fix ${d.code}: ${d.message}"
+            let edit_range = lsp_range_for_offsets(source, starts, edit.start, edit.end)
+            let edit_range_json = lsp_range_json(edit_range)
+            let diag_json = lsp_diagnostic_json(d, source, starts)
+            let action = "{\"title\":"
+            action.push(lsp_json_quote(title))
+            action.push(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[")
+            action.push(diag_json)
+            action.push("],\"edit\":{\"changes\":{")
+            action.push(lsp_json_quote(uri))
+            action.push(":[{\"range\":")
+            action.push(edit_range_json)
+            action.push(",\"newText\":")
+            action.push(lsp_json_quote(edit.replacement))
+            action.push("}]}}}")
+            out.push(action)
+        }
+    }
+    if lsp_kind_requested(only, "source.fixAll.sweep") {
+        if fixed is .Some(new_text) {
+            if new_text != source {
+                if !first { out.push(",") }
+                first = false
+                let full_range_json = lsp_range_json(lsp_full_range(source))
+                let title = "Sweep: Fix all auto-fixable problems"
+                let action = "{\"title\":"
+                action.push(lsp_json_quote(title))
+                action.push(",\"kind\":\"source.fixAll.sweep\",\"edit\":{\"changes\":{")
+                action.push(lsp_json_quote(uri))
+                action.push(":[{\"range\":")
+                action.push(full_range_json)
+                action.push(",\"newText\":")
+                action.push(lsp_json_quote(new_text))
+                action.push("}]}}}")
+                out.push(action)
+            }
+        }
+    }
+    out.push("]")
+    .Some(out)
+}
+
+priv fn lsp_formatting_json(source: str, updated: Option<str>) -> str {
+    if updated is .Some(new_text) {
+        if new_text == source { return "[]" }
+        let range_json = lsp_range_json(lsp_full_range(source))
+        let out = "[{\"range\":$range_json,\"newText\":${lsp_json_quote(new_text)}}]"
+        return out
+    }
+    "[]"
+}
+
+priv fn lsp_version_ok(current: i64, incoming: i64) -> bool {
+    incoming > current
+}
+
+priv fn lsp_apply_change(source: str, change: LspContentChange) -> Option<str> {
+    match change.range {
+        .None => .Some(change.text.clone()),
+        .Some(range) => {
+            let starts = lsp_line_starts(source)
+            let start_opt = lsp_offset_at(source, starts, range.start)
+            let .Some(start) = start_opt else { return .None }
+            let end_opt = lsp_offset_at(source, starts, range.end)
+            let .Some(end) = end_opt else { return .None }
+            if start > end { return .None }
+            let out = ""
+            out.push(source[..start])
+            out.push(change.text)
+            out.push(source[end..])
+            .Some(out)
+        },
+    }
+}
+
+priv fn lsp_apply_changes(source: str, changes: Vec<LspContentChange>) -> Option<str> {
+    let current = source.clone()
+    for change in changes {
+        let next_opt = lsp_apply_change(current, change)
+        let .Some(next) = next_opt else { return .None }
+        current = next
+    }
+    .Some(current)
+}
+
+priv fn lsp_parse_position_cursor(cursor: std.json.Cursor) -> Option<LspPosition> {
+    let line_opt = try { cursor.opt_u64("line")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(line) = line_opt else { return .None }
+    let character_opt = try { cursor.opt_u64("character")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(character) = character_opt else { return .None }
+    .Some(LspPosition { line: line, character: character })
+}
+
+priv fn lsp_parse_range_cursor(cursor: std.json.Cursor) -> Option<LspRange> {
+    let start_opt = try { cursor.get_field("start")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(start_cursor) = start_opt else { return .None }
+    let start_parsed = lsp_parse_position_cursor(start_cursor)
+    let .Some(start) = start_parsed else { return .None }
+    let end_opt = try { cursor.get_field("end")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(end_cursor) = end_opt else { return .None }
+    let end_parsed = lsp_parse_position_cursor(end_cursor)
+    let .Some(end) = end_parsed else { return .None }
+    .Some(LspRange { start: start, end: end })
+}
+
+priv fn lsp_parse_uri_params(params: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(params)
+    let td_opt = try { cursor.get_field("textDocument")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(td) = td_opt else { return .None }
+    let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
+    uri_opt
+}
+
+priv fn lsp_parse_did_open(params: str) -> Option<LspDidOpen> {
+    lsp_read_open(params, false)
+}
+
+priv fn lsp_read_open(params: str, optional_version: bool) -> Option<LspDidOpen> {
+    let cursor = std.json.Cursor.new(params)
+    let td_opt = try { cursor.get_field("textDocument")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(td) = td_opt else { return .None }
+    let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(uri) = uri_opt else { return .None }
+    let version_opt = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
+    if !optional_version && version_opt.is_none() { return .None }
+    let version = version_opt ?? 0
+    let text_opt = try { td.opt_str("text")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(text) = text_opt else { return .None }
+    .Some(LspDidOpen { uri: uri, version: version, text: text })
+}
+
+priv fn lsp_parse_did_change(params: str) -> Option<LspDidChange> {
+    lsp_read_change(params, false)
+}
+
+priv fn lsp_read_change(params: str, optional_version: bool) -> Option<LspDidChange> {
+    let cursor = std.json.Cursor.new(params)
+    let td_opt = try { cursor.get_field("textDocument")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(td) = td_opt else { return .None }
+    let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(uri) = uri_opt else { return .None }
+    let version_opt = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
+    if !optional_version && version_opt.is_none() { return .None }
+    let version = version_opt ?? 0
+    let changes_opt = try { cursor.get_field("contentChanges")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(changes_cursor) = changes_opt else { return .None }
+    let changes: Vec<LspContentChange> = []
+    loop {
+        let elem_opt = try { changes_cursor.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(elem) = elem_opt else { break }
+        let text_opt = try { elem.opt_str("text")? } catch { std.json.Bad { .. } => return .None }
+        let .Some(text) = text_opt else { return .None }
+        let range_opt = try { elem.opt_field("range")? } catch { std.json.Bad { .. } => return .None }
+        let range: Option<LspRange> = .None
+        if range_opt is .Some(range_cursor) {
+            let parsed = lsp_parse_range_cursor(range_cursor)
+            let .Some(parsed_range) = parsed else { return .None }
+            range = .Some(parsed_range)
+        }
+        changes.push(LspContentChange { range: range, text: text })
+    }
+    .Some(LspDidChange { uri: uri, version: version, changes: changes })
+}
+
+priv fn lsp_parse_did_save(params: str) -> Option<LspDidSave> {
+    let cursor = std.json.Cursor.new(params)
+    let td_opt = try { cursor.get_field("textDocument")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(td) = td_opt else { return .None }
+    let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(uri) = uri_opt else { return .None }
+    let text_opt = try { cursor.opt_str("text")? } catch { std.json.Bad { .. } => return .None }
+    let has_text = text_opt.is_some()
+    let text = text_opt ?? ""
+    .Some(LspDidSave { uri: uri, has_text: has_text, text: text })
+}
+
+priv fn lsp_parse_code_action_query(params: str) -> Option<LspCodeActionQuery> {
+    let cursor = std.json.Cursor.new(params)
+    let td_opt = try { cursor.get_field("textDocument")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(td) = td_opt else { return .None }
+    let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(uri) = uri_opt else { return .None }
+    let range_opt = try { cursor.get_field("range")? } catch { std.json.Bad { .. } => return .None }
+    let .Some(range_cursor) = range_opt else { return .None }
+    let range_parsed = lsp_parse_range_cursor(range_cursor)
+    let .Some(range) = range_parsed else { return .None }
+    let only: Vec<str> = []
+    let context_opt = try { cursor.opt_field("context")? } catch { std.json.Bad { .. } => return .None }
+    if context_opt is .Some(context) {
+        let only_opt = try { context.opt_field("only")? } catch { std.json.Bad { .. } => return .None }
+        if only_opt is .Some(only_cursor) {
+            loop {
+                let elem_opt = try { only_cursor.next_elem()? } catch { std.json.Bad { .. } => return .None }
+                let .Some(elem) = elem_opt else { break }
+                let text = try { elem.as_str()? } catch { std.json.Bad { .. } => return .None }
+                only.push(text)
+            }
+        }
+    }
+    .Some(LspCodeActionQuery { uri: uri, range: range, only: only })
+}
+
+priv fn lsp_lookup_source(state: LspState, path: str) -> LspSource needs { std.sys.Fs } {
+    let existing = state.documents.get_cloned(path)
+    match existing {
+        .Some(doc) => LspSource.Open { source: doc.source },
+        .None => {
+            let text = try {
+                read_ruby_document(path)?
+            } catch {
+                std.sys.IoError { .. } => return LspSource.Missing { message: "cannot read document: $path" },
+                sweep.mainspring.ParseIssue { message, .. } => return LspSource.Missing { message: "$path: $message" },
+            }
+            LspSource.Disk { source: text }
+        },
+    }
+}
+
+priv fn lsp_send_notification(method: str, params_json: str) -> bool needs { std.sys.Stdio } {
+    lsp_write_text(lsp_notification_frame(method, params_json))
+}
+
+priv fn lsp_publish_source(opts: CheckOptions, registry: Registry, uri: str, file: str,
+                           source: str, version: i64) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let result = lsp_document(opts, registry, file, source, .None)
+    let items = lsp_diagnostics_json(result.diagnostics, result.source)
+    let params = "{\"uri\":${lsp_json_quote(uri)},\"version\":$version,\"diagnostics\":$items}"
+    lsp_send_notification("textDocument/publishDiagnostics", params)
+}
+
+priv fn lsp_publish_clear(uri: str) -> bool needs { std.sys.Stdio } {
+    let params = "{\"uri\":${lsp_json_quote(uri)},\"diagnostics\":[]}"
+    lsp_send_notification("textDocument/publishDiagnostics", params)
+}
+
+priv fn lsp_reply_result(id_raw: str, result_json: str) -> LspAction needs { std.sys.Stdio } {
+    if lsp_write_text(lsp_result_frame(id_raw, result_json)) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_reply_error(id_raw: str, code: i64, message: str) -> LspAction needs { std.sys.Stdio } {
+    if lsp_write_text(lsp_error_frame(id_raw, code, message)) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_handle_did_open(opts: CheckOptions, registry: Registry, mut state: LspState,
+                            incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = lsp_parse_did_open(incoming.params)
+    let .Some(open) = parsed else { return LspAction.Continue }
+    let path_opt = lsp_uri_to_path(open.uri)
+    let .Some(path) = path_opt else { return LspAction.Continue }
+    let doc = LspDocument {
+        uri: open.uri.clone(),
+        path: path.clone(),
+        source: open.text.clone(),
+        version: open.version,
+    }
+    state.documents.insert(path.clone(), move doc)
+    if lsp_publish_source(opts, registry, open.uri, path, open.text, open.version) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_handle_did_change(opts: CheckOptions, registry: Registry, mut state: LspState,
+                              incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = lsp_parse_did_change(incoming.params)
+    let .Some(change) = parsed else { return LspAction.Continue }
+    let path_opt = lsp_uri_to_path(change.uri)
+    let .Some(path) = path_opt else { return LspAction.Continue }
+    let existing = state.documents.get_cloned(path)
+    let .Some(doc) = existing else { return LspAction.Continue }
+    if !lsp_version_ok(doc.version, change.version) { return LspAction.Continue }
+    let applied = lsp_apply_changes(doc.source, change.changes)
+    let .Some(new_source) = applied else { return LspAction.Continue }
+    let uri = doc.uri.clone()
+    state.documents.insert(path.clone(), LspDocument {
+        uri: uri.clone(),
+        path: path.clone(),
+        source: new_source.clone(),
+        version: change.version,
+    })
+    if lsp_publish_source(opts, registry, uri, path, new_source, change.version) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_handle_did_save(opts: CheckOptions, registry: Registry, mut state: LspState,
+                            incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = lsp_parse_did_save(incoming.params)
+    let .Some(save) = parsed else { return LspAction.Continue }
+    let path_opt = lsp_uri_to_path(save.uri)
+    let .Some(path) = path_opt else { return LspAction.Continue }
+    let existing = state.documents.get_cloned(path)
+    let .Some(doc) = existing else { return LspAction.Continue }
+    let uri = doc.uri.clone()
+    let source = if save.has_text { save.text.clone() } else { doc.source.clone() }
+    if save.has_text {
+        state.documents.insert(path.clone(), LspDocument {
+            uri: uri.clone(),
+            path: path.clone(),
+            source: source.clone(),
+            version: doc.version,
+        })
+    }
+    if lsp_publish_source(opts, registry, uri, path, source, doc.version) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_handle_did_close(mut state: LspState, incoming: LspIncoming) -> LspAction needs { std.sys.Stdio } {
+    let uri_opt = lsp_parse_uri_params(incoming.params)
+    let .Some(uri) = uri_opt else { return LspAction.Continue }
+    let path_opt = lsp_uri_to_path(uri)
+    let .Some(path) = path_opt else { return LspAction.Continue }
+    let removed = state.documents.remove(path)
+    let .Some(doc) = removed else { return LspAction.Continue }
+    if lsp_publish_clear(doc.uri) {
+        LspAction.Continue
+    } else {
+        LspAction.Stop { code: 1 }
+    }
+}
+
+priv fn lsp_diagnostic_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+                             path: str, source: str) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let result = lsp_document(opts, registry, path, source, .None)
+    let items = lsp_diagnostics_json(result.diagnostics, result.source)
+    let report = "{\"kind\":\"full\",\"items\":$items}"
+    lsp_reply_result(id_raw, report)
+}
+
+priv fn lsp_handle_diagnostic(opts: CheckOptions, registry: Registry, state: LspState,
+                              incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let uri_opt = lsp_parse_uri_params(incoming.params)
+    let .Some(uri) = uri_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602, "invalid params: textDocument.uri is required")
+    }
+    let path_opt = lsp_uri_to_path(uri)
+    let .Some(path) = path_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602, "invalid params: unsupported document URI")
+    }
+    let found = lsp_lookup_source(state, path)
+    match found {
+        LspSource.Open { source } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Disk { source } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
+    }
+}
+
+priv fn lsp_code_action_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+                              query: LspCodeActionQuery, path: str, source: str)
+    -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let result = lsp_document(opts, registry, path, source, .None)
+    let fixed: Option<str> = if lsp_kind_requested(query.only, "source.fixAll.sweep") {
+        let fix_result = lsp_document(opts, registry, path, source, .Safe)
+        fix_result.updated
+    } else {
+        .None
+    }
+    let actions_opt = lsp_code_actions_json(source, query.uri, result.diagnostics,
+                                            query.range, query.only, fixed)
+    let .Some(actions) = actions_opt else {
+        return lsp_reply_error(id_raw, -32602, "invalid params: range is not inside the document")
+    }
+    lsp_reply_result(id_raw, actions)
+}
+
+priv fn lsp_handle_code_action(opts: CheckOptions, registry: Registry, state: LspState,
+                               incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let query_opt = lsp_parse_code_action_query(incoming.params)
+    let .Some(query) = query_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602,
+                               "invalid params: expected textDocument.uri, range, and optional context.only")
+    }
+    let path_opt = lsp_uri_to_path(query.uri)
+    let .Some(path) = path_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602, "invalid params: unsupported document URI")
+    }
+    let found = lsp_lookup_source(state, path)
+    match found {
+        LspSource.Open { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, path, source),
+        LspSource.Disk { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, path, source),
+        LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
+    }
+}
+
+priv fn lsp_formatting_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+                             path: str, source: str) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let result = lsp_document(opts, registry, path, source, .Layout)
+    let edits = lsp_formatting_json(source, result.updated)
+    lsp_reply_result(id_raw, edits)
+}
+
+priv fn lsp_handle_formatting(opts: CheckOptions, registry: Registry, state: LspState,
+                              incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let uri_opt = lsp_parse_uri_params(incoming.params)
+    let .Some(uri) = uri_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602, "invalid params: textDocument.uri is required")
+    }
+    let path_opt = lsp_uri_to_path(uri)
+    let .Some(path) = path_opt else {
+        return lsp_reply_error(incoming.id_raw, -32602, "invalid params: unsupported document URI")
+    }
+    let found = lsp_lookup_source(state, path)
+    match found {
+        LspSource.Open { source } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Disk { source } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
+    }
+}
+
+priv fn lsp_dispatch(opts: CheckOptions, registry: Registry, mut state: LspState,
+                     incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let method = incoming.method.clone()
+    if !incoming.has_id && method == "exit" {
+        let code: u8 = if state.shutdown { 0 } else { 1 }
+        return LspAction.Stop { code: code }
+    }
+    if state.shutdown {
+        if incoming.has_id {
+            return lsp_reply_error(incoming.id_raw, -32600, "server has shut down")
+        }
+        return LspAction.Continue
+    }
+    if !state.initialized {
+        if method == "initialize" {
+            if !incoming.has_id { return LspAction.Continue }
+            state.initialized = true
+            if opts.rubocop {
+                rubocop_initialize(mut state, incoming.params) catch {
+                    std.json.Bad { .. } => {
+                        state.format_mode = .Safe
+                        state.departments = []
+                    },
+                }
+                return lsp_reply_result(incoming.id_raw, RUBOCOP_LSP_CAPABILITIES)
+            }
+            return lsp_reply_result(incoming.id_raw, lsp_initialize_result())
+        }
+        if incoming.has_id {
+            return lsp_reply_error(incoming.id_raw, -32002, "server not initialized")
+        }
+        return LspAction.Continue
+    }
+    if incoming.has_id {
+        if method == "initialize" {
+            return lsp_reply_error(incoming.id_raw, -32600, "server already initialized")
+        }
+        if method == "shutdown" {
+            state.shutdown = true
+            return lsp_reply_result(incoming.id_raw, "null")
+        }
+        if opts.rubocop { return rubocop_dispatch(opts, registry, mut state, incoming) }
+        if method == "textDocument/diagnostic" {
+            return lsp_handle_diagnostic(opts, registry, state, incoming)
+        }
+        if method == "textDocument/codeAction" {
+            return lsp_handle_code_action(opts, registry, state, incoming)
+        }
+        if method == "textDocument/formatting" {
+            return lsp_handle_formatting(opts, registry, state, incoming)
+        }
+        let message = "method not found: $method"
+        return lsp_reply_error(incoming.id_raw, -32601, message)
+    }
+    if opts.rubocop { return rubocop_dispatch(opts, registry, mut state, incoming) }
+    if method == "textDocument/didOpen" {
+        return lsp_handle_did_open(opts, registry, mut state, incoming)
+    }
+    if method == "textDocument/didChange" {
+        return lsp_handle_did_change(opts, registry, mut state, incoming)
+    }
+    if method == "textDocument/didSave" {
+        return lsp_handle_did_save(opts, registry, mut state, incoming)
+    }
+    if method == "textDocument/didClose" {
+        return lsp_handle_did_close(mut state, incoming)
+    }
+    LspAction.Continue
+}
+
+priv fn lsp_handle_message(opts: CheckOptions, registry: Registry, mut state: LspState,
+                           message: str) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = lsp_parse_incoming(message)
+    match parsed {
+        LspParsed.ParseError { message } => lsp_reply_error("null", -32700, message),
+        LspParsed.InvalidRequest { id_raw, has_id, message } => {
+            if opts.rubocop && (rubocop_ack(message) ?? false) { return .Continue }
+            if has_id {
+                lsp_reply_error(id_raw, -32600, message)
+            } else {
+                lsp_reply_error("null", -32600, message)
+            }
+        },
+        LspParsed.Ok { incoming } => lsp_dispatch(opts, registry, mut state, incoming),
+    }
+}
+
+priv fn serve(opts: CheckOptions, registry: Registry) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let state = LspState { documents: Map.new(), initialized: false, shutdown: false }
+    let input = std.bytes.Bytes.new()
+    loop {
+        let frame = lsp_read_frame(mut input)
+        match frame {
+            LspFrame.Eof => return 0,
+            LspFrame.BadUtf8 => {
+                match lsp_reply_error("null", -32700, "parse error: message is not valid UTF-8") {
+                    LspAction.Continue => {},
+                    LspAction.Stop { code } => return code,
+                }
+            },
+            LspFrame.ProtocolError { message } => {
+                let _ = lsp_reply_error("null", -32700, message)
+                return 1
+            },
+            LspFrame.Message { text } => {
+                match lsp_handle_message(opts, registry, mut state, text) {
+                    LspAction.Continue => {},
+                    LspAction.Stop { code } => return code,
+                }
+            },
+        }
+    }
+}

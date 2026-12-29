@@ -1,0 +1,496 @@
+namespace sweep
+
+// Variable-oriented Lint rules powered by LintvarsModel.
+
+priv fn lintvars_find_var_before(
+    vars: [LintvarsVar], scan: LintvarsScan, defs: [LintvarsDef],
+    name: str, scope: u64, limit: u64
+) -> Option<u64> {
+    let cur = scope
+    loop {
+        if lintvars_var_in_scope(vars, name, cur, limit) is .Some(vi) { return .Some(vi) }
+        if cur == 0 { return .None }
+        let k: LintvarsBlockKind = if cur < scan.blocks.len() { scan.blocks[cur].kind } else { .Def }
+        if !(k is .DoBlock || k is .BraceBlock) { return .None }
+        cur = lintvars_scope_parent(scan, defs, cur)
+    }
+    .None
+}
+
+priv fn lintvars_scope_body_empty(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], scope: u64
+) -> bool {
+    let bounds = lintvars_scope_body_bounds(scan, defs, scope)
+    let mut_i = bounds.0
+    while mut_i < bounds.1 && mut_i < scan.sig.len() {
+        let t = tokens[scan.sig[mut_i]]
+        if !(t.kind is .Newline) && t.text != ";" { return false }
+        mut_i += 1
+    }
+    true
+}
+
+priv fn lintvars_block_body_empty(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, bi: u64
+) -> bool {
+    if bi >= scan.blocks.len() { return true }
+    let b = scan.blocks[bi]
+    let i = b.body_start
+    while i < b.body_end && i < scan.sig.len() {
+        let t = tokens[scan.sig[i]]
+        if !(t.kind is .Newline) && t.text != ";" { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lintvars_unused_arg_diagnostic(
+    code: str, msg: str, tokens: [sweep.mainspring.Token], scan: LintvarsScan,
+    var: LintvarsVar
+) -> Diagnostic {
+    if var.keyword {
+        return Diagnostic.new(code, msg, var.decl_start, var.decl_end)
+    }
+    if var.blockarg {
+        let param_sig = var.decl_sig
+        if param_sig > 0 {
+            let pt = tokens[scan.sig[param_sig - 1]].text
+            if pt == "&" || pt == "*" { param_sig -= 1 }
+        }
+        let param_start = if param_sig < scan.sig.len() {
+            tokens[scan.sig[param_sig]].span.start
+        } else {
+            var.decl_start
+        }
+        let param_end = var.decl_node_end
+        let edit_start = param_start
+        let edit_end = param_end
+        if param_sig > 0 {
+            let prev = tokens[scan.sig[param_sig - 1]]
+            if prev.text == "," {
+                edit_start = prev.span.start
+            }
+        }
+        return Diagnostic.edit(code, msg, var.decl_start, var.decl_end, edit_start, edit_end, "")
+    }
+    let replacement = "_${var.name}"
+    Diagnostic.fix(code, msg, var.decl_start, var.decl_end, replacement)
+}
+
+// --- UnderscorePrefixedVariableName ---------------------------------------
+
+priv fn check_lintvars_underscore_prefixed(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_UNDERSCORE_PREFIXED_VARIABLE
+    if !ctx.enabled(code) { return }
+    let allow_kw = ctx.flag(code, "AllowKeywordBlockArguments", false)
+    let i: u64 = 0
+    while i < model.vars.len() {
+        let v = model.vars[i]
+        if v.name.is_empty() || v.name.byte(0) != '_' { i += 1; continue }
+        if !lintvars_var_has_refs(model.refs, i, true) { i += 1; continue }
+        if allow_kw && v.scope < scan.blocks.len()
+            && (scan.blocks[v.scope].kind is .DoBlock || scan.blocks[v.scope].kind is .BraceBlock)
+            && v.decl is .BlockArg && v.keyword {
+            i += 1
+            continue
+        }
+        out.push(Diagnostic.new(
+            code, "Do not use prefix `_` for a variable that is used.",
+            v.decl_start, v.decl_end,
+        ))
+        i += 1
+    }
+}
+
+// --- UnusedBlockArgument ---------------------------------------------------
+
+priv fn check_lintvars_unused_block_argument(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_UNUSED_BLOCK_ARGUMENT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let ignore_empty = ctx.flag(code, "IgnoreEmptyBlocks", true)
+    let allow_kw = ctx.flag(code, "AllowUnusedKeywordArguments", false)
+    let i: u64 = 0
+    while i < model.vars.len() {
+        let v = model.vars[i]
+        if v.scope >= scan.blocks.len() { i += 1; continue }
+        let bk = scan.blocks[v.scope].kind
+        if !(bk is .DoBlock || bk is .BraceBlock) { i += 1; continue }
+        if !(v.decl is .BlockArg || v.decl is .BlockLocal) { i += 1; continue }
+        if v.name.is_empty() || v.name.byte(0) == '_' { i += 1; continue }
+        if v.decl is .BlockLocal && lintvars_var_assign_count(model.assigns, i) > 0 {
+            i += 1
+            continue
+        }
+        if v.decl is .BlockArg {
+            if ignore_empty && lintvars_block_body_empty(tokens, scan, v.scope) {
+                i += 1
+                continue
+            }
+            if v.keyword && allow_kw { i += 1; continue }
+        }
+        if lintvars_var_has_refs(model.refs, i, false) { i += 1; continue }
+        let msg = "Unused block argument - `${v.name}`."
+        if v.decl is .BlockLocal {
+            msg = "Unused block local variable - `${v.name}`."
+        } else {
+            let all_args = lintvars_scope_vars(model.vars, v.scope)
+            let arg_count: u64 = 0
+            let any_ref = false
+            for vi in all_args {
+                let av = model.vars[vi]
+                if !(av.decl is .BlockArg || av.decl is .BlockLocal) { continue }
+                arg_count += 1
+                if lintvars_var_has_refs(model.refs, vi, false) { any_ref = true }
+            }
+            let info = lintvars_block_call_info(tokens, scan, v.scope, ctx.source)
+            let define_method = info.0 == "define_method"
+            if info.0 == "lambda" {
+                msg.push(" If it's necessary, use `_` or `_${v.name}` as an argument name to indicate that it won't be used.")
+                if !any_ref {
+                    msg.push(" Also consider using a proc without arguments instead of a lambda if you want it to accept any arguments but don't care about them.")
+                }
+            } else if !any_ref && !define_method {
+                if arg_count > 1 {
+                    msg.push(" You can omit all the arguments if you don't care about them.")
+                } else {
+                    msg.push(" You can omit the argument if you don't care about it.")
+                }
+            } else {
+                msg.push(" If it's necessary, use `_` or `_${v.name}` as an argument name to indicate that it won't be used.")
+            }
+        }
+        out.push(lintvars_unused_arg_diagnostic(code, msg, tokens, scan, v))
+        i += 1
+    }
+}
+
+// --- UnusedMethodArgument --------------------------------------------------
+
+priv fn lintvars_not_implemented_body(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], di: u64, code: str
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let d = defs[di]
+    let s = d.body_start
+    let e = d.body_end
+    if d.block != std.u64.MAX {
+        let stmts = lintvars_body_stmts(tokens, scan, d.block)
+        if stmts.len() != 1 { return false }
+        s = stmts[0].start
+        e = stmts[0].end
+    }
+    let start = lintvars_skip_newlines(tokens, scan, s)
+    if start >= e || start >= sig.len() { return false }
+    let tok = tokens[sig[start]]
+    if tok.kind is .Identifier && tok.text == "fail" {
+        let prev_member = lintvars_member_before(tokens, sig, start)
+        return !prev_member
+    }
+    if tok.kind is .Identifier && tok.text == "raise" {
+        if lintvars_member_before(tokens, sig, start) { return false }
+        let q = start + 1
+        if q < e && tokens[sig[q]].text == "(" { q += 1 }
+        if q >= e { return false }
+        let name = ""
+        if tokens[sig[q]].text == "::" { q += 1 }
+        if q >= e { return false }
+        let first = tokens[sig[q]]
+        if !(first.kind is .Identifier) || !lintvars_is_const_name(first.text) { return false }
+        name.push(first.text.clone())
+        q += 1
+        while q + 1 < e && tokens[sig[q]].text == "::"
+            && tokens[sig[q + 1]].kind is .Identifier {
+            name.push("::")
+            name.push(tokens[sig[q + 1]].text.clone())
+            q += 2
+        }
+        // A constructor call is a send, not the exception constant itself.
+        if q < e {
+            let next = tokens[sig[q]]
+            if next.text != "," && next.text != ")" && !(next.kind is .Newline) { return false }
+        }
+        let exceptions: Vec<str> = if ctx.options.contains("$code.NotImplementedExceptions") {
+            ctx.values(code, "NotImplementedExceptions")
+        } else {
+            ["NotImplementedError"]
+        }
+        for ex in exceptions {
+            if ex == name { return true }
+        }
+    }
+    false
+}
+
+priv fn lintvars_def_has_yield(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], di: u64
+) -> bool {
+    let sig = scan.sig
+    let d = defs[di]
+    let i = d.body_start
+    while i < d.body_end && i < sig.len() {
+        let t = tokens[sig[i]]
+        if t.kind is .Keyword && t.text == "yield" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn check_lintvars_unused_method_argument(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_UNUSED_METHOD_ARGUMENT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let allow_kw = ctx.flag(code, "AllowUnusedKeywordArguments", false)
+    let ignore_empty = ctx.flag(code, "IgnoreEmptyMethods", true)
+    let ignore_not_impl = ctx.flag(code, "IgnoreNotImplementedMethods", true)
+    let i: u64 = 0
+    while i < model.vars.len() {
+        let v = model.vars[i]
+        if v.decl != .MethodArg { i += 1; continue }
+        let di = lintvars_def_for_scope(defs, scan, v.scope)
+        if di == std.u64.MAX { i += 1; continue }
+        if v.name.is_empty() || v.name.byte(0) == '_' { i += 1; continue }
+        if v.keyword && allow_kw { i += 1; continue }
+        let empty_body = lintvars_scope_body_empty(tokens, scan, defs, v.scope)
+        if ignore_empty && empty_body { i += 1; continue }
+        if ignore_not_impl && lintvars_not_implemented_body(ctx, scan, defs, di, code) {
+            i += 1
+            continue
+        }
+        if v.blockarg && lintvars_def_has_yield(tokens, scan, defs, di) {
+            i += 1
+            continue
+        }
+        if lintvars_var_has_refs(model.refs, i, false) { i += 1; continue }
+        let msg = "Unused method argument - `${v.name}`."
+        if !v.keyword {
+            msg.push(" If it's necessary, use `_` or `_${v.name}` as an argument name to indicate that it won't be used. If it's unnecessary, remove it.")
+        }
+        let same_scope = lintvars_scope_vars(model.vars, v.scope)
+        let any_ref = false
+        for vi in same_scope {
+            if model.vars[vi].decl != .MethodArg { continue }
+            if lintvars_var_has_refs(model.refs, vi, false) { any_ref = true; break }
+        }
+        if !any_ref {
+            msg.push(" You can also write as `${defs[di].name}(*)` if you want the method to accept any arguments but don't care about them.")
+        }
+        out.push(lintvars_unused_arg_diagnostic(code, msg, tokens, scan, v))
+        i += 1
+    }
+}
+
+// --- ShadowingOuterLocalVariable ------------------------------------------
+
+priv fn lintvars_block_is_ractor(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, bi: u64, source: str
+) -> bool {
+    if bi >= scan.blocks.len() { return false }
+    let b = scan.blocks[bi]
+    if !(b.kind is .DoBlock || b.kind is .BraceBlock) { return false }
+    let info = lintvars_block_call_info(tokens, scan, bi, source)
+    if info.0 != "new" { return false }
+    let mp = info.2
+    if mp < 2 { return false }
+    let sig = scan.sig
+    let sep = tokens[sig[mp - 1]].text
+    if sep != "." && sep != "&." { return false }
+    let r = mp - 2
+    if tokens[sig[r]].text == "::" {
+        if r == 0 { return false }
+        r -= 1
+    }
+    tokens[sig[r]].text == "Ractor"
+}
+
+priv fn lintvars_innermost_conditional_ancestor(
+    scan: LintvarsScan, block_idx: u64
+) -> u64 {
+    if block_idx >= scan.blocks.len() { return std.u64.MAX }
+    let p = scan.blocks[block_idx].parent
+    let cur = p
+    while cur != 0 && cur != std.u64.MAX && cur < scan.blocks.len() {
+        let k = scan.blocks[cur].kind
+        if k is .If || k is .Unless || k is .Case { return cur }
+        cur = scan.blocks[cur].parent
+    }
+    std.u64.MAX
+}
+
+priv fn lintvars_conditional_ancestor_at(scan: LintvarsScan, sig: u64) -> u64 {
+    let cur = lintvars_enclosing(scan, sig, false)
+    while cur != 0 && cur < scan.blocks.len() {
+        let k = scan.blocks[cur].kind
+        if k is .If || k is .Unless || k is .Case { return cur }
+        cur = scan.blocks[cur].parent
+    }
+    std.u64.MAX
+}
+
+priv fn lintvars_same_condition_different_branch(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef],
+    inner_block: u64, outer: LintvarsVar
+) -> bool {
+    let _ = defs
+    if outer.decl != .Assignment { return false }
+    let inner_cond = lintvars_innermost_conditional_ancestor(scan, inner_block)
+    if inner_cond == std.u64.MAX { return false }
+    let outer_sig = find_outer_decl_conditional_sig(tokens, scan, outer.decl_start)
+    let owner = lintvars_enclosing(scan, outer_sig, false)
+    if owner < scan.blocks.len() && scan.blocks[owner].kind is .While | .Until | .For { return false }
+    let outer_cond = lintvars_conditional_ancestor_at(scan, outer_sig)
+    if outer_cond != inner_cond { return false }
+    let cb = scan.blocks[inner_cond]
+    // Locate the top-level `else` branch marker.
+    let else_pos = std.u64.MAX
+    let q = cb.body_start
+    while q < cb.body_end && q < scan.sig.len() {
+        let obi = scan.open_block[q]
+        if obi != std.u64.MAX && obi != inner_cond && scan.blocks[obi].open == q
+            && scan.blocks[obi].parent == inner_cond {
+            let c = scan.blocks[obi].close
+            q = if c < cb.body_end { c + 1 } else { cb.body_end }
+            continue
+        }
+        let t = tokens[scan.sig[q]]
+        if t.kind is .Keyword && (t.text == "else" || t.text == "elsif" || t.text == "when" || t.text == "in")
+            && q > outer_sig && q < scan.blocks[inner_block].open { else_pos = q; break }
+        q += 1
+    }
+    if else_pos == std.u64.MAX { return false }
+    let inner_in_else = scan.blocks[inner_block].open > else_pos
+    let outer_sig = find_outer_decl_conditional_sig(tokens, scan, outer.decl_start)
+    let outer_in_else = outer_sig > else_pos
+    inner_in_else != outer_in_else
+}
+
+priv fn find_outer_decl_conditional_sig(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, byte_pos: u64
+) -> u64 {
+    let i: u64 = 0
+    while i < scan.sig.len() {
+        let tok = tokens[scan.sig[i]]
+        if tok.span.start == byte_pos { return i }
+        i += 1
+    }
+    0
+}
+
+priv fn check_lintvars_shadowing_outer_local(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_SHADOWING_OUTER_LOCAL
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let i: u64 = 0
+    while i < model.vars.len() {
+        let v = model.vars[i]
+        if v.scope >= scan.blocks.len() { i += 1; continue }
+        let bk = scan.blocks[v.scope].kind
+        if !(bk is .DoBlock || bk is .BraceBlock) { i += 1; continue }
+        if !(v.decl is .BlockArg || v.decl is .BlockLocal) { i += 1; continue }
+        if v.name.is_empty() || v.name.byte(0) == '_' { i += 1; continue }
+        if lintvars_block_is_ractor(tokens, scan, v.scope, ctx.source) { i += 1; continue }
+        let parent = lintvars_scope_parent(scan, defs, v.scope)
+        if lintvars_find_var_before(model.vars, scan, defs, v.name, parent, i) is .Some(oi) {
+            let outer = model.vars[oi]
+            let block_start = tokens[scan.sig[scan.blocks[v.scope].open]].span.start
+            let block_end = if scan.blocks[v.scope].close < scan.sig.len() {
+                tokens[scan.sig[scan.blocks[v.scope].close]].span.end
+            } else {
+                block_start
+            }
+            let used_in_decl = outer.decl is .Assignment
+                && outer.decl_node_start <= block_start && outer.decl_node_end >= block_end
+            if !used_in_decl
+                && !lintvars_same_condition_different_branch(tokens, scan, defs, v.scope, outer) {
+                out.push(Diagnostic.new(
+                    code, "Shadowing outer local variable - `${v.name}`.",
+                    v.decl_node_start, v.decl_end,
+                ))
+            }
+        }
+        i += 1
+    }
+}
+
+// --- ShadowedArgument ------------------------------------------------------
+
+priv fn lintvars_assignment_uses_var(
+    refs: [LintvarsRef], var_id: u64, a: LintvarsAsgn
+) -> bool {
+    let i: u64 = 0
+    while i < refs.len() {
+        let r = refs[i]
+        if r.var_id == var_id && r.explicit && r.sig > a.sig && r.sig < a.rhs_end_sig {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_shadow_argument_ref_blocks(
+    refs: [LintvarsRef], var_id: u64, a: LintvarsAsgn, ignore_implicit: bool
+) -> bool {
+    let i: u64 = 0
+    while i < refs.len() {
+        let r = refs[i]
+        if r.var_id == var_id {
+            if !r.explicit && ignore_implicit { return true }
+            if r.start <= a.node_start { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_lintvars_shadowed_argument(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_SHADOWED_ARGUMENT
+    if !ctx.enabled(code) { return }
+    let ignore_implicit = ctx.flag(code, "IgnoreImplicitReferences", false)
+    let i: u64 = 0
+    while i < model.vars.len() {
+        let v = model.vars[i]
+        if !(v.decl is .MethodArg || v.decl is .BlockArg) { i += 1; continue }
+        if !lintvars_var_has_refs(model.refs, i, false) { i += 1; continue }
+        let assigns = lintvars_var_assigns(model.assigns, i)
+        let location_known = true
+        for ai in assigns {
+            let a = model.assigns[ai]
+            if a.compound { location_known = false; continue }
+            if a.conditional || a.scope != v.scope { location_known = false; continue }
+            if lintvars_assignment_uses_var(model.refs, i, a) { continue }
+            if lintvars_shadow_argument_ref_blocks(model.refs, i, a, ignore_implicit) {
+                break
+            }
+            let start = v.decl_node_start
+            let end = v.decl_node_end
+            if location_known {
+                start = a.node_start
+                end = a.node_end
+            }
+            out.push(Diagnostic.new(
+                code,
+                "Argument `${v.name}` was shadowed by a local variable before it was used.",
+                start, end,
+            ))
+            break
+        }
+        i += 1
+    }
+}

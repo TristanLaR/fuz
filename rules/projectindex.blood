@@ -1,0 +1,172 @@
+namespace sweep
+
+priv const INDEX_TYPO: str = "Lint/NameTypo"
+priv const INDEX_DEPRECATED: str = "Lint/DeprecatedReference"
+priv const INDEX_ARGUMENT: str = "Lint/ArgumentMismatch"
+priv const INDEX_SUPER: str = "Lint/SuperArgumentMismatch"
+
+priv fn indexed_cops() -> Vec<str> { [INDEX_TYPO, INDEX_DEPRECATED, INDEX_ARGUMENT, INDEX_SUPER] }
+
+priv fn indexed_deprecated(member: IndexMember, kind: str, name: str, span: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    let .Some(description) = member.deprecated else { return }
+    let detail = if description.is_empty() { "." } else if description.ends_with(".") { ": $description" }
+                 else { ": $description." }
+    out.push(Diagnostic.new(INDEX_DEPRECATED, "$kind `$name` is deprecated$detail", span.start, span.end))
+}
+
+// Count an implicit final hash once, or omit it for a method that declares
+// keywords. Forwarding and splats prevent an exact positional count.
+priv fn indexed_given(ctx: RuleContext, call: sweep.mainspring.CallSite, keywords: bool) -> Option<u64> {
+    let given: u64 = 0
+    let implicit_hash = false
+    for arg in call.arguments {
+        let tokens = ctx.tokens_in(arg)
+        if tokens.is_empty() { return .None }
+        let first = tokens[0].text
+        if first == "*" || first == "**" || (first == "..." && tokens.len() == 1) { return .None }
+        if first == "&" { continue }
+        let pair = false
+        for key in ctx.syntax.keys {
+            if key.span.start == arg.start { pair = true; break }
+        }
+        if pair { implicit_hash = true } else { given += 1 }
+    }
+    if implicit_hash && !keywords { given += 1 }
+    if call.assignment.is_some() { given += 1 }
+    .Some(given)
+}
+
+priv fn indexed_arity(ctx: RuleContext, call: sweep.mainspring.CallSite, member: IndexMember,
+                      name: str, parent: str, mut out: Vec<Diagnostic>) {
+    let .Some(shape) = member.shape else { return }
+    let given = indexed_given(ctx, call, shape.keywords) ?? return
+    if given >= shape.min && (shape.variadic || given <= shape.max) { return }
+    let expected = if shape.variadic { "${shape.min}+" } else if shape.min == shape.max { "${shape.min}" }
+                   else { "${shape.min}..${shape.max}" }
+    let code = if parent.is_empty() { INDEX_ARGUMENT } else { INDEX_SUPER }
+    let message = if parent.is_empty() {
+        "Wrong number of arguments to `$name` (given $given, expected $expected)."
+    } else {
+        "Wrong number of arguments to `super` (given $given, expected $expected for `$parent#$name`)."
+    }
+    out.push(Diagnostic.new(code, message, call.selector.start, call.selector.end))
+}
+
+priv fn indexed_defined(ctx: RuleContext, start: u64) -> bool {
+    let i = ctx.before(ctx.syntax.token_at(start))
+    if i >= ctx.syntax.tokens.len() { return false }
+    if ctx.syntax.tokens[i].text == "(" { i = ctx.before(i) }
+    i < ctx.syntax.tokens.len() && ctx.syntax.tokens[i].text == "defined?"
+}
+
+priv fn indexed_check_super(ctx: RuleContext, index: ProjectIndex, call: sweep.mainspring.CallSite,
+                           scope: IndexScope, mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(INDEX_SUPER) || scope.singleton || scope.method.is_empty() || !scope.in_class { return }
+    if call.arguments.is_empty() && !call.parenthesized { return }
+    let ancestors = indexed_ancestors(index, scope.owner, "#")
+    if !ancestors.complete { return }
+    let prefix = indexed_method_prefix(index, ancestors, 1, scope.method) ?? return
+    let owner = prefix[..prefix.len() - 1].clone()
+    if owner == "Object" || owner == "BasicObject" || owner == "Kernel" { return }
+    let .Some(member) = index.members.get_view("$owner#${scope.method}") else { return }
+    indexed_arity(ctx, call, member, scope.method, owner, mut out)
+}
+
+priv fn indexed_check_call(ctx: RuleContext, index: ProjectIndex, call: sweep.mainspring.CallSite,
+                          literal_names: Set<str>, mut out: Vec<Diagnostic>) {
+    if call.kind is .Index | .Invoke { return }
+    let selector = ctx.selector(call).to_owned()
+    let receiver = ctx.receiver(call).to_owned()
+    let constant = indexed_const_path(receiver)
+    if !constant && !receiver.is_empty() && receiver != "self" { return }
+    let scope = indexed_scope(ctx, call.span.start)
+    if scope.excluded { return }
+    if receiver.is_empty() && selector == "super" {
+        indexed_check_super(ctx, index, call, scope, mut out)
+        return
+    }
+    let owner = scope.owner.clone()
+    if constant { owner = indexed_resolve(index, owner, receiver) ?? return }
+    let singleton = constant || scope.singleton || (!owner.is_empty() && scope.method.is_empty())
+    if owner.is_empty() { owner = "Object" }
+    let sep = if singleton { "." } else { "#" }
+    let ancestors = indexed_ancestors(index, owner, sep)
+    let setter = call.assignment.is_some() && !selector.ends_with("=")
+    let name = if setter { "$selector=" } else { selector.clone() }
+    if indexed_method_prefix(index, ancestors, 0, name) is .Some(method_owner) {
+        let .Some(member) = index.members.get_view("$method_owner$name") else { return }
+        if ctx.enabled(INDEX_DEPRECATED) && !scope.deprecated {
+            indexed_deprecated(member, "Method", name, call.selector, mut out)
+        }
+        if constant && ctx.enabled(INDEX_ARGUMENT) && name != "new" && ancestors.complete {
+            indexed_arity(ctx, call, member, name, "", mut out)
+        }
+        return
+    }
+    if !ctx.enabled(INDEX_TYPO) || !constant || !index.namespaces.contains(owner) ||
+        !ctx.flag(INDEX_TYPO, "CheckMethods", true) || !ancestors.complete ||
+        ctx.values(INDEX_TYPO, "AllowedNames").contains(name) || literal_names.contains(selector) ||
+        indexed_defined(ctx, call.span.start) { return }
+    let prefixes: Vec<str> = []
+    for prefix in ancestors.prefixes {
+        prefixes.push(prefix.clone())
+        if prefix.ends_with(".") { prefixes.push("${prefix[..prefix.len() - 1]}#") }
+    }
+    let suggestion = indexed_suggestion(index, prefixes, selector) ?? return
+    if setter && !suggestion.ends_with("=") { suggestion.push("=") }
+    let msg = "Possible typo: `$receiver` does not respond to `$name`. Did you mean `$suggestion`?"
+    out.push(Diagnostic.new(INDEX_TYPO, msg, call.selector.start, call.selector.end))
+}
+
+priv fn indexed_check_constants(ctx: RuleContext, index: ProjectIndex, literal_names: Set<str>,
+                                mut out: Vec<Diagnostic>) {
+    let check_typo = ctx.enabled(INDEX_TYPO) && ctx.flag(INDEX_TYPO, "CheckConstants", true)
+    if !check_typo && !ctx.enabled(INDEX_DEPRECATED) { return }
+    let allowed = ctx.values(INDEX_TYPO, "AllowedNames")
+    let tokens = ctx.syntax.tokens
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if !indexed_const_token(token) { continue }
+        let next = ctx.after(i)
+        if next < tokens.len() && (tokens[next].text == "=" ||
+            (tokens[next].text == ":" && token.span.end == tokens[next].span.start)) { continue }
+        let start = i
+        while start > 0 {
+            let colon = ctx.before(start)
+            if colon >= start || tokens[colon].text != "::" { break }
+            let part = ctx.before(colon)
+            if part >= colon || !indexed_const_token(tokens[part]) { start = colon; break }
+            start = part
+        }
+        let before = ctx.before(start)
+        if before < start && (tokens[before].text == "." || tokens[before].text == "&.") { continue }
+        let span = sweep.mainspring.Span { start: tokens[start].span.start, end: token.span.end }
+        let path = ctx.text(span).to_owned()
+        let scope = indexed_scope(ctx, span.start)
+        if scope.excluded { continue }
+        if indexed_resolve(index, scope.owner, path) is .Some(found) {
+            if ctx.enabled(INDEX_DEPRECATED) && !scope.deprecated {
+                if index.members.get_view(found) is .Some(member) {
+                    indexed_deprecated(member, "Constant", path, span, mut out)
+                }
+            }
+            continue
+        }
+        let name = token.text
+        if !check_typo || i == start || allowed.contains(name) || literal_names.contains(name) ||
+            indexed_defined(ctx, span.start) { continue }
+        let cut = path.rfind("::") ?? continue
+        let parent = path[..cut].clone()
+        let owner = indexed_resolve(index, scope.owner, parent) ?? continue
+        if !index.namespaces.contains(owner) || !indexed_ancestors(index, owner, "#").complete { continue }
+        let suggestion = indexed_suggestion(index, ["$owner::"], name) ?? continue
+        let msg = "Possible typo: `$name` is not defined in `$parent`. Did you mean `$suggestion`?"
+        out.push(Diagnostic.new(INDEX_TYPO, msg, token.span.start, token.span.end))
+    }
+}
+
+priv fn check_indexed_cops(ctx: RuleContext, index: ProjectIndex, mut out: Vec<Diagnostic>) {
+    let literal_names = if ctx.enabled(INDEX_TYPO) { indexed_literal_names(ctx) } else { Set.new() }
+    indexed_check_constants(ctx, index, literal_names, mut out)
+    for call in ctx.syntax.calls { indexed_check_call(ctx, index, call, literal_names, mut out) }
+}

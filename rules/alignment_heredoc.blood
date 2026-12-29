@@ -1,0 +1,623 @@
+namespace sweep
+
+priv struct alignment_Heredoc {
+    open_pos: u64
+    open_line: u64
+    tag_start: u64
+    tag_end: u64
+    indent_type_len: u64 // 0 none, 1 for - or ~
+    indent_type: u64 // 0 plain, 1 dash, 2 tilde
+    delim: str
+    body_start: u64
+    body_end: u64
+    end_start: u64
+    end_end: u64
+    closing_line: u64
+}
+
+priv fn alignment_heredoc_ident_char(c: u8) -> bool {
+    c == '_' || std.text.is_ascii_alnum(c)
+}
+
+priv fn alignment_try_heredoc_at(ctx: RuleContext, starts: [u64], pos: u64) -> Option<alignment_Heredoc> {
+    let src = ctx.source
+    if pos + 2 > src.len() { return .None }
+    if src.byte(pos) != '<' || src.byte(pos + 1) != '<' { return .None }
+    let i = pos + 2
+    let itype: u64 = 0
+    if i < src.len() && src.byte(i) == '~' { itype = 2; i += 1 }
+    else if i < src.len() && src.byte(i) == '-' { itype = 1; i += 1 }
+    let type_len: u64 = if itype == 0 { 0 } else { 1 }
+    let delim = ""
+    if i < src.len() && (src.byte(i) == '\'' || src.byte(i) == '"' || src.byte(i) == '`') {
+        let quote = src.byte(i)
+        i += 1
+        let dstart = i
+        while i < src.len() && src.byte(i) != quote && src.byte(i) != '\n' { i += 1 }
+        if i >= src.len() || src.byte(i) != quote { return .None }
+        delim = src[dstart..i].clone()
+        i += 1
+    } else {
+        let dstart = i
+        while i < src.len() && alignment_heredoc_ident_char(src.byte(i)) { i += 1 }
+        if i == dstart { return .None }
+        delim = src[dstart..i].clone()
+    }
+    if delim.is_empty() { return .None }
+    let tag_end = i
+    // Rest of the opening line must be valid Ruby continuation (possibly
+    // arguments/parentheses/punctuation or comments).
+    let open_line = alignment_line_of(starts, pos)
+    let line_end = alignment_line_end_in(src, starts, open_line)
+    let nl = src.find_from("\n", tag_end) ?? return .None
+    // Find the closing line.
+    let total = starts.len()
+    let closing_line: u64 = 0
+    let end_start: u64 = 0
+    let end_end: u64 = 0
+    let scan_line = open_line + 1
+    while scan_line <= total {
+        let ls = alignment_line_start(starts, scan_line)
+        let le = alignment_line_end_in(src, starts, scan_line)
+        let j = ls
+        if itype != 0 {
+            while j < le && (src.byte(j) == ' ' || src.byte(j) == '\t') { j += 1 }
+        }
+        if j + delim.len() <= le && src.is_char_boundary(j + delim.len()) && src[j..j + delim.len()] == delim {
+            let after = j + delim.len()
+            let ok_after = after == le || alignment_ascii_space(src.byte(after))
+            if ok_after {
+                // Only trailing whitespace allowed after the delimiter.
+                let k = after
+                let tail_ok = true
+                while k < le {
+                    let c = src.byte(k)
+                    if c != ' ' && c != '\t' && c != '\r' { tail_ok = false; break }
+                    k += 1
+                }
+                if tail_ok {
+                    closing_line = scan_line
+                    end_start = ls
+                    end_end = le
+                    break
+                }
+            }
+        }
+        scan_line += 1
+    }
+    if closing_line == 0 { return .None }
+    let _ = line_end
+    let body_start = nl + 1
+    let body_end = end_start
+    .Some(alignment_Heredoc {
+        open_pos: pos, open_line: open_line,
+        tag_start: pos, tag_end: tag_end,
+        indent_type_len: type_len, indent_type: itype, delim: delim,
+        body_start: body_start, body_end: body_end,
+        end_start: end_start, end_end: end_end, closing_line: closing_line,
+    })
+}
+
+priv fn alignment_scan_heredocs(ctx: RuleContext, starts: [u64]) -> Vec<alignment_Heredoc> {
+    let out: Vec<alignment_Heredoc> = []
+    let tokens = ctx.syntax.tokens
+    let consumed: Vec<sweep.mainspring.Span> = []
+    for ti in 0..tokens.len() {
+        let tok = tokens[ti]
+        let k = tok.kind
+        if k is .Whitespace | .Comment | .Newline | .Data | .Other {
+            if k is .Other {
+                // scan every position inside the opaque tail
+                let i = tok.span.start
+                while i + 2 <= tok.span.end {
+                    if ctx.source.byte(i) == '<' && ctx.source.byte(i + 1) == '<' {
+                        let skip = false
+                        for sp in consumed {
+                            if sp.start <= i && i < sp.end { skip = true }
+                        }
+                        let hd = alignment_try_heredoc_at(ctx, starts, i)
+                        if hd is .Some(h) && !skip {
+                            let hend = h.end_end
+                            let bstart = h.body_start
+                            consumed.push(sweep.mainspring.Span {
+                                start: bstart, end: hend,
+                            })
+                            out.push(h)
+                            i = bstart
+                            continue
+                        }
+                    }
+                    i += 1
+                }
+            }
+            continue
+        }
+        // Punct `<<` or a String token beginning with a heredoc opener.
+        let text = ctx.source[tok.span.start..tok.span.end]
+        if k is .Punct && text == "<<" {
+            let i = tok.span.start
+            let skip = false
+            for sp in consumed { if sp.start <= i && i < sp.end { skip = true } }
+            let hd = alignment_try_heredoc_at(ctx, starts, i)
+            if hd is .Some(h) && !skip {
+                consumed.push(sweep.mainspring.Span { start: h.body_start, end: h.end_end })
+                out.push(h)
+            }
+        } else if k is .String && text.starts_with("<<") {
+            let i = tok.span.start
+            let skip = false
+            for sp in consumed { if sp.start <= i && i < sp.end { skip = true } }
+            let hd = alignment_try_heredoc_at(ctx, starts, i)
+            if hd is .Some(h) && !skip {
+                consumed.push(sweep.mainspring.Span { start: h.body_start, end: h.end_end })
+                out.push(h)
+            }
+        }
+    }
+    out
+}
+
+priv fn alignment_heredoc_only_scan(ctx: RuleContext) -> Vec<alignment_Heredoc> {
+    let starts = alignment_line_starts(ctx.source)
+    alignment_scan_heredocs(ctx, starts)
+}
+
+// indentation of the first non-blank line inside `text` segment.
+priv fn alignment_heredoc_indent_level(ctx: RuleContext, start: u64, end: u64) -> u64 {
+    let src = ctx.source
+    let i = start
+    let best = alignment_none()
+    while i < end {
+        let ls = i
+        let le = i
+        while le < end && src.byte(le) != '\n' { le += 1 }
+        let next = if le < end { le + 1 } else { le }
+        // Reject entirely-whitespace lines (including the newline).
+        let all_ws = true
+        let lead: u64 = 0
+        while lead < le - ls {
+            let c = src.byte(ls + lead)
+            if c == ' ' || c == '\t' { lead += 1 } else { all_ws = false; break }
+        }
+        let k = ls + lead
+        while k < le {
+            let c = src.byte(k)
+            if c != ' ' && c != '\t' && c != '\r' { all_ws = false; break }
+            k += 1
+        }
+        if !all_ws {
+            if best == alignment_none() || lead < best { best = lead }
+        }
+        i = next
+        if le >= end { break }
+    }
+    if best == alignment_none() { 0 } else { best }
+}
+
+priv fn alignment_heredoc_squish(ctx: RuleContext, h: alignment_Heredoc) -> bool {
+    if !ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false) { return false }
+    let src = ctx.source
+    let i = h.tag_end
+    if i >= src.len() || src.byte(i) != '.' { return false }
+    let j = i + 1
+    let start = j
+    while j < src.len() && alignment_heredoc_ident_char(src.byte(j)) { j += 1 }
+    if j < src.len() && src.byte(j) == '!' { j += 1 }
+    let method = src[start..j]
+    method == "squish" || method == "squish!"
+}
+
+// ---------- HeredocIndentation ----------
+
+priv fn alignment_heredoc_indent_body(ctx: RuleContext, start: u64, end: u64,
+                                       body_indent: u64, correct: u64) -> str {
+    let src = ctx.source
+    let out = ""
+    let i = start
+    while i < end {
+        let ls = i
+        let le = i
+        while le < end && src.byte(le) != '\n' { le += 1 }
+        let next = if le < end { le + 1 } else { le }
+        let line_end_with_nl = next
+        // Replace up to body_indent leading whitespace chars at line start.
+        let lead: u64 = 0
+        while lead < line_end_with_nl - ls && lead < body_indent {
+            let c = src.byte(ls + lead)
+            if c == ' ' || c == '\t' || c == '\r' { lead += 1 } else { break }
+        }
+        // A zero-width prefix also matches the start of a blank line.
+        if lead == body_indent {
+            out.push(alignment_spaces(correct))
+            out.push(src[ls + body_indent..line_end_with_nl].clone())
+        } else {
+            out.push(src[ls..line_end_with_nl].clone())
+        }
+        i = next
+        if le >= end { break }
+    }
+    out
+}
+
+priv fn alignment_heredoc_indent_end(ctx: RuleContext, h: alignment_Heredoc, correct: u64) -> str {
+    let end_text = ctx.source[h.end_start..h.end_end]
+    let lead: u64 = 0
+    while lead < end_text.len() && end_text.byte(lead) == ' ' { lead += 1 }
+    if lead < correct {
+        let out = alignment_spaces(correct)
+        out.push(end_text[lead..].clone())
+        out
+    } else {
+        end_text.clone()
+    }
+}
+
+priv fn alignment_interpolated_heredocs(ctx: RuleContext, starts: [u64], mut hds: Vec<alignment_Heredoc>) {
+    // Interpolation expressions have their own token stream. Their heredoc
+    // bodies and terminators still belong to the enclosing document.
+    for fragment in ctx.fragments {
+        for token in fragment.syntax.tokens {
+            if token.kind is .String | .Punct && token.text.starts_with("<<") {
+                let pos = fragment.span.start + token.span.start
+                if alignment_try_heredoc_at(ctx, starts, pos) is .Some(h) { hds.push(h) }
+            }
+        }
+    }
+}
+
+priv fn check_alignment_heredoc_indentation(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/HeredocIndentation") { return }
+    let starts = alignment_line_starts(ctx.source)
+    let hds = alignment_scan_heredocs(ctx, starts)
+    alignment_interpolated_heredocs(ctx, starts, mut hds)
+    let width = alignment_width_option(ctx, "Layout/HeredocIndentation")
+    let max_len = ctx.number("Layout/LineLength", "Max", 120)
+    let allow_heredoc = ctx.flag("Layout/LineLength", "AllowHeredoc", true)
+    let offending_bodies: Vec<sweep.mainspring.Span> = []
+    for h in hds {
+        let body = ctx.source[h.body_start..h.body_end]
+        if body.trim().is_empty() { continue }
+        let body_indent = alignment_heredoc_indent_level(ctx, h.body_start, h.body_end)
+        let base_indent = alignment_line_indent_width(ctx.source, starts, h.open_line)
+        let squish = alignment_heredoc_squish(ctx, h)
+        if h.indent_type == 2 {
+            if base_indent + width == body_indent { continue }
+        } else {
+            if !(body_indent == 0 || squish) { continue }
+        }
+        if !allow_heredoc {
+            // Longest line length check (character count approximation).
+            let longest: u64 = 0
+            let i = h.body_start
+            while i < h.body_end {
+                let le = i
+                while le < h.body_end && ctx.source.byte(le) != '\n' { le += 1 }
+                let len = alignment_col(ctx.source, starts, le) - alignment_col(ctx.source, starts, i)
+                if len > longest { longest = len }
+                i = if le < h.body_end { le + 1 } else { le }
+            }
+            let expected = base_indent + width
+            let increase = if expected > body_indent { expected - body_indent } else { 0 }
+            if longest + increase >= max_len { continue }
+        }
+        let within = false
+        for sp in offending_bodies {
+            if sp.start <= h.open_pos && h.end_end <= sp.end { within = true }
+        }
+        if within { continue }
+        offending_bodies.push(sweep.mainspring.Span { start: h.open_pos, end: h.end_end })
+        let msg = if h.indent_type == 2 {
+            "Use $width spaces for indentation in a heredoc."
+        } else {
+            let cur = if h.indent_type == 1 { "<<-" } else { "<<" }
+            "Use $width spaces for indentation in a heredoc by using `<<~` instead of `$cur`."
+        }
+        let tag_repl = "<<~"
+        tag_repl.push(ctx.source[h.tag_start + 2 + h.indent_type_len..h.tag_end].clone())
+        if h.indent_type != 2 && !squish {
+            out.push(Diagnostic.edit("Layout/HeredocIndentation", msg,
+                h.body_start, h.body_end, h.tag_start, h.tag_end, tag_repl))
+            continue
+        }
+        let new_body = alignment_heredoc_indent_body(ctx, h.body_start, h.body_end,
+            body_indent, base_indent + width)
+        let new_end = alignment_heredoc_indent_end(ctx, h, base_indent)
+        let repl = ""
+        let edit_start = h.body_start
+        if h.indent_type != 2 {
+            edit_start = h.tag_start
+            repl.push(tag_repl)
+            repl.push(ctx.source[h.tag_end..h.body_start].clone())
+        }
+        repl.push(new_body)
+        repl.push(new_end)
+        let finding = Diagnostic.edit("Layout/HeredocIndentation", msg,
+            h.body_start, h.body_end, edit_start, h.end_end, repl)
+        // RuboCop replaces the terminator independently, even when unchanged.
+        // ClosingHeredocIndentation can propose the same or a competing edit.
+        if h.indent_type != 2 {
+            finding.parts.push(Edit { start: h.tag_start, end: h.tag_end, replacement: tag_repl })
+        }
+        finding.parts.push(Edit { start: h.body_start, end: h.body_end, replacement: new_body })
+        finding.parts.push(Edit { start: h.end_start, end: h.end_end, replacement: new_end })
+        out.push(finding)
+    }
+}
+
+// ---------- ClosingHeredocIndentation ----------
+
+priv fn alignment_heredoc_line_indent(ctx: RuleContext, starts: [u64], line: u64) -> u64 {
+    let text = alignment_line_text(ctx.source, starts, line)
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == ' ' { i += 1 }
+    i
+}
+
+// Only a direct argument of a send gets the argument message. A chain that
+// starts with the heredoc can still use the outer call's indentation. Stop
+// at a collection, keyword pair or grouping, even inside a larger call.
+priv fn alignment_heredoc_parent(tree: sweep.mainspring.RubySyntax, span: sweep.mainspring.Span,
+                                  first: bool) -> Option<(sweep.mainspring.Span, bool)> {
+    for c in tree.calls {
+        if c.span.start > span.start { continue }
+        if c.kind is .SafeSend {
+            if first && c.receiver == .Some(span) { return .Some((c.span, false)) }
+            continue
+        }
+        if c.receiver.is_none() {
+            let name = tree.token_at(c.selector.start)
+            if name < tree.tokens.len() && (tree.tokens[name].text is "super" | "yield") { continue }
+        }
+        if c.assignment == .Some(span) && c.receiver.is_some() {
+            for a in tree.assignments {
+                if a.target != c.span || a.value != span { continue }
+                let op = tree.token_at(a.operator.start)
+                if op < tree.tokens.len() && tree.tokens[op].text == "=" {
+                    return .Some((sweep.mainspring.Span { start: c.span.start, end: span.end }, true))
+                }
+            }
+        }
+        if c.span.end < span.end { continue }
+        if c.receiver == .Some(span) { return .Some((c.span, false)) }
+        if c.arguments.contains(span) { return .Some((c.span, true)) }
+    }
+    for op in tree.operators {
+        if op.receiver == span { return .Some((op.span, false)) }
+        if op.argument == .Some(span) { return .Some((op.span, true)) }
+    }
+    .None
+}
+
+priv fn alignment_heredoc_owner(tree: sweep.mainspring.RubySyntax, opener: sweep.mainspring.Span) -> (u64, bool) {
+    let .Some((span, argument)) = alignment_heredoc_parent(tree, opener, true) else { return (opener.start, false) }
+    let outer = span
+    while alignment_heredoc_parent(tree, outer, false) is .Some((parent, _)) {
+        if parent.start >= outer.start && parent.end <= outer.end { break }
+        outer = parent
+    }
+    (outer.start, argument)
+}
+
+priv fn alignment_heredoc_enclosing_call(ctx: RuleContext, h: alignment_Heredoc) -> (u64, bool) {
+    // Child spans are absolute, with enclosing interpolations listed first.
+    let i = ctx.fragments.len()
+    while i > 0 {
+        i -= 1
+        let child = ctx.fragments[i]
+        if child.span.start <= h.open_pos && h.tag_end <= child.span.end {
+            let opener = sweep.mainspring.Span { start: h.open_pos - child.span.start, end: h.tag_end - child.span.start }
+            let (at, argument) = alignment_heredoc_owner(child.syntax, opener)
+            return (child.span.start + at, argument)
+        }
+    }
+    alignment_heredoc_owner(ctx.syntax, sweep.mainspring.Span { start: h.open_pos, end: h.tag_end })
+}
+
+priv fn check_alignment_closing_heredoc_indentation(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/ClosingHeredocIndentation") { return }
+    let starts = alignment_line_starts(ctx.source)
+    let hds = alignment_scan_heredocs(ctx, starts)
+    alignment_interpolated_heredocs(ctx, starts, mut hds)
+    for h in hds {
+        if h.indent_type == 0 { continue }
+        let opening_indent = alignment_heredoc_line_indent(ctx, starts, h.open_line)
+        let closing_indent = alignment_heredoc_line_indent(ctx, starts, h.closing_line)
+        if opening_indent == closing_indent { continue }
+        let (owner, is_argument) = alignment_heredoc_enclosing_call(ctx, h)
+        let call_line = alignment_line_of(starts, owner)
+        if call_line != h.open_line && alignment_heredoc_line_indent(ctx, starts, call_line) == closing_indent { continue }
+        let closing_text = ctx.source[h.end_start..h.end_end]
+        let closing_stripped = closing_text.trim()
+        let opening_line_text = alignment_line_text(ctx.source, starts, h.open_line)
+        let opening_stripped = opening_line_text.trim()
+        let msg = if is_argument {
+            "`$closing_stripped` is not aligned with `$opening_stripped` or beginning of method definition."
+        } else {
+            "`$closing_stripped` is not aligned with `$opening_stripped`."
+        }
+        let repl = alignment_spaces(opening_indent)
+        repl.push(ctx.source[h.end_start + closing_indent..h.end_end].clone())
+        let finding = Diagnostic.edit(
+            "Layout/ClosingHeredocIndentation", msg,
+            h.end_start, h.end_end, h.end_start, h.end_end, repl,
+        )
+        // Keep the full terminator range when layout edits are narrowed.
+        finding.parts.push(Edit { start: h.end_start, end: h.end_end, replacement: repl })
+        out.push(finding)
+    }
+}
+
+// ---------- HeredocArgumentClosingParenthesis ----------
+
+priv fn alignment_heredoc_inside_end_block(ctx: RuleContext, model: alignment_Model,
+                                              call_block: u64) -> bool {
+    let call_open = model.blocks[call_block].open_sig
+    let call_close = model.blocks[call_block].close_sig
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        if !(kind is .Def | .Class | .Module | .SClass | .If | .Unless | .While
+             | .Until | .For | .Case | .Begin | .DoBlock) { continue }
+        let open_sig = model.blocks[b].open_sig
+        if open_sig >= call_open { continue }
+        let close = model.blocks[b].close_sig
+        if close > call_close { return true }
+        if close >= model.sig.len() { return true }
+    }
+    false
+}
+
+priv fn alignment_heredoc_code_after_paren_ok(src: str, paren_end: u64) -> bool {
+    let i = paren_end
+    while i < src.len() && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\r') {
+        i += 1
+    }
+    if i >= src.len() || src.byte(i) == '\n' { return true }
+    let c = src.byte(i)
+    if c == ',' || c == ';' || c == ')' || c == ']' || c == '}' || c == '#' { return true }
+    if c == '.' && i + 1 < src.len() && src.byte(i + 1) != '.' { return true }
+    if c == '&' && i + 1 < src.len() && src.byte(i + 1) == '.' { return true }
+    false
+}
+
+priv fn alignment_heredoc_target_paren(ctx: RuleContext, model: alignment_Model,
+                                             h: alignment_Heredoc) -> u64 {
+    let si: u64 = alignment_none()
+    for i in 0..model.sig.len() {
+        if model.sig[i].start == h.open_pos { si = i; break }
+    }
+    if si == alignment_none() { return alignment_none() }
+    let cont = alignment_block_containing(model, si)
+    // A nested call may already close beside the opener. Walk out to
+    // the first argument list that still closes below it, stopping at
+    // block bodies so a local heredoc cannot move an unrelated paren.
+    let found_call = false
+    while cont != 0 {
+        let kind = model.blocks[cont].kind
+        if kind is .Paren && alignment_paren_is_call(ctx, model, cont) {
+            let close = model.blocks[cont].close_sig
+            if close >= model.sig.len() { return alignment_none() }
+            if model.sig[close].line > h.open_line { return cont }
+            found_call = true
+        } else if !(kind is .HashBrace) && !(found_call && kind is .Bracket | .Paren) {
+            return alignment_none()
+        }
+        cont = model.blocks[cont].parent
+    }
+    alignment_none()
+}
+
+priv fn alignment_heredoc_close_line_only(src: str, line_start: u64, line_end: u64) -> bool {
+    // /^ *\) {0,20},{0,1} *$/
+    let i = line_start
+    while i < line_end && src.byte(i) == ' ' { i += 1 }
+    if i >= line_end || src.byte(i) != ')' { return false }
+    i += 1
+    let spaces: u64 = 0
+    while i < line_end && src.byte(i) == ' ' && spaces < 20 { i += 1; spaces += 1 }
+    if i < line_end && src.byte(i) == ',' { i += 1 }
+    while i < line_end && src.byte(i) == ' ' { i += 1 }
+    i == line_end
+}
+
+priv fn check_alignment_heredoc_argument_paren(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/HeredocArgumentClosingParenthesis") { return }
+    let starts = alignment_line_starts(ctx.source)
+    let model = alignment_build_model(ctx)
+    let hds = alignment_scan_heredocs(ctx, starts)
+    let src = ctx.source
+    let blocks: Vec<u64> = []
+    for h in hds {
+        let b = alignment_heredoc_target_paren(ctx, model, h)
+        if b == alignment_none() { continue }
+        let seen = false
+        for k in 0..blocks.len() {
+            if blocks[k] == b { seen = true; break }
+        }
+        if !seen { blocks.push(b) }
+    }
+    for b in blocks {
+        let open_sig = model.blocks[b].open_sig
+        let close_sig = model.blocks[b].close_sig
+        if close_sig >= model.sig.len() { continue }
+        let close_tok = model.sig[close_sig]
+        let open_tok = model.sig[open_sig]
+        if alignment_heredoc_inside_end_block(ctx, model, b) { continue }
+        if !alignment_heredoc_code_after_paren_ok(src, close_tok.end) { continue }
+        // Adjacent subsequent closing parenthesis on the same line.
+        let prev_sig = alignment_prev_code(model, close_sig)
+        if prev_sig != alignment_none() {
+            let pt = model.sig[prev_sig]
+            if alignment_text(ctx, model, prev_sig) == ")"
+                && pt.end == close_tok.start {
+                continue
+            }
+        }
+        // Most bottom heredoc end among all heredocs within the call.
+        let max_end: u64 = 0
+        let close_pos = close_tok.start
+        for h in hds {
+            if h.open_pos >= open_tok.end && h.open_pos < close_pos {
+                if h.end_end > max_end { max_end = h.end_end }
+            }
+        }
+        if max_end < close_pos {
+            if !src[max_end..close_pos].trim().is_empty() { continue }
+        }
+        // Last direct argument end (insertion point) and trailing commas.
+        let items = alignment_split_items(ctx, model, b, open_sig + 1, close_sig)
+        if items.is_empty() { continue }
+        let last_item = items[items.len() - 1]
+        let insert_pos = model.sig[last_item.end_sig - 1].end
+        let close_end = close_tok.end
+        // Internal trailing comma on the last argument's line.
+        let after_arg = src[insert_pos..close_pos]
+        let internal_skip: u64 = 0
+        let nl_at: u64 = alignment_none()
+        let comma_at: u64 = alignment_none()
+        for k in 0..after_arg.len() {
+            let c = after_arg.byte(k)
+            if c == '\n' && nl_at == alignment_none() { nl_at = k }
+            if c == ',' && comma_at == alignment_none() { comma_at = k }
+        }
+        if comma_at != alignment_none() && (nl_at == alignment_none() || comma_at < nl_at) {
+            internal_skip = comma_at + 1
+        }
+        // External trailing comma after the closing parenthesis.
+        let external = false
+        let ext_offset: u64 = 0
+        let p = close_end
+        while p < src.len() && src.byte(p) == ' ' && ext_offset < 20 {
+            p += 1
+            ext_offset += 1
+        }
+        if p < src.len() && src.byte(p) == ',' {
+            external = true
+            ext_offset += 1
+        } else {
+            ext_offset = 0
+        }
+        let close_line = close_tok.line
+        let close_line_start = alignment_line_start(starts, close_line)
+        let close_line_end = alignment_line_end_in(src, starts, close_line)
+        let safe_line = alignment_heredoc_close_line_only(src, close_line_start, close_line_end)
+        let removal_begin: u64 = if safe_line && close_line_start > 0 {
+            close_line_start - 1
+        } else {
+            close_end - 1
+        }
+        let removal_end: u64 = if external {
+            close_end + ext_offset
+        } else {
+            close_end
+        };
+        if insert_pos + internal_skip > removal_begin { continue }
+        let repl = ")"
+        if external { repl.push(",") }
+        repl.push(src[insert_pos + internal_skip..removal_begin].clone())
+        let msg = "Put the closing parenthesis for a method call with a HEREDOC parameter on the same line as the HEREDOC opening."
+        out.push(Diagnostic.edit(
+            "Layout/HeredocArgumentClosingParenthesis", msg,
+            close_tok.start, close_tok.end, insert_pos, removal_end, repl,
+        ))
+    }
+}

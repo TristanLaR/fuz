@@ -1,0 +1,156 @@
+namespace sweep.mainspring
+
+// Inspect the magic comment before decoding. Ruby accepts an encoding on
+// the first line, or on the second line immediately after a shebang.
+// A UTF-8 byte order mark takes precedence over either declaration.
+@derive(Copy, Eq)
+pub enum SourceEncoding { Utf8, Ascii, Binary, SingleByte, Multibyte, Unsupported, Unknown }
+
+pub struct EncodingDirective {
+    pub kind: SourceEncoding = .Utf8
+    pub name: str = ""
+    pub span: Span = Span { start: 0, end: 0 }
+}
+
+priv fn encoding_line_end(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    at
+}
+
+priv fn encoding_word(bytes: [u8], at: u64, word: str) -> bool {
+    if word.len() > bytes.len() - at { return false }
+    for i in 0..word.len() {
+        if bytes[at + i] != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn encoding_kind(name: str) -> SourceEncoding {
+    let lower = std.text.ascii_lower_str(name)
+    match lower {
+        "utf-8" | "cp65001" => .Utf8,
+        "us-ascii" | "ascii" | "646" => .Ascii,
+        "ascii-8bit" | "binary" => .Binary,
+        _ => if !known_ruby_encoding(lower) { .Unknown }
+             else if !single_byte_page(lower).is_empty() { .SingleByte }
+             else if !multibyte_index(lower).is_empty() { .Multibyte }
+             else { .Unsupported },
+    }
+}
+
+pub fn encoding_directive(bytes: [u8]) -> EncodingDirective {
+    if bytes.is_empty() || bytes[0] != '#' { return EncodingDirective {} }
+    let line: u64 = 0
+    let stop = encoding_line_end(bytes, line)
+    if stop >= 2 && bytes[1] == '!' {
+        if stop == bytes.len() { return EncodingDirective {} }
+        line = stop + 1
+        stop = encoding_line_end(bytes, line)
+        if stop == bytes.len() || stop == line || bytes[line] != '#' { return EncodingDirective {} }
+    }
+    let at = line + 1
+    while at + 6 < stop {
+        let prev = bytes[at - 1]
+        if prev != '#' && !std.text.is_ascii_space(prev) { at += 1; continue }
+        let len: u64 = if encoding_word(bytes, at, "encoding") { 8 }
+                       else if encoding_word(bytes, at, "coding") { 6 } else { 0 }
+        if len == 0 { at += 1; continue }
+        at += len
+        while at < stop && std.text.is_ascii_space(bytes[at]) { at += 1 }
+        if at >= stop || (bytes[at] != ':' && bytes[at] != '=') { continue }
+        at += 1
+        while at < stop && std.text.is_ascii_space(bytes[at]) { at += 1 }
+        let first = at
+        while at < stop && (std.text.is_ascii_alnum(bytes[at]) || bytes[at] == '-' || bytes[at] == '_') { at += 1 }
+        if first == at { continue }
+        let name = std.text.from_utf8_slice(bytes[first..at]) ?? return EncodingDirective {}
+        // Emacs can append a line-ending convention to the codec name.
+        if name != "utf8-mac" {
+            for suffix in ["-unix", "-dos", "-mac"] {
+                if name.len() > suffix.len() && name.ends_with(suffix) {
+                    name = name[..name.len() - suffix.len()].clone()
+                    break
+                }
+            }
+        }
+        return EncodingDirective { kind: encoding_kind(name), name, span: Span { start: first, end: at } }
+    }
+    EncodingDirective {}
+}
+
+// parse_ruby receives text. Callers that read bytes must decode any
+// legacy source before handing its UTF-8 representation to the lexer.
+priv fn encoding_issue(source: str) -> Option<ParseIssue> {
+    let directive = encoding_directive(source)
+    if directive.kind is .Unknown | .Unsupported || (directive.kind is .Ascii && !std.text.is_ascii(source)) {
+        return .Some(unsupported(directive.span, "Unsupported or invalid Ruby source encoding: ${directive.name}."))
+    }
+    .None
+}
+
+// Keep decoded source in UTF-8 so token ranges, scalar columns and edits
+// share a single coordinate system. The file boundary owns the raw bytes.
+pub fn decode_source(bytes: [u8], directive: EncodingDirective) -> str fails { ParseIssue } {
+    if directive.kind is .Unknown {
+        fail malformed(directive.span, "Unknown encoding name - ${directive.name}.")
+    }
+    if directive.kind is .Unsupported {
+        fail unsupported(directive.span, "Unsupported Ruby source encoding: ${directive.name}.")
+    }
+    if directive.kind is .Utf8 | .Ascii {
+        if directive.kind is .Ascii {
+            for i in 0..bytes.len() {
+                if bytes[i] < 128 { continue }
+                let digits = "0123456789abcdef"
+                let high = bytes[i].to_u64() >> 4
+                let low = bytes[i].to_u64() & 15
+                let hex = "${digits[high..high + 1]}${digits[low..low + 1]}"
+                fail malformed(at_byte(i), "\"\\x$hex\" on us-ascii.")
+            }
+        }
+        return std.text.from_utf8_slice(bytes) ?? fail malformed(directive.span, "Invalid byte sequence in utf-8.")
+    }
+    if directive.kind is .Multibyte { return decode_multibyte(bytes, directive)? }
+    let page: Vec<u32> = []
+    if directive.kind is .SingleByte {
+        let table = single_byte_page(std.text.ascii_lower_str(directive.name))
+        for scalar in table.chars() { page.push(scalar.to_u64().to_u32()) }
+        if page.len() != 128 { fail unsupported(directive.span, "Unknown source code page.") }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 128 { out.push_byte(b); continue }
+        let scalar = if directive.kind is .Binary { b.to_u32() } else { page[b.to_u64() - 128] }
+        if scalar == 0 {
+            fail unsupported(at_byte(i), "Cannot decode this byte losslessly in ${directive.name}.")
+        }
+        let _ = out.push_scalar(scalar)
+    }
+    out.into_str() ?? fail unsupported(directive.span, "Cannot decode Ruby source.")
+}
+
+// Undefined and non-round-tripping bytes have no table entry. Never
+// silently replace one with a placeholder or change the file encoding.
+pub fn encode_source(text: str, directive: EncodingDirective) -> Option<Vec<u8>> {
+    if directive.kind is .Unknown | .Unsupported { return .None }
+    if directive.kind is .Utf8 || std.text.is_ascii(text) { return .Some(std.bytes.of_str(text)) }
+    if directive.kind is .Ascii { return .None }
+    if directive.kind is .Multibyte { return encode_multibyte(text, directive) }
+    let reverse: Map<u64, u8> = Map.new()
+    if directive.kind is .SingleByte {
+        let table = single_byte_page(std.text.ascii_lower_str(directive.name))
+        let pos: u64 = 128
+        for scalar in table.chars() {
+            if scalar != 0 { reverse.insert(scalar.to_u64(), pos.to_u8()) }
+            pos += 1
+        }
+    }
+    let bytes: Vec<u8> = []
+    for scalar in text.chars() {
+        if scalar < 128 || (directive.kind is .Binary && scalar <= 255) { bytes.push(scalar.to_u8()) }
+        else { bytes.push(reverse.get_cloned(scalar.to_u64()) ?? return .None) }
+    }
+    .Some(move bytes)
+}

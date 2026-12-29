@@ -1,0 +1,154 @@
+namespace sweep
+
+priv fn specexamples_aggregate(ctx: RuleContext, c: sweep.mainspring.CallSite) -> str {
+    for a in c.arguments {
+        let s = ctx.text(a).to_owned().replace(" ", "")
+        if s == ":aggregate_failures" || s == "aggregate_failures:true" { return "yes" }
+        if s.starts_with("aggregate_failures:") { return "no" }
+    }
+    ""
+}
+
+priv fn specexamples_body(ctx: RuleContext, i: u64, roles: Vec<SpecExamplesRole>, parents: Vec<u64>, inside: bool, mut out: Vec<Diagnostic>) {
+    let c = ctx.syntax.calls[i]
+    let .Some(block) = c.block else { return }
+    let r = roles[i]
+    let full = sweep.mainspring.Span { start: c.span.start, end: block.end }
+    let has_example = false
+    let has_setup = false
+    let populated = false
+    let expectations: u64 = 0
+    let allowed = false
+    let aggregate_end: u64 = 0
+    let patterns = specexamples_list(ctx, "RSpec/NoExpectationExample", "AllowedPatterns", "^expect_ ^assert_")
+    for j in i + 1..roles.len() {
+        let child = ctx.syntax.calls[j]
+        if child.selector.start >= block.end { break }
+        if child.selector.start <= block.start || child.local.is_some() { continue }
+        let cr = roles[j]
+        if cr.example || cr.include_example || (cr.group && child.block.is_some()) || specexamples_lang(ctx, "Includes.Context", "include_context", cr.name) {
+            let p = parents[j]
+            let in_hook = false
+            while p < roles.len() && p != i {
+                if roles[p].hook { in_hook = true }
+                p = parents[p]
+            }
+            if !in_hook { populated = true }
+        }
+        if child.receiver.is_some() { continue }
+        has_example = has_example || cr.example || cr.include_example
+        has_setup = has_setup || cr.setup
+        if !r.example { continue }
+        if cr.expectation || cr.name == "skip" || cr.name == "pending" { allowed = true }
+        if !allowed && ctx.enabled("RSpec/NoExpectationExample") {
+            for pattern in patterns {
+                if measures_regex_match(pattern, cr.name, false) { allowed = true }
+            }
+        }
+        if child.selector.start < aggregate_end { continue }
+        if cr.name == "aggregate_failures" && child.block.is_some() {
+            expectations += 1
+            if child.block is .Some(b) { aggregate_end = b.end }
+        } else if cr.expectation { expectations += 1 }
+    }
+    if r.group && !populated && !inside && ctx.enabled("RSpec/EmptyExampleGroup") && !specexamples_in_def(ctx, c.span.start) {
+        let start = c.span.start
+        let end = block.end
+        while start > 0 && ctx.source.byte(start - 1) != '\n' { start -= 1 }
+        while end < ctx.source.len() && ctx.source.byte(end) != '\n' { end += 1 }
+        if end < ctx.source.len() { end += 1 }
+        let d = Diagnostic.new("RSpec/EmptyExampleGroup", "Empty example group detected.", c.span.start, c.span.end)
+        d.edit = .Some(Edit { start, end, replacement: "", safe: false })
+        out.push(move d)
+    }
+    if r.shared {
+        let code = "RSpec/SharedContext"
+        let strict = ctx.flag(code, "Strict", false)
+        if r.context && has_example && (strict || !has_setup) {
+            let msg = if strict { "Use `shared_examples` when you define examples." } else { "Use `shared_examples` when you don't define context." }
+            if has_setup { specexamples_report(ctx, mut out, code, msg, c.span) }
+            else { specexamples_rename(ctx, mut out, code, msg, c, "shared_examples") }
+        } else if !r.context && has_setup && !has_example {
+            specexamples_rename(ctx, mut out, code, "Use `shared_context` when you don't define examples.", c, "shared_context")
+        }
+    }
+    if !r.example { return }
+    if !allowed && !r.skipped && !r.pending && c.receiver.is_none() {
+        let skipped = false
+        for a in c.arguments {
+            let raw = ctx.text(a).to_owned().replace(" ", "")
+            if raw == ":skip" || raw == ":pending" || measures_regex_match("^(skip|pending):(true|'|\")", raw, false) { skipped = true }
+        }
+        if !skipped { specexamples_report(ctx, mut out, "RSpec/NoExpectationExample", "No expectation found in this example.", full) }
+    }
+    let max = ctx.number("RSpec/MultipleExpectations", "Max", 1)
+    if expectations > max {
+        let p = i
+        let aggregate = ""
+        while p < roles.len() && aggregate.is_empty() {
+            aggregate = specexamples_aggregate(ctx, ctx.syntax.calls[p])
+            p = parents[p]
+        }
+        if aggregate != "yes" {
+            specexamples_report(ctx, mut out, "RSpec/MultipleExpectations", "Example has too many expectations [$expectations/$max].", c.span)
+        }
+    }
+    if ctx.enabled("RSpec/ExampleLength") {
+        let limit = ctx.number("RSpec/ExampleLength", "Max", 5)
+        let total = specexamples_length(ctx, block)
+        if total > limit {
+            out.push(Diagnostic.new("RSpec/ExampleLength", "Example has too many lines. [$total/$limit]", full.start, full.end))
+        }
+    }
+}
+
+priv fn specexamples_length(ctx: RuleContext, b: sweep.mainspring.Span) -> u64 {
+    let kinds = ctx.values("RSpec/ExampleLength", "CountAsOne")
+    let lines = ctx.text(b).to_owned().split("\n")
+    if lines.len() <= 2 { return 0 }
+    let total: u64 = 0
+    let pos = b.start + lines[0].len() + 1
+    let through: u64 = 0
+    for i in 1..lines.len() - 1 {
+        let line = lines[i].trim()
+        let start = pos
+        pos += lines[i].len() + 1
+        if start < through || line.is_empty() || line.starts_with("#") { continue }
+        total += 1
+        if kinds.is_empty() { continue }
+        if kinds.contains("method_call") {
+            for c in ctx.syntax.calls {
+                if c.span.start >= start && c.span.start < pos { through = std.num.max(through, c.span.end) }
+            }
+        }
+        let tokens = ctx.syntax.tokens
+        for t in ctx.syntax.token_at(start)..ctx.syntax.token_at(pos) {
+            let tok = tokens[t]
+            if kinds.contains("heredoc") && tok.text.starts_with("<<") {
+                through = std.num.max(through, tok.span.end)
+                let label = tok.text.split("\n")[0].split(" ")[0].replace("<<", "").replace("-", "").replace("\"", "").replace("'", "")
+                for k in i + 1..lines.len() {
+                    if lines[k].trim() == label || lines[k].trim() == label.replace("~", "") {
+                        let offset = pos
+                        for m in i + 1..=k { offset += lines[m].len() + 1 }
+                        through = std.num.max(through, offset)
+                        break
+                    }
+                }
+            }
+            if (tok.text == "[" && kinds.contains("array")) || (tok.text == "{" && kinds.contains("hash")) {
+                let close = if tok.text == "[" { "]" } else { "}" }
+                let depth: u64 = 1
+                for k in t + 1..ctx.syntax.token_at(b.end) {
+                    if tokens[k].text == tok.text { depth += 1 }
+                    if tokens[k].text == close { depth -= 1 }
+                    if depth == 0 {
+                        through = std.num.max(through, tokens[k].span.end)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    total
+}

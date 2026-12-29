@@ -1,0 +1,233 @@
+namespace sweep
+
+// --- Trailing comma shared logic -------------------------------------------
+
+priv fn stylemethods_items_in(
+    tokens: [sweep.mainspring.Token], sig: [u64], open_sig: u64, close_sig: u64
+) -> Vec<(u64, u64)> {
+    let items: Vec<(u64, u64)> = []
+    if close_sig <= open_sig + 1 { return items }
+    let seg_start = open_sig + 1
+    let j = open_sig + 1
+    let depth: u64 = 0
+    while j < close_sig {
+        let t = tokens[sig[j]].text
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        if t == "," && depth == 0 {
+            if j > seg_start {
+                items.push((tokens[sig[seg_start]].span.start, tokens[sig[j - 1]].span.end))
+            }
+            seg_start = j + 1
+        }
+        j += 1
+    }
+    if seg_start < close_sig {
+        items.push((tokens[sig[seg_start]].span.start, tokens[sig[close_sig - 1]].span.end))
+    }
+    items
+}
+
+priv fn stylemethods_begins_its_line(source: str, starts: [u64], pos: u64) -> bool {
+    let line = stylemethods_line_of(starts, pos)
+    if line == 0 { return false }
+    let at = starts[line - 1]
+    while at < pos && at < source.len() {
+        let b = source.byte(at)
+        if b != ' ' && b != '\t' { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn stylemethods_last_item_precedes_newline(source: str, last_end: u64, node_end: u64) -> bool {
+    if last_end >= node_end || node_end > source.len() { return false }
+    let at = last_end
+    if at < node_end && source.byte(at) == ',' { at += 1 }
+    while at < node_end {
+        let b = source.byte(at)
+        if b == '\n' { return true }
+        if b == ' ' || b == '\t' || b == '\r' { at += 1; continue }
+        if b == '#' {
+            // Line comment: scan to newline.
+            while at < node_end && source.byte(at) != '\n' { at += 1 }
+            if at < node_end && source.byte(at) == '\n' { return true }
+            return false
+        }
+        return false
+    }
+    false
+}
+
+priv fn stylemethods_trailing_comma_check(
+    ctx: RuleContext, mut out: Vec<Diagnostic>,
+    code: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    open_sig: u64, close_sig: u64, is_call: bool, selector_line: u64,
+    kind_name: str, unit_singular: str, unit_multiline: str
+) {
+    let source = ctx.source
+    let sig = scan.sig
+    let items = stylemethods_items_in(tokens, sig, open_sig, close_sig)
+    if items.is_empty() { return }
+    let style = ctx.option(code, "EnforcedStyleForMultiline", "no_comma")
+    let open_line = scan.lines[open_sig]
+    let close_line = scan.lines[close_sig]
+    let node_end = tokens[sig[close_sig]].span.end
+    let close_start = tokens[sig[close_sig]].span.start
+    let trailing = tokens[sig[close_sig - 1]].text == ","
+    let last_item = items[items.len() - 1]
+    let last_item_end = last_item.1
+    // Multiline determination with allowed single-argument exception.
+    let mut_multi = open_line != close_line
+    if mut_multi && items.len() == 1 && !stylemethods_begins_its_line(source, scan.line_starts, close_start) {
+        mut_multi = false
+    }
+    let last_sig = stylemethods_sig_of_byte(scan, tokens, last_item_end - 1)
+    let last_line = scan.lines[last_sig]
+    let method_name_args_same = if !is_call || close_line != last_line {
+        false
+    } else {
+        let first = stylemethods_sig_of_byte(scan, tokens, last_item.0)
+        selector_line == last_line || (tokens[sig[first]].text == "{" && scan.pair[first] == last_sig)
+    }
+    let no_elements_same = true
+    let prev_last_line = 0
+    let prev_set = false
+    for item in items {
+        let first_sig = stylemethods_sig_of_byte(scan, tokens, item.0)
+        let item_last_sig = stylemethods_sig_of_byte(scan, tokens, item.1 - 1)
+        let item_first_line = scan.lines[first_sig]
+        if prev_set && prev_last_line == item_first_line { no_elements_same = false }
+        prev_last_line = scan.lines[item_last_sig]
+        prev_set = true
+    }
+    if prev_set && prev_last_line == close_line { no_elements_same = false }
+    let precedes_newline = stylemethods_last_item_precedes_newline(source, last_item_end, node_end)
+    let should_have = if style == "comma" {
+        mut_multi && no_elements_same
+    } else if style == "consistent_comma" {
+        mut_multi && !method_name_args_same
+    } else if style == "diff_comma" {
+        mut_multi && precedes_newline
+    } else { false }
+    let extra = if style == "comma" {
+        ", unless each item is on its own line"
+    } else if style == "consistent_comma" {
+        ", unless items are split onto multiple lines"
+    } else if style == "diff_comma" {
+        ", unless that item immediately precedes a newline"
+    } else { "" }
+    if trailing {
+        if !should_have {
+            let comma_sig = close_sig - 1
+            let comma = tokens[sig[comma_sig]]
+            let msg = "Avoid comma after the last ${kind_name}${extra}."
+            out.push(Diagnostic.fix(code, msg, comma.span.start, comma.span.end, ""))
+        }
+        return
+    }
+    if !should_have { return }
+    // Do not add a comma after block pass or forwarded arguments.
+    let first_item_sig = stylemethods_sig_of_byte(scan, tokens, last_item.0)
+    let ft = tokens[sig[first_item_sig]].text
+    if ft == "&" || ft == "..." { return }
+    // Offense spans the last non-blank line of the last item.
+    let item_src = source[last_item.0..last_item_end].clone()
+    let mut_ix: u64 = 0
+    let scan_at: u64 = 0
+    let last_nl: u64 = 0
+    let have_nl = false
+    while scan_at < item_src.len() {
+        if item_src.byte(scan_at) == '\n' {
+            have_nl = true
+            last_nl = scan_at
+        }
+        scan_at += 1
+    }
+    if have_nl { mut_ix = last_nl + 1 }
+    while mut_ix < item_src.len() && stylemethods_is_space_byte(item_src.byte(mut_ix)) {
+        mut_ix += 1
+    }
+    let range_start = last_item.0 + mut_ix
+    let msg = "Put a comma after the last ${unit_multiline}."
+    out.push(Diagnostic.edit(code, msg, range_start, last_item_end,
+                             last_item_end, last_item_end, ","))
+}
+
+priv fn check_stylemethods_trailing_comma_in_arguments(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrailingCommaInArguments"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let sig = scan.sig
+    for call in ctx.syntax.calls {
+        if call.arguments.is_empty() { continue }
+        let include = (call.parenthesized && (call.kind is .Send || call.kind is .SafeSend || call.kind is .Bare))
+            || call.kind is .Index
+        if !include { continue }
+        if call.span.end == 0 || call.span.end > source.len() { continue }
+        let close_sig = stylemethods_sig_of_byte(scan, tokens, call.span.end - 1)
+        if close_sig >= sig.len() { continue }
+        let close_tok = tokens[sig[close_sig]]
+        if close_tok.span.end != call.span.end { continue }
+        if close_tok.text != ")" && close_tok.text != "]" { continue }
+        let open_sig = scan.pair[close_sig]
+        if open_sig == std.u64.MAX || open_sig >= close_sig { continue }
+        let open_tok = tokens[sig[open_sig]]
+        if open_tok.text != "(" && open_tok.text != "[" { continue }
+        let sel_sig = stylemethods_sig_of_byte(scan, tokens, call.selector.start)
+        if sel_sig < sig.len() && tokens[sig[sel_sig]].kind is .Keyword && tokens[sig[sel_sig]].text == "super" { continue }
+        let selector_line = if sel_sig < sig.len() { scan.lines[sel_sig] } else { scan.lines[open_sig] }
+        stylemethods_trailing_comma_check(ctx, mut out, code, tokens, scan,
+            open_sig, close_sig, true, selector_line,
+            "parameter of a method call", "parameter of a method call",
+            "parameter of a multiline method call")
+    }
+}
+
+priv fn check_stylemethods_trailing_comma_in_array_literal(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrailingCommaInArrayLiteral"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    let sig = scan.sig
+    let open: u64 = 0
+    while open < sig.len() {
+        let tok = tokens[sig[open]]
+        if tok.text != "[" { open += 1; continue }
+        let close = scan.pair[open]
+        if close == std.u64.MAX || close <= open { open += 1; continue }
+        // Skip index calls (`object[...]`) and definitions.
+        let mut_is_index = false
+        if open > 0 {
+            let prev = tokens[sig[open - 1]]
+            if prev.span.end == tok.span.start
+                && (prev.kind is .Identifier || prev.kind is .Keyword
+                    || prev.text == ")" || prev.text == "]" || prev.text == "}") {
+                mut_is_index = true
+            }
+        }
+        if mut_is_index { open += 1; continue }
+        stylemethods_trailing_comma_check(ctx, mut out, code, tokens, scan,
+            open, close, false, 0,
+            "item of an array", "item of an array", "item of a multiline array")
+        open += 1
+    }
+}
+
+priv fn check_stylemethods_trailing_comma_in_hash_literal(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrailingCommaInHashLiteral"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let scan = stylemethods_scan(source, tokens)
+    for idx in stylemethods_regions_of(scan, .Hash) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX { continue }
+        stylemethods_trailing_comma_check(ctx, mut out, code, tokens, scan,
+            r.open, r.close, false, 0,
+            "item of a hash", "item of a hash", "item of a multiline hash")
+    }
+}

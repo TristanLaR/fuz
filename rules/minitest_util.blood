@@ -1,0 +1,928 @@
+namespace sweep
+
+// Shared syntax helpers for the Minitest plugin cops. Everything here reads
+// Mainspring's call, definition, body and token sites; no separate parser.
+
+@derive(Copy)
+priv struct MinitestCase {
+    is_block: bool
+    def_index: u64
+    call_index: u64
+}
+
+@derive(Copy)
+priv struct MinitestLocation {
+    body: u64
+    statement: u64
+}
+
+priv fn minitest_span_contains(outer: sweep.mainspring.Span, inner: sweep.mainspring.Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+priv fn minitest_offset_in(span: sweep.mainspring.Span, off: u64) -> bool {
+    off >= span.start && off < span.end
+}
+
+priv fn minitest_call_full(call: sweep.mainspring.CallSite) -> sweep.mainspring.Span {
+    if call.block is .Some(b) { sweep.mainspring.Span { start: call.span.start, end: b.end } }
+    else { call.span }
+}
+
+priv fn minitest_call_full_at(ctx: RuleContext, ci: u64) -> sweep.mainspring.Span {
+    minitest_call_full(ctx.syntax.calls[ci])
+}
+
+priv fn minitest_call_name(ctx: RuleContext, ci: u64) -> str {
+    ctx.text(ctx.syntax.calls[ci].selector).to_owned()
+}
+
+priv fn minitest_call_at_span(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let full = minitest_call_full_at(ctx, i)
+        if full.start == span.start && full.end == span.end { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_calls_in(ctx: RuleContext, span: sweep.mainspring.Span) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let full = minitest_call_full_at(ctx, i)
+        if full.start >= span.start && full.end <= span.end { out.push(i) }
+        i += 1
+    }
+    let a: u64 = 1
+    while a < out.len() {
+        let v = out[a]
+        let vs = minitest_call_full_at(ctx, v).start
+        let ve = minitest_call_full_at(ctx, v).end
+        let b = a
+        while b > 0 {
+            let u = out[b - 1]
+            let us = minitest_call_full_at(ctx, u).start
+            let ue = minitest_call_full_at(ctx, u).end
+            if us > vs || (us == vs && ue < ve) {
+                out[b] = u
+                out[b - 1] = v
+                b -= 1
+            } else { break }
+        }
+        a += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Definitions and class/test discovery
+// ---------------------------------------------------------------------------
+
+priv fn minitest_def_name(ctx: RuleContext, di: u64) -> str {
+    ctx.text(ctx.syntax.definitions[di].name).to_owned()
+}
+
+priv fn minitest_def_is_method_node(ctx: RuleContext, di: u64) -> bool {
+    let d = ctx.syntax.definitions[di]
+    d.kind is .Method && d.receiver.is_none()
+}
+
+priv fn minitest_def_no_args(ctx: RuleContext, di: u64) -> bool {
+    let params = ctx.syntax.definitions[di].parameters
+    match params {
+        .None => true,
+        .Some(span) => {
+            let first = ctx.syntax.token_at(span.start)
+            let stop = ctx.syntax.token_at(span.end)
+            let i = first
+            while i < stop && i < ctx.syntax.tokens.len() {
+                let t = ctx.syntax.tokens[i]
+                if !(t.kind is .Whitespace | .Newline | .Comment | .Data | .Eof) {
+                    if t.text != "(" && t.text != ")" && t.text != "," { return false }
+                }
+                i += 1
+            }
+            true
+        },
+    }
+}
+
+priv fn minitest_test_class(ctx: RuleContext, di: u64) -> bool {
+    let d = ctx.syntax.definitions[di]
+    if !(d.kind is .Class) { return false }
+    if d.superclass.is_none() { return false }
+    minitest_def_name(ctx, di).ends_with("Test")
+}
+
+priv fn minitest_has_test_class(ctx: RuleContext) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.definitions.len() {
+        if minitest_test_class(ctx, i) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn minitest_enclosing_class(ctx: RuleContext, off: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_start: u64 = 0
+    let i: u64 = 0
+    while i < ctx.syntax.definitions.len() {
+        let d = ctx.syntax.definitions[i]
+        if d.kind is .Class && off >= d.span.start && off < d.span.end {
+            if best.is_none() || d.span.start >= best_start {
+                best = .Some(i)
+                best_start = d.span.start
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn minitest_body_for_opener(ctx: RuleContext, start: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.opener.start == start && b.primary == i { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_block_body(ctx: RuleContext, ci: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.block_call is .Some(c) {
+            if c == ci && b.primary == i { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_call_attached_block_body(ctx: RuleContext, ci: u64) -> Option<u64> {
+    let call = ctx.syntax.calls[ci]
+    if call.block is .Some(_) { return minitest_block_body(ctx, ci) }
+    // Ruby's do-end block after a command argument belongs to the command,
+    // while Mainspring can attach it to the final argument call.
+    let outer_end = call.span.end
+    let j: u64 = 0
+    while j < ctx.syntax.calls.len() {
+        if j != ci {
+            let c2 = ctx.syntax.calls[j]
+            if c2.block is .Some(b2) {
+                let full = minitest_call_full(c2)
+                if full.end == outer_end && full.start >= call.span.start {
+                    let oi = ctx.syntax.token_at(b2.start)
+                    if oi < ctx.syntax.tokens.len() && ctx.syntax.tokens[oi].text == "do" {
+                        if minitest_block_body(ctx, j) is .Some(bi) { return .Some(bi) }
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn minitest_call_has_block(ctx: RuleContext, ci: u64) -> bool {
+    ctx.syntax.calls[ci].block.is_some() || minitest_call_attached_block_body(ctx, ci) is .Some(_)
+}
+
+priv fn minitest_call_full_with_block(ctx: RuleContext, ci: u64) -> sweep.mainspring.Span {
+    let call = ctx.syntax.calls[ci]
+    if call.block is .Some(b) { sweep.mainspring.Span { start: call.span.start, end: b.end } }
+    else { call.span }
+}
+
+priv fn minitest_branch_bodies(ctx: RuleContext, primary: u64) -> Vec<u64> {
+    let out: Vec<u64> = [primary]
+    let next = ctx.syntax.bodies[primary].next_branch
+    while next is .Some(n) {
+        out.push(n)
+        next = ctx.syntax.bodies[n].next_branch
+    }
+    out
+}
+
+priv fn minitest_body_header_text(ctx: RuleContext, bi: u64) -> str {
+    ctx.text(ctx.syntax.bodies[bi].header).to_owned()
+}
+
+priv fn minitest_body_closing_end(ctx: RuleContext, bi: u64) -> u64 {
+    let closing = ctx.syntax.bodies[bi].closing
+    let ti = ctx.syntax.token_at(closing.start)
+    if ti < ctx.syntax.tokens.len() && ctx.syntax.tokens[ti].span.start == closing.start {
+        return ctx.syntax.tokens[ti].span.end
+    }
+    closing.end
+}
+
+priv fn minitest_group_end(ctx: RuleContext, primary: u64) -> u64 {
+    let last = primary
+    let next = ctx.syntax.bodies[last].next_branch
+    while next is .Some(n) {
+        last = n
+        next = ctx.syntax.bodies[last].next_branch
+    }
+    minitest_body_closing_end(ctx, last)
+}
+
+priv fn minitest_def_body(ctx: RuleContext, di: u64) -> Option<u64> {
+    minitest_body_for_opener(ctx, ctx.syntax.definitions[di].span.start)
+}
+
+priv fn minitest_def_location(ctx: RuleContext, di: u64) -> Option<MinitestLocation> {
+    let span = ctx.syntax.definitions[di].span
+    let bi: u64 = 0
+    while bi < ctx.syntax.bodies.len() {
+        let stmts = ctx.syntax.bodies[bi].statements
+        let si: u64 = 0
+        while si < stmts.len() {
+            let e = stmts[si].expression
+            if e.start == span.start && e.end == span.end {
+                return .Some(MinitestLocation { body: bi, statement: si })
+            }
+            si += 1
+        }
+        bi += 1
+    }
+    .None
+}
+
+priv fn minitest_class_direct_defs(ctx: RuleContext, class_di: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let class_span = ctx.syntax.definitions[class_di].span
+    let body_id = minitest_def_body(ctx, class_di) ?? return out
+    let stmts = ctx.syntax.bodies[body_id].statements
+    if stmts.len() == 1 {
+        let expr = stmts[0].expression
+        let di: u64 = 0
+        while di < ctx.syntax.definitions.len() {
+            if minitest_def_is_method_node(ctx, di) {
+                let sp = ctx.syntax.definitions[di].span
+                if sp.start == expr.start && sp.end == expr.end { out.push(di) }
+            }
+            di += 1
+        }
+        if !out.is_empty() { return out }
+        // A sole compound expression can directly contain def children, as in
+        // `private def test_x; end` or a single-branch conditional.
+        if minitest_call_at_span(ctx, expr) is .Some(ci) {
+            let call = ctx.syntax.calls[ci]
+            let ai: u64 = 0
+            while ai < call.arguments.len() {
+                let arg = call.arguments[ai]
+                let di2: u64 = 0
+                while di2 < ctx.syntax.definitions.len() {
+                    if minitest_def_is_method_node(ctx, di2) {
+                        let sp = ctx.syntax.definitions[di2].span
+                        if sp.start == arg.start && sp.end == arg.end { out.push(di2) }
+                    }
+                    di2 += 1
+                }
+                ai += 1
+            }
+        }
+        return out
+    }
+    let si: u64 = 0
+    while si < stmts.len() {
+        let expr = stmts[si].expression
+        let di: u64 = 0
+        while di < ctx.syntax.definitions.len() {
+            if minitest_def_is_method_node(ctx, di) {
+                let sp = ctx.syntax.definitions[di].span
+                if sp.start == expr.start && sp.end == expr.end { out.push(di) }
+            }
+            di += 1
+        }
+        si += 1
+    }
+    // Keep the class's own body span reference used above alive.
+    let _ = class_span
+    out
+}
+
+priv fn minitest_call_in_method_def(ctx: RuleContext, ci: u64) -> bool {
+    let full = minitest_call_full_at(ctx, ci)
+    let i: u64 = 0
+    while i < ctx.syntax.definitions.len() {
+        let d = ctx.syntax.definitions[i]
+        if d.kind is .Method && full.start >= d.span.start && full.end <= d.span.end { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn minitest_test_block_indices(ctx: RuleContext, class_di: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let class_span = ctx.syntax.definitions[class_di].span
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if call.block.is_some() {
+            let name = ctx.text(call.selector)
+            if name == "test" || name == "it" {
+                let full = minitest_call_full(call)
+                if full.start >= class_span.start && full.end <= class_span.end
+                    && !minitest_call_in_method_def(ctx, i) {
+                    out.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    // Source order.
+    let a: u64 = 1
+    while a < out.len() {
+        let v = out[a]
+        let vs = minitest_call_full_at(ctx, v).start
+        let b = a
+        while b > 0 {
+            let u = out[b - 1]
+            if minitest_call_full_at(ctx, u).start > vs {
+                out[b] = u
+                out[b - 1] = v
+                b -= 1
+            } else { break }
+        }
+        a += 1
+    }
+    out
+}
+
+priv fn minitest_visibility_name(name: str) -> bool {
+    name == "private" || name == "protected" || name == "public"
+}
+
+priv fn minitest_def_inline_visibility(ctx: RuleContext, di: u64) -> Option<str> {
+    let span = ctx.syntax.definitions[di].span
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if call.receiver.is_none() {
+            let name = ctx.text(call.selector).to_owned()
+            if minitest_visibility_name(name) && call.arguments.len() == 1 {
+                let arg = call.arguments[0]
+                if arg.start == span.start && arg.end == span.end { return .Some(name.clone()) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_def_inline_non_public_modifier(ctx: RuleContext, di: u64) -> bool {
+    let span = ctx.syntax.definitions[di].span
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if call.receiver.is_none() && call.arguments.len() == 1 {
+            let name = ctx.text(call.selector)
+            if (name == "private" || name == "protected" || name == "private_class_method") {
+                let arg = call.arguments[0]
+                if arg.start == span.start && arg.end == span.end { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn minitest_symbol_arg_matches(ctx: RuleContext, span: sweep.mainspring.Span, want: str) -> bool {
+    let first = ctx.syntax.token_at(span.start)
+    let stop = ctx.syntax.token_at(span.end)
+    let i = first
+    while i < stop && i < ctx.syntax.tokens.len() {
+        let t = ctx.syntax.tokens[i]
+        if t.kind is .Symbol && t.value == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn minitest_call_is_visibility_block(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Option<str> {
+    if call.receiver.is_none() && call.arguments.is_empty() && call.block.is_none() {
+        let name = ctx.text(call.selector)
+        if minitest_visibility_name(name) { return .Some(name.to_owned()) }
+    }
+    .None
+}
+
+priv fn minitest_def_visibility(ctx: RuleContext, di: u64) -> str {
+    let inline = minitest_def_inline_visibility(ctx, di)
+    if inline is .Some(v) { return v }
+    let loc = minitest_def_location(ctx, di)
+    if loc is .Some(l) {
+        let stmts = ctx.syntax.bodies[l.body].statements
+        let name = minitest_def_name(ctx, di)
+        // Inline method-name visibility applies after the def; the furthest
+        // matching declaration wins (right_siblings.reverse.find).
+        let j = stmts.len()
+        while j > l.statement + 1 {
+            j -= 1
+            let expr = stmts[j].expression
+            match minitest_call_at_span(ctx, expr) {
+                .Some(ci) => {
+                    let call = ctx.syntax.calls[ci]
+                    if call.receiver.is_none() {
+                        let sel = ctx.text(call.selector)
+                        if minitest_visibility_name(sel) {
+                            let ai: u64 = 0
+                            while ai < call.arguments.len() {
+                                if minitest_symbol_arg_matches(ctx, call.arguments[ai], name) {
+                                    return sel.to_owned()
+                                }
+                                ai += 1
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        // Nearest preceding no-argument visibility statement.
+        let k = l.statement
+        while k > 0 {
+            k -= 1
+            let expr = stmts[k].expression
+            match minitest_call_at_span(ctx, expr) {
+                .Some(ci) => {
+                    if minitest_call_is_visibility_block(ctx, ctx.syntax.calls[ci]) is .Some(v) {
+                        return v
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    "public"
+}
+
+priv fn minitest_def_non_public(ctx: RuleContext, di: u64) -> bool {
+    if minitest_def_inline_non_public_modifier(ctx, di) { return true }
+    minitest_def_visibility(ctx, di) != "public"
+}
+
+priv fn minitest_test_method_def(ctx: RuleContext, di: u64, visibility_check: bool) -> bool {
+    if !minitest_def_is_method_node(ctx, di) { return false }
+    if !minitest_def_name(ctx, di).starts_with("test_") { return false }
+    if !minitest_def_no_args(ctx, di) { return false }
+    if visibility_check && minitest_def_non_public(ctx, di) { return false }
+    true
+}
+
+priv fn minitest_test_cases(ctx: RuleContext, class_di: u64, visibility_check: bool) -> Vec<MinitestCase> {
+    let out: Vec<MinitestCase> = []
+    let defs = minitest_class_direct_defs(ctx, class_di)
+    let i: u64 = 0
+    while i < defs.len() {
+        if minitest_test_method_def(ctx, defs[i], visibility_check) {
+            out.push(MinitestCase { is_block: false, def_index: defs[i], call_index: 0 })
+        }
+        i += 1
+    }
+    let blocks = minitest_test_block_indices(ctx, class_di)
+    let j: u64 = 0
+    while j < blocks.len() {
+        out.push(MinitestCase { is_block: true, def_index: 0, call_index: blocks[j] })
+        j += 1
+    }
+    out
+}
+
+priv fn minitest_case_span(ctx: RuleContext, tc: MinitestCase) -> sweep.mainspring.Span {
+    if tc.is_block { minitest_call_full_at(ctx, tc.call_index) }
+    else { ctx.syntax.definitions[tc.def_index].span }
+}
+
+// ---------------------------------------------------------------------------
+// Assertion recognition
+// ---------------------------------------------------------------------------
+
+priv fn minitest_is_matcher(name: str) -> bool {
+    match name {
+        "must_be_empty" | "must_equal" | "must_be_close_to" | "must_be_within_delta"
+        | "must_be_within_epsilon" | "must_include" | "must_be_instance_of" | "must_be_kind_of"
+        | "must_match" | "must_be_nil" | "must_be" | "must_respond_to" | "must_be_same_as"
+        | "path_must_exist" | "path_wont_exist" | "wont_be_empty" | "wont_equal"
+        | "wont_be_close_to" | "wont_be_within_delta" | "wont_be_within_epsilon" | "wont_include"
+        | "wont_be_instance_of" | "wont_be_kind_of" | "wont_match" | "wont_be_nil" | "wont_be"
+        | "wont_respond_to" | "wont_be_same_as" | "must_output" | "must_pattern_match"
+        | "must_raise" | "must_be_silent" | "must_throw" | "wont_pattern_match" => true,
+        _ => false,
+    }
+}
+
+priv fn minitest_is_block_matcher(name: str) -> bool {
+    match name {
+        "must_output" | "must_pattern_match" | "must_raise" | "must_be_silent"
+        | "must_throw" | "wont_pattern_match" => true,
+        _ => false,
+    }
+}
+
+priv fn minitest_assertion_call(ctx: RuleContext, ci: u64) -> bool {
+    let call = ctx.syntax.calls[ci]
+    let name = ctx.text(call.selector)
+    if call.receiver.is_none() && (name.starts_with("assert") || name.starts_with("refute")) {
+        return true
+    }
+    if name == "flunk" { return true }
+    minitest_is_matcher(name)
+}
+
+priv fn minitest_assertions_count_span(ctx: RuleContext, span: sweep.mainspring.Span) -> u64 {
+    let count: u64 = 0
+    let cs = minitest_calls_in(ctx, span)
+    for ci in cs {
+        if minitest_assertion_call(ctx, ci) { count += 1 }
+    }
+    count
+}
+
+// Shallow `assertions(def_node)` equivalent from MinitestExplorationHelpers:
+// direct send children of a single statement body, or direct send statements
+// of a begin body.
+priv fn minitest_assertions_shallow(ctx: RuleContext, di: u64) -> bool {
+    let def_span = ctx.syntax.definitions[di].span
+    let body_id = minitest_def_body(ctx, di)
+    if body_id is .Some(bi) {
+        let stmts = ctx.syntax.bodies[bi].statements
+        if stmts.is_empty() { return false }
+        if stmts.len() == 1 {
+            let st = stmts[0]
+            if st.span.end != st.expression.end || st.repeated { return false }
+            if minitest_call_at_span(ctx, st.expression) is .Some(ci) {
+                // A block node's direct send child is the block's send.
+                return minitest_assertion_call(ctx, ci)
+            }
+            return false
+        }
+        let i: u64 = 0
+        while i < stmts.len() {
+            let st = stmts[i]
+            if st.span.end == st.expression.end && !st.repeated {
+                if minitest_call_at_span(ctx, st.expression) is .Some(ci) {
+                    let call = ctx.syntax.calls[ci]
+                    if call.block.is_none() && minitest_assertion_call(ctx, ci) { return true }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+    // Endless method body: the expression after `=`.
+    let cs = minitest_calls_in(ctx, def_span)
+    let i: u64 = 0
+    while i < cs.len() {
+        let full = minitest_call_full_at(ctx, cs[i])
+        if full.start >= ctx.syntax.definitions[di].name.end && full.end <= def_span.end {
+            if minitest_assertion_call(ctx, cs[i]) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Token, line and literal helpers
+// ---------------------------------------------------------------------------
+
+priv fn minitest_line_start(source: str, off: u64) -> u64 {
+    let i = std.num.min(off, source.len())
+    while i > 0 && source.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+priv fn minitest_whole_lines_end(source: str, span: sweep.mainspring.Span) -> u64 {
+    let n = source.len()
+    if n == 0 { return 0 }
+    let last = if span.end > span.start { span.end - 1 } else { span.end }
+    let i = std.num.min(last, n - 1)
+    while i < n && source.byte(i) != '\n' { i += 1 }
+    if i < n { i + 1 } else { n }
+}
+
+priv fn minitest_line_number(source: str, off: u64) -> u64 {
+    let line: u64 = 1
+    let i: u64 = 0
+    let limit = std.num.min(off, source.len())
+    while i < limit {
+        if source.byte(i) == '\n' { line += 1 }
+        i += 1
+    }
+    line
+}
+
+priv fn minitest_basename(path: str) -> str {
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < path.len() {
+        if path.byte(at) == '/' || path.byte(at) == '\\' { last = at + 1 }
+        at += 1
+    }
+    path[last..].clone()
+}
+
+priv fn minitest_sig_tokens_in(ctx: RuleContext, span: sweep.mainspring.Span) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let first = ctx.syntax.token_at(span.start)
+    let stop = ctx.syntax.token_at(span.end)
+    let i = first
+    while i < stop && i < ctx.syntax.tokens.len() {
+        let t = ctx.syntax.tokens[i]
+        if !(t.kind is .Whitespace | .Newline | .Comment | .Data | .Eof) { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+priv fn minitest_trimmed(ctx: RuleContext, span: sweep.mainspring.Span) -> str {
+    ctx.text(span).trim().clone()
+}
+
+priv fn minitest_token_text_at(ctx: RuleContext, idx: u64) -> str {
+    ctx.syntax.tokens[idx].text.clone()
+}
+
+priv fn minitest_token_is(ctx: RuleContext, idx: u64, text: str) -> bool {
+    idx < ctx.syntax.tokens.len() && ctx.syntax.tokens[idx].text == text
+}
+
+priv fn minitest_is_empty_string_arg(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.len() != 1 { return false }
+    let t = ctx.syntax.tokens[toks[0]]
+    t.kind is .String && !t.dynamic && t.value.is_empty()
+}
+
+priv fn minitest_is_nil_arg(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.len() != 1 { return false }
+    let t = ctx.syntax.tokens[toks[0]]
+    t.text == "nil"
+}
+
+priv fn minitest_arg_is_implicit_hash_pair(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.is_empty() { return false }
+    if ctx.syntax.tokens[toks[0]].text == "**" { return true }
+    if toks.len() >= 2 {
+        let a = ctx.syntax.tokens[toks[0]]
+        let b = ctx.syntax.tokens[toks[1]]
+        if b.text == ":" && a.span.end == b.span.start {
+            if a.kind is .Identifier || a.kind is .String || a.kind is .Keyword { return true }
+        }
+        if b.text == "=>" { return true }
+    }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < toks.len() {
+        let text = ctx.syntax.tokens[toks[i]].text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && text == "=>" { return true }
+        i += 1
+    }
+    false
+}
+
+// Recursive basic literal check matching RuboCop's recursive_basic_literal?.
+priv fn minitest_token_literal_operand(ctx: RuleContext, tok: u64) -> bool {
+    let t = ctx.syntax.tokens[tok]
+    match t.kind {
+        .Number | .Symbol => true,
+        .String => {
+            if !t.dynamic { return true }
+            let text = t.text
+            // Regexps, percent literals and heredocs are composite literal
+            // nodes whose children are literal text or interpolations.
+            text.starts_with("/") || text.starts_with("%") || text.starts_with("<<")
+        },
+        _ => {
+            t.text == "true" || t.text == "false" || t.text == "nil"
+                || t.text == "__FILE__" || t.text == "__LINE__" || t.text == "__ENCODING__"
+        },
+    }
+}
+
+priv fn minitest_recursive_basic_literal(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.is_empty() { return false }
+    // Strip surrounding parentheses (begin node).
+    let lo: u64 = 0
+    let hi = toks.len()
+    while lo + 1 < hi && ctx.syntax.tokens[toks[lo]].text == "(" && ctx.syntax.tokens[toks[hi - 1]].text == ")" {
+        lo += 1
+        hi -= 1
+    }
+    if lo >= hi { return false }
+    // Unary sign on a number.
+    if hi == lo + 2 {
+        let a = ctx.syntax.tokens[toks[lo]]
+        let b = ctx.syntax.tokens[toks[lo + 1]]
+        if (a.text == "-" || a.text == "+") && b.kind is .Number && a.span.end == b.span.start { return true }
+    }
+    if hi == lo + 1 { return minitest_token_literal_operand(ctx, toks[lo]) }
+    // Implicit hash argument (labels or hash rockets) is a hash literal node.
+    if minitest_arg_is_implicit_hash_pair(ctx, span) {
+        return minitest_literal_sequence(ctx, toks, lo, hi)
+    }
+    // Parenthesized expression with operators: recurse for simple binary ops.
+    let direct = minitest_recursive_literal_tokens(ctx, toks, lo, hi)
+    direct
+}
+
+priv fn minitest_recursive_literal_tokens(ctx: RuleContext, toks: Vec<u64>, lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    if hi == lo + 1 { return minitest_token_literal_operand(ctx, toks[lo]) }
+    if hi == lo + 2 {
+        let a = ctx.syntax.tokens[toks[lo]]
+        let b = ctx.syntax.tokens[toks[lo + 1]]
+        if (a.text == "-" || a.text == "+") && b.kind is .Number && a.span.end == b.span.start { return true }
+    }
+    let first = ctx.syntax.tokens[toks[lo]]
+    let last = ctx.syntax.tokens[toks[hi - 1]]
+    // Array or hash literal.
+    if first.text == "[" && last.text == "]" && minitest_matching_close(ctx, toks[lo]) == .Some(toks[hi - 1]) {
+        let part = lo + 1
+        let end = hi - 1
+        return minitest_literal_sequence(ctx, toks, part, end)
+    }
+    if first.text == "{" && last.text == "}" && minitest_matching_close(ctx, toks[lo]) == .Some(toks[hi - 1]) {
+        let part = lo + 1
+        let end = hi - 1
+        return minitest_literal_sequence(ctx, toks, part, end)
+    }
+    // Word/symbol array literal is a single dynamic string token in Mainspring.
+    if first.kind is .String && hi == lo + 1 {
+        let text = first.text
+        if text.starts_with("%w") || text.starts_with("%W") || text.starts_with("%i")
+            || text.starts_with("%I") { return true }
+    }
+    // Simple binary literal expression: operand OP operand (and/or too).
+    let op_pos = minitest_top_level_operator(ctx, toks, lo, hi)
+    if op_pos is .Some(op) {
+        let op_text = ctx.syntax.tokens[toks[op]].text
+        let ok_op = match op_text {
+            "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!=" | "===" | "=~" | "!~"
+            | "<" | ">" | "<=" | ">=" | "<=>" | "&" | "|" | "^" | "<<" | ">>"
+            | "and" | "or" => true,
+            _ => false,
+        }
+        if !ok_op { return false }
+        if op == lo || op + 1 >= hi { return false }
+        return minitest_recursive_literal_tokens(ctx, toks, lo, op)
+            && minitest_recursive_literal_tokens(ctx, toks, op + 1, hi)
+    }
+    if first.text == "!" && hi == lo + 2 {
+        return minitest_recursive_literal_tokens(ctx, toks, lo + 1, hi)
+    }
+    false
+}
+
+priv fn minitest_literal_sequence(ctx: RuleContext, toks: Vec<u64>, lo: u64, hi: u64) -> bool {
+    if lo >= hi { return true }
+    let start = lo
+    let depth: u64 = 0
+    let i = lo
+    while i <= hi {
+        let at_end = i == hi
+        if !at_end {
+            let text = ctx.syntax.tokens[toks[i]].text
+            if text == "(" || text == "[" || text == "{" { depth += 1 }
+            else if text == ")" || text == "]" || text == "}" {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+        }
+        if at_end || (depth == 0 && ctx.syntax.tokens[toks[i]].text == ",") {
+            if i > start {
+                // Pair `label: value` or `**expr`.
+                let sub_lo = start
+                let sub_hi = i
+                let pair = minitest_literal_pair(ctx, toks, sub_lo, sub_hi)
+                if !pair { return false }
+            } else if !at_end {
+                // trailing or duplicate comma is invalid Ruby; fail closed
+                return false
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn minitest_literal_pair(ctx: RuleContext, toks: Vec<u64>, lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let first = ctx.syntax.tokens[toks[lo]]
+    if first.text == "**" {
+        return minitest_recursive_literal_tokens(ctx, toks, lo + 1, hi)
+    }
+    if hi >= lo + 2 {
+        let second = ctx.syntax.tokens[toks[lo + 1]]
+        if second.text == ":" && first.span.end == second.span.start {
+            if hi == lo + 2 { return true }
+            return minitest_recursive_literal_tokens(ctx, toks, lo + 2, hi)
+        }
+    }
+    if hi >= lo + 3 {
+        let second = ctx.syntax.tokens[toks[lo + 1]]
+        let third = ctx.syntax.tokens[toks[lo + 2]]
+        if second.text == "=>" {
+            if hi == lo + 3 { return false }
+            return minitest_recursive_literal_tokens(ctx, toks, lo + 2, hi)
+        }
+        if second.text == "=" && third.text == ">" {
+            let start = lo + 3
+            if start >= hi { return false }
+            return minitest_recursive_literal_tokens(ctx, toks, start, hi)
+        }
+        if first.text == ":" {
+            let start = lo + 1
+            if start >= hi { return false }
+            return minitest_recursive_literal_tokens(ctx, toks, start, hi)
+        }
+    }
+    if first.text == ":" && hi >= lo + 2 {
+        if hi == lo + 2 && ctx.syntax.tokens[toks[lo + 1]].kind is .Identifier { return true }
+    }
+    minitest_recursive_literal_tokens(ctx, toks, lo, hi)
+}
+
+priv fn minitest_matching_close(ctx: RuleContext, open_tok: u64) -> Option<u64> {
+    let open_text = ctx.syntax.tokens[open_tok].text
+    let close_text = if open_text == "[" { "]" } else if open_text == "{" { "}" } else if open_text == "(" { ")" } else { "" }
+    if close_text.is_empty() { return .None }
+    let depth: u64 = 0
+    let i = open_tok
+    while i < ctx.syntax.tokens.len() {
+        let t = ctx.syntax.tokens[i]
+        if t.text == open_text { depth += 1 }
+        else if t.text == close_text {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_top_level_operator(ctx: RuleContext, toks: Vec<u64>, lo: u64, hi: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = lo
+    while i < hi {
+        let text = ctx.syntax.tokens[toks[i]].text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && i > lo && i + 1 < hi {
+            let op = match text {
+                "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!=" | "===" | "=~" | "!~"
+                | "<" | ">" | "<=" | ">=" | "<=>" | "&" | "|" | "^" | "<<" | ">>"
+                | "and" | "or" => true,
+                _ => false,
+            }
+            if op { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn minitest_empty_composite(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let t = minitest_trimmed(ctx, span)
+    if t == "[]" || t == "{}" { return true }
+    minitest_is_empty_string_arg(ctx, span)
+}
+
+priv fn minitest_is_variable_span(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.len() != 1 { return false }
+    let t = ctx.syntax.tokens[toks[0]]
+    if t.kind is .Identifier {
+        let text = t.text
+        if text.starts_with("@") || text.starts_with("$") { return true }
+        // A bare lowercase identifier is an lvar only when assigned earlier.
+        let needle = "${text} ="
+        let prefix = ctx.source[0..span.start]
+        if prefix.contains(needle) { return true }
+        return false
+    }
+    false
+}
+
+priv fn minitest_unsafe_edit(code: str, message: str, start: u64, end: u64,
+                            edit_start: u64, edit_end: u64, replacement: str) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false })
+    d
+}

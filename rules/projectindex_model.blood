@@ -1,0 +1,295 @@
+namespace sweep
+
+// File contents and syntax stay transient. The project table owns only names,
+// positional arities, inheritance edges and the relevant YARD documentation.
+@derive(Copy, Eq)
+priv struct IndexArity {
+    min: u64 = 0
+    max: u64 = 0
+    variadic: bool = false
+    keywords: bool = false
+}
+
+priv struct IndexMember {
+    deprecated: Option<str> = .None
+    shape: Option<IndexArity> = .None
+}
+
+priv struct ProjectIndex {
+    members: Map<str, IndexMember>
+    names: Map<str, Vec<str>>
+    mixins: Map<str, Vec<str>>
+    parents: Map<str, str>
+    incomplete: Set<str>
+    namespaces: Set<str>
+}
+
+priv fn new_project_index() -> ProjectIndex {
+    ProjectIndex { members: Map.new(), names: Map.new(), mixins: Map.new(), parents: Map.new(), incomplete: Set.new(), namespaces: Set.new() }
+}
+
+priv fn indexed_add_declaration(mut index: ProjectIndex, prefix: str, name: str,
+                                note: Option<str>, shape: Option<IndexArity>) {
+    let full = "$prefix$name"
+    let member = IndexMember { deprecated: note.clone(), shape }
+    if index.members.get_view(full) is .Some(previous) {
+        // Only report a deprecation or arity known for every overload.
+        if previous.shape != shape { member.shape = .None }
+        if note.is_some() { member.deprecated = previous.deprecated.clone() }
+    } else {
+        let names = index.names.get_cloned(prefix) ?? []
+        names.push(name.clone())
+        index.names.insert(prefix.clone(), move names)
+    }
+    index.members.insert(full, move member)
+}
+
+priv fn indexed_const_token(tok: sweep.mainspring.Token) -> bool {
+    tok.kind is .Identifier && !tok.text.is_empty() && std.text.is_ascii_upper(tok.text.byte(0))
+        && !tok.text.ends_with("?") && !tok.text.ends_with("!")
+}
+
+priv fn indexed_const_path(value: str) -> bool {
+    if value.is_empty() { return false }
+    let path = if value.starts_with("::") { value[2..].clone() } else { value.clone() }
+    for part in path.split("::") {
+        if part.is_empty() || !std.text.is_ascii_upper(part.byte(0)) { return false }
+        for i in 1..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b < 128 { return false }
+        }
+    }
+    true
+}
+
+priv fn indexed_qualified(owner: str, name: str) -> str {
+    if name.starts_with("::") { return name[2..].clone() }
+    if owner.is_empty() { return name.clone() }
+    "$owner::$name"
+}
+
+priv fn indexed_constant(mut index: ProjectIndex, absolute: str, note: Option<str>) {
+    let cut = absolute.rfind("::") ?? absolute.len()
+    let middle = if cut < absolute.len() { cut + 2 } else { 0 }
+    let prefix = absolute[..middle].clone()
+    indexed_add_declaration(mut index, prefix, absolute[middle..].clone(), note, .None)
+}
+
+priv fn indexed_documentation(ctx: RuleContext, start: u64) -> Option<str> {
+    let i = ctx.syntax.token_at(start)
+    let lines: u64 = 0
+    while i > 0 {
+        i -= 1
+        let token = ctx.syntax.tokens[i]
+        if token.kind is .Whitespace { continue }
+        if token.kind is .Newline {
+            lines += 1
+            if lines > 1 { break }
+            continue
+        }
+        if !(token.kind is .Comment) { break }
+        if lines != 1 { break }
+        lines = 0
+        let pos = token.text.find("@deprecated") ?? continue
+        let detail = token.text[pos + 11..].trim()
+        return .Some(detail)
+    }
+    .None
+}
+
+priv struct IndexScope {
+    owner: str = ""
+    method: str = ""
+    singleton: bool = false
+    in_class: bool = false
+    deprecated: bool = false
+    excluded: bool = false
+}
+
+priv fn indexed_scope(ctx: RuleContext, offset: u64) -> IndexScope {
+    let scope = IndexScope {}
+    for d in ctx.syntax.definitions {
+        if d.span.start >= offset { break }
+        if d.span.end <= offset { continue }
+        if d.name.start <= offset && offset < d.name.end { scope.excluded = true; continue }
+        if offset < d.name.end { continue }
+        if d.superclass is .Some(base) {
+            if offset < base.end { continue }
+        }
+        if indexed_documentation(ctx, d.span.start).is_some() { scope.deprecated = true }
+        let name = ctx.text(d.name).to_owned()
+        match d.kind {
+            .Class | .Module => {
+                scope.owner = indexed_qualified(scope.owner, name)
+                scope.in_class = d.kind is .Class
+                scope.singleton = false
+                scope.method = ""
+            },
+            .SingletonClass => {
+                if name != "self" { scope.owner = name }
+                scope.singleton = true
+            },
+            .Method => {
+                if d.receiver is .Some(receiver) {
+                    if ctx.text(receiver) != "self" { scope.owner = ctx.text(receiver).to_owned() }
+                    scope.singleton = true
+                }
+                scope.method = name
+            },
+        }
+    }
+    scope
+}
+
+priv fn indexed_method_shape(ctx: RuleContext, method: sweep.mainspring.DefinitionSite) -> Option<IndexArity> {
+    let .Some(span) = method.parameters else { return .Some(IndexArity {}) }
+    let shape = IndexArity {}
+    let start = ctx.syntax.token_at(span.start)
+    let stop = ctx.syntax.token_at(span.end)
+    if start < stop && ctx.syntax.tokens[start].text == "(" { start += 1; stop -= 1 }
+    let first = ""
+    let depth: u64 = 0
+    let optional = false
+    let keyword = false
+    let i = start
+    while i <= stop {
+        let piece = if i < stop { ctx.syntax.tokens[i].text.clone() } else { "," }
+        if i < stop && (ctx.syntax.tokens[i].kind is .Whitespace | .Newline | .Data | .Comment) {
+            i += 1
+            continue
+        }
+        i += 1
+        if piece == "," && depth == 0 {
+            if first.is_empty() { continue }
+            if first == "..." { return .None }
+            if first == "*" { shape.variadic = true }
+            else if first == "**" || keyword { shape.keywords = true }
+            else if first != "&" {
+                shape.max += 1
+                if !optional { shape.min += 1 }
+            }
+            first = ""
+            optional = false
+            keyword = false
+            continue
+        }
+        if first.is_empty() { first = piece.clone() }
+        if piece == "[" || piece == "(" || piece == "{" { depth += 1 }
+        else if piece == "]" || piece == ")" || piece == "}" {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if depth == 0 && piece == "=" { optional = true }
+        else if depth == 0 && !optional && piece == ":" { keyword = true }
+    }
+    .Some(shape)
+}
+
+// Explicit Ruby namespaces use ::, singleton members use . and instance
+// members use #. These separators cannot occur in Ruby identifier names.
+priv fn index_declarations(mut index: ProjectIndex, ctx: RuleContext) {
+    for d in ctx.syntax.definitions {
+        if d.kind is .SingletonClass { continue }
+        let scope = indexed_scope(ctx, d.span.start)
+        let name = ctx.text(d.name).to_owned()
+        let note = indexed_documentation(ctx, d.span.start)
+        if d.kind is .Method {
+            let owner = if scope.owner.is_empty() { "Object" } else { scope.owner.clone() }
+            if d.receiver is .Some(receiver) {
+                let recv = ctx.text(receiver).to_owned()
+                if recv != "self" {
+                    if !indexed_const_path(recv) { continue }
+                    owner = indexed_qualified("", recv)
+                }
+            }
+            let sep = if scope.singleton || d.receiver.is_some() { "." } else { "#" }
+            indexed_add_declaration(mut index, "$owner$sep", name, note, indexed_method_shape(ctx, d))
+            continue
+        }
+        if !indexed_const_path(name) { continue }
+        let absolute = indexed_qualified(scope.owner, name)
+        indexed_constant(mut index, absolute, note)
+        let _ = index.namespaces.insert(absolute.clone())
+        if d.superclass is .Some(parent) {
+            let base = ctx.text(parent).to_owned()
+            if indexed_const_path(base) { index.parents.insert(absolute, base) }
+            else { let _ = index.incomplete.insert(absolute) }
+        }
+    }
+    indexed_macros(mut index, ctx)
+    let tokens = ctx.syntax.tokens
+    for i in 0..tokens.len() {
+        if tokens[i].kind is .Keyword && tokens[i].text == "alias" {
+            let next = ctx.after(i)
+            if next >= tokens.len() { continue }
+            let scope = indexed_scope(ctx, tokens[i].span.start)
+            if scope.owner.is_empty() || !scope.method.is_empty() { continue }
+            let sep = if scope.singleton { "." } else { "#" }
+            let name = tokens[next].text.clone()
+            if name.starts_with(":") { name = name[1..].clone() }
+            indexed_add_declaration(mut index, "${scope.owner}$sep", name,
+                                    indexed_documentation(ctx, tokens[i].span.start), .None)
+            continue
+        }
+        if !indexed_const_token(tokens[i]) { continue }
+        let after = ctx.after(i)
+        if after >= tokens.len() || tokens[after].text != "=" { continue }
+        let start = i
+        while start > 0 {
+            let previous = ctx.before(start)
+            if previous >= start || tokens[previous].text != "::" { break }
+            let part = ctx.before(previous)
+            if part >= previous || !indexed_const_token(tokens[part]) { start = previous; break }
+            start = part
+        }
+        let offset = tokens[start].span.start
+        let scope = indexed_scope(ctx, offset)
+        let name = ctx.source[offset..tokens[i].span.end].clone()
+        if !indexed_const_path(name) { continue }
+        indexed_constant(mut index, indexed_qualified(scope.owner, name), indexed_documentation(ctx, offset))
+    }
+}
+
+// Keep references unresolved until all files, including reopenings, are indexed.
+priv fn indexed_macros(mut index: ProjectIndex, ctx: RuleContext) {
+    for call in ctx.syntax.calls {
+        let op = ctx.selector(call).to_owned()
+        let mixin = op == "include" || op == "extend"
+        if !mixin && op != "attr_reader" && op != "attr_accessor" && op != "attr_writer" &&
+            op != "attr" && op != "alias_method" { continue }
+        if !ctx.receiver(call).is_empty() && ctx.receiver(call) != "self" { continue }
+        let scope = indexed_scope(ctx, call.span.start)
+        if scope.owner.is_empty() || !scope.method.is_empty() || scope.excluded { continue }
+        let sep = if scope.singleton || op == "extend" { "." } else { "#" }
+        let prefix = "${scope.owner}$sep"
+        if mixin {
+            // Later calls take priority, but arguments in one call retain their order.
+            let edges = index.mixins.get_cloned(prefix) ?? []
+            let i = call.arguments.len()
+            while i > 0 {
+                i -= 1
+                let path = ctx.text(call.arguments[i]).to_owned()
+                if indexed_const_path(path) { edges.push(path) }
+                else { let _ = index.incomplete.insert(prefix.clone()) }
+            }
+            index.mixins.insert(prefix, move edges)
+            continue
+        }
+        let note = indexed_documentation(ctx, call.span.start)
+        for arg in call.arguments {
+            let value = ctx.text(arg).to_owned()
+            let name = if value.starts_with(":") { value[1..].clone() }
+                       else if value.len() > 2 && (value.starts_with("\"") || value.starts_with("'")) {
+                           value[1..value.len() - 1].clone()
+                       } else { break }
+            // Generated accessors and aliases shadow inherited methods without
+            // providing an explicit signature for argument checking.
+            if op != "attr_writer" {
+                indexed_add_declaration(mut index, prefix, name, note, .None)
+            }
+            if op == "attr_writer" || op == "attr_accessor" {
+                indexed_add_declaration(mut index, prefix, "$name=", .None, .None)
+            }
+            if op == "alias_method" { break }
+        }
+    }
+}

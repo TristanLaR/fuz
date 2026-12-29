@@ -1,0 +1,189 @@
+namespace sweep
+
+// A correction may cover a different span than its diagnostic. Ranges use
+// offsets into the original source, before any of the edits in this pass.
+@derive(std.Json)
+priv struct Edit {
+    start: u64
+    end: u64
+    replacement: str
+    safe: bool = true
+    // A whole statement inserted before an existing node goes outside
+    // whitespace and other changes at that node's leading edge.
+    prepend: bool = false
+    // Independent proposals can require the same prerequisite, such as a
+    // method parameter. In a batch, apply that exact change only once.
+    shared: bool = false
+    // The expression wrapped by one part of a compound change can be
+    // smaller than the range covered by the diagnostic's complete edit.
+    before: u64 = 0
+    after: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Diagnostic {
+    code: str
+    message: str
+    start: u64
+    end: u64
+    edit: Option<Edit> = .None
+    // Optional disjoint changes that together produce the edit above.
+    // Editors can still offer one replacement. In a batch, moving a method
+    // must not reserve all the unrelated lines it crosses.
+    parts: Vec<Edit> = []
+    // An insertion before a node belongs to that node. A replacement
+    // spanning the node and its following tokens would swallow the insert.
+    insertion_anchor_length: u64 = 0
+    // Insertions after nested nodes close inside out at a shared boundary.
+    append_anchor_length: u64 = 0
+    severity: str = ""
+    corrected: bool = false
+    // A generated TODO suppresses a finding without applying the cop's
+    // own edit. Keep that original proposal for machine-readable reports.
+    annotated: bool = false
+    // Some cops rewrite a group of declarations after inspecting the whole
+    // class. RuboCop does not list each constituent offense as corrected.
+    batch_only: bool = false
+    proposed: Option<Edit> = .None
+    edition: u64 = 0
+    suppressed: bool = false
+    justification: Option<str> = .None
+    // Some RuboCop ranges count expanded tabs or raw CRLFs against a
+    // normalized buffer. Keep byte ranges usable for edits and editors.
+    report_extension: u64 = 0
+    make_executable: bool = false
+}
+
+pub fn Diagnostic.new(code: str, message: str, start: u64, end: u64) -> Diagnostic {
+    Diagnostic { code: code.clone(), message: message.clone(), start, end }
+}
+
+pub fn Diagnostic.edit(code: str, message: str, start: u64, end: u64,
+                       edit_start: u64, edit_end: u64, replacement: str) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone() })
+    d
+}
+
+pub fn Diagnostic.fix(code: str, message: str, start: u64, end: u64, replacement: str) -> Diagnostic {
+    Diagnostic.edit(code, message, start, end, start, end, replacement)
+}
+
+pub fn Diagnostic.unsafe_fix(code: str, message: str, start: u64, end: u64, replacement: str) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start, end, replacement: replacement.clone(), safe: false })
+    d
+}
+
+// A rule receives immutable source, syntax and effective options. File
+// discovery, severity, directives, diagnostics and writing stay in Sweep.
+pub struct RuleContext {
+    file: str
+    source: str
+    syntax: sweep.mainspring.RubySyntax
+    fragments: Vec<sweep.mainspring.Fragment> = []
+    // A fragment has local byte offsets but shares the enclosing line's
+    // indentation and starts at its original character column.
+    fragment_column: u64 = 0
+    fragment_indent: u64 = 0
+    fragment_in_string: bool = false
+    // In RuboCop mode, a known syntax error is a fatal Lint/Syntax
+    // offense. Unsupported input always remains an incomplete check.
+    rubocop: bool = false
+    // Some cops schedule only outermost edits on autocorrection passes.
+    correcting: bool = false
+    // During a redundant-directive recheck RuboCop drops duplicate
+    // findings that were already corrected at this position.
+    annotated_locations: Vec<str> = []
+    selected: Set<str>
+    options: Map<str, Vec<str>>
+}
+
+pub fn RuleContext.enabled(ctx: RuleContext, code: str) -> bool { ctx.selected.contains(code) }
+
+pub fn RuleContext.option(ctx: RuleContext, code: str, key: str, fallback: str) -> str {
+    let .Some(values) = ctx.options.get_view("$code.$key") else { return fallback.clone() }
+    if values.is_empty() { fallback.clone() } else { values[0].clone() }
+}
+
+pub fn RuleContext.values(ctx: RuleContext, code: str, key: str) -> Vec<str> {
+    ctx.options.get_cloned("$code.$key") ?? []
+}
+
+pub fn RuleContext.number(ctx: RuleContext, code: str, key: str, fallback: u64) -> u64 {
+    std.num.parse_u64(ctx.option(code, key, "")) ?? fallback
+}
+
+pub fn RuleContext.flag(ctx: RuleContext, code: str, key: str, fallback: bool) -> bool {
+    let raw = ctx.option(code, key, "")
+    if raw.is_empty() { return fallback }
+    std.text.eq_ignore_ascii_case(raw, "true")
+}
+
+// Indices of the next/previous non-trivia token, excluding the index itself.
+// Both return tokens.len() if no such token exists.
+pub fn RuleContext.after(ctx: RuleContext, i: u64) -> u64 {
+    let n = ctx.syntax.tokens.len()
+    let j = std.num.min(i, n)
+    if j < n { j += 1 }
+    while j < n && (ctx.syntax.tokens[j].kind is .Whitespace | .Comment | .Newline | .Data) { j += 1 }
+    j
+}
+
+pub fn RuleContext.before(ctx: RuleContext, i: u64) -> u64 {
+    let n = ctx.syntax.tokens.len()
+    let j = std.num.min(i, n)
+    while j > 0 {
+        j -= 1
+        if !(ctx.syntax.tokens[j].kind is .Whitespace | .Comment | .Newline | .Data) { return j }
+    }
+    n
+}
+
+priv fn rule_test_context(source: str, codes: Vec<str>) -> RuleContext {
+    let selected: Set<str> = Set.new()
+    for code in codes { let _ = selected.insert(code.clone()) }
+    let syntax = sweep.mainspring.parse_ruby(source)
+    let fragments = sweep.mainspring.bound_fragments(source, mut syntax)
+    RuleContext { file: "example.rb", source: source.clone(), syntax, fragments,
+                  selected, options: Map.new() }
+}
+
+// Slice only parser-produced ranges. Calls keep their original spelling for
+// messages and edits, including parentheses, line breaks and rooted names.
+pub fn RuleContext.text(ctx: RuleContext, span: sweep.mainspring.Span) -> view str {
+    ctx.source[span.start..span.end]
+}
+
+pub fn RuleContext.receiver(ctx: RuleContext, call: sweep.mainspring.CallSite) -> view str {
+    let .Some(span) = call.receiver else { return ctx.source[0..0] }
+    ctx.text(span)
+}
+
+pub fn RuleContext.selector(ctx: RuleContext, call: sweep.mainspring.CallSite) -> view str {
+    ctx.text(call.selector)
+}
+
+pub fn RuleContext.argument(ctx: RuleContext, call: sweep.mainspring.CallSite, index: u64) -> view str {
+    if index >= call.arguments.len() { return ctx.source[0..0] }
+    ctx.text(call.arguments[index])
+}
+
+pub fn RuleContext.tokens_in(ctx: RuleContext, span: sweep.mainspring.Span) -> [sweep.mainspring.Token] {
+    let first = ctx.syntax.token_at(span.start)
+    let stop = ctx.syntax.token_at(span.end)
+    ctx.syntax.tokens[first..stop]
+}
+
+// Source ranges use bytes. A byte scanner may visit a continuation byte,
+// and a candidate ASCII prefix may end in the middle of a Unicode scalar.
+priv fn rule_starts_at(source: str, at: u64, prefix: str) -> bool {
+    at <= source.len() && source.is_char_boundary(at) && source[at..].starts_with(prefix)
+}
+
+priv fn rule_char_end(source: str, at: u64) -> u64 {
+    if at >= source.len() { return source.len() }
+    let end = at + 1
+    while !source.is_char_boundary(end) { end += 1 }
+    end
+}

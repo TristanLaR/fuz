@@ -1,0 +1,815 @@
+namespace sweep
+
+priv fn lintstrings_is_plain_string(tok: LintToken) -> bool {
+    tok.kind is .String
+        && (tok.form is .Single | .Double)
+        && !(tok.form is .Double && tok.interp)
+}
+
+priv fn lintstrings_is_string_literal(tok: LintToken) -> bool {
+    tok.kind is .String && (tok.form is .Single | .Double)
+}
+
+priv fn lintstrings_in_method(ctx: RuleContext, offset: u64) -> bool {
+    for def in ctx.syntax.definitions {
+        if def.kind is .Method && offset >= def.span.start && offset < def.span.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lintstrings_only_inline_space_between(scan: LintScan, a: u64, b: u64) -> bool {
+    let i = a + 1
+    while i < b {
+        let t = scan.tokens[i]
+        if !(t.kind is .Whitespace) { return false }
+        if t.text.contains("\n") { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lintstrings_same_line_token(scan: LintScan, a: LintToken, b: LintToken) -> bool {
+    let line_a = lintstrings_lex_line_of(scan.starts, if a.end > 0 { a.end - 1 } else { 0 })
+    let line_b = lintstrings_lex_line_of(scan.starts, b.start)
+    line_a == line_b
+}
+
+priv fn lintstrings_bool_symbol_name(tok: LintToken) -> str {
+    if tok.kind is .Symbol {
+        if tok.value == "true" || tok.value == "false" { return tok.value.clone() }
+    } else if (tok.kind is .Keyword | .Identifier) && (tok.text == "true" || tok.text == "false") {
+        return tok.text.clone()
+    } else if tok.kind is .String && (tok.form is .Single | .Double) && !tok.interp {
+        if tok.value == "true" || tok.value == "false" { return tok.value.clone() }
+    }
+    ""
+}
+
+priv fn check_lintstrings_boolean_symbol(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .Symbol {
+            let name = lintstrings_bool_symbol_name(tok)
+            if !name.is_empty() {
+                let msg = "Symbol with a boolean name - you probably meant to use `$name`."
+                // delete(':') in RuboCop removes every colon from the source.
+                let replacement = tok.text.replace(":", "")
+                out.push(Diagnostic.unsafe_fix(LINTSTRINGS_BOOLEAN_SYMBOL, msg, tok.start, tok.end, replacement))
+            }
+        } else if lintstrings_label_colon(tokens, i) {
+            let name = lintstrings_bool_symbol_name(tok)
+            if !name.is_empty() {
+                let colon = tokens[i + 1]
+                let msg = "Symbol with a boolean name - you probably meant to use `$name`."
+                // The colon becomes a hash rocket: `true: 1` => `true => 1`.
+                let replacement = "${tok.text} =>"
+                out.push(lintstrings_unsafe_edit(LINTSTRINGS_BOOLEAN_SYMBOL, msg,
+                    tok.start, tok.end, tok.start, colon.end, replacement))
+                i += 1
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lintstrings_token_interp_range(tok: LintToken) -> Option<(u64, u64)> {
+    if tok.kind is .Regexp {
+        if tok.interp { return .Some((tok.content_start, tok.content_end)) }
+        return .None
+    }
+    if tok.kind is .Symbol {
+        if tok.form is .Double && tok.interp { return .Some((tok.content_start, tok.content_end)) }
+        return .None
+    }
+    if tok.kind is .String {
+        if tok.form is .Single || tok.form is .HeredocBody { return .None }
+        if tok.interp { return .Some((tok.content_start, tok.content_end)) }
+    }
+    .None
+}
+
+priv fn check_lintstrings_empty_interpolation(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let range = lintstrings_token_interp_range(tok)
+        if range is .Some((cs, ce)) {
+            let in_percent_array = tok.kind is .String && tok.form is .Percent
+                && (tok.pct == "W" || tok.pct == "I")
+            if !in_percent_array {
+                let interps = lintstrings_syntax_interps(ctx.source, ctx.syntax.interpolations, cs, ce)
+                for interp in interps {
+                    if lintstrings_expr_empty(ctx.source, interp.expr_start, interp.expr_end) {
+                        out.push(Diagnostic.fix(LINTSTRINGS_EMPTY_INTERPOLATION,
+                            "Empty interpolation detected.", interp.start, interp.end, ""))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lintstrings_has_bad_single_quote_interp(source: str, cs: u64, ce: u64) -> bool {
+    let at = cs
+    while at < ce {
+        let b = source.byte(at)
+        if b == '\\' {
+            at += std.num.min(2, ce - at)
+            continue
+        }
+        if b == '#' && at + 1 < ce && source.byte(at + 1) == '{' {
+            let j = at + 2
+            while j < ce {
+                let c = source.byte(j)
+                if c == '\n' || c == '\r' { break }
+                if c == '}' { return true }
+                j += 1
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn lintstrings_expr_looks_invalid(source: str, from: u64, to: u64) -> bool {
+    let (s, e) = lintstrings_trim_range(source, from, to)
+    if s >= e { return false }
+    if source[s..e].starts_with("%<") { return true }
+    let last = source.byte(e - 1)
+    if last == '+' || last == '-' || last == '*' || last == '/' || last == '%' || last == '='
+        || last == ',' || last == '.' || last == '&' || last == '|' || last == '^' || last == ':' {
+        return true
+    }
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    let i = s
+    while i < e {
+        let b = source.byte(i)
+        if b == '(' { paren += 1 }
+        else if b == ')' { if paren == 0 { return true } else { paren -= 1 } }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' { if bracket == 0 { return true } else { bracket -= 1 } }
+        else if b == '{' { brace += 1 }
+        else if b == '}' { if brace == 0 { return true } else { brace -= 1 } }
+        i += 1
+    }
+    paren != 0 || bracket != 0 || brace != 0
+}
+
+priv fn lintstrings_expr_has_yield(source: str, from: u64, to: u64) -> bool {
+    let at = from
+    while at + 5 <= to {
+        if source.byte(at) == 'y' && source.is_char_boundary(at + 5) && source[at..at + 5] == "yield"
+            && (at == from || !lintstrings_text_is_ident_char(source.byte(at - 1)))
+            && (at + 5 == to || !lintstrings_text_is_ident_char(source.byte(at + 5))) {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn lintstrings_escape_double_quotes(source: str, from: u64, to: u64) -> str {
+    let out = ""
+    let at = from
+    while at < to {
+        let b = source.byte(at)
+        if b == '\\' && at + 1 < to {
+            let stop = at + 1 + lintstrings_regex_char_width(source.byte(at + 1))
+            out.push(source[at..stop].clone())
+            at = stop
+            continue
+        }
+        if b == '"' {
+            out.push("\\\"")
+            at += 1
+            continue
+        }
+        let width: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let stop = std.num.min(at + width, to)
+        out.push(source[at..stop].clone())
+        at = stop
+    }
+    out
+}
+
+priv fn check_lintstrings_interpolation_check(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .String && tok.form is .Single && tok.text.ends_with("'") {
+            let cs = tok.content_start
+            let ce = tok.content_end
+            if lintstrings_has_bad_single_quote_interp(ctx.source, cs, ce) {
+                let interps = lintstrings_interps(ctx.source, cs, ce)
+                let valid = true
+                for interp in interps {
+                    if lintstrings_expr_looks_invalid(ctx.source, interp.expr_start, interp.expr_end) {
+                        valid = false
+                    }
+                    if lintstrings_expr_has_yield(ctx.source, interp.expr_start, interp.expr_end) {
+                        if !lintstrings_in_method(ctx, tok.start) { valid = false }
+                    }
+                }
+                if valid {
+                    let content = ctx.source[cs..ce].clone()
+                    let continued = i > 0 && {
+                        let p = lintstrings_lex_prev_significant(tokens, i)
+                        p < tokens.len() && lintstrings_is_string_literal(tokens[p])
+                            && (lintstrings_same_line_token(scan, tokens[p], tok) || ctx.source[tokens[p].end..tok.start].contains("\\"))
+                    }
+                    let replacement = if !content.contains("\"") {
+                        "\"$content\""
+                    } else if continued {
+                        let escaped = lintstrings_escape_double_quotes(ctx.source, cs, ce)
+                        "\"$escaped\""
+                    } else {
+                        let depth: u64 = 0
+                        let at: u64 = 0
+                        while at < content.len() {
+                            let b = content.byte(at)
+                            if b == '\\' { at += 2; continue }
+                            if b == '{' { depth += 1 }
+                            if b == '}' {
+                                if depth == 0 { valid = false; break }
+                                depth -= 1
+                            }
+                            at += 1
+                        }
+                        if depth != 0 || !valid { i += 1; continue }
+                        "%{$content}"
+                    }
+                    out.push(Diagnostic.unsafe_fix(LINTSTRINGS_INTERPOLATION_CHECK,
+                        "Interpolation in single quoted string detected. Use double quoted strings if you need interpolation.",
+                        tok.start, tok.end, replacement))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lintstrings_quote_run(source: str, start: u64, limit: u64) -> u64 {
+    let at = start
+    while at < limit {
+        let b = source.byte(at)
+        if b == '\'' || b == '"' { at += 1 } else { break }
+    }
+    at - start
+}
+
+priv fn lintstrings_string_inspect(s: str) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '\\' { out.push("\\\\"); at += 1; continue }
+        if b == '"' { out.push("\\\""); at += 1; continue }
+        if b == '\n' { out.push("\\n"); at += 1; continue }
+        if b == '\r' { out.push("\\r"); at += 1; continue }
+        if b == '\t' { out.push("\\t"); at += 1; continue }
+        let width: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let stop = std.num.min(at + width, s.len())
+        out.push(s[at..stop].clone())
+        at = stop
+    }
+    out.push("\"")
+    out
+}
+
+priv fn lintstrings_str_content(source: str, tok: LintToken) -> str {
+    if tok.form is .Single { return tok.value.clone() }
+    let out = ""
+    let at = tok.content_start
+    let limit = tok.content_end
+    while at < limit {
+        let b = source.byte(at)
+        if b == '\\' && at + 1 < limit {
+            let stop = at + 1 + lintstrings_regex_char_width(source.byte(at + 1))
+            out.push(source[at..stop].clone())
+            at = stop
+            continue
+        }
+        if b == '#' && at + 1 < limit && source.byte(at + 1) == '{' {
+            at = std.num.min(lintstrings_lex_skip_interp(source, at + 1), limit)
+            continue
+        }
+        let width: u64 = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let stop = std.num.min(at + width, limit)
+        out.push(source[at..stop].clone())
+        at = stop
+    }
+    lintstrings_lex_decode(out, 0, out.len(), false)
+}
+
+priv fn lintstrings_display_str(source: str, tok: LintToken) -> str {
+    if tok.text.contains("\n") {
+        lintstrings_string_inspect(lintstrings_str_content(source, tok))
+    } else {
+        tok.text.clone()
+    }
+}
+
+priv fn lintstrings_plain_empty(tok: LintToken) -> bool {
+    lintstrings_is_plain_string(tok) && tok.value.is_empty()
+}
+
+priv fn check_lintstrings_implicit_concat(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let sig = scan.sig
+    let tokens = scan.tokens
+    let pos: u64 = 0
+    while pos + 1 < sig.len() {
+        let a_idx = sig[pos]
+        let b_idx = sig[pos + 1]
+        let a = tokens[a_idx]
+        let b = tokens[b_idx]
+        if lintstrings_is_string_literal(a) && lintstrings_is_string_literal(b)
+            && lintstrings_only_inline_space_between(scan, a_idx, b_idx)
+            && lintstrings_same_line_token(scan, a, b) {
+            let first = a.text.byte(0)
+            let last = a.text.byte(a.text.len() - 1)
+            let ok_end = first == last && (first == '\'' || first == '"')
+            if ok_end {
+                let lhs_disp = lintstrings_display_str(ctx.source, a)
+                let rhs_disp = lintstrings_display_str(ctx.source, b)
+                let parent = lintstrings_group_parent_kind(tokens, sig, pos)
+                // Binary operators dispatch a method with the RHS as its argument.
+                for op in ctx.syntax.operators {
+                    if op.argument is .Some(arg) && arg.start == a.start && arg.end == b.end {
+                        parent = 2
+                        break
+                    }
+                }
+                let suffix = if parent == 1 {
+                    " Or, if they were intended to be separate array elements, separate them with a comma."
+                } else if parent == 2 {
+                    " Or, if they were intended to be separate method arguments, separate them with a comma."
+                } else {
+                    ""
+                }
+                let msg = "Combine $lhs_disp and $rhs_disp into a single string literal, rather than using implicit string concatenation.$suffix"
+                if lintstrings_plain_empty(a) {
+                    out.push(Diagnostic.edit(LINTSTRINGS_IMPLICIT_CONCAT, msg, a.start, b.end,
+                        a.start, a.end, ""))
+                } else if lintstrings_plain_empty(b) {
+                    out.push(Diagnostic.edit(LINTSTRINGS_IMPLICIT_CONCAT, msg, a.start, b.end,
+                        b.start, b.end, ""))
+                } else {
+                    out.push(Diagnostic.edit(LINTSTRINGS_IMPLICIT_CONCAT, msg, a.start, b.end,
+                        a.end, b.start, " + "))
+                }
+            }
+        }
+        pos += 1
+    }
+}
+
+priv fn check_lintstrings_triple_quotes(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let sig = scan.sig
+    let tokens = scan.tokens
+    let i: u64 = 0
+    while i < sig.len() {
+        let first_idx = sig[i]
+        if !lintstrings_is_string_literal(tokens[first_idx]) {
+            i += 1
+            continue
+        }
+        let group: Vec<u64> = [first_idx]
+        let last_idx = first_idx
+        let j = i + 1
+        while j < sig.len() {
+            let nidx = sig[j]
+            let ntok = tokens[nidx]
+            let ptok = tokens[last_idx]
+            if lintstrings_is_string_literal(ntok)
+                && lintstrings_only_inline_space_between(scan, last_idx, nidx)
+                && lintstrings_same_line_token(scan, ptok, ntok) {
+                group.push(nidx)
+                last_idx = nidx
+                j += 1
+            } else {
+                break
+            }
+        }
+        if group.len() >= 2 {
+            let gstart = tokens[first_idx].start
+            let glast = tokens[last_idx].end
+            let run = lintstrings_quote_run(ctx.source, gstart, glast)
+            if run >= 3 {
+                let empty_count: u64 = 0
+                for idx in group {
+                    let t = tokens[idx]
+                    if lintstrings_plain_empty(t) { empty_count += 1 }
+                }
+                if empty_count > 0 {
+                    let all_empty = empty_count == group.len()
+                    let out_text = ""
+                    let at = gstart
+                    let first_empty_kept = false
+                    for idx in group {
+                        let t = tokens[idx]
+                        let is_empty = lintstrings_plain_empty(t)
+                        let remove = is_empty && !(all_empty && !first_empty_kept)
+                        if remove {
+                            out_text.push(ctx.source[at..t.start].clone())
+                            at = t.end
+                        } else if is_empty {
+                            first_empty_kept = true
+                        }
+                    }
+                    if at < glast { out_text.push(ctx.source[at..glast].clone()) }
+                    out.push(Diagnostic.fix(LINTSTRINGS_TRIPLE_QUOTES,
+                        "Delimiting a string with multiple quotes has no effect, use a single quote instead.",
+                        gstart, glast, out_text))
+                }
+            }
+        }
+        i = j
+    }
+}
+
+priv fn lintstrings_literal_has_quotes_or_commas(literal: str) -> bool {
+    let has_alnum = false
+    let i: u64 = 0
+    while i < literal.len() {
+        let b = literal.byte(i)
+        if lintstrings_lex_alnum(b) || b >= 128 { has_alnum = true; break }
+        i += 1
+    }
+    if !has_alnum { return false }
+    if literal.ends_with(",") { return true }
+    if literal.len() >= 2 {
+        let f = literal.byte(0)
+        let l = literal.byte(literal.len() - 1)
+        if (f == '\'' && l == '\'') || (f == '"' && l == '"') { return true }
+    }
+    false
+}
+
+priv fn lintstrings_string_array_literal(source: str, candidate: str) -> bool {
+    let toks = lintstrings_lex_scan(candidate)
+    for t in toks {
+        if t.kind is .Comment | .Data { return false }
+    }
+    let sig = lintstrings_lex_sig(toks)
+    if sig.len() == 0 { return false }
+    if toks[sig[0]].text != "[" { return false }
+    if toks[sig[sig.len() - 1]].text != "]" { return false }
+    let p: u64 = 1
+    let expect_string = true
+    let saw_any = false
+    while p + 1 < sig.len() {
+        let t = toks[sig[p]]
+        if t.kind is .String && (t.form is .Single | .Double) {
+            if !expect_string { return false }
+            expect_string = false
+            saw_any = true
+        } else if t.kind is .Punct && t.text == "," {
+            if expect_string { return false }
+            expect_string = true
+        } else {
+            return false
+        }
+        p += 1
+    }
+    let _ = saw_any
+    true
+}
+
+priv fn lintstrings_contains_quotes_or_commas(items: [LintPercentItem]) -> bool {
+    for item in items {
+        if lintstrings_literal_has_quotes_or_commas(item.value) { return true }
+    }
+    false
+}
+
+priv fn lintstrings_percent_string_split(items: [LintPercentItem]) -> bool {
+    // Track unclosed quotes across words. A word containing just a comma
+    // has no characters left after removing its optional suffix.
+    let single = false
+    let double = false
+    for item in items {
+        let s = item.text
+        let end = if s.ends_with(",") { s.len() - 1 } else { s.len() }
+        if end == 0 { continue }
+        let first = s.byte(0)
+        let last = s.byte(end - 1)
+        if end == 1 || first != last {
+            if (single && last == '\'') || (double && last == '"') { return true }
+            if end > 1 && first == '\'' { single = true }
+            if end > 1 && first == '"' { double = true }
+        }
+    }
+    false
+}
+
+priv fn check_lintstrings_percent_string_array(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    for tok in scan.tokens {
+        if !(tok.kind is .String && tok.form is .Percent && (tok.pct == "w" || tok.pct == "W")) {
+            continue
+        }
+        let items = lintstrings_lex_percent_items(ctx.source, tok)
+        if lintstrings_percent_string_split(items) {
+            let msg = "Within `%w`/`%W`, quoted strings are split at whitespace; use an array literal instead."
+            let content = ctx.source[tok.content_start..tok.content_end].clone()
+            let candidate = "[$content]"
+            if lintstrings_string_array_literal(ctx.source, candidate) {
+                out.push(Diagnostic.unsafe_fix(LINTSTRINGS_PERCENT_STRING_ARRAY, msg,
+                    tok.start, tok.end, candidate))
+            } else {
+                out.push(Diagnostic.new(LINTSTRINGS_PERCENT_STRING_ARRAY, msg, tok.start, tok.end))
+            }
+            continue
+        }
+        if lintstrings_contains_quotes_or_commas(items) {
+            let msg = "Within `%w`/`%W`, quotes and ',' are unnecessary and may be unwanted in the resulting strings."
+            let replacement = lintstrings_rebuild_percent(ctx.source, tok, items, 1)
+            out.push(lintstrings_unsafe_edit(LINTSTRINGS_PERCENT_STRING_ARRAY, msg,
+                tok.start, tok.end, tok.start, tok.end, replacement))
+        }
+    }
+}
+
+priv fn lintstrings_literal_has_alnum(literal: str) -> bool {
+    let i: u64 = 0
+    while i < literal.len() {
+        let b = literal.byte(i)
+        if lintstrings_lex_alnum(b) || b >= 128 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn check_lintstrings_percent_symbol_array(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    for tok in scan.tokens {
+        if !(tok.kind is .String && tok.form is .Percent && (tok.pct == "i" || tok.pct == "I")) {
+            continue
+        }
+        let items = lintstrings_lex_percent_items(ctx.source, tok)
+        let flagged = false
+        for item in items {
+            let literal = item.value
+            if !lintstrings_literal_has_alnum(literal) { continue }
+            if literal.starts_with(":") || literal.ends_with(",") { flagged = true }
+        }
+        if flagged {
+            let msg = "Within `%i`/`%I`, ':' and ',' are unnecessary and may be unwanted in the resulting symbols."
+            let replacement = lintstrings_rebuild_percent(ctx.source, tok, items, 2)
+            out.push(Diagnostic.fix(LINTSTRINGS_PERCENT_SYMBOL_ARRAY, msg,
+                tok.start, tok.end, replacement))
+        }
+    }
+}
+
+priv fn lintstrings_nested_percent_value(value: str) -> bool {
+    if value.is_empty() || value.byte(0) != '%' { return false }
+    if lintstrings_format_sequence_full(value) { return false }
+    if value.len() >= 2 {
+        let c = value.byte(1)
+        if !lintstrings_text_is_ident_char(c) { return true }
+    }
+    let prefixes = ["%i", "%I", "%q", "%Q", "%r", "%s", "%w", "%W", "%x"]
+    for prefix in prefixes {
+        if value.starts_with(prefix) && value.len() > prefix.len()
+            && !lintstrings_text_is_ident_char(value.byte(prefix.len())) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_lintstrings_nested_percent(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    for tok in scan.tokens {
+        if !(tok.kind is .String && tok.form is .Percent
+            && (tok.pct == "w" || tok.pct == "W" || tok.pct == "i" || tok.pct == "I")) {
+            continue
+        }
+        let items = lintstrings_lex_percent_items(ctx.source, tok)
+        let found = false
+        for item in items {
+            if lintstrings_nested_percent_value(item.value) { found = true; break }
+        }
+        if found {
+            out.push(Diagnostic.new(LINTSTRINGS_NESTED_PERCENT,
+                "Within percent literals, nested percent literals do not function and may be unwanted in the result.",
+                tok.start, tok.end))
+        }
+    }
+}
+
+priv fn check_lintstrings_unified_integer(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let idx = sig[p]
+        let tok = tokens[idx]
+        if tok.kind is .Identifier && (tok.text == "Fixnum" || tok.text == "Bignum") {
+            let skip = lintstrings_label_colon(tokens, idx)
+            let node_start = tok.start
+            if p > 0 {
+                let prev = tokens[sig[p - 1]]
+                if prev.kind is .Punct && prev.text == "::" {
+                    if !lintstrings_colon_is_root(tokens, sig[p - 1]) {
+                        skip = true
+                    } else {
+                        node_start = prev.start
+                    }
+                } else if prev.kind is .Punct && (prev.text == "." || prev.text == "&.") {
+                    skip = true
+                } else if prev.kind is .Keyword && prev.text == "def" {
+                    skip = true
+                }
+            }
+            if !skip {
+                let msg = "Use `Integer` instead of `${tok.text}`."
+                out.push(Diagnostic.edit(LINTSTRINGS_UNIFIED_INTEGER, msg, node_start, tok.end,
+                    tok.start, tok.end, "Integer"))
+            }
+        }
+        p += 1
+    }
+}
+
+// Find the closing delimiter position in sig for an open delimiter at pos.
+priv fn lintstrings_match_close(tokens: [LintToken], sig: [u64], pos: u64) -> u64 {
+    let open_text = tokens[sig[pos]].text
+    let close_text = match open_text {
+        "(" => ")",
+        "[" => "]",
+        "{" => "}",
+        _ => return sig.len(),
+    }
+    let depth: u64 = 0
+    let i = pos
+    while i < sig.len() {
+        let t = tokens[sig[i]].text
+        if t == open_text {
+            depth += 1
+        } else if t == close_text {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    sig.len()
+}
+
+// Parse arguments of a call whose method token is at sig[method_pos].
+// Returns (node_end, first_argument_source, end_sig_pos_exclusive).
+priv fn lintstrings_call_arguments(source: str, tokens: [LintToken], sig: [u64], method_pos: u64,
+    method_tok: LintToken) -> (u64, str, u64) {
+    let after = method_pos + 1
+    if after >= sig.len() { return (method_tok.end, "", after) }
+    let next = tokens[sig[after]]
+    if next.kind is .Punct && next.text == "(" {
+        let close = lintstrings_match_close(tokens, sig, after)
+        if close >= sig.len() { return (method_tok.end, "", after) }
+        let call_end = tokens[sig[close]].end
+        let first_arg = ""
+        if close > after + 1 {
+            let arg_start = tokens[sig[after + 1]].start
+            let aux = lintstrings_first_arg_end(tokens, sig, after + 1, close)
+            let stop = aux
+            first_arg = source[arg_start..stop].clone()
+        }
+        return (call_end, first_arg, close + 1)
+    }
+    // Command-style call: only arguments on the same line and directly after
+    // the method (with whitespace).
+    let line = lintstrings_lex_line_of(lintstrings_lex_line_starts(source), next.start)
+    let _ = line
+    if next.start == method_tok.end { return (method_tok.end, "", after) }
+    // Reject obvious non-arguments.
+    if next.kind is .Punct && (next.text == "." || next.text == "&." || next.text == "::" || next.text == ")"
+        || next.text == "]" || next.text == "}" || next.text == "," || next.text == ";" || next.text == ")"
+        || next.text == "=" || next.text == "=>") {
+        return (method_tok.end, "", after)
+    }
+    if next.kind is .Keyword && (next.text == "do" || next.text == "then" || next.text == "if"
+        || next.text == "unless" || next.text == "while" || next.text == "until" || next.text == "rescue"
+        || next.text == "and" || next.text == "or") {
+        return (method_tok.end, "", after)
+    }
+    let end_pos = after
+    let depth: u64 = 0
+    let i = after
+    let line_break = false
+    while i < sig.len() {
+        let t = tokens[sig[i]]
+        if i > after && lintstrings_lex_line_of(lintstrings_lex_line_starts(source), t.start)
+            != lintstrings_lex_line_of(lintstrings_lex_line_starts(source), next.start) {
+            line_break = true
+            break
+        }
+        if t.kind is .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+            else if t.text == ")" || t.text == "]" || t.text == "}" {
+                if depth == 0 { break }
+                depth -= 1
+            } else if depth == 0 && (t.text == ";" || t.text == "." || t.text == "&.") {
+                break
+            }
+        }
+        if depth == 0 && t.kind is .Keyword && (t.text == "do" || t.text == "then" || t.text == "if"
+            || t.text == "unless" || t.text == "while" || t.text == "until" || t.text == "rescue"
+            || t.text == "and" || t.text == "or") {
+            break
+        }
+        end_pos = i
+        i += 1
+    }
+    let _ = line_break
+    if end_pos < after { return (method_tok.end, "", after) }
+    let call_end = tokens[sig[end_pos]].end
+    let arg_start = tokens[sig[after]].start
+    let arg_stop = lintstrings_first_arg_end(tokens, sig, after, end_pos + 1)
+    let first_arg = source[arg_start..arg_stop].clone()
+    (call_end, first_arg, end_pos + 1)
+}
+
+// Exclusive byte-end of the first top-level argument in [start, limit).
+priv fn lintstrings_first_arg_end(tokens: [LintToken], sig: [u64], start: u64, limit: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    let last_end = tokens[sig[start]].end
+    let last_end = last_end
+    while i < limit {
+        let t = tokens[sig[i]]
+        if t.kind is .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+            else if t.text == ")" || t.text == "]" || t.text == "}" {
+                if depth == 0 { return last_end }
+                depth -= 1
+            } else if depth == 0 && t.text == "," {
+                return last_end
+            }
+        }
+        last_end = t.end
+        i += 1
+    }
+    last_end
+}
+
+priv fn lintstrings_target_ruby_at_least_34(ctx: RuleContext, code: str) -> bool {
+    let raw = ctx.option(code, "TargetRubyVersion", "")
+    let raw = if raw.is_empty() { ctx.option("AllCops", "TargetRubyVersion", "") } else { raw }
+    if raw.is_empty() { return true }
+    let dot = raw.find(".") ?? return true
+    let major = std.num.parse_u64(raw[0..dot].clone()) ?? 3
+    let minor = std.num.parse_u64(raw[dot + 1..].clone()) ?? 4
+    major > 3 || (major == 3 && minor >= 4)
+}
+
+priv fn check_lintstrings_uri_regexp(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let idx = sig[p]
+        let name = tokens[idx]
+        if name.kind is .Identifier && name.text == "URI" {
+            // Determine receiver span (allowing a root ::URI).
+            let recv_start = name.start
+            let recv_sig = p
+            let root = true
+            if p > 0 && tokens[sig[p - 1]].text == "::" {
+                if !lintstrings_colon_is_root(tokens, sig[p - 1]) {
+                    root = false
+                } else {
+                    recv_start = tokens[sig[p - 1]].start
+                    recv_sig = p
+                }
+            }
+            if root && recv_sig + 2 < sig.len() {
+                let dot = tokens[sig[recv_sig + 1]]
+                let meth = tokens[sig[recv_sig + 2]]
+                if dot.kind is .Punct && dot.text == "." && meth.kind is .Identifier && meth.text == "regexp" {
+                    let recv_source = ctx.source[recv_start..name.end].clone()
+                    let (call_end, first_arg, _) = lintstrings_call_arguments(ctx.source, tokens, sig,
+                        recv_sig + 2, meth)
+                    let current = ctx.source[recv_start..call_end].clone()
+                    let parser = if lintstrings_target_ruby_at_least_34(ctx, LINTSTRINGS_URI_REGEXP) {
+                        "RFC2396_PARSER"
+                    } else {
+                        "DEFAULT_PARSER"
+                    }
+                    let argument = if first_arg.is_empty() { "" } else { "($first_arg)" }
+                    let preferred = "$recv_source::$parser.make_regexp$argument"
+                    let msg = "`$current` is obsolete and should not be used. Instead, use `$preferred`."
+                    out.push(Diagnostic.edit(LINTSTRINGS_URI_REGEXP, msg, meth.start, meth.end,
+                        recv_start, call_end, preferred))
+                }
+            }
+        }
+        p += 1
+    }
+}

@@ -1,0 +1,201 @@
+namespace sweep
+
+priv fn linebreaks_smallest_enclosing_list(lists: [LBList], inner: LBList) -> Option<LBList> {
+    let found: Option<LBList> = .None
+    let best_open: u64 = 0
+    let have = false
+    for candidate in lists {
+        if candidate.open_idx < inner.open_idx && candidate.close_idx > inner.close_idx {
+            if !have || candidate.open_idx > best_open {
+                found = .Some(candidate)
+                best_open = candidate.open_idx
+                have = true
+            }
+        }
+    }
+    found
+}
+
+// Moving a trailing comment past a chained call or an enclosing call's
+// argument would also move code that belongs to another expression.
+priv fn linebreaks_comment_needs_line(syntax: sweep.mainspring.RubySyntax, list: LBList) -> bool {
+    let open = syntax.tokens[list.open_idx].span.start
+    let end = syntax.tokens[list.close_idx].span.end
+    let span = sweep.mainspring.Span { start: open, end }
+    if list.kind is .CallArgs {
+        for call in syntax.calls {
+            if call.span.end == end && call.parenthesized && call.selector.end <= open {
+                span.start = call.span.start
+                break
+            }
+        }
+    }
+    for call in syntax.calls {
+        if call.receiver is .Some(receiver) && receiver == span { return true }
+        // Ruby represents super and yield separately from method sends.
+        if call.receiver.is_none() {
+            let selector = syntax.token_at(call.selector.start)
+            if selector < syntax.tokens.len() && syntax.tokens[selector].kind is .Keyword &&
+                (syntax.tokens[selector].text == "super" || syntax.tokens[selector].text == "yield") { continue }
+        }
+        for arg in call.arguments {
+            if arg == span { return true }
+        }
+    }
+    for op in syntax.operators {
+        if op.receiver == span || (op.argument is .Some(arg) && arg == span) { return true }
+    }
+    false
+}
+
+priv fn linebreaks_is_code_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 || b == 11
+}
+
+priv fn linebreaks_last_element_end(source: str, tokens: [sweep.mainspring.Token],
+                                    list: LBList, elems: [LBRange]) -> u64 {
+    let el = elems[elems.len() - 1]
+    let close_start = tokens[list.close_idx].span.start
+    let at = el.end
+    while at < close_start && linebreaks_is_code_space_byte(source.byte(at)) { at += 1 }
+    if at < close_start && source.byte(at) == ',' { return at + 1 }
+    el.end
+}
+
+priv fn linebreaks_brace_edit(source: str, model: LBModel, syntax: sweep.mainspring.RubySyntax,
+                              lists: [LBList], list: LBList, elems: [LBRange],
+                              code: str, msg: str, close_start: u64, close_end: u64,
+                              to_same_line: bool) -> Diagnostic {
+    let tokens = syntax.tokens
+    if !to_same_line {
+        return Diagnostic.edit(code, msg, close_start, close_end, close_start, close_start, "\n")
+    }
+    let e = linebreaks_last_element_end(source, tokens, list, elems)
+    let el = elems[elems.len() - 1]
+    let last_char = if e > el.start { e - 1 } else { e }
+    let last_line = linebreaks_line_of_offset(model.lines, last_char)
+    let close_line_idx = linebreaks_line_of_offset(model.lines, close_start)
+    let commented = linebreaks_line_heredoc_data(tokens, el.last_tok) is .Some(_)
+    for span in syntax.comments {
+        let cl = linebreaks_line_of_offset(model.lines, span.start)
+        if cl == last_line && linebreaks_comment_needs_line(syntax, list) {
+            return Diagnostic.new(code, msg, close_start, close_end)
+        }
+        if cl >= last_line && cl < close_line_idx {
+            commented = true
+            break
+        }
+    }
+    let remove_start = close_start
+    while remove_start > e && linebreaks_is_code_space_byte(source.byte(remove_start - 1)) {
+        remove_start -= 1
+    }
+    let brace = tokens[list.close_idx].text.clone()
+    let content = source[e..remove_start].clone()
+    if !commented && content.ends_with("\\") {
+        content = content[0..content.len() - 1].clone()
+    }
+    let code_end = if commented { model.lines[close_line_idx].end } else { close_end }
+    let tail = if commented && code_end > close_end {
+        source[close_end..code_end].clone()
+    } else { "" }
+    let replacement = "$brace$tail$content"
+    // Reserve the newline too. An adjacent outer brace must be joined
+    // on a later pass, otherwise it can become part of the moved comment.
+    let reserve_line = commented && close_line_idx + 1 < model.lines.len()
+        && linebreaks_smallest_enclosing_list(lists, list) is .Some(_)
+    if reserve_line {
+        let next = model.lines[close_line_idx + 1].start
+        replacement.push(source[code_end..next])
+        code_end = next
+    }
+    let finding = Diagnostic.edit(code, msg, close_start, close_end, e, code_end, replacement)
+    if reserve_line {
+        // Preserve the trailing newline through layout edit narrowing.
+        finding.parts.push(Edit { start: e, end: code_end, replacement })
+    }
+    finding
+}
+
+priv fn linebreaks_check_brace_lists(ctx: RuleContext, source: str, model: LBModel,
+                                     lists: [LBList], kind: LBListKind, code: str,
+                                     same_line_msg: str, new_line_msg: str,
+                                     always_new_line_msg: str, always_same_line_msg: str,
+                                     skip_super: bool, skip_yield: bool,
+                                     mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "symmetrical")
+    for list in lists {
+        if list.kind != kind { continue }
+        if skip_super && list.is_super { continue }
+        if skip_yield && list.is_yield { continue }
+        let elems = linebreaks_split_elements(ctx.syntax.tokens, model, list.open_idx, list.close_idx)
+        if elems.is_empty() { continue }
+        let open_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, list.open_idx)
+        let close_line = linebreaks_token_line(model.lines, ctx.syntax.tokens, list.close_idx)
+        if open_line == close_line { continue }
+        let first_line = linebreaks_elem_first_line(model.lines, ctx.syntax.tokens, elems[0])
+        let last_el = elems[elems.len() - 1]
+        let last_line = linebreaks_elem_last_line(model.lines, ctx.syntax.tokens, last_el)
+        let open_same = open_line == first_line
+        let close_same = close_line == last_line
+        let close_tok = ctx.syntax.tokens[list.close_idx]
+        let close_start = close_tok.span.start
+        let close_end = close_tok.span.end
+        if style == "new_line" {
+            if close_same {
+                out.push(linebreaks_brace_edit(source, model, ctx.syntax, lists, list, elems,
+                    code, always_new_line_msg, close_start, close_end, false))
+            }
+        } else if style == "same_line" {
+            if !close_same {
+                out.push(linebreaks_brace_edit(source, model, ctx.syntax, lists, list, elems,
+                    code, always_same_line_msg, close_start, close_end, true))
+            }
+        } else {
+            if open_same {
+                if !close_same {
+                    out.push(linebreaks_brace_edit(source, model, ctx.syntax, lists, list, elems,
+                        code, same_line_msg, close_start, close_end, true))
+                }
+            } else {
+                if close_same {
+                    out.push(linebreaks_brace_edit(source, model, ctx.syntax, lists, list, elems,
+                        code, new_line_msg, close_start, close_end, false))
+                }
+            }
+        }
+    }
+}
+
+priv fn linebreaks_brace_layouts(ctx: RuleContext, source: str, model: LBModel,
+                                 lists: [LBList], mut out: Vec<Diagnostic>) {
+    linebreaks_check_brace_lists(ctx, source, model, lists, .Array,
+        "Layout/MultilineArrayBraceLayout",
+        "The closing array brace must be on the same line as the last array element when the opening brace is on the same line as the first array element.",
+        "The closing array brace must be on the line after the last array element when the opening brace is on a separate line from the first array element.",
+        "The closing array brace must be on the line after the last array element.",
+        "The closing array brace must be on the same line as the last array element.",
+        false, false, mut out)
+    linebreaks_check_brace_lists(ctx, source, model, lists, .Hash,
+        "Layout/MultilineHashBraceLayout",
+        "Closing hash brace must be on the same line as the last hash element when opening brace is on the same line as the first hash element.",
+        "Closing hash brace must be on the line after the last hash element when opening brace is on a separate line from the first hash element.",
+        "Closing hash brace must be on the line after the last hash element.",
+        "Closing hash brace must be on the same line as the last hash element.",
+        false, false, mut out)
+    linebreaks_check_brace_lists(ctx, source, model, lists, .CallArgs,
+        "Layout/MultilineMethodCallBraceLayout",
+        "Closing method call brace must be on the same line as the last argument when opening brace is on the same line as the first argument.",
+        "Closing method call brace must be on the line after the last argument when opening brace is on a separate line from the first argument.",
+        "Closing method call brace must be on the line after the last argument.",
+        "Closing method call brace must be on the same line as the last argument.",
+        true, true, mut out)
+    linebreaks_check_brace_lists(ctx, source, model, lists, .DefParams,
+        "Layout/MultilineMethodDefinitionBraceLayout",
+        "Closing method definition brace must be on the same line as the last parameter when opening brace is on the same line as the first parameter.",
+        "Closing method definition brace must be on the line after the last parameter when opening brace is on a separate line from the first parameter.",
+        "Closing method definition brace must be on the line after the last parameter.",
+        "Closing method definition brace must be on the same line as the last parameter.",
+        false, false, mut out)
+}

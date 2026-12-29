@@ -1,0 +1,144 @@
+# frozen_string_literal: true
+
+require "timeout"
+
+class SweepCliTest
+  def test_script_permission_is_a_projected_correction
+    write("script.rb", "#!/usr/bin/env ruby\nputs 1\n")
+    path = File.join(@dir, "script.rb")
+    File.chmod(0o644, path)
+    mode = -> { File.stat(path).mode & 0o777 }
+    original = File.binread(path)
+    args = %w[check --only Lint/ScriptPermission]
+    assert_includes invoke(1, *args, "script.rb").first, "doesn't have execute permission"
+    assert_includes invoke(1, *args, "--diff", "script.rb").first, "old mode 100644\nnew mode 100755"
+    assert_equal 0o644, mode.call
+    write("partial.rb", "items = [")
+    invoke(2, *args, "-a", "script.rb", "partial.rb")
+    assert_equal 0o644, mode.call
+    invoke(0, *args, "--stdin", "script.rb", input: original)
+    invoke(0, *args, "-a", "script.rb")
+    assert_equal 0o755, mode.call
+    assert_equal original, File.binread(path)
+    invoke(0, *args, "script.rb")
+    File.chmod(0o644, path)
+    project_config("Lint/ScriptPermission:\n  Enabled: true\n  AutoCorrect: disabled\n")
+    invoke(1, *args, "-a", "script.rb")
+    assert_equal 0o644, mode.call
+  end
+
+  def with_language_server(command = "server")
+    env = { "PATH" => "" }
+    args = %W[#{command} --isolated --only #{COP},Layout/TrailingWhitespace]
+    Open3.popen3(env, @exe, *args, chdir: @dir, unsetenv_others: true) do |stdin, stdout, stderr, wait|
+      send_message = lambda do |method, params, id = nil|
+        body = JSON.generate({ jsonrpc: "2.0", method:, params:, id: }.compact)
+        stdin.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
+        stdin.flush
+      end
+      read_message = lambda do
+        Timeout.timeout(15) do
+          line = stdout.gets
+          assert_match(/\AContent-Length: [0-9]+\r\n\z/, line)
+          length = Integer(line.split.last, 10)
+          assert_equal "\r\n", stdout.gets
+          JSON.parse(stdout.read(length))
+        end
+      end
+      begin
+        yield send_message, read_message
+        send_message.call("shutdown", nil, 99)
+        assert_equal({ "jsonrpc" => "2.0", "id" => 99, "result" => nil }, read_message.call)
+        send_message.call("exit", nil)
+        stdin.close
+        assert_equal 0, Timeout.timeout(15) { wait.value.exitstatus }
+        assert_empty stderr.read
+      ensure
+        stdin.close unless stdin.closed?
+        Process.kill("TERM", wait.pid) if wait.alive?
+      end
+    end
+  end
+
+  def test_language_server_buffers_utf16_edits_and_formatting
+    path = File.join(@dir, "edit.rb")
+    uri = "file://#{path}"
+    buffer = "{ note: '🎉', key: 1, key: 2 }  \n"
+    start = buffer[0...buffer.rindex("key")].encode("UTF-16LE").bytesize / 2
+    doc = { uri: }
+    with_language_server do |send_message, receive|
+      send_message.call("initialize", { capabilities: {} }, 1)
+      assert_equal "utf-16", receive.call.dig("result", "capabilities", "positionEncoding")
+      send_message.call("initialized", {})
+      send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 1, languageId: "ruby", text: buffer) })
+      published = receive.call
+      assert_equal "textDocument/publishDiagnostics", published["method"]
+      findings = published.dig("params", "diagnostics")
+      assert_equal [COP, "Layout/TrailingWhitespace"], findings.map { |row| row.fetch("code") }
+      duplicate = findings.first
+      assert_equal start, duplicate.dig("range", "start", "character")
+      assert_equal start + 3, duplicate.dig("range", "end", "character")
+      send_message.call("textDocument/formatting", { textDocument: doc, options: { tabSize: 2, insertSpaces: true } }, 2)
+      assert_equal buffer.rstrip + "\n", receive.call.dig("result", 0, "newText")
+      send_message.call("textDocument/codeAction", { textDocument: doc, range: findings.last["range"],
+        context: { only: ["quickfix"], diagnostics: [findings.last] } }, 3)
+      assert_equal "", receive.call.dig("result", 0, "edit", "changes", uri, 0, "newText")
+      change = { textDocument: doc.merge(version: 2), contentChanges: [{ range: duplicate["range"], text: "other" }] }
+      send_message.call("textDocument/didChange", change)
+      assert_equal ["Layout/TrailingWhitespace"], receive.call.dig("params", "diagnostics").map { |row| row["code"] }
+      send_message.call("textDocument/didChange", { textDocument: doc.merge(version: 3), contentChanges: [{ text: "partial = {\n" }] })
+      assert_equal "SyntaxError", receive.call.dig("params", "diagnostics", 0, "code")
+      send_message.call("textDocument/didClose", { textDocument: doc })
+      assert_equal [], receive.call.dig("params", "diagnostics")
+    end
+    assert_equal SAMPLE, File.read(path)
+  end
+  def test_rubocop_lsp_returns_only_buffer_edits
+    path = File.join(@dir, "edit.rb")
+    uri = "file://#{path}"
+    doc = { uri: }
+    format = { textDocument: doc, options: {} }
+    with_language_server("--lsp") do |send_message, receive|
+      send_message.call("initialize", { capabilities: {} }, 1)
+      capabilities = receive.call.dig("result", "capabilities")
+      assert_equal 2, capabilities.dig("textDocumentSync", "change")
+      commands = %w[rubocop.formatAutocorrects rubocop.formatAutocorrectsAll]
+      assert_equal commands, capabilities.dig("executeCommandProvider", "commands")
+      send_message.call("textDocument/formatting", format, 2)
+      assert_equal [], receive.call.fetch("result")
+      send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 5, text: "puts '🎉'  \n") })
+      params = receive.call.fetch("params")
+      refute params.key?("version")
+      finding = params.fetch("diagnostics").first
+      assert_equal "RuboCop", finding.fetch("source")
+      assert_equal 9, finding.dig("range", "start", "character")
+      actions = finding.dig("data", "code_actions")
+      assert_equal 2, actions.size
+      assert_nil actions.first.dig("edit", "documentChanges", 0, "textDocument", "version")
+      query = { textDocument: doc, range: finding["range"], context: { diagnostics: [finding] } }
+      send_message.call("textDocument/codeAction", query, 3)
+      assert_equal actions, receive.call.fetch("result")
+      finding["data"]["code_actions"] = [{ "kind" => "quickfix", "command" => "untrusted" }]
+      send_message.call("textDocument/codeAction", query, 30)
+      assert_equal actions, receive.call.fetch("result")
+      commands.each_with_index do |command, i|
+        send_message.call("workspace/executeCommand", { command:, arguments: [doc] }, 4 + i)
+        reply = receive.call
+        assert_equal "workspace/applyEdit", reply.fetch("method")
+        edit = reply.dig("params", "edit", "changes", uri, 0)
+        assert_equal "puts '🎉'\n", edit.fetch("newText")
+        assert_equal 2, edit.dig("range", "end", "line")
+      end
+      send_message.call("workspace/executeCommand", { command: "unknown" }, 6)
+      assert_equal(-32601, receive.call.dig("error", "code"))
+      send_message.call("workspace/executeCommand", { command: commands.first }, 7)
+      assert_equal(-32602, receive.call.dig("error", "code"))
+      send_message.call("textDocument/didChange", { textDocument: doc.merge(version: 1), contentChanges: [{ text: "puts 1\n" }] })
+      assert_equal [], receive.call.dig("params", "diagnostics")
+      send_message.call("textDocument/didClose", { textDocument: doc })
+      send_message.call("textDocument/formatting", format, 8)
+      assert_equal [], receive.call.fetch("result")
+    end
+    assert_equal SAMPLE, File.read(path)
+  end
+end

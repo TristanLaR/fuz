@@ -1,0 +1,1409 @@
+namespace sweep
+
+// Rules over constant, class/module, method, and access-modifier structure.
+
+priv struct LintvarsStmt {
+    start: u64
+    end: u64
+    block: u64
+}
+
+priv fn lintvars_body_stmts(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, bi: u64
+) -> Vec<LintvarsStmt> {
+    let out: Vec<LintvarsStmt> = []
+    let b = scan.blocks[bi]
+    let p = b.body_start
+    let end = b.body_end
+    while p < end {
+        while p < end && (tokens[scan.sig[p]].kind is .Newline
+            || tokens[scan.sig[p]].text == ";") {
+            p += 1
+        }
+        if p >= end { break }
+        let obi = scan.open_block[p]
+        if obi != std.u64.MAX && scan.blocks[obi].open == p
+            && scan.blocks[obi].parent == bi {
+            let c = scan.blocks[obi].close
+            let stop = if c < end { c + 1 } else { end }
+            out.push(LintvarsStmt { start: p, end: stop, block: obi })
+            p = stop
+            continue
+        }
+        let stop = lintvars_stmt_end(tokens, scan, p, end)
+        if stop <= p { stop = p + 1 }
+        out.push(LintvarsStmt { start: p, end: stop, block: std.u64.MAX })
+        p = stop
+    }
+    out
+}
+
+priv fn lintvars_allowed_methods(ctx: RuleContext, code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_allowed = ctx.options.contains("$code.AllowedMethods")
+    if !has_allowed { out.push("enums") }
+    for v in ctx.values(code, "AllowedMethods") { out.push(v.clone()) }
+    for v in ctx.values(code, "IgnoredMethods") { out.push(v.clone()) }
+    for v in ctx.values(code, "ExcludedMethods") { out.push(v.clone()) }
+    out
+}
+
+priv fn lintvars_list_contains(items: [str], name: str) -> bool {
+    for item in items {
+        if item == name { return true }
+    }
+    false
+}
+
+priv fn lintvars_class_block_span(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, bi: u64
+) -> (u64, u64) {
+    let b = scan.blocks[bi]
+    let start = tokens[scan.sig[b.open]].span.start
+    let end = if b.close < scan.sig.len() {
+        tokens[scan.sig[b.close]].span.end
+    } else if b.body_end > b.open {
+        tokens[scan.sig[b.body_end - 1]].span.end
+    } else {
+        tokens[scan.sig[b.open]].span.end
+    }
+    (start, end)
+}
+
+priv fn check_lintvars_constant_definition_in_block(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_CONSTANT_DEFINITION_IN_BLOCK
+    if !ctx.enabled(code) { return }
+    let _ = defs
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let allowed = lintvars_allowed_methods(ctx, code)
+    let bi: u64 = 1
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let info = lintvars_block_call_info(tokens, scan, bi, ctx.source)
+            let method_name = info.0
+            if !lintvars_list_contains(allowed, method_name) {
+                let stmts = lintvars_body_stmts(tokens, scan, bi)
+                // A block with an implicit rescue/ensure has a compound body.
+                let compound = for stmt in stmts {
+                    let head = tokens[sig[stmt.start]]
+                    if head.kind is .Keyword && (head.text == "rescue" || head.text == "ensure") {
+                        break true
+                    }
+                } else { false }
+                if compound { bi += 1; continue }
+                for stmt in stmts {
+                    let p = stmt.start
+                    let tok = tokens[sig[p]]
+                    if tok.kind is .Keyword && (tok.text == "class" || tok.text == "module")
+                        && lintvars_keyword_at(tokens, sig, p) {
+                        let child = stmt.block
+                        if child != std.u64.MAX {
+                            let span = lintvars_class_block_span(tokens, scan, child)
+                            out.push(Diagnostic.new(
+                                code, "Do not define constants this way within a block.",
+                                span.0, span.1,
+                            ))
+                        }
+                    } else if tok.kind is .Identifier && lintvars_is_const_name(tok.text)
+                        && p + 1 < sig.len() && tokens[sig[p + 1]].text == "=" {
+                        // Only unqualified constant assignments on the left.
+                        let qualified = p + 1 < sig.len() && tokens[sig[p + 1]].text == "::"
+                        if !qualified && !lintvars_member_before(tokens, sig, p)
+                            && !lintvars_label_at(tokens, sig, p) {
+                            let rs = p + 2
+                            while rs < sig.len() && tokens[sig[rs]].kind is .Newline { rs += 1 }
+                            let rhs_end = lintvars_expr_end(tokens, scan, rs)
+                            let end_byte = if rhs_end > rs {
+                                tokens[sig[rhs_end - 1]].span.end
+                            } else {
+                                tokens[sig[p + 1]].span.end
+                            }
+                            for assignment in ctx.syntax.assignments {
+                                if assignment.target == tok.span {
+                                    end_byte = assignment.value.end
+                                    break
+                                }
+                            }
+                            out.push(Diagnostic.new(
+                                code, "Do not define constants this way within a block.",
+                                tok.span.start, end_byte,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+}
+
+priv fn lintvars_append_ns(source: str, tokens: [sweep.mainspring.Token], b: LintvarsBlock, mut parts: Vec<str>) {
+    let raw = lintvars_source_text(source, b.name_start, b.name_end)
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return }
+    let body = trimmed.clone()
+    if body.starts_with("::") {
+        parts.clear()
+        body = body[2..].clone()
+    }
+    for seg in body.split("::") {
+        if !seg.is_empty() { parts.push(seg.clone()) }
+    }
+    let _ = tokens
+}
+
+priv fn lintvars_namespace_parts(
+    source: str, tokens: [sweep.mainspring.Token], scan: LintvarsScan, from_block: u64
+) -> Vec<str> {
+    // Collect enclosing class/module namespaces outermost first.
+    let chain: Vec<u64> = []
+    let bi = from_block
+    while bi != std.u64.MAX && bi != 0 {
+        let b = scan.blocks[bi]
+        if b.kind is .Class || b.kind is .Module { chain.push(bi) }
+        bi = b.parent
+    }
+    let parts: Vec<str> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        lintvars_append_ns(source, tokens, scan.blocks[chain[i]], mut parts)
+    }
+    parts
+}
+
+priv fn lintvars_join_path(parts: [str], tail: str) -> str {
+    let out = ""
+    for part in parts {
+        if !out.is_empty() { out.push("::") }
+        out.push(part)
+    }
+    if !tail.is_empty() {
+        if !out.is_empty() { out.push("::") }
+        out.push(tail)
+    }
+    out
+}
+
+priv fn lintvars_simple_casgn_scope(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> bool {
+    let bi = lintvars_enclosing(scan, pos, false)
+    while bi != 0 {
+        let k = scan.blocks[bi].kind
+        if !(k is .Class || k is .Module) { return false }
+        bi = scan.blocks[bi].parent
+    }
+    true
+}
+
+priv fn lintvars_unconditional_module_scope(scan: LintvarsScan, block_idx: u64) -> bool {
+    let bi = scan.blocks[block_idx].parent
+    while bi != 0 && bi != std.u64.MAX {
+        let k = scan.blocks[bi].kind
+        if !(k is .Class || k is .Module) { return false }
+        bi = scan.blocks[bi].parent
+    }
+    true
+}
+
+priv fn lintvars_has_trailing_modifier(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, stmt_start: u64, expr_end: u64
+) -> bool {
+    let end = lintvars_stmt_end(tokens, scan, stmt_start, scan.sig.len())
+    if expr_end >= end { return false }
+    let p = expr_end
+    while p < end && (tokens[scan.sig[p]].kind is .Newline || tokens[scan.sig[p]].text == ";") {
+        p += 1
+    }
+    if p >= end { return false }
+    let t = tokens[scan.sig[p]]
+    if t.kind is .Keyword && (t.text == "if" || t.text == "unless" || t.text == "while"
+        || t.text == "until" || t.text == "rescue") {
+        return true
+    }
+    true
+}
+
+priv fn lintvars_cbase_before(
+    tokens: [sweep.mainspring.Token], sig: [u64], colon_pos: u64
+) -> bool {
+    if colon_pos == 0 { return true }
+    let prev = tokens[sig[colon_pos - 1]]
+    if prev.kind is .Newline { return true }
+    let p = prev.text
+    if p == ";" || p == "(" || p == "[" || p == "{" || p == "," || p == "=" || p == "=>"
+        || p == "then" || p == "do" || p == "else" || p == "begin" || p == "ensure"
+        || p == "rescue" || p == "return" || p == "&&" || p == "||" || p == "and"
+        || p == "or" || p == "not" || lintvars_all_assign_ops(p) {
+        return true
+    }
+    if prev.kind is .Keyword && (p == "self" || p == "super" || p == "yield") { return false }
+    false
+}
+
+priv fn check_lintvars_constant_reassignment(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_CONSTANT_REASSIGNMENT
+    if !ctx.enabled(code) { return }
+    let _ = defs
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let defined: Set<str> = Set.new()
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        // Class / module definitions.
+        if tok.kind is .Keyword && (tok.text == "class" || tok.text == "module")
+            && lintvars_keyword_at(tokens, sig, p) {
+            let bi = scan.open_block[p]
+            if bi != std.u64.MAX
+                && (scan.blocks[bi].kind is .Class || scan.blocks[bi].kind is .Module)
+                && scan.blocks[bi].open == p
+                && lintvars_unconditional_module_scope(scan, bi) {
+                let parts = lintvars_namespace_parts(ctx.source, tokens, scan, scan.blocks[bi].parent)
+                // Parent chain was traversed from the parent block; the block
+                // itself contributes its identifier path.
+                let block_parts = lintvars_namespace_parts(ctx.source, tokens, scan, bi)
+                let _ = parts
+                let own: Vec<str> = []
+                lintvars_append_ns(ctx.source, tokens, scan.blocks[bi], mut own)
+                // Recompute with parent namespaces to respect absolute resets.
+                let full: Vec<str> = []
+                let parent_chain: Vec<u64> = []
+                let q = scan.blocks[bi].parent
+                while q != 0 && q != std.u64.MAX {
+                    let b = scan.blocks[q]
+                    if b.kind is .Class || b.kind is .Module { parent_chain.push(q) }
+                    q = b.parent
+                }
+                let ci = parent_chain.len()
+                while ci > 0 {
+                    ci -= 1
+                    lintvars_append_ns(ctx.source, tokens, scan.blocks[parent_chain[ci]], mut full)
+                }
+                lintvars_append_ns(ctx.source, tokens, scan.blocks[bi], mut full)
+                let _ = block_parts
+                let key = "::${lintvars_join_path(full, "")}"
+                let _ = defined.insert(key)
+            }
+            p += 1
+            continue
+        }
+        // remove_const calls.
+        if tok.kind is .Identifier && tok.text == "remove_const"
+            && !lintvars_label_at(tokens, sig, p) {
+            let receiver_ok = false
+            if lintvars_member_before(tokens, sig, p) {
+                if tokens[sig[p - 1]].text == "." && p >= 2
+                    && tokens[sig[p - 2]].kind is .Keyword && tokens[sig[p - 2]].text == "self" {
+                    receiver_ok = true
+                }
+            } else {
+                receiver_ok = true
+            }
+            if receiver_ok {
+                let parsed = lintvars_call_args(tokens, scan, p)
+                let args = parsed.0
+                if args.len() == 1 && args[0].end == args[0].start + 1 {
+                    let arg_tok = tokens[sig[args[0].start]]
+                    if arg_tok.kind is .Symbol || arg_tok.kind is .String {
+                        let block_idx = lintvars_enclosing(scan, p, false)
+                        let parts = lintvars_namespace_parts(ctx.source, tokens, scan, block_idx)
+                        if !parts.is_empty() {
+                            let key = "::${lintvars_join_path(parts, arg_tok.value.clone())}"
+                            let _ = defined.remove(key)
+                        }
+                    }
+                }
+            }
+            p += 1
+            continue
+        }
+        // Constant assignment.
+        if tok.kind is .Identifier && lintvars_is_const_name(tok.text)
+            && !lintvars_label_at(tokens, sig, p) {
+            // Skip member segments of a constant path or dynamic receivers.
+            let absolute_root = false
+            let self_root = false
+            if lintvars_member_before(tokens, sig, p) {
+                let sep = tokens[sig[p - 1]].text
+                if sep == "::" {
+                    if p >= 2 && tokens[sig[p - 2]].kind is .Identifier
+                        && lintvars_is_const_name(tokens[sig[p - 2]].text) {
+                        p += 1
+                        continue
+                    }
+                    if p >= 2 && tokens[sig[p - 2]].kind is .Keyword
+                        && tokens[sig[p - 2]].text == "self" {
+                        self_root = true
+                    }
+                    if p >= 2 && (tokens[sig[p - 2]].kind is .Identifier
+                        || tokens[sig[p - 2]].text == ")" || tokens[sig[p - 2]].text == "]") {
+                        p += 1
+                        continue
+                    }
+                    absolute_root = !self_root
+                } else {
+                    p += 1
+                    continue
+                }
+            }
+            // Collect the constant path.
+            let segs: Vec<str> = [tok.text.clone()]
+            let q = p + 1
+            while q + 1 < sig.len() && tokens[sig[q]].text == "::"
+                && tokens[sig[q + 1]].kind is .Identifier
+                && lintvars_is_const_name(tokens[sig[q + 1]].text) {
+                segs.push(tokens[sig[q + 1]].text.clone())
+                q += 2
+            }
+            if q < sig.len() && tokens[sig[q]].text == "," && lintvars_simple_casgn_scope(tokens, scan, p) {
+                for site in ctx.syntax.assignments {
+                    if !site.multiple || site.target.start > tok.span.start || site.target.end < tok.span.end { continue }
+                    let parts = lintvars_namespace_parts(ctx.source, tokens, scan, lintvars_enclosing(scan, p, false))
+                    let key = "::${lintvars_join_path(parts, tok.text)}"
+                    if !defined.insert(key) {
+                        out.push(Diagnostic.new(code, "Constant `${tok.text}` is already assigned in this namespace.", tok.span.start, tok.span.end))
+                    }
+                    break
+                }
+            }
+            if q < sig.len() && tokens[sig[q]].text == "=" {
+                // Confirm this `=` is a plain assignment operator.
+                let in_params = lintvars_in_param_list(tokens, scan, defs, q)
+                if !in_params {
+                    let stmt_start = lintvars_stmt_start_sig(tokens, scan, p)
+                    let rs = q + 1
+                    while rs < sig.len() && tokens[sig[rs]].kind is .Newline { rs += 1 }
+                    let rhs_end = lintvars_value_end(tokens, scan, rs, false)
+                    let simple = lintvars_simple_casgn_scope(tokens, scan, p)
+                        && !lintvars_has_trailing_modifier(tokens, scan, stmt_start, rhs_end)
+                    if simple {
+                        let key_parts: Vec<str> = []
+                        if !absolute_root {
+                            let block_idx = lintvars_enclosing(scan, p, false)
+                            key_parts = lintvars_namespace_parts(ctx.source, tokens, scan, block_idx)
+                        }
+                        let i: u64 = 0
+                        while i < segs.len() {
+                            key_parts.push(segs[i].clone())
+                            i += 1
+                        }
+                        let display = lintvars_join_path(segs, "")
+                        let key = "::${lintvars_join_path(key_parts, "")}"
+                        if defined.contains(key) {
+                            let start_byte = if self_root && p >= 2 { tokens[sig[p - 2]].span.start } else if absolute_root && p > 0 {
+                                tokens[sig[p - 1]].span.start
+                            } else {
+                                tok.span.start
+                            }
+                            let end_byte = if rhs_end > rs {
+                                tokens[sig[rhs_end - 1]].span.end
+                            } else {
+                                tokens[sig[q]].span.end
+                            }
+                            if rhs_end > rs && tokens[sig[rhs_end - 1]].text == "," && rhs_end > 1 {
+                                end_byte = tokens[sig[rhs_end - 2]].span.end
+                            }
+                            let msg = "Constant `$display` is already assigned in this namespace."
+                            out.push(Diagnostic.new(code, msg, start_byte, end_byte))
+                        } else {
+                            let _ = defined.insert(key)
+                        }
+                    }
+                }
+                p = q + 1
+                continue
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn check_lintvars_constant_resolution(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_CONSTANT_RESOLUTION
+    if !ctx.enabled(code) { return }
+    let _ = defs
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let only = ctx.values(code, "Only")
+    let ignore = ctx.values(code, "Ignore")
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && lintvars_is_const_name(tok.text)
+            && !lintvars_member_before(tokens, sig, p)
+            && !lintvars_label_at(tokens, sig, p) {
+            let skip = lintvars_is_def_name_eq(tokens, scan, defs, p)
+            // Method-like constant call `Foo()`.
+            if p + 1 < sig.len() {
+                let nx = tokens[sig[p + 1]]
+                if nx.text == "(" && nx.span.start == tok.span.end { skip = true }
+                if nx.text == "=" || lintvars_operator_assign(nx.text) { skip = true }
+            }
+            // Class/module definition header and single-expression bodies.
+            if !skip {
+                let bi: u64 = 1
+                while bi < scan.blocks.len() {
+                    let b = scan.blocks[bi]
+                    if (b.kind is .Class || b.kind is .Module) && b.open < p && p < b.close {
+                        // Header range.
+                        if p > b.open && p < b.header_end {
+                            if p == b.open + 1 {
+                                // `class Foo` skips the outer identifier; a
+                                // compact path's first segment is flagged.
+                                let followed_path = p + 1 < sig.len()
+                                    && tokens[sig[p + 1]].text == "::"
+                                    && tokens[sig[p + 1]].span.start == tok.span.end
+                                if !followed_path { skip = true }
+                            } else {
+                                let prev = tokens[sig[p - 1]]
+                                if prev.text == "class" || prev.text == "module" {
+                                    skip = true
+                                } else if prev.text == "<" {
+                                    let nx = if p + 1 < sig.len() { tokens[sig[p + 1]] } else { tok }
+                                    if nx.text == "::" && nx.span.start == tok.span.end {
+                                        skip = false
+                                    } else if nx.text == "." && nx.span.start == tok.span.end {
+                                        skip = false
+                                    } else if nx.text == "(" && nx.span.start == tok.span.end {
+                                        skip = false
+                                    } else {
+                                        skip = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bi += 1
+                }
+            }
+            if !skip {
+                // A class/module body with exactly one bare constant expression
+                // gives that constant the class/module as its AST parent.
+                let bi = lintvars_enclosing(scan, p, false)
+                if bi != 0 && (scan.blocks[bi].kind is .Class || scan.blocks[bi].kind is .Module) {
+                    let b = scan.blocks[bi]
+                    if p >= b.body_start && p < b.body_end {
+                        let stmts = lintvars_body_stmts(tokens, scan, bi)
+                        if stmts.len() == 1 && stmts[0].start == p
+                            && stmts[0].end == p + 1 && stmts[0].block == std.u64.MAX {
+                            skip = true
+                        }
+                    }
+                }
+            }
+            if !skip {
+                let name = tok.text.clone()
+                let allowed = if only.is_empty() {
+                    true
+                } else {
+                    lintvars_list_contains(only, name)
+                }
+                if allowed && !lintvars_list_contains(ignore, name) {
+                    out.push(Diagnostic.new(
+                        code,
+                        "Fully qualify this constant to avoid possibly ambiguous resolution.",
+                        tok.span.start, tok.span.end,
+                    ))
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+// --- DuplicateMethods -----------------------------------------------------
+
+// Return the method name and the first token after it, including any
+// adjacent setter suffix or split operator tokens in the name.
+priv fn lintvars_alias_operand(
+    tokens: [sweep.mainspring.Token], sig: [u64], pos: u64
+) -> Option<(str, u64)> {
+    if pos >= sig.len() { return .None }
+    let tok = tokens[sig[pos]]
+    let next = pos + 1
+    if tok.kind is .Symbol { return .Some((tok.value.clone(), next)) }
+    let name = tok.text.clone()
+    if name == "[" && next < sig.len() && tokens[sig[next]].text == "]"
+        && tokens[sig[next]].span.start == tok.span.end {
+        name = "[]"
+        next += 1
+    }
+    if next < sig.len() && tokens[sig[next]].span.start == tokens[sig[next - 1]].span.end {
+        let suffix = tokens[sig[next]].text
+        if suffix == "=" && (tok.kind is .Identifier || name == "[]") {
+            name.push("=")
+            next += 1
+        } else if suffix == "@" && (name == "+" || name == "-") {
+            name.push("@")
+            next += 1
+        }
+    }
+    if tok.kind is .Identifier { return .Some((name, next)) }
+    match name {
+        "+" | "-" | "+@" | "-@" | "*" | "**" | "/" | "%" | "<<" | ">>"
+        | "&" | "|" | "^" | "~" | "!" | "<" | ">" | "<=" | ">=" | "<=>"
+        | "==" | "===" | "!=" | "=~" | "!~" | "[]" | "[]=" | "`" => .Some((name, next)),
+        _ => .None,
+    }
+}
+
+priv fn lintvars_in_sclass(scan: LintvarsScan, pos: u64) -> bool {
+    let bi = lintvars_enclosing(scan, pos, false)
+    let cur = bi
+    while cur != 0 && cur < scan.blocks.len() {
+        let k = scan.blocks[cur].kind
+        if k is .Sclass { return true }
+        if k is .Class || k is .Module || k is .Def || k is .Defs { return false }
+        cur = scan.blocks[cur].parent
+        if cur == std.u64.MAX { break }
+    }
+    false
+}
+
+priv fn lintvars_dup_sep(scan: LintvarsScan, pos: u64) -> str {
+    if lintvars_in_sclass(scan, pos) { "." } else { "#" }
+}
+
+priv fn lintvars_def_at(defs: [LintvarsDef], pos: u64) -> u64 {
+    let i: u64 = 0
+    while i < defs.len() {
+        if defs[i].def_pos == pos { return i }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+priv fn lintvars_dup_namespace(
+    source: str, tokens: [sweep.mainspring.Token], scan: LintvarsScan,
+    pos: u64, skip_conditions: bool
+) -> Option<str> {
+    let dynamic = ""
+    let identity = ""
+    let anonymous = false
+    let rooted = false
+    let chain: Vec<u64> = []
+    let bi = lintvars_enclosing(scan, pos, false)
+    while bi != 0 {
+        let b = scan.blocks[bi]
+        let k = b.kind
+        if k is .Sclass && b.open + 2 < scan.sig.len() {
+            let recv = tokens[scan.sig[b.open + 2]].text
+            if lintvars_is_const_name(recv) { dynamic = recv.clone() }
+        }
+        if k is .DoBlock || k is .BraceBlock {
+            let info = lintvars_block_call_info(tokens, scan, bi, source)
+            let recv = lintvars_block_call_receiver(tokens, scan, bi, source)
+            if info.0 == "class_eval" || info.0 == "module_eval" {
+                if lintvars_is_const_name(recv) { dynamic = recv.clone() }
+            } else if info.0 == "new" && (recv == "Class" || recv == "Module") {
+                anonymous = true
+                identity = "@${b.open}|"
+                let q = if info.2 >= 2 { info.2 - 2 } else { 0 }
+                while q > 0 && tokens[scan.sig[q - 1]].kind is .Newline { q -= 1 }
+                if recv == "Module" && q >= 4 && tokens[scan.sig[q - 1]].text == "(" {
+                    let method = tokens[scan.sig[q - 2]]
+                    let sep = tokens[scan.sig[q - 3]]
+                    if method.kind is .Identifier && (sep.text == "." || sep.text == "&." || sep.text == "::") {
+                        let start = lintvars_call_start(tokens, scan, q - 2)
+                        let target = source[start..sep.span.start].trim()
+                        identity = "@$target.${method.text}|"
+                    }
+                }
+                if info.2 >= 4 && tokens[scan.sig[info.2 - 3]].text == "=" {
+                    let lhs = tokens[scan.sig[info.2 - 4]].text
+                    if !lintvars_is_const_name(lhs) { return .None }
+                    identity = ""
+                    dynamic = lhs.clone()
+                    rooted = info.2 >= 5 && tokens[scan.sig[info.2 - 5]].text == "::"
+                }
+            } else if !anonymous { return .None }
+            else if info.0 == "let" { rooted = true }
+        }
+        if skip_conditions && (k is .If || k is .Unless || k is .Case) { return .None }
+        if k is .Class || k is .Module { chain.push(bi) }
+        bi = b.parent
+    }
+    let parts: Vec<str> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        lintvars_append_ns(source, tokens, scan.blocks[chain[i]], mut parts)
+    }
+    if !dynamic.is_empty() { parts.push(dynamic) }
+    if parts.is_empty() { parts.push("Object") }
+    if rooted { identity.push("::") }
+    identity.push(lintvars_join_path(parts, ""))
+    .Some(identity)
+}
+
+priv fn lintvars_dup_remove(mut defs_map: Map<str, str>, key: str) {
+    let _ = defs_map.remove(key)
+}
+
+// A fallback implementation may replace a definition once in each kind
+// of exception handler. The rescue also encloses its protected body.
+priv fn lintvars_exception_scope(ctx: RuleContext, start: u64) -> str {
+    let found = ""
+    let innermost: u64 = 0
+    for i in 0..ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.primary != i || b.next_branch.is_none() || b.opener.start >= start ||
+            b.opener.start < innermost || ctx.syntax.body_end(i).end <= start { continue }
+        let branch = b.next_branch
+        let kind = ""
+        while branch is .Some(id) {
+            let part = ctx.syntax.bodies[id]
+            let keyword = ctx.text(part.header)
+            if keyword == "rescue" { kind = "rescue" }
+            if keyword == "ensure" && (kind.is_empty() || part.header.start <= start) {
+                kind = "ensure"
+            }
+            branch = part.next_branch
+        }
+        if !kind.is_empty() {
+            innermost = b.opener.start
+            found = kind
+        }
+    }
+    found
+}
+
+priv fn lintvars_dup_add(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], mut defs_map: Map<str, str>,
+    key: str, line: u64, start: u64, end: u64, mut out: Vec<Diagnostic>
+) {
+    if defs_map.contains(key) {
+        let scope = lintvars_exception_scope(ctx, start)
+        if !scope.is_empty() {
+            let handler = "#handler|$scope|$key"
+            if !defs_map.contains(handler) {
+                defs_map.insert(handler, "")
+                defs_map.insert(key.clone(), "$line".clone())
+                return
+            }
+        }
+        let defined = defs_map.lookup(key) ?? ""
+        let mark = key.find("|") ?? key.len()
+        let display = if key.starts_with("@") && mark < key.len() {
+            key[mark + 1..].clone()
+        } else { key.clone() }
+        let msg = "Method `$display` is defined at both ${ctx.file}:${defined} and ${ctx.file}:$line."
+        out.push(Diagnostic.new(LINTVARS_DUPLICATE_METHODS, msg, start, end))
+    } else {
+        defs_map.insert(key.clone(), "$line".clone())
+    }
+    let _ = tokens
+}
+
+priv fn lintvars_call_symbol_arg(
+    tokens: [sweep.mainspring.Token], sig: [u64], arg: LintvarsArg, allow_string: bool
+) -> Option<str> {
+    if arg.hash || arg.end != arg.start + 1 { return .None }
+    let tok = tokens[sig[arg.start]]
+    if tok.kind is .Symbol { return .Some(tok.value.clone()) }
+    if allow_string && tok.kind is .String { return .Some(tok.value.clone()) }
+    .None
+}
+
+priv fn lintvars_modifier_follows(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, after_sig: u64
+) -> bool {
+    let sig = scan.sig
+    if after_sig >= sig.len() { return false }
+    let tok = tokens[sig[after_sig]]
+    if tok.kind is .Newline { return false }
+    if tok.kind is .Keyword && (tok.text == "if" || tok.text == "unless"
+        || tok.text == "rescue" || tok.text == "while" || tok.text == "until") {
+        return true
+    }
+    false
+}
+
+priv fn check_lintvars_duplicate_methods(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_DUPLICATE_METHODS
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let defs_map: Map<str, str> = Map.new()
+    let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
+    let delegating_methods = ctx.values(code, "DelegatingMethods")
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        // def / defs
+        if tok.kind is .Keyword && tok.text == "def" && lintvars_keyword_at(tokens, sig, p) {
+            let di = lintvars_def_at(defs, p)
+            if di != std.u64.MAX {
+                let d = defs[di]
+                let skip = false
+                // Modifier after the closing end.
+                if d.block != std.u64.MAX {
+                    let b = scan.blocks[d.block]
+                    if b.close < sig.len() && lintvars_modifier_follows(tokens, scan, b.close + 1) {
+                        skip = true
+                    }
+                }
+                if !skip {
+                    let ns_opt = lintvars_dup_namespace(
+                        ctx.source, tokens, scan, p, true,
+                    )
+                    if ns_opt is .Some(ns) {
+                        let line = scan.sig_lines[p]
+                        let loc_end = d.name_end
+                        let loc_start = d.span_start
+                        if d.receiver_kind is .SelfReceiver {
+                            let key = "$ns.${d.name}"
+                            lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
+                        } else if d.receiver_kind is .None {
+                            let sep = lintvars_dup_sep(scan, p)
+                            let key = "$ns$sep${d.name}"
+                            lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
+                        } else if d.receiver_kind is .ConstReceiver {
+                            // Resolve the constant receiver against an enclosing class.
+                            let recv = ctx.source[d.receiver_start..d.receiver_end].clone()
+                            recv = recv.trim().clone()
+                            let matched = false
+                            let bi = lintvars_enclosing(scan, p, false)
+                            while bi != 0 && !matched {
+                                let b = scan.blocks[bi]
+                                if b.kind is .Class || b.kind is .Module {
+                                    let raw = ctx.source[b.name_start..b.name_end].clone()
+                                    let trimmed = raw.trim()
+                                    let short = trimmed.clone()
+                                    if short.starts_with("::") { short = short[2..].clone() }
+                                    let short_name = short.clone()
+                                    let at = short.len()
+                                    while at > 0 {
+                                        at -= 1
+                                        if short.byte(at) == ':' {
+                                            short_name = short[at + 1..].clone()
+                                            break
+                                        }
+                                    }
+                                    let recv_tail = if recv.starts_with("::") {
+                                        recv[2..].clone()
+                                    } else { recv.clone() }
+                                    if recv_tail == short_name || recv_tail == short {
+                                        // Qualified name of this class block.
+                                        let parent_parts = lintvars_namespace_parts(
+                                            ctx.source, tokens, scan, b.parent,
+                                        )
+                                        let own_parts: Vec<str> = []
+                                        lintvars_append_ns(ctx.source, tokens, b, mut own_parts)
+                                        let full: Vec<str> = parent_parts
+                                        // Reapply absolute reset semantics from own path.
+                                        if raw.trim().starts_with("::") { full.clear() }
+                                        for part in own_parts { full.push(part.clone()) }
+                                        let qualified = lintvars_join_path(full, "")
+                                        let key = "$qualified.${d.name}"
+                                        lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
+                                        matched = true
+                                    }
+                                }
+                                bi = b.parent
+                            }
+                        }
+                    }
+                }
+                p += 1
+                continue
+            }
+        }
+        // alias keyword
+        if tok.kind is .Keyword && tok.text == "alias" && lintvars_keyword_at(tokens, sig, p) {
+            if lintvars_alias_operand(tokens, sig, p + 1) is .Some(first)
+                && lintvars_alias_operand(tokens, sig, first.1) is .Some(second)
+                && first.0 != second.0 && !lintvars_modifier_follows(tokens, scan, second.1) {
+                if lintvars_dup_namespace(ctx.source, tokens, scan, p, true) is .Some(ns) {
+                    let sep = lintvars_dup_sep(scan, p)
+                    lintvars_dup_add(
+                        ctx, tokens, mut defs_map, "$ns$sep${first.0}", scan.sig_lines[p],
+                        tok.span.start, tokens[sig[second.1 - 1]].span.end, mut out,
+                    )
+                }
+            }
+            p += 1
+            continue
+        }
+        // undef keyword
+        if tok.kind is .Keyword && tok.text == "undef" && lintvars_keyword_at(tokens, sig, p) {
+            if lintvars_dup_namespace(ctx.source, tokens, scan, p, false) is .Some(ns) {
+                let q = p + 1
+                while q < sig.len() && !(tokens[sig[q]].kind is .Newline) && tokens[sig[q]].text != ";" {
+                    let t = tokens[sig[q]]
+                    if t.kind is .Identifier || t.kind is .Symbol {
+                        let name = if t.kind is .Symbol { t.value.clone() } else { t.text.clone() }
+                        if q + 1 < sig.len() && tokens[sig[q + 1]].text == "="
+                            && tokens[sig[q + 1]].span.start == t.span.end { name.push("=") }
+                        let sep = lintvars_dup_sep(scan, p)
+                        lintvars_dup_remove(mut defs_map, "$ns$sep$name")
+                    }
+                    q += 1
+                }
+            }
+            p += 1
+            continue
+        }
+        // Bare method-shape calls.
+        if tok.kind is .Identifier && !lintvars_member_before(tokens, sig, p)
+            && !lintvars_label_at(tokens, sig, p) {
+            let name = tok.text
+            let prev_ok = if p > 0 {
+                let prev = tokens[sig[p - 1]]
+                !(prev.kind is .Keyword && (prev.text == "def" || prev.text == "alias"
+                    || prev.text == "undef" || prev.text == "class" || prev.text == "module"))
+            } else { true }
+            if prev_ok && (name == "attr" || name == "attr_reader" || name == "attr_writer"
+                || name == "attr_accessor" || name == "alias_method"
+                || name == "remove_method" || name == "undef_method"
+                || name == "def_delegator" || name == "def_delegators"
+                || name == "def_instance_delegator" || name == "def_instance_delegators"
+                || (active_support && (delegating_methods.is_empty()
+                    && name == "delegate"
+                    || lintvars_list_contains(delegating_methods, name)))) {
+                let parsed = lintvars_call_args(tokens, scan, p)
+                let args = parsed.0
+                let end_byte = parsed.2
+                let line = scan.sig_lines[p]
+                let dup_sep = lintvars_dup_sep(scan, p)
+                let skip = lintvars_modifier_follows(tokens, scan, p + 1)
+                let ns_opt: Option<str> = if skip {
+                    .None
+                } else {
+                    lintvars_dup_namespace(ctx.source, tokens, scan, p, true)
+                }
+                if name == "attr" || name == "attr_reader" || name == "attr_writer"
+                    || name == "attr_accessor" {
+                    if ns_opt is .Some(ns) {
+                        let i: u64 = 0
+                        while i < args.len() {
+                            if lintvars_call_symbol_arg(tokens, sig, args[i], false) is .Some(attr_name) {
+                                let readable = name == "attr" || name == "attr_reader" || name == "attr_accessor"
+                                let writable = name == "attr_writer" || name == "attr_accessor"
+                                    || (name == "attr" && args.len() == 2
+                                        && args[1].end == args[1].start + 1
+                                        && tokens[sig[args[1].start]].text == "true")
+                                if readable {
+                                    lintvars_dup_add(
+                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${attr_name}", line,
+                                        tok.span.start, end_byte, mut out,
+                                    )
+                                }
+                                if writable {
+                                    lintvars_dup_add(
+                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${attr_name}=", line,
+                                        tok.span.start, end_byte, mut out,
+                                    )
+                                }
+                            }
+                            i += 1
+                        }
+                    }
+                } else if name == "alias_method" {
+                    if ns_opt is .Some(ns) && args.len() == 2 {
+                        if lintvars_call_symbol_arg(tokens, sig, args[0], false) is .Some(alias_name)
+                            && lintvars_call_symbol_arg(tokens, sig, args[1], false) is .Some(original) {
+                            if alias_name != original {
+                                lintvars_dup_add(
+                                    ctx, tokens, mut defs_map, "${ns}${dup_sep}${alias_name}", line,
+                                    tok.span.start, end_byte, mut out,
+                                )
+                            }
+                        }
+                    }
+                } else if name == "remove_method" || name == "undef_method" {
+                    let scope = lintvars_regular_scope_at(scan, p)
+                    if scope < scan.blocks.len() && scan.blocks[scope].kind is .Def | .Defs {
+                        p += 1
+                        continue
+                    }
+                    if ns_opt is .Some(ns) {
+                        for arg in args {
+                            if lintvars_call_symbol_arg(tokens, sig, arg, true) is .Some(n) {
+                                lintvars_dup_remove(mut defs_map, "${ns}${dup_sep}${n}")
+                            }
+                        }
+                    }
+                } else if name == "def_delegator" || name == "def_instance_delegator" {
+                    if ns_opt is .Some(ns) && args.len() == 2 {
+                        if lintvars_call_symbol_arg(tokens, sig, args[0], true) is .Some(_)
+                            && lintvars_call_symbol_arg(tokens, sig, args[1], true) is .Some(m) {
+                            lintvars_dup_add(
+                                ctx, tokens, mut defs_map, "${ns}${dup_sep}${m}", line,
+                                tok.span.start, end_byte, mut out,
+                            )
+                        }
+                    } else if ns_opt is .Some(ns) && args.len() == 3 {
+                        if lintvars_call_symbol_arg(tokens, sig, args[0], true) is .Some(_)
+                            && lintvars_call_symbol_arg(tokens, sig, args[1], true) is .Some(_)
+                            && lintvars_call_symbol_arg(tokens, sig, args[2], true) is .Some(m) {
+                            lintvars_dup_add(
+                                ctx, tokens, mut defs_map, "${ns}${dup_sep}${m}", line,
+                                tok.span.start, end_byte, mut out,
+                            )
+                        }
+                    }
+                } else if name == "def_delegators" || name == "def_instance_delegators" {
+                    if ns_opt is .Some(ns) && args.len() >= 2 {
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if lintvars_call_symbol_arg(tokens, sig, args[i], true) is .Some(m) {
+                                lintvars_dup_add(
+                                    ctx, tokens, mut defs_map, "${ns}${dup_sep}${m}", line,
+                                    tok.span.start, end_byte, mut out,
+                                )
+                            }
+                            i += 1
+                        }
+                    }
+                } else if active_support && (delegating_methods.is_empty()
+                    && name == "delegate" || lintvars_list_contains(delegating_methods, name)) {
+                    // delegate :a, :b, to: :target, prefix: true
+                    if ns_opt is .Some(ns) && args.len() >= 2 {
+                        let last = args.len() - 1
+                        if args[last].hash {
+                            let to_name = ""
+                            let to_ok = false
+                            let prefix_mode: u64 = 0 // 0 none, 1 true, 2 explicit
+                            let prefix_value = ""
+                            let inner = args[last]
+                            if inner.braced && inner.start < inner.end {
+                                inner.start += 1
+                                if inner.end > inner.start { inner.end -= 1 }
+                            }
+                            let pairs = lintvars_raw_segments(tokens, scan, inner.start, inner.end)
+                            for pair in pairs {
+                                let key = ""
+                                let value_sig = std.u64.MAX
+                                if lintvars_label_at(tokens, sig, pair.start) {
+                                    key = tokens[sig[pair.start]].text.clone()
+                                    if pair.end >= pair.start + 3 {
+                                        value_sig = pair.start + 2
+                                    }
+                                } else if tokens[sig[pair.start]].kind is .Symbol
+                                    && pair.end >= pair.start + 3
+                                    && tokens[sig[pair.start + 1]].text == "=>" {
+                                    key = tokens[sig[pair.start]].value.clone()
+                                    value_sig = pair.start + 2
+                                }
+                                if key == "to" && value_sig != std.u64.MAX {
+                                    let vt = tokens[sig[value_sig]]
+                                    if vt.kind is .Symbol || vt.kind is .String {
+                                        to_name = vt.value.clone()
+                                        to_ok = true
+                                    }
+                                }
+                                if key == "prefix" && value_sig != std.u64.MAX {
+                                    let vt = tokens[sig[value_sig]]
+                                    if vt.text == "true" { prefix_mode = 1 }
+                                    else if vt.kind is .Symbol || vt.kind is .String {
+                                        prefix_mode = 2
+                                        prefix_value = vt.value.clone()
+                                    }
+                                }
+                            }
+                            let i: u64 = 0
+                            while to_ok && i < last {
+                                if lintvars_call_symbol_arg(tokens, sig, args[i], true) is .Some(n) {
+                                    let full_name = if prefix_mode == 1 && !to_name.is_empty() {
+                                        "${to_name}_$n"
+                                    } else if prefix_mode == 2 {
+                                        "${prefix_value}_$n"
+                                    } else {
+                                        n
+                                    }
+                                    lintvars_dup_add(
+                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${full_name}", line,
+                                        tok.span.start, end_byte, mut out,
+                                    )
+                                }
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+// --- MissingSuper ---------------------------------------------------------
+
+priv fn lintvars_def_contains_super(
+    tokens: [sweep.mainspring.Token], sig: [u64], d: LintvarsDef
+) -> bool {
+    let p = d.body_start
+    let end = d.body_end
+    while p < end {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Keyword && tok.text == "super" && lintvars_keyword_at(tokens, sig, p) {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+priv fn lintvars_class_allowed_super(source: str, tokens: [sweep.mainspring.Token], ctx: RuleContext, code: str, start: u64, end: u64) -> bool {
+    let src = lintvars_source_text(source, start, end).trim().clone()
+    // const_name only exists for a constant path.
+    let name = src
+    if name.starts_with("::") { name = name[2..].clone() }
+    let valid = !name.is_empty()
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == ':') {
+            valid = false
+            break
+        }
+        i += 1
+    }
+    if !valid { return false }
+    if name == "Object" || name == "BasicObject" { return true }
+    let allowed = ctx.values(code, "AllowedParentClasses")
+    // Also check parenthesized/whitespace differences by trimming segments.
+    let segs: Vec<str> = []
+    for seg in name.split("::") {
+        if !seg.trim().is_empty() { segs.push(seg.trim().clone()) }
+    }
+    let joined = lintvars_join_path(segs, "")
+    return lintvars_list_contains(allowed, joined)
+}
+
+priv fn check_lintvars_missing_super(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_MISSING_SUPER
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let di: u64 = 0
+    while di < defs.len() {
+        let d = defs[di]
+        let is_callback = d.name == "inherited" || d.name == "method_added"
+            || d.name == "method_removed" || d.name == "method_undefined"
+            || d.name == "singleton_method_added" || d.name == "singleton_method_removed"
+            || d.name == "singleton_method_undefined"
+        if !lintvars_def_contains_super(tokens, sig, d) {
+            let in_class_or_module = false
+            let bi = lintvars_enclosing(scan, d.def_pos, false)
+            while bi != 0 {
+                let k = scan.blocks[bi].kind
+                if k is .Class || k is .Module { in_class_or_module = true }
+                bi = scan.blocks[bi].parent
+            }
+            if d.receiver_kind is .None {
+                if d.name == "initialize" {
+                    // Find the nearest ancestor block or class.
+                    let stateful = false
+                    let done = false
+                    let bi = lintvars_enclosing(scan, d.def_pos, false)
+                    while bi != 0 && !done {
+                        let b = scan.blocks[bi]
+                        if b.kind is .DoBlock || b.kind is .BraceBlock {
+                            done = true
+                            let info = lintvars_block_call_info(tokens, scan, bi, ctx.source)
+                            let bname = info.0
+                            let mpos = info.2
+                            // Class.new(Parent) block with exactly one argument.
+                            let is_class_new = false
+                            let super_start: u64 = 0
+                            let super_end: u64 = 0
+                            if bname == "new" && mpos != std.u64.MAX && mpos > 0
+                                && tokens[sig[mpos - 1]].text == "." {
+                                let r = mpos - 2
+                                let rt = tokens[sig[r]]
+                                if rt.kind is .Identifier && rt.text == "Class" {
+                                    is_class_new = true
+                                    if mpos + 1 < sig.len() && tokens[sig[mpos + 1]].text == "(" {
+                                        let args = lintvars_args_in_parens(tokens, scan, mpos + 1)
+                                        if args.len() == 1 {
+                                            super_start = args[0].byte_start
+                                            super_end = args[0].byte_end
+                                        } else {
+                                            is_class_new = false
+                                        }
+                                    } else {
+                                        is_class_new = false
+                                    }
+                                }
+                            }
+                            if is_class_new {
+                                stateful = !lintvars_class_allowed_super(
+                                    ctx.source, tokens, ctx, code, super_start, super_end,
+                                )
+                            }
+                        } else if b.kind is .Class {
+                            done = true
+                            if b.super_start > 0 && b.super_end > b.super_start {
+                                stateful = !lintvars_class_allowed_super(
+                                    ctx.source, tokens, ctx, code, b.super_start, b.super_end,
+                                )
+                            }
+                        }
+                        bi = b.parent
+                    }
+                    if stateful {
+                        out.push(Diagnostic.new(
+                            code, "Call `super` to initialize state of the parent class.",
+                            d.span_start, d.span_end,
+                        ))
+                    }
+                } else if is_callback && in_class_or_module {
+                    out.push(Diagnostic.new(
+                        code, "Call `super` to invoke callback defined in the parent class.",
+                        d.span_start, d.span_end,
+                    ))
+                }
+            } else if is_callback && in_class_or_module {
+                out.push(Diagnostic.new(
+                    code, "Call `super` to invoke callback defined in the parent class.",
+                    d.span_start, d.span_end,
+                ))
+            }
+        }
+        di += 1
+    }
+}
+
+// --- NestedMethodDefinition and pattern helpers ---------------------------
+
+priv fn lintvars_regex_like(name: str, pattern: str) -> bool {
+    let pat = pattern.clone()
+    let anchored_start = false
+    let anchored_end = false
+    if pat.starts_with("\\A") { anchored_start = true; pat = pat[2..].clone() }
+    if pat.starts_with("^") { anchored_start = true; pat = pat[1..].clone() }
+    if pat.ends_with("\\z") { anchored_end = true; pat = pat[..pat.len() - 2].clone() }
+    if pat.ends_with("$") { anchored_end = true; pat = pat[..pat.len() - 1].clone() }
+    let wild = pat.find(".*") ?? std.u64.MAX
+    if wild != std.u64.MAX {
+        let parts = pat.split(".*")
+        let rest = name.clone()
+        let first = true
+        for part in parts {
+            if part.is_empty() { first = false; continue }
+            let needle = part.clone()
+            if first && anchored_start {
+                if !rest.starts_with(needle) { return false }
+                rest = rest[needle.len()..].clone()
+                first = false
+                continue
+            }
+            let found = rest.find(needle) ?? std.u64.MAX
+            if found == std.u64.MAX { return false }
+            rest = rest[found + needle.len()..].clone()
+            first = false
+        }
+        if anchored_end && !pat.ends_with(".*") && !rest.is_empty() { return false }
+        return true
+    }
+    if anchored_start && anchored_end { return name == pat }
+    if anchored_start { return name.starts_with(pat) }
+    if anchored_end { return name.ends_with(pat) }
+    name.contains(pat)
+}
+
+priv fn lintvars_allowed_patterns(ctx: RuleContext, code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in ctx.values(code, "AllowedPatterns") { out.push(v.clone()) }
+    for v in ctx.values(code, "IgnoredPatterns") { out.push(v.clone()) }
+    out
+}
+
+priv fn lintvars_matches_patterns(patterns: [str], name: str) -> bool {
+    for pat in patterns {
+        if lintvars_regex_like(name, pat) { return true }
+    }
+    false
+}
+
+priv fn lintvars_scoping_call(ctx: RuleContext, call: sweep.mainspring.CallSite, allowed: [str], patterns: [str]) -> bool {
+    let name = ctx.selector(call)
+    if lintvars_list_contains(allowed, name) || lintvars_matches_patterns(patterns, name) { return true }
+    match name {
+        "class_eval" | "instance_eval" | "module_eval" | "class_exec" | "instance_exec" | "module_exec" => true,
+        "new" => {
+            let receiver = ctx.receiver(call)
+            receiver == "Class" || receiver == "Module" || receiver == "Struct" ||
+                receiver == "::Class" || receiver == "::Module" || receiver == "::Struct"
+        },
+        "define" => ctx.receiver(call) == "Data" || ctx.receiver(call) == "::Data",
+        _ => false,
+    }
+}
+
+priv fn check_lintvars_nested_method_definition(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = LINTVARS_NESTED_METHOD_DEFINITION
+    if !ctx.enabled(code) { return }
+    let allowed = ctx.values(code, "AllowedMethods")
+    for key in ["IgnoredMethods", "ExcludedMethods"] {
+        for method in ctx.values(code, key) { allowed.push(method.clone()) }
+    }
+    let patterns = lintvars_allowed_patterns(ctx, code)
+    for d in ctx.syntax.definitions {
+        if !(d.kind is .Method) { continue }
+        if d.receiver is .Some(receiver) {
+            if ctx.text(receiver) != "self" { continue }
+        }
+        let current = ctx.syntax.scopes[d.scope].parent
+        let enclosing = false
+        let scoped = false
+        while current is .Some(index) {
+            let scope = ctx.syntax.scopes[index]
+            if scope.kind is .Method { enclosing = true }
+            if scope.definition is .Some(owner) {
+                if ctx.syntax.definitions[owner].kind is .SingletonClass { scoped = true; break }
+            }
+            if scope.block_call is .Some(id) {
+                if lintvars_scoping_call(ctx, ctx.syntax.calls[id], allowed, patterns) { scoped = true; break }
+            }
+            current = scope.parent
+        }
+        if enclosing && !scoped {
+            out.push(Diagnostic.new(code, "Method definitions must not be nested. Use `lambda` instead.",
+                                    d.span.start, d.span.end))
+        }
+    }
+}
+
+// --- IneffectiveAccessModifier --------------------------------------------
+
+priv fn lintvars_private_class_method_names(
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, from: u64, to: u64
+) -> Vec<str> {
+    let names: Vec<str> = []
+    let sig = scan.sig
+    let p = from
+    while p < to {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && tok.text == "private_class_method"
+            && !lintvars_member_before(tokens, sig, p) && !lintvars_label_at(tokens, sig, p) {
+            let parsed = lintvars_call_args(tokens, scan, p)
+            for arg in parsed.0 {
+                if arg.end == arg.start + 1 {
+                    let at = tokens[sig[arg.start]]
+                    if at.kind is .Symbol { names.push(at.value.clone()) }
+                }
+            }
+        }
+        p += 1
+    }
+    names
+}
+
+priv fn lintvars_bare_modifier_name(
+    tokens: [sweep.mainspring.Token], sig: [u64], p: u64
+) -> str {
+    let tok = tokens[sig[p]]
+    if tok.kind is .Identifier && !lintvars_member_before(tokens, sig, p)
+        && !lintvars_label_at(tokens, sig, p) {
+        let n = tok.text
+        if n == "public" || n == "protected" || n == "private" || n == "module_function" {
+            // Must have no arguments.
+            if p + 1 >= sig.len() { return n.clone() }
+            let nx = tokens[sig[p + 1]]
+            if nx.kind is .Newline || nx.text == ";" || nx.text == "end" || nx.text == "}"
+                || nx.text == ")" || nx.text == "else" || nx.text == "elsif" {
+                return n.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn lintvars_ineffective_scan(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: LintvarsScan,
+    stmts: [LintvarsStmt], defs: [LintvarsDef], ignored: [str], modifier_name: str,
+    modifier_line: u64, mut out: Vec<Diagnostic>
+) -> (str, u64) {
+    let sig = scan.sig
+    let cur = modifier_name.clone()
+    let cur_line = modifier_line
+    for stmt in stmts {
+        if stmt.block != std.u64.MAX {
+            let b = scan.blocks[stmt.block]
+            if b.kind is .Begin {
+                let inner = lintvars_body_stmts(tokens, scan, stmt.block)
+                let res = lintvars_ineffective_scan(
+                    ctx, tokens, scan, inner, defs, ignored, cur, cur_line, mut out,
+                )
+                cur = res.0
+                cur_line = res.1
+            } else if b.kind is .Def || b.kind is .Defs {
+                let di = lintvars_def_at(defs, stmt.start)
+                if di != std.u64.MAX && defs[di].receiver_kind != .None {
+                    let d = defs[di]
+                    // A singleton receiver must be followed immediately by
+                    // its separator. Later dots can belong to a default
+                    // argument or the expression of an endless method.
+                    if d.name_sig_start != d.def_pos + 3 { continue }
+                    let correct = cur.is_empty() || cur == "public"
+                        || lintvars_list_contains(ignored, d.name)
+                    if !correct {
+                        let alternative = if cur == "private" {
+                            "`private_class_method` or `private` inside a `class << self` block"
+                        } else {
+                            "`protected` inside a `class << self` block"
+                        }
+                        let msg = "`$cur` (on line $cur_line) does not make singleton methods $cur. Use $alternative instead."
+                        let start = tokens[sig[stmt.start]].span.start
+                        let end = tokens[sig[stmt.start]].span.end
+                        out.push(Diagnostic.new(LINTVARS_INEFFECTIVE_ACCESS_MODIFIER, msg, start, end))
+                    }
+                }
+            }
+            continue
+        }
+        let p = stmt.start
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && !lintvars_member_before(tokens, sig, p) {
+            let mod = lintvars_bare_modifier_name(tokens, sig, p)
+            if !mod.is_empty() && mod != "module_function" {
+                cur = mod.clone()
+                cur_line = scan.sig_lines[p]
+                continue
+            }
+        }
+    }
+    let result = cur.clone()
+    (result, cur_line)
+}
+
+priv fn check_lintvars_ineffective_access_modifier(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_INEFFECTIVE_ACCESS_MODIFIER
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let bi: u64 = 1
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if b.kind is .Class || b.kind is .Module {
+            let stmts = lintvars_body_stmts(tokens, scan, bi)
+            if stmts.len() >= 2 {
+                let ignored = lintvars_private_class_method_names(
+                    tokens, scan, b.body_start, b.body_end,
+                )
+                let _ = lintvars_ineffective_scan(
+                    ctx, tokens, scan, stmts, defs, ignored, "", 0, mut out,
+                )
+            }
+        }
+        bi += 1
+    }
+}

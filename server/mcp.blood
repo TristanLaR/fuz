@@ -1,0 +1,229 @@
+namespace sweep
+
+priv fn mcp_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn mcp_detail(id: str, code: i64, message: str, data: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)},\"data\":${std.json.encode(data)}}}"
+}
+
+priv fn mcp_content(body: str, error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"isError\":$error}"
+}
+
+priv struct McpArgs {
+    path: str = ""
+    source: Option<str> = .None
+    only: Vec<str> = []
+    except: Vec<str> = []
+    names: Vec<str> = []
+    changed: bool = false
+    revision: str = ""
+    correct: bool = false
+    safe: bool = true
+    contextual: bool = false
+    preview: bool = false
+    apply: bool = false
+    limit: u64 = std.u64.MAX
+}
+
+priv fn mcp_strings(c: std.json.Cursor, key: str, mut error: str) -> Vec<str> fails { std.json.Bad } {
+    error = "value at `/$key` is not an array"
+    let iter = c
+    let result: Vec<str> = []
+    loop {
+        let .Some(item) = iter.next_elem()? else { break }
+        error = "value at `/$key/${result.len()}` is not a string"
+        result.push(item.as_str()?)
+    }
+    result
+}
+
+// A duplicate method, params, or arguments key can give the sender and
+// receiver different interpretations of a write request. Require unambiguous
+// protocol keys at every level before dispatching a tool.
+priv fn mcp_unique_fields(object: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let fields = object
+    let keys: Set<str> = Set.new()
+    loop {
+        let .Some(field) = fields.next_field()? else { return true }
+        let key = lsp_decode_utf8(field.key_raw) ?? return false
+        if key.contains("\\") || !keys.insert(key.clone()) { return false }
+    }
+}
+
+priv fn mcp_args(params: std.json.Cursor, mut error: str) -> Option<McpArgs> fails { std.json.Bad } {
+    if !(mcp_unique_fields(params)?) { return .None }
+    let name = (params.opt_str("name") ?? .None) ?? ""
+    let correct = name == "rubocop_autocorrection"
+    let explain = name == "rubocop_explain"
+    if !correct && !explain && name != "rubocop_inspection" {
+        error = "Tool not found: $name"
+        return .None
+    }
+    let args = McpArgs { correct }
+    if correct { args.limit = 5 }
+    let fields = params.get_field("arguments")? ?? std.json.Cursor.new("{}")
+    if !(fields.kind()? is .Object) {
+        error = "Invalid arguments: expected an object"
+        return .None
+    }
+    if !(mcp_unique_fields(fields)?) { return .None }
+    if correct && (fields.get_field("safety")?).is_none() {
+        error = "Missing required arguments: safety"
+        return .None
+    }
+    if explain && (fields.get_field("cop_names")?).is_none() {
+        error = "Missing required arguments: cop_names"
+        return .None
+    }
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = lsp_decode_utf8(field.key_raw) ?? return .None
+        error = "value at `/$key` is not a boolean"
+        if key == "path" || key == "source_code" { error = "value at `/$key` is not a string" }
+        let value = field.value
+        match key {
+            "path" => {
+                args.path = value.as_str()?
+                if args.path.is_empty() { error = ""; return .None }
+            },
+            "cop_names" if explain => args.names = mcp_strings(value, key, mut error)?,
+            "only" if !explain => args.only = mcp_strings(value, key, mut error)?,
+            "except" if !explain => args.except = mcp_strings(value, key, mut error)?,
+            "source_code" if !explain => args.source = .Some(value.as_str()?),
+            "changed" if !explain => {
+                if value.kind()? is .Str {
+                    args.changed = true
+                    args.revision = value.as_str()?
+                } else {
+                    error = r#"value at `/changed` is not one of the types: ["boolean", "string"]"#
+                    args.changed = value.as_bool()?
+                    args.revision = "HEAD"
+                }
+            },
+            "max_offenses_per_cop" if !explain => {
+                error = "value at `/$key` is not an integer"
+                args.limit = value.as_u64()?
+            },
+            "contextual" if correct => args.contextual = value.as_bool()?,
+            "safety" if correct => args.safe = value.as_bool()?,
+            "dry_run" if correct => args.preview = value.as_bool()?,
+            "apply" if correct => args.apply = value.as_bool()?,
+            _ => {
+                error = "object property at `/$key` is a disallowed additional property"
+                return .None
+            },
+        }
+    }
+    if args.limit == 0 {
+        error = "number at `/max_offenses_per_cop` is less than: 1"
+        return .None
+    }
+    if explain && args.names.is_empty() {
+        error = "array size at `/cop_names` is less than: 1"
+        return .None
+    }
+    .Some(args)
+}
+
+priv fn mcp_dispatch(opts: CheckOptions, registry: Registry, request: LspIncoming, mut initialized: bool) -> str needs { std.sys.Fs } {
+    if !request.has_id { return "" }
+    let id = request.id_raw
+    let params = std.json.Cursor.new(if request.has_params { request.params } else { "{}" })
+    let kind = params.kind() ?? return mcp_error(id, -32602, "Invalid params")
+    if !(kind is .Object) { return mcp_error(id, -32602, "Invalid params") }
+    let result = match request.method {
+        "initialize" => {
+            let .Some(requested) = (params.opt_str("protocolVersion") ?? .None) else {
+                return mcp_detail(id, -32602, "Invalid params", "Missing or invalid protocolVersion")
+            }
+            let caps = (params.opt_field("capabilities") ?? .None) ?? std.json.Cursor.new("null")
+            if !((caps.kind() ?? .Null) is .Object) {
+                return mcp_detail(id, -32602, "Invalid params", "Missing or invalid capabilities")
+            }
+            let client = (params.opt_field("clientInfo") ?? .None) ?? std.json.Cursor.new("{}")
+            if (client.opt_field("name") ?? .None).is_none() || (client.opt_field("version") ?? .None).is_none() {
+                return mcp_detail(id, -32602, "Invalid params", "Missing or invalid clientInfo")
+            }
+            if initialized {
+                return mcp_detail(id, -32600, "Invalid Request", "Invalid Request: Server already initialized")
+            }
+            initialized = true
+            let version = match requested {
+                "2024-11-05" => "2024-11-05",
+                "2025-03-26" => "2025-03-26",
+                "2025-06-18" => "2025-06-18",
+                _ => "2025-11-25",
+            }
+            "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{},\"prompts\":{},\"resources\":{},\"logging\":{}},\"serverInfo\":{\"name\":\"sweep\",\"version\":\"0.1.0\"}}"
+        },
+        // The native catalogs are static, so we do not advertise listChanged notifications.
+        "prompts/list" => "{\"prompts\":[]}",
+        "resources/list" => "{\"resources\":[]}",
+        "resources/templates/list" => "{\"resourceTemplates\":[]}",
+        "logging/setLevel" => {
+            let level = (params.opt_str("level") ?? .None) ?? ""
+            // Sweep emits no MCP log notifications at any threshold.
+            let levels: Vec<str> = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+            if !levels.contains(level) {
+                return mcp_detail(id, -32602, "Invalid params", "Invalid log level $level")
+            }
+            "{}"
+        },
+        "ping" => "{}",
+        "tools/list" => mcp_tools(),
+        "tools/call" => {
+            let error = ""
+            let parsed = mcp_args(params, mut error) ?? .None
+            if parsed is .Some(args) { mcp_run(opts, registry, args) }
+            else if error.starts_with("Tool not found:") || error == "Invalid arguments: expected an object" {
+                return mcp_detail(id, -32602, "Invalid params", error)
+            }
+            else if error.is_empty() { return mcp_error(id, -32602, "Invalid tool or arguments") }
+            else if error.starts_with("Missing required") { mcp_content(error, true) }
+            else { mcp_content("Invalid arguments: $error", true) }
+        },
+        _ => return mcp_detail(id, -32601, "Method not found", request.method),
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn mcp_message(opts: CheckOptions, registry: Registry, line: str, mut initialized: bool) -> str needs { std.sys.Fs } {
+    match lsp_parse_incoming(line) {
+        .ParseError { .. } => mcp_error("null", -32700, "Parse error"),
+        .InvalidRequest { id_raw, .. } => mcp_error(id_raw, -32600, "Invalid Request"),
+        .Ok { incoming } => {
+            if !(mcp_unique_fields(std.json.Cursor.new(line.trim())) ?? false) {
+                return mcp_error("null", -32600, "Invalid Request")
+            }
+            mcp_dispatch(opts, registry, incoming, mut initialized)
+        },
+    }
+}
+
+priv fn serve_mcp(opts: CheckOptions, registry: Registry) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let buffer = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let initialized = false
+    let eof = false
+    loop {
+        let data = buffer.view_of()
+        let end = start
+        while end < data.len() && data[end] != 10 { end += 1 }
+        if end > LSP_MAX_FRAME_BYTES { return 1 }
+        if end == data.len() && !eof {
+            start = end
+            let .Some(n) = lsp_read_chunk(mut buffer) else { return 1 }
+            eof = n == 0
+            continue
+        }
+        if end == 0 && eof && data.is_empty() { return 0 }
+        let line = lsp_decode_utf8(data[..end]) ?? ""
+        buffer.consume(if end < buffer.len() { end + 1 } else { end })
+        start = 0
+        let response = mcp_message(opts, registry, line, mut initialized)
+        if !response.is_empty() && !lsp_write_text("$response\n") { return 1 }
+    }
+}

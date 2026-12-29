@@ -1,0 +1,297 @@
+namespace sweep
+
+priv struct Target {
+    file: str
+    absolute: str
+    config: str
+    modified: i64 = 0
+    argument: u64 = 0
+}
+
+priv struct Workspace {
+    cwd: str
+    projects: Map<str, Project>
+    directories: Map<str, str>
+    targets: Vec<Target> = []
+    // Retain unmodified inputs for report path preflight on --changed.
+    omitted: Vec<Target> = []
+    missing_argument: Option<u64> = .None
+    errors: Vec<CheckedFile> = []
+    warnings: Vec<str> = []
+    document: bool = false
+}
+
+priv fn project_path(file: str, opts: CheckOptions, mut ws: Workspace) -> str needs { std.sys.Fs } {
+    if opts.isolated { return "" }
+    if !opts.config.is_empty() { return absolute_path(ws.cwd, opts.config) }
+    let parent = parent_directory(file)
+    if ws.directories.get_cloned(parent) is .Some(cached) { return cached }
+    let path = sweep.discovery.nearest_config(file) ?? ""
+    ws.directories.insert(parent, path.clone())
+    path
+}
+
+priv fn ensure_project(path: str, opts: CheckOptions, registry: Registry, mut ws: Workspace)
+    needs { std.sys.Fs } {
+    if ws.projects.contains(path) { return }
+    let project = load_project(path, ws.cwd, registry, opts)
+    for issue in project.issues {
+        ws.errors.push(failed_file(path, "ConfigurationError", issue))
+    }
+    if project.issues.is_empty() && !project.unimplemented.is_empty() &&
+        !(opts.command is .ListFiles | .ShowSettings | .ShowCops) {
+        let count = project.unimplemented.len()
+        ws.warnings.push("sweep: $count default cops have no native implementation. Run `sweep rule` for coverage or use --strict to fail.\n")
+    }
+    ws.projects.insert(path.clone(), move project)
+}
+
+priv fn ruby_interpreter(line: str, project: Project) -> bool {
+    if !line.starts_with("#!") { return false }
+    let names = project.options.get_cloned("AllCops.RubyInterpreters") ?? ["ruby", "rake", "jruby"]
+    let command = line[2..].clone()
+    for part in command.split_whitespace() {
+        let base = std.path.file_name(part) ?? continue
+        if base == "env" || base.starts_with("-") || base.contains("=") { continue }
+        return names.contains(base)
+    }
+    false
+}
+
+priv fn ruby_executable(path: str, project: Project) -> bool needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? return false
+    if name.contains(".") { return false }
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    if !(stat.kind is .File) || stat.len < 3 { return false }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlock) ?? return false
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, std.num.min(stat.len, 512)) ?? []
+    std.sys.Fs.close_quiet(move fd)
+    if bytes.len() < 3 || bytes[0] != '#' || bytes[1] != '!' { return false }
+    let end: u64 = 2
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    let line = std.text.from_utf8_slice(bytes[..end]) ?? return false
+    ruby_interpreter(line, project)
+}
+
+priv fn default_excluded(relative: str) -> bool {
+    relative.starts_with("vendor/") || relative.starts_with("tmp/") ||
+    relative.starts_with("node_modules/") || relative.starts_with(".git/")
+}
+
+priv fn excluded_from(project: Project, cwd: str, absolute: str) -> bool {
+    if project.options.contains("AllCops.Exclude") {
+        if matches_patterns(project.options, "AllCops.Exclude", absolute, false) { return true }
+        if !project.merge_default_excludes { return false }
+    }
+    // The bundled defaults are resolved relative to the invocation.
+    default_excluded(std.path.relative(cwd, absolute))
+}
+
+priv fn excluded_file(project: Project, absolute: str) -> bool {
+    excluded_from(project, project.base, absolute)
+}
+
+// RuboCop uses the working directory's Include list for recognized
+// extensions and basenames, even when walking another config's directory.
+priv fn recognized_file(project: Project, absolute: str) -> bool needs { std.sys.Fs } {
+    if project.merge_default_includes || !project.options.contains("AllCops.Include") {
+        if sweep.discovery.ruby_file(absolute) { return true }
+    }
+    if project.recognized_names.len() > 0 || project.recognized_extensions.len() > 0 {
+        let name = std.path.file_name(absolute) ?? ""
+        if project.recognized_names.contains(name) { return true }
+        let dot = name.rfind(".") ?? 0
+        if dot > 0 && project.recognized_extensions.contains(name[dot..].clone()) {
+            return true
+        }
+    }
+    ruby_executable(absolute, project)
+}
+
+priv fn configured_include(project: Project, absolute: str) -> bool {
+    let relative = pattern_relative_path(project, absolute)
+    if project.options.contains("AllCops.Include") {
+        if (!relative.starts_with(".") || relative.starts_with("../") || project.includes_hidden) &&
+            matches_patterns(project.options, "AllCops.Include", absolute, false) { return true }
+        if !project.merge_default_includes { return false }
+    }
+    if relative.starts_with(".") && !relative.starts_with("../") {
+        return relative == ".irbrc" || relative == ".pryrc" || relative == ".simplecov"
+    }
+    if parent_directory(relative).contains("/.") { return false }
+    sweep.discovery.ruby_file(absolute)
+}
+
+priv fn eligible_in_directory(top: Project, pwd: Project, cwd: str, root: str, absolute: str, hidden_root: bool) -> bool
+    needs { std.sys.Fs } {
+    if hidden_root { return recognized_file(pwd, absolute) }
+    if excluded_from(top, cwd, absolute) { return false }
+    let path = std.path.relative(root, absolute)
+    if !path.starts_with(".") && !path.contains("/.") && recognized_file(pwd, absolute) { return true }
+    configured_include(top, absolute)
+}
+
+priv fn discovery_config(opts: CheckOptions, registry: Registry, mut ws: Workspace) -> str needs { std.sys.Fs } {
+    let path = project_path(std.path.join(ws.cwd, "placeholder.rb"), opts, mut ws)
+    ensure_project(path, opts, registry, mut ws)
+    path
+}
+
+priv fn register_target(file: str, explicit: bool, argument: u64, opts: CheckOptions, registry: Registry,
+                        mut ws: Workspace, mut seen: Set<str>) needs { std.sys.Fs } {
+    record_target(file, explicit, argument, opts, registry, mut ws, mut seen, false)
+}
+
+priv fn record_target(file: str, explicit: bool, argument: u64, opts: CheckOptions, registry: Registry,
+                      mut ws: Workspace, mut seen: Set<str>, preselected: bool) needs { std.sys.Fs } {
+    let absolute = absolute_path(ws.cwd, file)
+    if seen.contains(absolute) { return }
+    let path = project_path(absolute, opts, mut ws)
+    if !preselected && (!explicit || opts.force_exclusion || opts.recognized_only) {
+        let pwd_path = discovery_config(opts, registry, mut ws)
+        let .Some(pwd) = ws.projects.get_view(pwd_path) else { return }
+        if !opts.stdin && !recognized_file(pwd, absolute) && !configured_include(pwd, absolute) { return }
+        if (!explicit || opts.force_exclusion) && !opts.ignore_parent && excluded_from(pwd, ws.cwd, absolute) { return }
+    }
+    ensure_project(path, opts, registry, mut ws)
+    let .Some(project) = ws.projects.get_view(path) else { return }
+    if !project.issues.is_empty() { return }
+    if !preselected && (!explicit || opts.force_exclusion) && opts.ignore_parent &&
+        excluded_from(project, ws.cwd, absolute) { return }
+    let _ = seen.insert(absolute.clone())
+    let modified: i64 = 0
+    if opts.fail_fast && !opts.stdin && !explicit {
+        let stat = std.sys.Fs.lstat(absolute) ?? {
+            ws.errors.push(failed_file(file, "IOError", "cannot stat file for --fail-fast"))
+            return
+        }
+        modified = stat.modified.ns / 1000000000
+    }
+    let display = if opts.rubocop && !opts.stdin { std.path.relative(ws.cwd, absolute) } else { file.clone() }
+    ws.targets.push(Target { file: display, absolute, config: path, modified, argument })
+}
+
+priv fn glob_base(pattern: str) -> str {
+    let star = pattern.len()
+    for marker in ["*", "?", "[", "{"] {
+        star = std.num.min(star, pattern.find(marker) ?? pattern.len())
+    }
+    let prefix = pattern[..star].clone()
+    let slash = prefix.rfind("/") ?? return "."
+    if slash == 0 { return "/" }
+    prefix[..slash].clone()
+}
+
+priv fn find_targets(opts: CheckOptions, registry: Registry, cwd: str) -> Workspace needs { std.sys.Fs } {
+    let ws = Workspace { cwd: cwd.clone(), projects: Map.new(), directories: Map.new() }
+    let seen: Set<str> = Set.new()
+    if opts.stdin {
+        ws.document = true
+        register_target(opts.file, true, 0, opts, registry, mut ws, mut seen)
+        return ws
+    }
+    let paths = opts.paths.clone()
+    let revision = opts.changed.clone()
+    let ambiguous = ""
+    if opts.changed_optional && !revision.is_empty() && revision != "HEAD" {
+        // A path immediately after --changed may have been consumed as the
+        // optional revision. Resolve the ambiguity against actual refs.
+        let existing = try { let _ = std.sys.Fs.lstat(revision)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if existing {
+            ambiguous = revision.clone()
+            paths.push(revision.clone())
+            revision = "HEAD"
+        }
+    }
+    if paths.is_empty() { paths.push(".") }
+    for argument in 0..paths.len() {
+        let path = paths[argument]
+        let glob = path.contains("*")
+        let base = if glob { glob_base(path) } else { path.clone() }
+        let root = absolute_path(cwd, base)
+        let found = sweep.discovery.walk([base.clone()])
+        let prefix = if glob { absolute_path(cwd, path) } else { "" }
+        for problem in found.errors {
+            if opts.rubocop && !glob && problem.ends_with(": No such file or directory") {
+                ws.missing_argument = .Some(argument)
+            }
+            ws.errors.push(failed_file(path, "IOError", problem))
+        }
+        let single = !glob && found.files.len() == 1 && absolute_path(cwd, found.files[0]) == root
+        if paths.len() == 1 && (single || !found.errors.is_empty()) { ws.document = true }
+        if single {
+            // RuboCop prints the discovered path even for an explicit ./file.rb.
+            // The native single-document API echoes the caller's filename.
+            let file = if opts.rubocop { found.files[0].clone() } else { path.clone() }
+            register_target(file, true, argument, opts, registry, mut ws, mut seen)
+            continue
+        }
+        let pwd_path = discovery_config(opts, registry, mut ws)
+        let root_config = if glob { pwd_path.clone() } else {
+            project_path(std.path.join(root, "placeholder.rb"), opts, mut ws)
+        }
+        ensure_project(root_config, opts, registry, mut ws)
+        if found.files.is_empty() && found.errors.is_empty() && !glob {
+            let stat = std.sys.Fs.lstat(path) ?? continue
+            if !(stat.kind is .Dir) { ws.errors.push(failed_file(path, "IOError", "not a regular file: $path")) }
+        }
+        let basename = std.path.file_name(root) ?? ""
+        let hidden_root = basename.starts_with(".") && basename != "." && basename != ".."
+        for file in found.files {
+            let absolute = absolute_path(cwd, file)
+            if glob {
+                if !sweep.discovery.shell_glob_matches(prefix, absolute) { continue }
+            } else {
+                // Directory expansion uses its root config. The nearest
+                // config still controls linting for each selected file.
+                let .Some(top) = ws.projects.get_view(root_config) else { continue }
+                let .Some(pwd) = ws.projects.get_view(pwd_path) else { continue }
+                if !eligible_in_directory(top, pwd, cwd, root, absolute, hidden_root) { continue }
+            }
+            record_target(file, glob, argument, opts, registry, mut ws, mut seen, !glob)
+        }
+    }
+    if !revision.is_empty() && ws.errors.is_empty() {
+        let absolute: Vec<str> = []
+        for target in ws.targets { absolute.push(target.absolute.clone()) }
+        let selection = sweep.vcs.changed_paths(cwd, revision, ambiguous, absolute)
+        if !selection.problem.is_empty() {
+            ws.errors.push(failed_file(opts.file, "GitError", selection.problem))
+            return ws
+        }
+        let all = std.mem.take(mut ws.targets)
+        for target in move all {
+            if selection.paths.contains(target.absolute) { ws.targets.push(target) }
+            else if !opts.output.is_empty() || !opts.reports.is_empty() { ws.omitted.push(target) }
+        }
+    }
+    ws.targets.sort_by { (a: Target, b: Target) -> Ordering =>
+        // Sort the expansion of each directory independently. Explicit
+        // arguments always retain the caller's order, even under -F.
+        if a.argument != b.argument { return a.argument.cmp(b.argument) }
+        if a.modified != b.modified { b.modified.cmp(a.modified) } else { a.absolute.cmp(b.absolute) }
+    }
+    ws
+}
+
+test "directory discovery respects hidden roots and replacement Include patterns" {
+    provide { std.sys.Host } {
+        let project = Project { config: "/app/.rubocop.yml", base: "/app", options: Map.new() }
+        assert !eligible_in_directory(project, project, "/app", "/app", "/app/.dir/a.rb", false)
+        assert !eligible_in_directory(project, project, "/app", "/app", "/app/lib/.cache/file.rb", false)
+        assert eligible_in_directory(project, project, "/app", "/app/.dir", "/app/.dir/.b.rb", true)
+        assert eligible_in_directory(project, project, "/app", "/app", "/app/lib/.hidden.rb", false)
+        project.options.insert("AllCops.Include", ["/app/lib/**/*.foo"])
+        assert !eligible_in_directory(project, project, "/app", "/app", "/app/lib/main.rb", false)
+        assert eligible_in_directory(project, project, "/app", "/app", "/app/lib/main.foo", false)
+        project.merge_default_includes = true
+        assert eligible_in_directory(project, project, "/app", "/app", "/app/lib/main.rb", false)
+        project.options.insert("AllCops.Exclude", ["/app/lib/build/**/*"])
+        assert !excluded_from(project, "/app", "/app/vendor/a.rb")
+        project.merge_default_excludes = true
+        assert excluded_from(project, "/app", "/app/vendor/a.rb")
+        assert !excluded_from(project, "/app/lib", "/app/vendor/a.rb")
+    }
+}

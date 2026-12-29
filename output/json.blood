@@ -1,0 +1,224 @@
+namespace sweep
+
+// RuboCop's JSON formatter uses inclusive last columns, one-based lines,
+// and character lengths. Sweep's single-document JSON uses exclusive ends.
+@derive(Copy, std.Json)
+priv struct LocationJson {
+    start_line: u64
+    start_column: u64
+    last_line: u64
+    last_column: u64
+    length: u64
+    line: u64
+    column: u64
+}
+
+@derive(std.Json)
+priv struct EditJson {
+    start_line: u64
+    start_column: u64
+    last_line: u64
+    last_column: u64
+    begin_pos: u64
+    end_pos: u64
+    replacement: str
+}
+
+@derive(std.Json)
+priv struct CorrectionJson {
+    safe: bool
+    edits: Vec<EditJson>
+}
+
+@derive(std.Json)
+priv struct OffenseJson {
+    severity: str
+    message: str
+    cop_name: str
+    corrected: bool
+    correctable: bool
+    location: LocationJson
+    @std.Json(omit_empty: true)
+    suppressed: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    justification: Option<Option<str>> = .None
+    @std.Json(omit_empty: true)
+    correction: Option<CorrectionJson> = .None
+}
+
+@derive(std.Json)
+priv struct FileJson {
+    path: str
+    offenses: Vec<OffenseJson>
+}
+
+@derive(Copy, std.Json)
+priv struct SummaryJson {
+    offense_count: u64
+    target_file_count: u64
+    inspected_file_count: u64
+}
+
+@derive(std.Json)
+priv struct MetadataJson {
+    rubocop_version: str
+    sweep_version: str
+    ruby_engine: str
+    ruby_version: str
+    ruby_patchlevel: str
+    ruby_platform: str
+}
+
+@derive(std.Json)
+priv struct RubocopReport {
+    metadata: MetadataJson
+    files: Vec<FileJson>
+    summary: SummaryJson
+    @std.Json(omit_empty: true)
+    complete: Option<bool>
+}
+
+priv fn add_offenses(source: str, findings: Vec<Diagnostic>, mut offenses: Vec<OffenseJson>) {
+    let cursor = Cursor {}
+    let edits = Cursor {}
+    for d in findings { add_offense(source, d, mut cursor, mut edits, mut offenses) }
+}
+
+priv fn add_corrections(result: CheckedFile, mut offenses: Vec<OffenseJson>) {
+    let cursor = Cursor {}
+    let edits = Cursor {}
+    let edition: u64 = 0
+    for d in result.corrected {
+        if edition != d.edition {
+            edition = d.edition
+            cursor = Cursor {}
+            edits = Cursor {}
+        }
+        add_offense(correction_source(result, edition), d, mut cursor, mut edits, mut offenses)
+    }
+}
+
+priv fn json_edit(source: str, edit: Edit, mut cursor: Cursor) -> EditJson {
+    let first = scan_to(source, mut cursor, edit.start)
+    let begin_pos = cursor.scalar
+    let end = scan_to(source, mut cursor, edit.end)
+    EditJson {
+        start_line: first.line, start_column: first.column, last_line: end.line,
+        last_column: if end.column > 1 { end.column - 1 } else { 1 },
+        begin_pos, end_pos: cursor.scalar, replacement: edit.replacement.clone(),
+    }
+}
+
+priv fn add_offense(source: str, d: Diagnostic, mut cursor: Cursor, mut edits: Cursor, mut offenses: Vec<OffenseJson>) {
+    let start = scan_to(source, mut cursor, d.start)
+    let after = report_end(source, mut cursor, d)
+    let last_column = if after.column <= 1 { 1 } else { after.column - 1 }
+    let length = if after.line == start.line { after.column - start.column }
+                 else {
+                     let span = source[d.start..d.end]
+                     std.text.char_count(span) - std.text.count(span, "\r\n") + d.report_extension
+                 }
+    let location = LocationJson {
+        start_line: start.line, start_column: start.column,
+        last_line: after.line, last_column, length, line: start.line, column: start.column,
+    }
+    let syntax = d.code == "SyntaxError"
+    let correction: Option<CorrectionJson> = .None
+    let proposal = if d.annotated { d.proposed } else { d.edit }
+    if proposal is .Some(edit) {
+        let ranges: Vec<EditJson> = []
+        if equivalent_parts(source, edit, d.parts) {
+            for part in d.parts { ranges.push(json_edit(source, part, mut edits)) }
+        } else {
+            ranges.push(json_edit(source, edit, mut edits))
+        }
+        correction = .Some(CorrectionJson { safe: edit.safe, edits: ranges })
+    }
+    offenses.push(OffenseJson {
+        cop_name: if syntax { "Lint/Syntax" } else { d.code.clone() },
+        severity: if syntax { "fatal" } else { effective_level(d) },
+        suppressed: if d.suppressed { .Some(true) } else { .None },
+        justification: if d.suppressed { .Some(d.justification.clone()) } else { .None },
+        message: d.message.clone(), corrected: d.corrected, correctable: (d.edit.is_some() || d.make_executable), location, correction,
+    })
+}
+
+priv fn offense_order(a: OffenseJson, b: OffenseJson) -> Ordering {
+    if a.location.line != b.location.line { return a.location.line.cmp(b.location.line) }
+    if a.location.column != b.location.column { return a.location.column.cmp(b.location.column) }
+    if a.cop_name != b.cop_name { return a.cop_name.cmp(b.cop_name) }
+    if a.message != b.message { return a.message.cmp(b.message) }
+    severity_rank(a.severity).cmp(severity_rank(b.severity))
+}
+
+priv fn rubocop_json(files: Vec<CheckedFile>, total: u64, target: str) -> str {
+    project_json(files, total, target, true)
+}
+
+// A successful RuboCop report uses its native schema. Keep the explicit
+// incomplete marker on any error, and on both paths for Sweep projects.
+priv fn project_json(files: Vec<CheckedFile>, total: u64, target: str, compatibility: bool) -> str {
+    json_report(files, total, target, compatibility, false)
+}
+
+priv fn json_report(files: Vec<CheckedFile>, total: u64, target: str, compatibility: bool,
+                    with_names: bool) -> str {
+    let reports: Vec<FileJson> = []
+    let count: u64 = 0
+    let complete = true
+    for result in files {
+        if is_incomplete(result) { complete = false }
+        let offenses: Vec<OffenseJson> = []
+        add_corrections(result, mut offenses)
+        add_offenses(final_source(result), result.diagnostics, mut offenses)
+        offenses.sort_by(offense_order)
+        if with_names {
+            for i in 0..offenses.len() {
+                let name = offenses[i].cop_name
+                offenses[i].message = "${name}: ${offenses[i].message}"
+            }
+        }
+        count += offenses.len()
+        let path = std.path.normalize(result.file)
+        reports.push(FileJson { path, offenses })
+    }
+    let metadata = MetadataJson {
+        rubocop_version: RUBOCOP_VERSION, sweep_version: "0.1.0", ruby_engine: "sweep",
+        ruby_version: target.clone(), ruby_patchlevel: "", ruby_platform: "native",
+    }
+    let summary = SummaryJson { offense_count: count, target_file_count: total, inspected_file_count: files.len() }
+    let state: Option<bool> = if complete && compatibility { .None } else { .Some(complete) }
+    let text = std.json.encode(RubocopReport { metadata, files: reports, summary, complete: state })
+    text.push("\n")
+    text
+}
+
+priv fn document_json(result: CheckedFile) -> str {
+    render_json(result.file, !is_incomplete(result), final_source(result), result.diagnostics.clone())
+}
+
+priv fn json_lines(files: Vec<CheckedFile>) -> str {
+    let out = ""
+    for result in files { out.push(document_json(result)) }
+    out
+}
+
+test "RuboCop JSON and native document positions differ only by end convention" {
+    let source = "x = { µ: 1, µ: 2 }"
+    let items: Vec<CheckedFile> = [CheckedFile { file: "./a.rb", source: source.clone(), diagnostics: check_source(source) }]
+    let encoded = rubocop_json(items, 1, "3.4")
+    assert !encoded.contains("\"complete\"")
+    assert project_json(items, 1, "3.4", false).contains("\"complete\":true")
+    assert encoded.contains("\"path\":\"a.rb\"")
+    assert encoded.contains("\"start_line\":1,\"start_column\":13,\"last_line\":1,\"last_column\":13,\"length\":1")
+    assert encoded.contains("\"offense_count\":1,\"target_file_count\":1,\"inspected_file_count\":1")
+    assert document_json(items[0]).contains("\"end\":{\"line\":1,\"column\":14}")
+}
+
+test "RuboCop edit ranges count characters even when UTF-8 offsets differ" {
+    let d = Diagnostic.fix("Layout/TrailingWhitespace", "Trailing whitespace detected.", 2, 4, "")
+    let files: Vec<CheckedFile> = [CheckedFile { file: "x.rb", source: "é  \n", diagnostics: [d] }]
+    let json = rubocop_json(files, 1, "3.4")
+    assert json.contains(r#""correction":{"safe":true,"edits":[{"start_line":1,"start_column":2"#)
+    assert json.contains(r#""begin_pos":1,"end_pos":3,"replacement":"""#)
+}

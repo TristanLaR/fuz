@@ -1,0 +1,172 @@
+namespace sweep
+
+priv fn rakeandthread_class_body(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let container: Option<u64> = .None
+    for i in 0..ctx.syntax.definitions.len() {
+        let d = ctx.syntax.definitions[i]
+        if !(d.kind is .SingletonClass) && rakeandthread_inside(d.span, span) { container = .Some(i) }
+    }
+    let .Some(i) = container else { return false }
+    let d = ctx.syntax.definitions[i]
+    if d.kind is .Method { return false }
+    let setup = false
+    for c in ctx.syntax.calls {
+        let .Some(b) = c.block else { continue }
+        if b.start <= d.span.start || !rakeandthread_inside(b, span) { continue }
+        let sel = ctx.selector(c)
+        if c.receiver.is_none() && (sel == "define_method" || sel == "define_singleton_method") { return false }
+        setup = sel == "setup" || sel == "teardown"
+    }
+    if setup && d.superclass is .Some(parent) && rakeandthread_root(ctx.text(parent)) == "ActiveSupport::TestCase" { return false }
+    true
+}
+
+// Split only top-level comma lists. Nested literals and method arguments
+// remain one RHS when pairing a multiple assignment.
+priv fn rakeandthread_parts(ctx: RuleContext, span: sweep.mainspring.Span) -> Vec<sweep.mainspring.Span> {
+    let parts: Vec<sweep.mainspring.Span> = []
+    let part = sweep.mainspring.Span { start: span.start, end: span.start }
+    let depth: u64 = 0
+    for t in ctx.tokens_in(span) {
+        if t.kind is .Comment | .Whitespace | .Newline { continue }
+        if depth == 0 && t.text == "," {
+            if part.start < part.end { parts.push(part) }
+            part = sweep.mainspring.Span { start: t.span.end, end: t.span.end }
+            continue
+        }
+        if t.text == "(" || t.text == "{" || t.text == "[" { depth += 1 }
+        if depth > 0 && (t.text == ")" || t.text == "}" || t.text == "]") { depth -= 1 }
+        if part.start == part.end { part.start = t.span.start }
+        part.end = t.span.end
+    }
+    if part.start < part.end { parts.push(part) }
+    parts
+}
+
+priv fn rakeandthread_multiple(ctx: RuleContext, a: sweep.mainspring.AssignmentSite, mut out: Vec<Diagnostic>) {
+    let lhs = rakeandthread_parts(ctx, a.target)
+    let rhs = a.value
+    if ctx.text(rhs).starts_with("[") && ctx.text(rhs).ends_with("]") {
+        rhs.start += 1
+        rhs.end -= 1
+    } else if rakeandthread_parts(ctx, rhs).len() < 2 { return }
+    let values = rakeandthread_parts(ctx, rhs)
+    for i in 0..std.num.min(lhs.len(), values.len()) {
+        let target = ctx.text(lhs[i])
+        if target.starts_with("@") && !target.starts_with("@@") && ctx.syntax.single_token(lhs[i]).is_some() {
+            rakeandthread_mutable(ctx, values[i], mut out)
+        }
+    }
+}
+
+priv fn rakeandthread_range(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let depth: u64 = 0
+    for t in ctx.tokens_in(span) {
+        if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+        if (t.text == ")" || t.text == "]" || t.text == "}") && depth > 0 { depth -= 1 }
+        if depth == 0 && (t.text == ".." || t.text == "...") { return true }
+    }
+    false
+}
+
+priv fn rakeandthread_number(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let .Some(i) = ctx.syntax.single_token(span) else { return false }
+    ctx.syntax.tokens[i].kind is .Number
+}
+
+priv fn rakeandthread_immutable(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    if ctx.syntax.constant_path(span) || rakeandthread_safe(ctx, span) { return true }
+    if ctx.syntax.single_token(span) is .Some(i) {
+        let t = ctx.syntax.tokens[i]
+        if (t.kind is .Number | .Symbol) || t.text == "nil" || t.text == "true" || t.text == "false" { return true }
+    }
+    for op in ctx.syntax.operators {
+        if op.span != span { continue }
+        let symbol = ctx.text(op.operator)
+        if (symbol == "==" || symbol == "===" || symbol == "!=" || symbol == "<=" || symbol == ">=" || symbol == "<" || symbol == ">") { return true }
+        if symbol == "<<" { return rakeandthread_number(ctx, op.receiver) }
+        if (symbol == "+" || symbol == "-" || symbol == "*" || symbol == "**" || symbol == "/" || symbol == "%") {
+            return rakeandthread_number(ctx, op.receiver) || rakeandthread_number(ctx, op.argument ?? op.receiver)
+        }
+    }
+    for c in ctx.syntax.calls {
+        if c.expression() != span || c.kind is .SafeSend { continue }
+        let sel = ctx.selector(c)
+        let recv = rakeandthread_root(ctx.receiver(c))
+        if sel == "freeze" && c.arguments.is_empty() { return true }
+        if sel == "new" && recv == "Struct" { return true }
+        if recv == "ENV" && c.kind is .Index { return true }
+        if sel == "length" || sel == "size" || sel == "count" { return true }
+    }
+    for op in ctx.syntax.logical {
+        if op.span == span && ctx.text(op.operator) == "||" && ctx.syntax.call_for(op.left) is .Some(i) {
+            let c = ctx.syntax.calls[i]
+            if c.kind is .Index && rakeandthread_root(ctx.receiver(c)) == "ENV" { return true }
+        }
+    }
+    false
+}
+
+priv fn rakeandthread_frozen(ctx: RuleContext, dynamic: bool) -> bool {
+    if dynamic && !ctx.option("AllCops", "TargetRubyVersion", "2.7").starts_with("2.") { return false }
+    for t in ctx.syntax.tokens {
+        if t.kind is .Comment {
+            if t.text.replace(" ", "").contains("frozen_string_literal:true") { return true }
+        } else if !(t.kind is .Whitespace | .Newline) { break }
+    }
+    false
+}
+
+priv fn rakeandthread_mutable(ctx: RuleContext, span: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    if !rakeandthread_class_body(ctx, span) { return }
+    let code = "ThreadSafety/MutableClassInstanceVariable"
+    let strict = ctx.option(code, "EnforcedStyle", "literals") == "strict"
+    let raw = ctx.text(span)
+    let range = rakeandthread_range(ctx, span)
+    let literal = range
+    let parens = range
+    let list = false
+    if ctx.syntax.single_token(span) is .Some(i) {
+        let t = ctx.syntax.tokens[i]
+        if t.kind is .String {
+            if (raw.starts_with("'") || raw.starts_with("\"") || raw.starts_with("%q") || raw.starts_with("%Q") || raw.starts_with("<<")) && rakeandthread_frozen(ctx, t.dynamic) { return }
+            literal = true
+        }
+    }
+    for g in ctx.syntax.groupings {
+        if g.span == span && g.statements.len() == 1 && rakeandthread_range(ctx, g.statements[0]) { literal = true }
+    }
+    let call = false
+    for c in ctx.syntax.calls {
+        if c.expression() != span { continue }
+        call = true
+        if c.block.is_none() && !(c.kind is .SafeSend) && (c.operator.is_none() || (!c.arguments.is_empty() && !c.parenthesized)) { parens = true }
+    }
+    if !call {
+        list = rakeandthread_parts(ctx, span).len() > 1 || raw.starts_with("*")
+        if list || (raw.starts_with("[") && raw.ends_with("]")) || (raw.starts_with("{") && raw.ends_with("}")) { literal = true }
+    }
+    if strict {
+        if rakeandthread_immutable(ctx, span) { return }
+        for op in ctx.syntax.operators { if op.span == span { parens = true } }
+    } else if !literal { return }
+    let msg = "Freeze mutable objects assigned to class instance variables."
+    let splat = raw.starts_with("*") || (raw.starts_with("[") && raw.ends_with("]") && raw[1..raw.len() - 1].trim().starts_with("*"))
+    if splat {
+        let inner = if raw.starts_with("[") { raw[1..raw.len() - 1].trim() } else { raw.to_owned() }
+        let value = inner[1..inner.len()].trim()
+        if !value.contains(",") {
+            let expr = if value.starts_with("(") && value.ends_with(")") && value.contains("..") { value.clone() } else { "($value)" }
+            out.push(Diagnostic.unsafe_fix(code, msg, span.start, span.end, "$expr.to_a.freeze"))
+            return
+        }
+    }
+    if list || parens {
+        let replacement = if list { "[$raw].freeze" } else { "($raw).freeze" }
+        out.push(Diagnostic.unsafe_fix(code, msg, span.start, span.end, replacement))
+    } else {
+        let d = Diagnostic.new(code, msg, span.start, span.end)
+        d.edit = .Some(Edit { start: span.end, end: span.end, replacement: ".freeze", safe: false })
+        out.push(d)
+    }
+}

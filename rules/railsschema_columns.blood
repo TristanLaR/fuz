@@ -1,0 +1,87 @@
+namespace sweep
+
+priv fn railsschema_columns(ctx: RuleContext,c: sweep.mainspring.CallSite,mut out: Vec<Diagnostic>) {
+    let m = ctx.selector(c)
+    let bare = c.receiver is .None
+    let add = bare && m == "add_column"
+    let create = bare && m == "create_table"
+    if m == "validates" && ctx.enabled("Rails/UniqueValidationWithoutIndex") { railsschema_unique(ctx,c,mut out) }
+    if ctx.enabled("Rails/DangerousColumnNames") {
+        let i = if m == "add_column" || m == "rename" { 1u64 } else if m == "rename_column" { 2u64 } else if railsschema_types(m) { 0u64 } else { c.arguments.len() }
+        if i < c.arguments.len() && railsschema_danger(railsschema_value(ctx.argument(c,i))) {
+            railsschema_emit(ctx,mut out,"Rails/DangerousColumnNames","Avoid dangerous column names.",c.arguments[i])
+        }
+    }
+    if add && ctx.enabled("Rails/AddColumnIndex") && c.arguments.len() >= 3 {
+        if railsschema_pair(ctx,c,"index") is .Some(pair) {
+            let value = railsschema_opt(ctx,c,"index")
+            let opts = if value.starts_with("{") && value.ends_with("}") { ", ${value[1..value.len()-1].trim()}" } else { "" }
+            let prev = ctx.before(ctx.syntax.token_at(pair.start))
+            if prev < ctx.syntax.tokens.len() && ctx.syntax.tokens[prev].text == "," {
+                let start = ctx.syntax.tokens[prev].span.start
+                let fix = "${ctx.source[pair.end..c.span.end]}\nadd_index ${ctx.argument(c,0)}, ${ctx.argument(c,1)}$opts"
+                out.push(Diagnostic.edit("Rails/AddColumnIndex","`add_column` does not accept an `index` key, use `add_index` instead.",pair.start,pair.end,start,c.span.end,fix))
+            }
+        }
+    }
+    if !add && !create && !ctx.enabled("Rails/ReversibleMigration") && !ctx.enabled("Rails/NotNullColumn") && !ctx.enabled("Rails/ThreeStateBooleanColumn") { return }
+    let comment = if add || create { railsschema_opt(ctx,c,"comment") } else { "" }
+    let missing = comment.is_empty() || comment == "nil" || railsschema_string(comment) && railsschema_value(comment).trim().is_empty()
+    if missing && add && c.arguments.len() >= 3 { railsschema_emit(ctx,mut out,"Rails/SchemaComment","New database column without `comment`.",c.span) }
+    if create {
+        if missing { railsschema_emit(ctx,mut out,"Rails/SchemaComment","New database table without `comment`.",c.span) }
+        let stamp = railsschema_opt(ctx,c,"id") == "false"
+        for arg in c.arguments { if ctx.text(arg) == "&:timestamps" { stamp = true } }
+        let span = c.span
+        if c.block is .Some(b) {
+            span.end = b.end
+            for child in ctx.syntax.calls {
+                if child.span.start < b.start || child.span.end > b.end { continue }
+                let method = ctx.selector(child)
+                let col = railsschema_value(ctx.argument(child,0))
+                if method == "timestamps" || method == "datetime" && (col == "created_at" || col == "updated_at") { stamp = true }
+                if !missing && railsschema_schema_type(method) {
+                    let note = railsschema_opt(ctx,child,"comment")
+                    if note.is_empty() || note == "nil" || railsschema_string(note) && railsschema_value(note).trim().is_empty() {
+                        railsschema_emit(ctx,mut out,"Rails/SchemaComment","New database column without `comment`.",child.span)
+                    }
+                }
+            }
+        }
+        if !stamp { railsschema_emit(ctx,mut out,"Rails/CreateTableWithTimestamps","Add timestamps when creating a new table.",span) }
+    }
+    let table = if add { ctx.argument(c,0).to_owned() } else { "" }
+    let inside = false
+    if !bare && (m == "boolean" || m == "column" || railsschema_pair(ctx,c,"null") is .Some(_) || m == "change" || m == "remove" || m == "change_default" || m == "remove_index") {
+        for parent in ctx.syntax.calls {
+            let .Some(b) = parent.block else { continue }
+            if b.start > c.span.start || b.end < c.span.end { continue }
+            let method = ctx.selector(parent)
+            if method == "change_table" || method == "create_table" {
+                table = ctx.argument(parent,0).to_owned()
+                inside = method == "change_table" && ctx.text(b).contains("|${ctx.receiver(c)}|")
+            }
+        }
+    }
+    if (bare || inside) && ctx.enabled("Rails/ReversibleMigration") { railsschema_reverse(ctx,c,inside,mut out) }
+    if !add && !inside && m != "add_reference" && m != "boolean" && m != "column" { return }
+    let typ = if add { railsschema_value(ctx.argument(c,2)) } else if m == "column" { railsschema_value(ctx.argument(c,1)) } else { m.to_owned() }
+    let required = railsschema_opt(ctx,c,"null") == "false"
+    let default_value = railsschema_opt(ctx,c,"default")
+    let has_default = !default_value.is_empty() && default_value != "nil"
+    if (add || bare && m == "add_reference" || inside) && required && !has_default && typ != "virtual" && !(typ == "text" && ctx.option("Rails/NotNullColumn","Database","") == "mysql") {
+        if railsschema_pair(ctx,c,"null") is .Some(null_pair) {
+            railsschema_emit(ctx,mut out,"Rails/NotNullColumn","Do not add a NOT NULL column without a default value.",null_pair)
+        }
+    }
+    if typ != "boolean" || !(add || !bare && (m == "column" || m == "boolean")) || c.arguments.is_empty() || required && has_default { return }
+    for d in ctx.syntax.definitions {
+        if !(d.kind is .Method) || d.span.start > c.span.start || d.span.end < c.span.end { continue }
+        if table.is_empty() { return }
+        let col = ctx.argument(c,if add { 1 } else { 0 })
+        for other in ctx.syntax.calls {
+            if other.span.start >= d.span.start && other.span.end <= d.span.end && ctx.selector(other) == "change_column_null" && ctx.argument(other,0) == table && ctx.argument(other,1) == col && ctx.argument(other,2) == "false" { return }
+        }
+    }
+    railsschema_emit(ctx,mut out,"Rails/ThreeStateBooleanColumn","Boolean columns should always have a default value and a `NOT NULL` constraint.",c.span)
+}

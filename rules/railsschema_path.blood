@@ -1,0 +1,193 @@
+namespace sweep
+
+priv fn railsschema_file(ctx: RuleContext,mut out: Vec<Diagnostic>,span: sweep.mainspring.Span,convert: bool,fix: str) {
+    let code = "Rails/FilePath"
+    if !ctx.enabled(code) { return }
+    let pattern = if ctx.option(code,"EnforcedStyle","slashes") == "arguments" { "'path', 'to'" } else { "'path/to'" }
+    let suffix = if convert { ".to_s" } else { "" }
+    let message = "Prefer `Rails.root.join($pattern)$suffix`."
+    if fix.is_empty() { out.push(Diagnostic.new(code,message,span.start,span.end)) }
+    else { out.push(Diagnostic.fix(code,message,span.start,span.end,fix)) }
+}
+
+priv fn railsschema_array(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let s = ctx.text(span)
+    if s.starts_with("[") { return s.ends_with("]") }
+    if ctx.syntax.single_token(span) is .None { return false }
+    s.starts_with("%w") || s.starts_with("%W") || s.starts_with("%i") || s.starts_with("%I")
+}
+
+priv fn railsschema_root(s: str) -> bool {
+    s == "Rails.root" || s == "Rails.public_path" || s == "::Rails.root" || s == "::Rails.public_path"
+}
+
+priv fn railsschema_path(ctx: RuleContext,c: sweep.mainspring.CallSite,mut out: Vec<Diagnostic>) {
+    let raw = ctx.receiver(c)
+    let recv = if raw.starts_with("::") { raw[2..].clone() } else { raw.to_owned() }
+    let name = ctx.selector(c)
+    let a = ctx.argument(c,0)
+    let args: Vec<str> = []
+    for i in 1..c.arguments.len() { args.push(ctx.argument(c,i).to_owned()) }
+    if name == "join" && recv == "Rails.root" && railsschema_string(a) && ctx.enabled("Rails/RootPublicPath") {
+        let path = railsschema_value(a)
+        if path == "public" || path.starts_with("public/") {
+            let parts: Vec<str> = []
+            if path.len() > 7 { parts.push("'${path[7..]}'") }
+            for arg in args { parts.push(arg.clone()) }
+            let prefix = if raw.starts_with("::") { "::" } else { "" }
+            let suffix = if parts.is_empty() { "" } else { ".join(${std.text.join(parts,", ")})" }
+            out.push(Diagnostic.fix("Rails/RootPublicPath","Use `Rails.public_path`.",c.span.start,c.span.end,"${prefix}Rails.public_path$suffix"))
+        }
+    }
+    if name == "join" && ctx.enabled("Rails/RootJoinChain") && (recv.starts_with("Rails.root.join") || recv.starts_with("Rails.public_path.join")) {
+        let root = ""
+        let all: Vec<str> = []
+        for other in ctx.syntax.calls {
+            if other.span.start != c.span.start { continue }
+            if other.span.end > c.span.end {
+                if ctx.selector(other) == "join" { return }
+                continue
+            }
+            if railsschema_root(ctx.text(other.span)) { root = ctx.text(other.span).to_owned() }
+            else if ctx.selector(other) == "join" {
+                for arg in other.arguments { all.push(ctx.text(arg).to_owned()) }
+            } else { return }
+        }
+        if !root.is_empty() {
+            out.push(Diagnostic.edit("Rails/RootJoinChain","Use `$root.join(...)` instead of chaining `#join` calls.",c.span.start,c.span.end,c.span.start+root.len(),c.span.end,".join(${std.text.join(all,", ")})"))
+        }
+    }
+    if name == "join" && ctx.enabled("Rails/FilePath") && (recv == "Rails.root" || recv == "File" && (a == "Rails.root" || a == "::Rails.root")) {
+        railsschema_join(ctx,c,recv == "File",mut out)
+    }
+    // File.join flattens nested arrays. A root inside one is diagnostic-only.
+    if name == "join" && recv == "File" && ctx.enabled("Rails/FilePath") && a.starts_with("[") && a.ends_with("]") {
+        for inner in ctx.syntax.calls {
+            if inner.span.start > c.arguments[0].start && inner.span.end < c.arguments[0].end &&
+               (ctx.text(inner.span) == "Rails.root" || ctx.text(inner.span) == "::Rails.root") {
+                railsschema_file(ctx,mut out,c.span,true,"")
+                break
+            }
+        }
+    }
+    if !ctx.enabled("Rails/RootPathnameMethods") || c.arguments.is_empty() { return }
+    let glob = recv == "Dir" && (name == "glob" || c.kind is .Index || name == "[]")
+    let valid = match recv {
+        "Dir" => glob || railsschema_dir_non_glob(name),
+        "File" | "IO" => railsschema_file_method(name),
+        "FileTest" => railsschema_file_test(name),
+        "FileUtils" => name == "chmod" || name == "chown" || name == "mkdir" || name == "mkpath" || name == "rmdir" || name == "rmtree",
+        _ => false
+    }
+    if !valid { return }
+    let root = a.to_owned()
+    let fix = "$a.$name"
+    if !railsschema_root(a) {
+        let .Some(i) = ctx.syntax.call_for(c.arguments[0]) else { return }
+        let path = ctx.syntax.calls[i]
+        if ctx.selector(path) != "join" || !railsschema_root(ctx.receiver(path)) { return }
+        root = ctx.receiver(path).to_owned()
+        if !glob && !path.parenthesized && !path.arguments.is_empty() {
+            fix = "${ctx.source[path.span.start..path.selector.end]}(${ctx.source[path.arguments[0].start..path.span.end]}).$name"
+        }
+        if glob {
+            let parts: Vec<str> = []
+            let dynamic = false
+            for arg in path.arguments {
+                let s = ctx.text(arg)
+                if railsschema_string(s) { parts.push(railsschema_value(s)) }
+                else if ctx.syntax.single_token(arg) is .Some(_) && s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2 {
+                    dynamic = true
+                    parts.push(s[1..s.len()-1].clone())
+                }
+                else {
+                    dynamic = true
+                    parts.push("#{$s}")
+                }
+            }
+            let quote = if dynamic || ctx.option("Style/StringLiterals","EnforcedStyle","single_quotes") == "double_quotes" { "\"" } else { "'" }
+            let pattern = if parts.len() == 1 { ctx.argument(path,0).to_owned() } else { "$quote${std.text.join(parts,"/")}$quote" }
+            fix = "$root.glob($pattern)"
+        }
+    } else if glob { fix = "$root.glob('')" }
+    if name == "open" {
+        for parent in ctx.syntax.calls {
+            if parent.span.start <= c.span.start && parent.span.end > c.span.end { return }
+        }
+    }
+    if !glob && !args.is_empty() {
+        let rest: Vec<str> = []
+        for i in 1..c.arguments.len() {
+            let arg = ctx.argument(c,i)
+            rest.push(if railsschema_array(ctx,c.arguments[i]) { "*$arg" } else { arg.to_owned() })
+        }
+        fix.push("(${std.text.join(rest,", ")})")
+    }
+    out.push(Diagnostic.unsafe_fix("Rails/RootPathnameMethods","`$root` is a `Pathname`, so you can use `$fix`.",c.span.start,c.span.end,fix))
+}
+
+priv fn railsschema_join(ctx: RuleContext,c: sweep.mainspring.CallSite,file: bool,mut out: Vec<Diagnostic>) {
+    let slash = ctx.option("Rails/FilePath","EnforcedStyle","slashes") == "slashes"
+    let pieces: Vec<str> = []
+    let split = false
+    for i in 0..c.arguments.len() {
+        if file && i == 0 { continue }
+        let s = ctx.argument(c,i)
+        if !railsschema_string(s) {
+            if file && railsschema_array(ctx,c.arguments[i]) { pieces.push("*$s") }
+            else if !slash && !file { pieces.push(s.to_owned()) }
+            else { return }
+            continue
+        }
+        let value = railsschema_value(s)
+        if value.contains("//") || !file && value.starts_with("/") { return }
+        if file {
+            let path = if value.starts_with("/") { value[1..].clone() } else { value.clone() }
+            pieces.push("\"$path\"")
+        } else if slash { pieces.push(value.clone()) }
+        else if value.contains("/") {
+            let first = value.split("/")[0].clone()
+            let q = s[..1]
+            pieces.push("$q$first$q, \"${value[first.len()+1..]}\"")
+            split = true
+        } else { pieces.push(s.to_owned()) }
+    }
+    if !file && !(slash && pieces.len() > 1 || split) { return }
+    let args = if slash && !file { "\"${std.text.join(pieces,"/")}\"" } else { std.text.join(pieces,", ") }
+    let fix = if file { "Rails.root.join($args).to_s" } else { "${ctx.receiver(c)}.join($args)" }
+    railsschema_file(ctx,mut out,c.span,file,fix)
+}
+
+priv fn railsschema_interpolated(ctx: RuleContext,mut out: Vec<Diagnostic>) {
+    for span in ctx.syntax.interpolations {
+        let expr = ctx.text(span)
+        if !expr.starts_with("Rails.root") && !expr.starts_with("::Rails.root") { continue }
+        let i = ctx.syntax.token_at(span.start)
+        if i == 0 { continue }
+        let token = ctx.syntax.tokens[i-1]
+        if !(token.kind is .String) || !token.text.starts_with("\"") || span.end+2 >= token.span.end { continue }
+        let suffix = ctx.source[span.end+1..token.span.end-1]
+        let slash = suffix.starts_with("/")
+        if !slash && !suffix.starts_with(".") { continue }
+        let prefix = ctx.source[token.span.start..span.start]
+        let replacement = ""
+        if expr == "Rails.root" || expr == "::Rails.root" {
+            if !slash { continue }
+            replacement = "Rails.root.join(\"${suffix[1..]}\")"
+        } else {
+            let syntax = sweep.mainspring.parse_ruby(expr)
+            let .Some(j) = syntax.call_for(sweep.mainspring.Span { start: 0, end: expr.len() }) else { continue }
+            let call = syntax.calls[j]
+            let .Some(receiver) = call.receiver else { continue }
+            if expr[call.selector.start..call.selector.end] != "join" || expr[receiver.start..receiver.end] != "Rails.root" || call.arguments.is_empty() { continue }
+            let last = call.arguments[call.arguments.len()-1]
+            if slash {
+                replacement = "${expr[..last.end]}, \"${suffix[1..]}\"${expr[last.end..]}"
+            } else {
+                if !railsschema_string(expr[last.start..last.end]) { continue }
+                replacement = "${expr[..last.end-1]}$suffix${expr[last.end-1..]}"
+            }
+        }
+        railsschema_file(ctx,mut out,token.span,false,"$prefix$replacement}\"")
+    }
+}

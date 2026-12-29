@@ -1,0 +1,528 @@
+namespace sweep
+
+priv fn candidates(source: str, diagnostics: Vec<Diagnostic>, mode: FixMode) -> Vec<Candidate> {
+    split_corrections(source, diagnostics, correction_envelopes(source, diagnostics, mode))
+}
+
+test "safe, unsafe, and layout modes only propose eligible changes" {
+    let ds: Vec<Diagnostic> = [Diagnostic.fix("Layout/EmptyLines", "space", 1, 2, ""),
+              Diagnostic.unsafe_fix("Style/Magic", "unsafe", 0, 1, "y"),
+              Diagnostic.fix("Style/Another", "safe", 2, 2, " "),
+              Diagnostic.fix("Style/Noop", "unchanged", 0, 1, "x")]
+    assert candidates("x ", ds, .None).is_empty()
+    assert candidates("x ", ds, .Safe).len() == 2
+    assert candidates("x ", ds, .Unsafe).len() == 3
+    assert candidates("x ", ds, .Layout).len() == 1
+}
+
+test "overlapping corrections are deferred for a reparse and later ranges map back" {
+    let ds: Vec<Diagnostic> = [Diagnostic.fix("Style/Foo", "", 0, 2, "abc"),
+              Diagnostic.fix("Style/Bar", "", 0, 3, "x"),
+              Diagnostic.fix("Style/Spaces", "", 4, 5, "")]
+    let history: Vec<Vec<Revision>> = []
+    let done: Vec<Diagnostic> = []
+    let old = "é=a B"
+    let edits = candidates(old, ds, .Safe)
+    let new_text = rewrite_pass(old, ds, edits, mut done, mut history)
+    assert new_text == "abc=aB"
+    assert done.len() == 2 && done[0].corrected
+    assert original_offset(history, 3, false) == 2
+    assert original_offset(history, 5, false) == 5
+    assert original_offset(history, 6, true) == 6
+    let again: Vec<Diagnostic> = [Diagnostic.fix("Style/Rename", "", 4, 5, "x")]
+    let text = rewrite_pass(new_text, again, candidates(new_text, again, .Safe), mut done, mut history)
+    assert text == "abc=xB"
+    assert done[2].start == 3 && done[2].end == 4
+}
+
+test "correction passes converge and parse errors never create output" {
+    let registry = build_registry()
+    let opts = CheckOptions { fixes: .Safe }
+    let p = test_project()
+    configured_value(mut p, registry, "AllCops", "DisabledByDefault", "true")
+    configured_value(mut p, registry, UNUSED_DISABLE, "Enabled", "true")
+    configured_value(mut p, registry, DUPLICATE_HASH_KEY, "Enabled", "true")
+    configure_project(mut p, registry, opts)
+    let policy = policy_for(p, "/app/file.rb", registry, opts)
+    let result = inspect_source("file.rb", "{ a: 1 } # rubocop:disable Lint/DuplicateHashKey\n", registry, policy, .Safe)
+    assert result.updated == .Some("{ a: 1 }\n")
+    assert result.corrected.len() == 1 && result.diagnostics.is_empty()
+    let bad = inspect_source("file.rb", "{ a: ", registry, policy, .Unsafe)
+    assert is_incomplete(bad) && bad.updated.is_none()
+}
+
+test "moves share insertion anchors and leave intervening edits intact" {
+    let source = "a b c."
+    let a = Diagnostic.edit("Style/Move", "move a", 0, 1, 0, 5, "b ca")
+    a.parts = [Edit { start: 0, end: 2, replacement: "" }, Edit { start: 5, end: 5, replacement: "a" }]
+    let b = Diagnostic.edit("Style/Move", "move b", 2, 3, 2, 5, "cb")
+    b.parts = [Edit { start: 2, end: 4, replacement: "" }, Edit { start: 5, end: 5, replacement: "b" }]
+    let ds: Vec<Diagnostic> = [a, b, Diagnostic.fix("Style/Upper", "", 4, 5, "C")]
+    let changes = candidates(source, ds, .Safe)
+    assert changes.len() == 5
+    let history: Vec<Vec<Revision>> = []
+    let done: Vec<Diagnostic> = []
+    let result = rewrite_pass(source, ds, changes, mut done, mut history)
+    assert result == "Cba." && done.len() == 3
+    assert original_offset(history, 3, false) == 5
+}
+
+test "a conflict with a moved definition defers its deletion and insertion together" {
+    let move_b = Diagnostic.edit("Style/Move", "", 1, 2, 1, 3, "cb")
+    move_b.parts = [Edit { start: 1, end: 2, replacement: "" }, Edit { start: 3, end: 3, replacement: "b" }]
+    let ds: Vec<Diagnostic> = [Diagnostic.fix("Style/Replace", "", 0, 2, "A"), move_b]
+    let edits = candidates("abc", ds, .Safe)
+    assert edits.len() == 1 && edits[0].index == 0
+}
+
+test "corrections normalize CRLF only in changed files and preserve history" {
+    let history: Vec<Vec<Revision>> = []
+    let text = normalize_corrected("aa\r\nbb\r\ncc", mut history)
+    assert text == "aa\nbb\ncc" && history.len() == 1
+    assert original_offset(history, 3, false) == 4
+    assert original_offset(history, 6, false) == 8
+}
+
+test "corrections respect RuboCop peer exclusions even for disjoint ranges" {
+    let registry = build_registry()
+    let findings: Vec<Diagnostic> = [
+        Diagnostic.fix("Style/Next", "use next", 0, 1, "x"),
+        Diagnostic.fix("Style/IfUnlessModifier", "postfix", 2, 3, "y"),
+        Diagnostic.fix("Layout/TrailingWhitespace", "space", 3, 4, ""),
+    ]
+    let edits = schedule_corrections(registry, "a b ", findings, correction_envelopes("a b ", findings, .Safe))
+    assert edits.len() == 2
+    assert edits[0].index == 1 && edits[1].index == 2
+}
+
+test "corrections defer a whole later cop if a sibling overlaps an earlier group" {
+    let registry = build_registry()
+    let items: Vec<Diagnostic> = [
+        Diagnostic.fix("Style/StringLiterals", "quotes", 0, 1, "x"),
+        Diagnostic.fix("Style/StringLiterals", "quotes", 2, 5, "z"),
+        Diagnostic.fix("Layout/SpaceAfterComma", "space", 4, 4, " "),
+    ]
+    let edits = schedule_corrections(registry, "a bb ", items, correction_envelopes("a bb ", items, .Safe))
+    assert edits.len() == 1 && edits[0].index == 2
+}
+
+test "corrections retain the reporting pass, deduplicate repeated offenses and preserve Unicode positions" {
+    let report = CorrectionReport { observed: Set.new() }
+    let initial = "µx\n"
+    let first: Vec<Diagnostic> = [Diagnostic.fix("Style/Example", "first", 2, 3, "y")]
+    record_corrections(initial, first, candidates(initial, first, .Safe), 0, mut report)
+    let later = "µx\ny = 'ψ'\n"
+    let second: Vec<Diagnostic> = [first[0].clone(), Diagnostic.fix("Style/Example", "second", 9, 11, "z")]
+    record_corrections(later, second, candidates(later, second, .Safe), 1, mut report)
+    assert report.completed.len() == 2
+    let file = CheckedFile { file: "a.rb", source: initial, snapshots: [later], corrected: report.completed }
+    let rows = format_spots(file)
+    assert rows[1].line == 2 && rows[1].column == 6
+    assert format_spot_line_text(file, rows[1]) == "y = 'ψ'"
+    let json = rubocop_json([file], 1, "3.4")
+    assert json.contains(r#""start_line":2,"start_column":6,"last_line":2,"last_column":6,"length":1"#)
+    assert json.contains(r#""begin_pos":8,"end_pos":9,"replacement":"z""#)
+}
+
+test "corrections reserve only layout bytes beside another change to a quoted string" {
+    let source = "\"Ω\"   => 1"
+    let layout = Diagnostic.fix("Layout/HashAlignment", "align", 0, source.len(), "\"Ω\" => 1")
+    narrow_layout_edit(source, mut layout)
+    let edit = layout.edit ?? { assert false; return }
+    assert edit.start == 5 && edit.end == 7 && edit.replacement.is_empty()
+    let data: Vec<Diagnostic> = [layout, Diagnostic.fix("Style/StringLiterals", "single", 0, 4, "'Ω'")]
+    let batch = schedule_corrections(build_registry(), source, data, correction_envelopes(source, data, .Safe))
+    assert batch.len() == 2
+    let history: Vec<Vec<Revision>> = []
+    let applied: Vec<Diagnostic> = []
+    assert rewrite_pass(source, data, batch, mut applied, mut history) == "'Ω' => 1"
+}
+
+test "corrections allow inserting indentation before a replacement and respect character boundaries" {
+    let data: Vec<Diagnostic> = [Diagnostic.fix("Layout/IndentationWidth", "indent", 0, 0, "  "),
+                                 Diagnostic.fix("Style/StringLiterals", "single", 0, 3, "'x'")]
+    let source = "\"x\""
+    let batch = schedule_corrections(build_registry(), source, data, correction_envelopes(source, data, .Safe))
+    let history: Vec<Vec<Revision>> = []
+    let applied: Vec<Diagnostic> = []
+    assert rewrite_pass(source, data, batch, mut applied, mut history) == "  'x'"
+    let edit = Diagnostic.fix("Layout/Example", "unicode", 0, 4, "aèz")
+    narrow_layout_edit("aéz", mut edit)
+    let replace = edit.edit ?? { assert false; return }
+    assert replace.start == 1 && replace.end == 3 && replace.replacement == "è"
+}
+
+test "defer redundant directive removal until other corrections have converged" {
+    let ds: Vec<Diagnostic> = [Diagnostic.fix(UNUSED_DISABLE, "", 0, 4, ""),
+              Diagnostic.fix("Layout/TrailingWhitespace", "", 5, 6, "")]
+    let edits = correction_envelopes("#abcx ", ds, .Safe)
+    assert edits.len() == 1 && edits[0].index == 1
+    let next = correction_envelopes("#abcx", [ds[0].clone()], .Safe)
+    assert next.len() == 1 && next[0].index == 0
+}
+
+test "redundant directive ranges preserve an earlier blank line through correction" {
+    let header = "def demo\n\n  "
+    let line = "# rubocop:disable Lint/DuplicateHashKey\n"
+    let source = "$header${line}  1\nend\n"
+    let ds = directive_probe(source)
+    for d in ds {
+        if d.code != UNUSED_DISABLE { continue }
+        let .Some(edit) = d.edit else { assert false; return }
+        assert edit.start == header.len()
+        assert edit.end == header.len() + line.len()
+        return
+    }
+    assert false
+}
+
+priv fn scheduled_test_text(source: str, data: Vec<Diagnostic>) -> str {
+    let items = correction_envelopes(source, data, .Safe)
+    let edits = schedule_corrections(build_registry(), source, data, move items)
+    let history: Vec<Vec<Revision>> = []
+    let reported: Vec<Diagnostic> = []
+    rewrite_pass(source, data, edits, mut reported, mut history)
+}
+
+test "corrections combine deleted spans and preserve edits outside the overlap" {
+    let source = "abcdef"
+    let trim = Diagnostic.fix("Layout/TrailingWhitespace", "", 2, 4, "")
+    let extra = Diagnostic.fix("Style/RedundantReturn", "", 5, 6, "!")
+    let early = Diagnostic.fix("Style/RedundantReturn", "", 1, 3, "")
+    assert scheduled_test_text(source, [trim.clone(), early, extra.clone()]) == "ae!"
+    let around = Diagnostic.fix("Style/RedundantReturn", "", 1, 5, "x")
+    assert scheduled_test_text(source, [trim.clone(), around.clone(), extra.clone()]) == "ax!"
+    let content = Diagnostic.fix("Layout/TrailingWhitespace", "", 2, 4, "X")
+    assert scheduled_test_text(source, [content, around, extra]) == "abXef"
+}
+
+test "corrections defer block brace changes until the opening token is spaced" {
+    let src = "a{|x|x}"
+    let before = Diagnostic.edit("Layout/SpaceBeforeBlockBraces", "", 1, 2, 1, 1, " ")
+    let open = Diagnostic.fix("Layout/SpaceInsideBlockBraces", "", 1, 3, "{ |")
+    let close = Diagnostic.edit("Layout/SpaceInsideBlockBraces", "", 6, 7, 6, 6, " ")
+    assert scheduled_test_text(src, [before, open, close]) == "a {|x|x}"
+}
+
+test "corrections allow independent indentation shifts at a common anchor" {
+    let first = Diagnostic.fix("Layout/IndentationConsistency", "", 0, 0, "  ")
+    let second = Diagnostic.fix("Layout/IndentationWidth", "", 0, 0, "  ")
+    assert scheduled_test_text("x", [first, second]) == "    x"
+}
+
+test "corrections combine enclosing indentation with independent element shifts" {
+    let source = "items = [\n1,\n2\n]\n"
+    let outer = Diagnostic.edit("Layout/IndentationWidth", "body", 0, 5, 0, 15, "  items = [\n  1,\n  2\n  ")
+    outer.parts = [Edit { start: 0, end: 0, replacement: "  " },
+                   Edit { start: 10, end: 10, replacement: "  " },
+                   Edit { start: 13, end: 13, replacement: "  " },
+                   Edit { start: 15, end: 15, replacement: "  " }]
+    let first = Diagnostic.edit("Layout/FirstArrayElementIndentation", "first", 10, 11, 10, 10, "  ")
+    let ds: Vec<Diagnostic> = [outer, first]
+    let changes = schedule_corrections(build_registry(), source, ds, correction_envelopes(source, ds, .Safe))
+    let history: Vec<Vec<Revision>> = []
+    let done: Vec<Diagnostic> = []
+    assert rewrite_pass(source, ds, changes, mut done, mut history) == "  items = [\n    1,\n  2\n  ]\n"
+    let tab = Diagnostic.fix("Layout/IndentationStyle", "tab", 0, 3, "    ")
+    narrow_layout_edit("  \tx", mut tab)
+    let .Some(edit) = tab.edit else { assert false; return }
+    assert edit.start == 0 && edit.end == 3
+}
+
+test "a block newline replacement reserves the closing brace for the whole pass" {
+    let source = "run {\n  work }"
+    let close = source.len() - 1
+    let layout = Diagnostic.edit("Layout/BlockEndNewline", "newline", close, close + 1, close - 1, close + 1, "\n}")
+    narrow_layout_edit(source, mut layout)
+    let change = Diagnostic.fix("Style/BlockDelimiters", "use do", 4, close + 1, "do\n  work end")
+    change.parts = [Edit { start: 4, end: 5, replacement: "do" },
+                    Edit { start: close, end: close + 1, replacement: "end" }]
+    assert scheduled_test_text(source, [layout, change]) == "run {\n  work\n}"
+}
+
+test "multiple block forwarders share one signature edit even with suppressed calls" {
+    let code = "Style/ExplicitBlockArgument"
+    let source = "def read(x)\n  left.each { |v| yield v }\n  right.each { |v| yield v }\nend\n"
+    let ctx = rule_test_context(source, [code.clone()])
+    let ds: Vec<Diagnostic> = []
+    check_stylemethods(ctx, mut ds)
+    assert ds.len() == 2
+    assert scheduled_test_text(source, ds) == "def read(x, &block)\n  left.each(&block)\n  right.each(&block)\nend\n"
+    assert scheduled_test_text(source, [ds[1].clone()]) ==
+        "def read(x, &block)\n  left.each { |v| yield v }\n  right.each(&block)\nend\n"
+    let opts = CheckOptions { fixes: .Safe, rules: [code] }
+    let registry = build_registry()
+    let p = test_project()
+    configure_project(mut p, registry, opts)
+    let policy = policy_for(p, "/app/file.rb", registry, opts)
+    let first = "  left.each { |v| yield v } # rubocop:disable Style/ExplicitBlockArgument"
+    let suppressed = "def read(x)\n$first\n  right.each { |v| yield v }\nend\n"
+    let result = inspect_source("file.rb", suppressed, registry, policy, .Safe)
+    assert result.updated == .Some("def read(x, &block)\n$first\n  right.each(&block)\nend\n")
+}
+
+test "percent delimiters leave room for body escapes in the same pass" {
+    let source = r##"%r!\Afoo\"bar!i"##
+    let ctx = rule_test_context(source, ["Style/PercentLiteralDelimiters", "Style/RedundantRegexpEscape"])
+    let ds: Vec<Diagnostic> = []
+    check_literals(ctx, mut ds)
+    check_styleredundant(ctx, mut ds)
+    assert ds.len() == 2
+    assert scheduled_test_text(source, ds) == r##"%r{\Afoo"bar}i"##
+}
+
+test "space around operators subsumes extra spacing without losing the separator" {
+    let source = "foo     = bar"
+    let extra = Diagnostic.fix("Layout/ExtraSpacing", "", 3, 7, "")
+    let operator = Diagnostic.edit("Layout/SpaceAroundOperators", "", 8, 9, 3, 10, " = ")
+    narrow_layout_edit(source, mut operator)
+    assert scheduled_test_text(source, [extra, operator]) == "foo = bar"
+}
+
+test "class accessor corrections respect both declarations and RuboCop report scope" {
+    let opts = CheckOptions { fixes: .Safe, rubocop: true, rules: ["Style/BisectedAttrAccessor"] }
+    let registry = build_registry()
+    let p = test_project()
+    configure_project(mut p, registry, opts)
+    let policy = policy_for(p, "/app/file.rb", registry, opts)
+    let source = "class C\n  attr_reader :value\n  attr_writer :value\nend\n"
+    let result = inspect_source("file.rb", source, registry, policy, .Safe)
+    assert result.updated == .Some("class C\n  attr_accessor :value\nend\n")
+    assert result.corrected.is_empty() && result.diagnostics.is_empty()
+    let disabled = "class C\n  attr_reader :value\n  # rubocop:disable Style/BisectedAttrAccessor\n  attr_writer :value\nend\n"
+    let skipped = inspect_source("file.rb", disabled, registry, policy, .Safe)
+    assert skipped.updated.is_none()
+}
+
+test "a magic comment wraps requires inserted at the start of the file" {
+    let opts = CheckOptions { fixes: .Unsafe, rubocop: true,
+        rules: ["Style/FrozenStringLiteralComment", "Style/SpecialGlobalVars", "Layout/EmptyLineAfterMagicComment"] }
+    let registry = build_registry()
+    let p = test_project()
+    configure_project(mut p, registry, opts)
+    let policy = policy_for(p, "/app/file.rb", registry, opts)
+    for prefix in ["", "#!/usr/bin/ruby\n"] {
+        let source = "${prefix}require 'etc'\nputs $?\n"
+        let result = inspect_source("file.rb", source, registry, policy, .Unsafe)
+        assert result.updated == .Some("${prefix}# frozen_string_literal: true\n\nrequire 'English'\nrequire 'etc'\nputs $$CHILD_STATUS\n")
+        assert result.corrected.len() == 3 && result.diagnostics.is_empty()
+    }
+}
+
+test "overlapping rescue alignment and body shifts keep the parent indent" {
+    let source = "  worker do\n      value   = call\n      success = true\n    rescue Error => e\n      reason  = e\n      success = false\n  end\n"
+    let ctx = rule_test_context(source, ["Layout/IndentationWidth", "Layout/RescueEnsureAlignment"])
+    ctx.correcting = true
+    let found: Vec<Diagnostic> = []
+    check_alignment(ctx, mut found)
+    for i in 0..found.len() { narrow_layout_edit(source, mut found[i]) }
+    assert found.len() == 2
+    assert scheduled_test_text(source, found) ==
+        "  worker do\n    value   = call\n    success = true\n  rescue Error => e\n    reason  = e\n    success = false\n  end\n"
+}
+
+test "a hash key alignment defers a cop replacing the key and its separator" {
+    let source = "opts = { :first => 1,\n  :second => 2 }\n"
+    let ctx = rule_test_context(source, ["Layout/HashAlignment", "Style/HashSyntax"])
+    ctx.correcting = true
+    let found: Vec<Diagnostic> = []
+    check_alignment(ctx, mut found)
+    check_stylecollections(ctx, mut found)
+    for i in 0..found.len() { narrow_layout_edit(source, mut found[i]) }
+    assert found.len() == 3
+    assert scheduled_test_text(source, found) == "opts = { :first => 1,\n         :second => 2 }\n"
+}
+
+test "keyword alignment replaces whitespace including a simultaneous indentation shift" {
+    for code in ["Layout/CaseIndentation", "Layout/EndAlignment", "Layout/DefEndAlignment"] {
+        let source = "    end"
+        let align = Diagnostic.edit(code, "", 4, 7, 0, 4, "     ")
+        narrow_layout_edit(source, mut align)
+        let outer = Diagnostic.edit("Layout/IndentationConsistency", "", 4, 7, 0, 2, "")
+        assert scheduled_test_text(source, [outer, align]) == "     end"
+    }
+}
+
+test "hash and operator whitespace changes share the first correction pass" {
+    let source = "MAP = {\n  'À'=>'A',\n  'ß'=>'ss'\n}\n"
+    let ctx = rule_test_context(source, ["Layout/HashAlignment", "Layout/SpaceAroundOperators"])
+    ctx.correcting = true
+    let found: Vec<Diagnostic> = []
+    check_alignment(ctx, mut found)
+    check_spacing(ctx, mut found)
+    for i in 0..found.len() { narrow_layout_edit(source, mut found[i]) }
+    found.sort_by(diagnostic_order)
+    assert found.len() == 4
+    let once = scheduled_test_text(source, found)
+    assert once == "MAP = {\n  'À'  =>  'A',\n  'ß'  =>  'ss'\n}\n"
+    let fixes = alignment_test_run(once, "Layout/HashAlignment")
+    assert scheduled_test_text(once, fixes) == "MAP = {\n  'À' => 'A',\n  'ß' => 'ss'\n}\n"
+}
+
+test "an assignment closes before the newline after a guard clause" {
+    let source = "next unless f = read\nuse(f)\n"
+    let ctx = rule_test_context(source, ["Lint/AssignmentInCondition", "Layout/EmptyLineAfterGuardClause"])
+    let rows: Vec<Diagnostic> = []
+    check_linebreaks(ctx, mut rows)
+    check_flow(ctx, mut rows)
+    assert rows.len() == 2
+    let choices = correction_envelopes(source, rows, .Unsafe)
+    let batch = schedule_corrections(build_registry(), source, rows, move choices)
+    let history: Vec<Vec<Revision>> = []
+    let reported: Vec<Diagnostic> = []
+    assert rewrite_pass(source, rows, batch, mut reported, mut history) == "next unless (f = read)\n\nuse(f)\n"
+}
+
+test "the newline before an access modifier keeps its whole line as anchor" {
+    let source = "module M\n  include A\n  module_function\nend\n"
+    let ctx = rule_test_context(source, ["Layout/EmptyLinesAroundAccessModifier"])
+    let rows: Vec<Diagnostic> = []
+    check_linebreaks(ctx, mut rows)
+    assert rows.len() == 1
+    let start = source.find("  module_function")?
+    let end = source.find("end\n")?
+    rows.push(Diagnostic.fix("Lint/UselessAccessModifier", "", start, end, ""))
+    assert scheduled_test_text(source, rows) == "module M\n  include A\n\n  module_function\nend\n"
+}
+
+test "a comment moved above a keyword follows the indentation of the line" {
+    let source = " begin # hello\nend\n"
+    let ctx = rule_test_context(source, ["Style/CommentedKeyword"])
+    let rows: Vec<Diagnostic> = [Diagnostic.fix("Layout/IndentationWidth", "indent", 0, 0, "  ")]
+    check_stylemeta(ctx, mut rows)
+    assert rows.len() == 2
+    let choices = correction_envelopes(source, rows, .Unsafe)
+    let batch = schedule_corrections(build_registry(), source, rows, move choices)
+    let history: Vec<Vec<Revision>> = []
+    let reported: Vec<Diagnostic> = []
+    assert rewrite_pass(source, rows, batch, mut reported, mut history) == "  # hello\n begin\nend\n"
+}
+
+test "corrections leave the DATA marker and payload byte exact" {
+    let history: Vec<Vec<Revision>> = []
+    let old = "x = 1\r\n__END__\r\n42  \r\n\t\r\n"
+    let text = normalize_corrected(old.clone(), mut history)
+    assert text == "x = 1\n__END__\r\n42  \r\n\t\r\n"
+    assert sweep.mainspring.parse_ruby(old).data_section is .Some(span) && span.start == 7
+    let heredoc = "x = <<~TEXT\r\n__END__\r\nTEXT\r\n"
+    assert sweep.mainspring.parse_ruby(heredoc).data_section.is_none()
+    assert normalize_corrected(heredoc, mut history) == "x = <<~TEXT\n__END__\nTEXT\n"
+}
+
+test "a merged condition and a loop guard cannot both replace the same header" {
+    let source = "while more?\n  if item = next_item\n    if all or wanted?(item)\n      output(item)\n      break unless all\n    end\n  end\nend\n"
+    let ctx = rule_test_context(source, ["Style/Next", "Style/SoleNestedConditional"])
+    let rows: Vec<Diagnostic> = []
+    check_stylecollections(ctx, mut rows)
+    check_styleconditional(ctx, mut rows)
+    assert rows.len() == 2
+    let corrected = scheduled_test_text(source, rows)
+    assert corrected == "while more?\n  if (item = next_item) && (all or wanted?(item))\n      output(item)\n      break unless all\n    end\nend\n"
+    assert sweep.mainspring.parse_ruby(corrected).issues.is_empty()
+}
+
+test "a suffix on a replaced child is deferred until the new expression is parsed" {
+    let source = "if flag\n  PATH = \"#{dir}/thing\"\nelse\n  PATH = 'other'\nend\n"
+    let ctx = rule_test_context(source, ["Style/ConditionalAssignment", "Style/MutableConstant"])
+    let rows: Vec<Diagnostic> = []
+    check_styleclasses(ctx, mut rows)
+    check_styleconditional(ctx, mut rows)
+    assert rows.len() >= 2
+    let items = correction_envelopes(source, rows, .Unsafe)
+    let batch = schedule_corrections(build_registry(), source, rows, move items)
+    assert !batch.is_empty()
+    for part in batch { assert rows[part.index].code == "Style/ConditionalAssignment" }
+    let history: Vec<Vec<Revision>> = []
+    let reported: Vec<Diagnostic> = []
+    let once = rewrite_pass(source, rows, batch, mut reported, mut history)
+    assert once == "PATH = if flag\n  \"#{dir}/thing\"\nelse\n  'other'\n       end\n"
+}
+
+test "corrections wrap nested prefixes in source order and equal prefixes in reverse cop order" {
+    let space = Diagnostic.edit("Layout/SpaceInsideBlockBraces", "", 1, 2, 1, 1, " ")
+    space.insertion_anchor_length = 1
+    let newline = Diagnostic.edit("Layout/LineLength", "", 3, 4, 1, 1, "\n")
+    newline.insertion_anchor_length = 1
+    let outer = Diagnostic.edit("Layout/MultilineBlockLayout", "", 1, 4, 1, 1, "\n  ")
+    outer.insertion_anchor_length = 3
+    assert scheduled_test_text("{foo}", [newline.clone(), space.clone()]) == "{ \nfoo}"
+    assert scheduled_test_text("{foo}", [space.clone(), newline]) == "{ \nfoo}"
+    assert scheduled_test_text("{foo}", [space, outer]) == "{\n   foo}"
+}
+
+test "equal suffixes close in cop order with either diagnostic order" {
+    let inner = Diagnostic.edit("Style/DoubleNegation", "", 0, 1, 4, 4, ".nil?")
+    inner.append_anchor_length = 4
+    let outer = Diagnostic.edit("Style/RescueModifier", "", 0, 4, 4, 4, " rescue nil")
+    outer.append_anchor_length = 4
+    let expected = "call.nil? rescue nil"
+    assert scheduled_test_text("call", [inner.clone(), outer.clone()]) == expected
+    assert scheduled_test_text("call", [outer, inner]) == expected
+}
+
+test "rescue modifier wraps the result of double negation in a single pass" {
+    let source = "ok = !!fetch(item) rescue false\n"
+    let ctx = rule_test_context(source, ["Style/DoubleNegation", "Style/RescueModifier"])
+    let findings: Vec<Diagnostic> = []
+    check_styleconditional(ctx, mut findings)
+    check_styleio(ctx, mut findings)
+    assert findings.len() == 2
+    let changes = correction_envelopes(source, findings, .Unsafe)
+    let edits = schedule_corrections(build_registry(), source, findings, move changes)
+    let history: Vec<Vec<Revision>> = []
+    let corrected: Vec<Diagnostic> = []
+    let once = rewrite_pass(source, findings, edits, mut corrected, mut history)
+    assert once == "ok = begin\n       !fetch(item).nil?\n     rescue\n       false\n     end\n"
+    assert corrected.len() == 2 && sweep.mainspring.parse_ruby(once).issues.is_empty()
+}
+
+test "point indentation precedes a blank line anchored to an access modifier" {
+    let source = "class C\n  run\nprivate\n\n  def f; end\nend\n"
+    let ctx = rule_test_context(source, ["Layout/AccessModifierIndentation",
+                                         "Layout/EmptyLinesAroundAccessModifier"])
+    ctx.correcting = true
+    let rows: Vec<Diagnostic> = []
+    check_alignment(ctx, mut rows)
+    check_linebreaks(ctx, mut rows)
+    assert rows.len() == 2
+    assert scheduled_test_text(source, rows) == "class C\n  run\n  \nprivate\n\n  def f; end\nend\n"
+}
+
+test "method arguments close before spacing on an adjacent comment" {
+    let source = "def run a, b = nil# :nodoc:\nend\n"
+    let ctx = rule_test_context(source, ["Style/MethodDefParentheses", "Layout/SpaceBeforeComment"])
+    let rows: Vec<Diagnostic> = []
+    check_spacing(ctx, mut rows)
+    check_stylemethods(ctx, mut rows)
+    assert rows.len() == 2
+    assert scheduled_test_text(source, rows) == "def run(a, b = nil) # :nodoc:\nend\n"
+}
+
+test "overlapping spacing cops keep one space before the first argument" {
+    let source = "attr_writer   :document"
+    let rows: Vec<Diagnostic> = [Diagnostic.fix("Layout/ExtraSpacing", "", 11, 13, ""),
+                                 Diagnostic.fix("Layout/SpaceBeforeFirstArg", "", 11, 14, " ")]
+    for row in mut rows { narrow_layout_edit(source, mut row) }
+    assert scheduled_test_text(source, rows) == "attr_writer :document"
+}
+
+test "colon and hash alignment both insert before a label value" {
+    let source = "opts = {\n  one:[1],\n  two: [2]\n}\n"
+    let ctx = rule_test_context(source, ["Layout/HashAlignment", "Layout/SpaceAfterColon"])
+    ctx.correcting = true
+    let rows: Vec<Diagnostic> = []
+    check_alignment(ctx, mut rows)
+    check_spacing(ctx, mut rows)
+    for row in mut rows { narrow_layout_edit(source, mut row) }
+    rows.sort_by(diagnostic_order)
+    assert rows.len() == 2
+    assert scheduled_test_text(source, rows) == "opts = {\n  one:  [1],\n  two: [2]\n}\n"
+}
+
+test "parenthesizing regexp arguments allows fixes between the arguments" {
+    let source = "text.sub /abc/,   'x'"
+    let rows = lintstrings_only(source, "Lint/AmbiguousRegexpLiteral")
+    assert rows.len() == 1
+    rows.push(Diagnostic.fix("Layout/ExtraSpacing", "", 15, 17, ""))
+    assert scheduled_test_text(source, rows) == "text.sub(/abc/, 'x')"
+}

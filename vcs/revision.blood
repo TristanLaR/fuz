@@ -1,0 +1,807 @@
+namespace sweep.vcs
+
+// Resolving Git revision names and walking a subset of a tree without
+// spawning Git. Object access is delegated to the objects group through
+// read_object/resolve_prefix; refs, HEAD, parsing, and traversal live here.
+
+const revision_MAX_REVISION_BYTES: u64 = 1024
+const revision_MAX_REFNAME_BYTES: u64 = 4096
+const revision_MAX_PATH_BYTES: u64 = 4096
+const revision_MAX_PATHS: u64 = 1_000_000
+const revision_MAX_TOTAL_PATH_BYTES: u64 = 67_108_864
+const revision_MAX_DEPTH: u64 = 128
+const revision_MAX_STEPS: u64 = 64
+const revision_MAX_PARENT_STEPS: u64 = 10_000
+const revision_MAX_COMMIT_PARENTS: u64 = 65_536
+const revision_MAX_TAG_PEELS: u64 = 16
+const revision_MAX_SYMREFS: u64 = 16
+const revision_MAX_OBJECT_BYTES: u64 = 67_108_864
+const revision_MAX_OBJECT_READS: u64 = 50_000
+const revision_MAX_TOTAL_BYTES: u64 = 536_870_912
+const revision_MAX_TREE_ENTRIES: u64 = 4_000_000
+
+priv struct RevisionError {
+    message: str
+}
+
+priv fn revision_error(message: str) -> RevisionError {
+    RevisionError { message: message.clone() }
+}
+
+@derive(Copy)
+priv enum RevisionStep {
+    FirstParent { n: u64 },
+    Parent { n: u64 },
+    Commit,
+}
+
+priv struct RevisionSpec {
+    base: str
+    steps: Vec<RevisionStep>
+}
+
+priv struct RevisionState {
+    entries: Map<str, Entry>
+    objects_read: u64 = 0
+    entries_seen: u64 = 0
+    bytes_seen: u64 = 0
+    parent_steps: u64 = 0
+}
+
+priv struct RevisionPaths {
+    requests: Vec<str>
+    problem: str = ""
+}
+
+priv struct RevisionFile {
+    found: bool = false
+    bytes: Vec<u8> = []
+    problem: str = ""
+}
+
+priv struct RevisionRefContent {
+    symbolic: bool = false
+    value: str = ""
+    problem: str = ""
+}
+
+priv struct RevisionRefResult {
+    oid: str = ""
+    found: bool = false
+    problem: str = ""
+}
+
+priv struct RevisionPacked {
+    oid: str = ""
+    found: bool = false
+    problem: str = ""
+}
+
+priv struct RevisionBase {
+    oid: str = ""
+    unborn: bool = false
+}
+
+priv struct RevisionPeeled {
+    oid: str
+    kind: str
+    data: Vec<u8>
+}
+
+priv struct RevisionTagTarget {
+    oid: str
+    kind: str
+}
+
+priv struct RevisionCommit {
+    tree: str
+    parents: Vec<str>
+}
+
+priv struct RevisionRequest {
+    rel: str
+    full: str
+}
+
+priv fn revision_is_hex_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn revision_is_oid(s: str, width: u64) -> bool {
+    s.len() == width * 2 && revision_is_hex_str(s)
+}
+
+priv fn revision_valid_refname(name: str) -> bool {
+    if name.is_empty() || name.len() > revision_MAX_REFNAME_BYTES || name == "@" { return false }
+    if name.byte(0) == '/' || name.byte(name.len() - 1) == '/' { return false }
+    let at: u64 = 0
+    while at < name.len() {
+        let b = name.byte(at)
+        if b < 0x20 || b == 127 || b == ' ' || b == '~' || b == '^' || b == ':'
+            || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return false
+        }
+        if b == '@' && at + 1 < name.len() && name.byte(at + 1) == '{' { return false }
+        at += 1
+    }
+    let comp_start: u64 = 0
+    let at = 0
+    while at <= name.len() {
+        if at == name.len() || name.byte(at) == '/' {
+            if at == comp_start { return false }
+            let first = name.byte(comp_start)
+            let last = name.byte(at - 1)
+            if first == '.' || last == '.' { return false }
+            if at - comp_start >= 5 {
+                let lock_start = at - 5
+                if name.byte(lock_start) == '.' && name.byte(lock_start + 1) == 'l'
+                    && name.byte(lock_start + 2) == 'o' && name.byte(lock_start + 3) == 'c'
+                    && name.byte(lock_start + 4) == 'k' {
+                    return false
+                }
+            }
+            let p = comp_start + 1
+            while p < at {
+                if name.byte(p) == '.' && name.byte(p - 1) == '.' { return false }
+                p += 1
+            }
+            comp_start = at + 1
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn revision_valid_path(path: str) -> bool {
+    if path.is_empty() || path.len() > revision_MAX_PATH_BYTES { return false }
+    if path.byte(0) == '/' { return false }
+    let segments: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    while at <= path.len() {
+        if at == path.len() || path.byte(at) == '/' {
+            if at == start { return false }
+            let len = at - start
+            if len == 1 && path.byte(start) == '.' { return false }
+            if len == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' { return false }
+            segments += 1
+            if segments > revision_MAX_DEPTH { return false }
+            start = at + 1
+        } else if path.byte(at) == 0 {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn revision_prepare_paths(paths: Vec<str>) -> RevisionPaths {
+    if paths.len() > revision_MAX_PATHS {
+        return RevisionPaths { requests: [], problem: "too many requested paths" }
+    }
+    let requests: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for path in paths {
+        if !revision_valid_path(path) {
+            return RevisionPaths { requests: [], problem: "unsafe or invalid path: $path" }
+        }
+        total += path.len()
+        if total > revision_MAX_TOTAL_PATH_BYTES {
+            return RevisionPaths { requests: [], problem: "requested paths exceed the byte limit" }
+        }
+        if seen.insert(path.clone()) { requests.push(path.clone()) }
+    }
+    RevisionPaths { requests }
+}
+
+priv fn revision_trim_end(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 {
+        let b = bytes[end - 1]
+        if b == '\n' || b == '\r' || b == ' ' || b == '\t' { end -= 1 } else { break }
+    }
+    end
+}
+
+priv fn revision_parse_ref_content(bytes: [u8], width: u64) -> RevisionRefContent {
+    let end = revision_trim_end(bytes)
+    if end == 0 { return RevisionRefContent { problem: "empty reference" } }
+    let newline = std.bytes.find_byte(bytes, 0, end, '\n')
+    if newline < end { return RevisionRefContent { problem: "reference contains multiple lines" } }
+    let cr = std.bytes.find_byte(bytes, 0, end, '\r')
+    if cr < end { return RevisionRefContent { problem: "reference contains a carriage return" } }
+    let text = std.text.from_utf8_slice(bytes[0..end]) ?? return RevisionRefContent {
+        problem: "reference is not valid UTF-8",
+    }
+    if text.starts_with("ref:") {
+        let at: u64 = 4
+        while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+        let target = text[at..text.len()].clone()
+        if target.is_empty() { return RevisionRefContent { problem: "symbolic reference has no target" } }
+        return RevisionRefContent { symbolic: true, value: target }
+    }
+    if !revision_is_oid(text, width) {
+        return RevisionRefContent { problem: "malformed reference content" }
+    }
+    RevisionRefContent { symbolic: false, value: std.text.ascii_lower_str(text) }
+}
+
+priv fn revision_read_file(path: str) -> RevisionFile needs { std.sys.Fs } {
+    try {
+        RevisionFile { found: true, bytes: std.sys.Fs.read(path)?, problem: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound || kind is .IsDir || kind is .NotDir {
+                RevisionFile {}
+            } else {
+                RevisionFile { problem: "cannot read $path: ${std.sys.IoKind.message(kind)}" }
+            }
+        },
+    }
+}
+
+priv fn revision_packed_lookup(data: [u8], refname: str, width: u64) -> RevisionPacked {
+    let at: u64 = 0
+    let had_ref = false
+    while at < data.len() {
+        let raw_end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let line_end = if raw_end > at && data[raw_end - 1] == '\r' { raw_end - 1 } else { raw_end }
+        if line_end > at {
+            let first = data[at]
+            if first == '#' {
+                // Comment or header line.
+            } else if first == '^' {
+                if !had_ref {
+                    return RevisionPacked { problem: "malformed packed-refs: peeled line before a ref" }
+                }
+                if line_end - (at + 1) != width * 2 {
+                    return RevisionPacked { problem: "malformed packed-refs: invalid peeled object id" }
+                }
+                let peeled_text = std.text.from_utf8_slice(data[at + 1..line_end]) ?? return RevisionPacked {
+                    problem: "malformed packed-refs: invalid peeled object id",
+                }
+                if !revision_is_hex_str(peeled_text) {
+                    return RevisionPacked { problem: "malformed packed-refs: invalid peeled object id" }
+                }
+            } else {
+                let space = std.bytes.find_byte(data, at, line_end, ' ')
+                if space >= line_end {
+                    return RevisionPacked { problem: "malformed packed-refs: missing ref name" }
+                }
+                if space - at != width * 2 {
+                    return RevisionPacked { problem: "malformed packed-refs: invalid object id" }
+                }
+                let oid_text = std.text.from_utf8_slice(data[at..space]) ?? return RevisionPacked {
+                    problem: "malformed packed-refs: invalid object id",
+                }
+                if !revision_is_hex_str(oid_text) {
+                    return RevisionPacked { problem: "malformed packed-refs: invalid object id" }
+                }
+                let name = std.text.from_utf8_slice(data[space + 1..line_end]) ?? return RevisionPacked {
+                    problem: "malformed packed-refs: ref name is not valid UTF-8",
+                }
+                if !name.starts_with("refs/") || !revision_valid_refname(name) {
+                    return RevisionPacked { problem: "malformed packed-refs: invalid ref name: $name" }
+                }
+                had_ref = true
+                if name == refname {
+                    return RevisionPacked {
+                        oid: std.text.ascii_lower_str(oid_text),
+                        found: true,
+                        problem: "",
+                    }
+                }
+            }
+        }
+        if raw_end >= data.len() { break }
+        at = raw_end + 1
+    }
+    RevisionPacked {}
+}
+
+priv fn revision_resolve_ref(repo: Repo, refname: str, depth: u64) -> RevisionRefResult needs { std.sys.Fs } {
+    if depth > revision_MAX_SYMREFS {
+        return RevisionRefResult { problem: "symbolic reference chain is too deep: $refname" }
+    }
+    if !refname.starts_with("refs/") || !revision_valid_refname(refname) {
+        return RevisionRefResult { problem: "invalid reference name: $refname" }
+    }
+    let loose_dirs: Vec<str> = [repo.git_dir.clone()]
+    if repo.common_dir != repo.git_dir { loose_dirs.push(repo.common_dir.clone()) }
+    for dir in loose_dirs {
+        let path = std.path.join(dir, refname)
+        let file = revision_read_file(path)
+        if !file.problem.is_empty() { return RevisionRefResult { problem: file.problem } }
+        if !file.found { continue }
+        let content = revision_parse_ref_content(file.bytes, repo.width)
+        if !content.problem.is_empty() {
+            return RevisionRefResult { problem: "malformed reference $refname: ${content.problem}" }
+        }
+        if content.symbolic {
+            return revision_resolve_ref(repo, content.value, depth + 1)
+        }
+        return RevisionRefResult { oid: content.value, found: true, problem: "" }
+    }
+    let packed_dirs: Vec<str> = [repo.common_dir.clone()]
+    if repo.git_dir != repo.common_dir { packed_dirs.push(repo.git_dir.clone()) }
+    for dir in packed_dirs {
+        let path = std.path.join(dir, "packed-refs")
+        let file = revision_read_file(path)
+        if !file.problem.is_empty() { return RevisionRefResult { problem: file.problem } }
+        if !file.found { continue }
+        let packed = revision_packed_lookup(file.bytes, refname, repo.width)
+        if !packed.problem.is_empty() { return RevisionRefResult { problem: packed.problem } }
+        if packed.found { return RevisionRefResult { oid: packed.oid, found: true, problem: "" } }
+    }
+    RevisionRefResult {}
+}
+
+priv fn revision_has_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn revision_read_head(repo: Repo) -> RevisionRefResult needs { std.sys.Fs } {
+    if revision_has_path(std.path.join(repo.git_dir, "reftable"))
+        || (repo.common_dir != repo.git_dir && revision_has_path(std.path.join(repo.common_dir, "reftable"))) {
+        return RevisionRefResult { problem: "unsupported Git reference storage (reftable)" }
+    }
+    let path = std.path.join(repo.git_dir, "HEAD")
+    let file = revision_read_file(path)
+    if !file.problem.is_empty() { return RevisionRefResult { problem: file.problem } }
+    if !file.found {
+        return RevisionRefResult { problem: "cannot read HEAD: unsupported or missing repository layout" }
+    }
+    let content = revision_parse_ref_content(file.bytes, repo.width)
+    if !content.problem.is_empty() { return RevisionRefResult { problem: "malformed HEAD: ${content.problem}" } }
+    if content.symbolic {
+        if !content.value.starts_with("refs/") {
+            return RevisionRefResult { problem: "unsupported HEAD symbolic target: ${content.value}" }
+        }
+        return revision_resolve_ref(repo, content.value, 0)
+    }
+    RevisionRefResult { oid: content.value, found: true, problem: "" }
+}
+
+priv fn revision_resolve_base(repo: Repo, base: str, revision: str) -> RevisionBase needs { std.sys.Fs } fails { RevisionError } {
+    if base == "HEAD" {
+        let head = revision_read_head(repo)
+        if !head.problem.is_empty() { fail revision_error(head.problem) }
+        if !head.found { return RevisionBase { unborn: true } }
+        return RevisionBase { oid: head.oid }
+    }
+    if base.starts_with("refs/") {
+        if !revision_valid_refname(base) { fail revision_error("invalid revision: $revision") }
+        let found = revision_resolve_ref(repo, base, 0)
+        if !found.problem.is_empty() { fail revision_error(found.problem) }
+        if !found.found { fail revision_error("unknown revision: $revision") }
+        return RevisionBase { oid: found.oid }
+    }
+    if revision_is_oid(base, repo.width) {
+        return RevisionBase { oid: std.text.ascii_lower_str(base) }
+    }
+    if !revision_valid_refname(base) {
+        fail revision_error("invalid revision: $revision")
+    }
+    let candidates: Vec<str> = [
+        "refs/${base}",
+        "refs/tags/${base}",
+        "refs/heads/${base}",
+        "refs/remotes/${base}",
+        "refs/remotes/${base}/HEAD",
+    ]
+    for candidate in candidates {
+        let found = revision_resolve_ref(repo, candidate, 0)
+        if !found.problem.is_empty() { fail revision_error(found.problem) }
+        if found.found { return RevisionBase { oid: found.oid } }
+    }
+    if revision_is_hex_str(base) && base.len() >= 4 && base.len() < repo.width * 2 {
+        let prefix = std.text.ascii_lower_str(base)
+        let match_opt = resolve_prefix(repo, prefix)
+        let full = match_opt ?? fail revision_error("unknown or ambiguous abbreviated object id: $base")
+        if !revision_is_oid(full, repo.width) {
+            fail revision_error("malformed abbreviated object id match for $base")
+        }
+        return RevisionBase { oid: std.text.ascii_lower_str(full) }
+    }
+    fail revision_error("unknown revision: $revision")
+}
+
+priv fn revision_parse_u64_digits(digits: str, context: str) -> u64 fails { RevisionError } {
+    try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail revision_error("invalid $context: $digits"),
+    }
+}
+
+priv fn revision_parse(revision: str) -> RevisionSpec fails { RevisionError } {
+    if revision.is_empty() { fail revision_error("empty revision") }
+    if revision.len() > revision_MAX_REVISION_BYTES {
+        fail revision_error("revision name is too long")
+    }
+    let i: u64 = 0
+    while i < revision.len() {
+        let b = revision.byte(i)
+        if b < 0x20 || b == 127 || b == ' ' {
+            fail revision_error("revision contains unsupported characters: $revision")
+        }
+        i += 1
+    }
+    let base_end = std.bytes.find_byte2(std.bytes.of_str(revision), 0, revision.len(), '^', '~')
+    let base = revision[0..base_end].clone()
+    if base.is_empty() { fail revision_error("invalid revision: $revision") }
+    if !revision_valid_refname(base) { fail revision_error("invalid revision: $revision") }
+    let steps: Vec<RevisionStep> = []
+    let at = base_end
+    while at < revision.len() {
+        if steps.len() >= revision_MAX_STEPS {
+            fail revision_error("revision has too many suffixes: $revision")
+        }
+        let c = revision.byte(at)
+        if c == '~' {
+            at += 1
+            let digit_start = at
+            while at < revision.len() && std.text.is_ascii_digit(revision.byte(at)) { at += 1 }
+            let n = if at == digit_start { 1u64 } else {
+                revision_parse_u64_digits(revision[digit_start..at].clone(), "ancestor count")?
+            }
+            if n > revision_MAX_PARENT_STEPS {
+                fail revision_error("ancestor count exceeds the traversal limit: $revision")
+            }
+            steps.push(RevisionStep.FirstParent { n })
+        } else if c == '^' {
+            at += 1
+            if at < revision.len() && revision.byte(at) == '{' {
+                let close = std.text.find_byte_in(revision, at + 1, revision.len(), '}')
+                if close >= revision.len() {
+                    fail revision_error("unterminated revision peel in: $revision")
+                }
+                let content = revision[at + 1..close].clone()
+                if content != "commit" {
+                    fail revision_error("unsupported revision peel ^{$content} in: $revision")
+                }
+                at = close + 1
+                steps.push(RevisionStep.Commit)
+            } else {
+                let digit_start = at
+                while at < revision.len() && std.text.is_ascii_digit(revision.byte(at)) { at += 1 }
+                let n = if at == digit_start { 1u64 } else {
+                    revision_parse_u64_digits(revision[digit_start..at].clone(), "parent index")?
+                }
+                if n > revision_MAX_COMMIT_PARENTS {
+                    fail revision_error("parent index exceeds the limit: $revision")
+                }
+                if n == 0 { steps.push(RevisionStep.Commit) } else { steps.push(RevisionStep.Parent { n }) }
+            }
+        } else {
+            fail revision_error("unsupported revision suffix in: $revision")
+        }
+    }
+    RevisionSpec { base, steps }
+}
+
+priv fn revision_read(repo: Repo, oid: str, mut state: RevisionState) -> Object needs { std.sys.Fs } fails { RevisionError } {
+    if !revision_is_oid(oid, repo.width) {
+        fail revision_error("invalid object id: $oid")
+    }
+    state.objects_read += 1
+    if state.objects_read > revision_MAX_OBJECT_READS {
+        fail revision_error("revision object read limit exceeded")
+    }
+    let obj = read_object(repo, oid)
+    if !obj.problem.is_empty() {
+        fail revision_error("cannot read object $oid: ${obj.problem}")
+    }
+    if obj.data.len() > revision_MAX_OBJECT_BYTES {
+        fail revision_error("object $oid exceeds the size limit")
+    }
+    state.bytes_seen += obj.data.len()
+    if state.bytes_seen > revision_MAX_TOTAL_BYTES {
+        fail revision_error("revision object byte limit exceeded")
+    }
+    obj
+}
+
+priv fn revision_parse_oid_bytes(bytes: [u8], width: u64, what: str) -> str fails { RevisionError } {
+    if bytes.len() != width * 2 {
+        fail revision_error("malformed $what object id")
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? fail revision_error("malformed $what object id")
+    if !revision_is_hex_str(text) {
+        fail revision_error("malformed $what object id")
+    }
+    std.text.ascii_lower_str(text)
+}
+
+priv fn revision_parse_tag_target(data: [u8], width: u64, oid: str) -> RevisionTagTarget fails { RevisionError } {
+    let len = data.len()
+    let first_end = std.bytes.find_byte(data, 0, len, '\n')
+    if first_end != 7 + width * 2 || !std.bytes.starts_with(data[0..first_end], b"object ") {
+        fail revision_error("malformed tag object $oid")
+    }
+    let target = revision_parse_oid_bytes(data[7..first_end], width, "tag object")?
+    if first_end >= len { fail revision_error("malformed tag object $oid: missing type") }
+    let second_start = first_end + 1
+    let second_end = std.bytes.find_byte(data, second_start, len, '\n')
+    let second = data[second_start..second_end]
+    if second.len() <= 5 || !std.bytes.starts_with(second, b"type ") {
+        fail revision_error("malformed tag object $oid: missing type")
+    }
+    let kind = std.text.from_utf8_slice(data[second_start + 5..second_end]) ?? fail revision_error("malformed tag object $oid: invalid type")
+    if kind != "commit" && kind != "tree" && kind != "blob" && kind != "tag" {
+        fail revision_error("unsupported tag object target type in $oid: $kind")
+    }
+    RevisionTagTarget { oid: target, kind: kind.clone() }
+}
+
+priv fn revision_read_peeled(repo: Repo, oid: str, mut state: RevisionState) -> RevisionPeeled needs { std.sys.Fs } fails { RevisionError } {
+    let current = oid.clone()
+    let expected = ""
+    let peels: u64 = 0
+    loop {
+        let obj = revision_read(repo, current, mut state)?
+        if !expected.is_empty() && obj.kind != expected {
+            fail revision_error("tag object $current does not match its declared type $expected")
+        }
+        if obj.kind == "tag" {
+            peels += 1
+            if peels > revision_MAX_TAG_PEELS {
+                fail revision_error("tag dereference limit exceeded")
+            }
+            let target = revision_parse_tag_target(obj.data, repo.width, current)?
+            current = target.oid
+            expected = target.kind
+            continue
+        }
+        return RevisionPeeled { oid: current, kind: obj.kind, data: obj.data }
+    }
+}
+
+priv fn revision_parse_commit(data: [u8], width: u64, oid: str) -> RevisionCommit fails { RevisionError } {
+    let len = data.len()
+    if len == 0 { fail revision_error("malformed commit $oid: empty object") }
+    let first_end = std.bytes.find_byte(data, 0, len, '\n')
+    let first = data[0..first_end]
+    if first.len() != 5 + width * 2 || !std.bytes.starts_with(first, b"tree ") {
+        fail revision_error("malformed commit $oid: missing tree")
+    }
+    let tree = revision_parse_oid_bytes(data[5..first_end], width, "commit tree")?
+    let parents: Vec<str> = []
+    let at = if first_end < len { first_end + 1 } else { len }
+    while at < len {
+        let end = std.bytes.find_byte(data, at, len, '\n')
+        let line = data[at..end]
+        if line.len() == 0 { break }
+        if std.bytes.starts_with(line, b"parent ") {
+            if line.len() != 7 + width * 2 {
+                fail revision_error("malformed commit $oid: invalid parent line")
+            }
+            let parent = revision_parse_oid_bytes(data[at + 7..end], width, "commit parent")?
+            parents.push(parent)
+            if parents.len() > revision_MAX_COMMIT_PARENTS {
+                fail revision_error("commit $oid has too many parents")
+            }
+        } else if std.bytes.starts_with(line, b"tree ") {
+            fail revision_error("malformed commit $oid: duplicate tree header")
+        } else {
+            break
+        }
+        if end >= len { break }
+        at = end + 1
+    }
+    RevisionCommit { tree, parents }
+}
+
+priv fn revision_apply_steps(repo: Repo, start_oid: str, steps: Vec<RevisionStep>, mut state: RevisionState) -> str needs { std.sys.Fs } fails { RevisionError } {
+    let current = start_oid.clone()
+    for step in steps {
+        match step {
+            .Commit => {
+                let peeled = revision_read_peeled(repo, current, mut state)?
+                if peeled.kind != "commit" {
+                    fail revision_error("$current does not resolve to a commit")
+                }
+                current = peeled.oid
+            },
+            .Parent { n } => {
+                let peeled = revision_read_peeled(repo, current, mut state)?
+                if peeled.kind != "commit" {
+                    fail revision_error("$current does not resolve to a commit")
+                }
+                let commit = revision_parse_commit(peeled.data, repo.width, peeled.oid)?
+                if commit.parents.len() < n {
+                    fail revision_error("commit ${peeled.oid} has no parent $n")
+                }
+                current = commit.parents[n - 1].clone()
+            },
+            .FirstParent { n } => {
+                let peeled = revision_read_peeled(repo, current, mut state)?
+                if peeled.kind != "commit" {
+                    fail revision_error("$current does not resolve to a commit")
+                }
+                if n == 0 {
+                    current = peeled.oid
+                } else {
+                    if state.parent_steps + n > revision_MAX_PARENT_STEPS {
+                        fail revision_error("revision parent traversal limit exceeded")
+                    }
+                    let walk = peeled
+                    let remaining = n
+                    while remaining > 0 {
+                        state.parent_steps += 1
+                        let commit = revision_parse_commit(walk.data, repo.width, walk.oid)?
+                        if commit.parents.is_empty() {
+                            fail revision_error("commit ${walk.oid} has no parent")
+                        }
+                        let next_oid = commit.parents[0].clone()
+                        remaining -= 1
+                        if remaining == 0 {
+                            current = next_oid
+                            break
+                        }
+                        let next = revision_read_peeled(repo, next_oid, mut state)?
+                        if next.kind != "commit" {
+                            fail revision_error("parent ${next.oid} is not a commit")
+                        }
+                        walk = next
+                    }
+                }
+            },
+        }
+    }
+    current
+}
+
+priv fn revision_tree_of(repo: Repo, oid: str, require_commit: bool, mut state: RevisionState) -> str needs { std.sys.Fs } fails { RevisionError } {
+    let peeled = revision_read_peeled(repo, oid, mut state)?
+    if peeled.kind == "commit" {
+        let commit = revision_parse_commit(peeled.data, repo.width, peeled.oid)?
+        return commit.tree
+    }
+    if require_commit {
+        fail revision_error("revision does not resolve to a commit (${peeled.kind} ${peeled.oid})")
+    }
+    if peeled.kind == "tree" { return peeled.oid }
+    fail revision_error("revision does not resolve to a commit or tree (${peeled.kind} ${peeled.oid})")
+}
+
+priv fn revision_collect_tree(repo: Repo, tree_oid: str, move needs: Vec<RevisionRequest>, depth: u64, mut state: RevisionState) -> () needs { std.sys.Fs } fails { RevisionError } {
+    if depth > revision_MAX_DEPTH { fail revision_error("tree traversal depth limit exceeded") }
+    let obj = revision_read(repo, tree_oid, mut state)?
+    if obj.kind != "tree" {
+        fail revision_error("object $tree_oid is not a tree")
+    }
+    let groups: Map<str, Vec<RevisionRequest>> = Map.new()
+    for need in move needs {
+        let slash = std.text.find_byte_in(need.rel, 0, need.rel.len(), '/')
+        let segment = need.rel[0..slash].clone()
+        let tail = if slash < need.rel.len() {
+            need.rel[slash + 1..need.rel.len()].clone()
+        } else {
+            ""
+        }
+        groups.push_entry(segment, RevisionRequest { rel: tail, full: need.full })
+    }
+    let children: Map<str, Vec<RevisionRequest>> = Map.new()
+    let data = obj.data.view_of()
+    let at: u64 = 0
+    while at < data.len() {
+        let mode_start = at
+        let mode_value: u64 = 0
+        while at < data.len() && data[at] != ' ' {
+            let b = data[at]
+            if b < '0' || b > '7' {
+                fail revision_error("malformed tree $tree_oid: invalid entry mode")
+            }
+            if at - mode_start >= 7 {
+                fail revision_error("malformed tree $tree_oid: entry mode is too long")
+            }
+            mode_value = mode_value * 8 + (b - '0').to_u64()
+            at += 1
+        }
+        if at == mode_start || at >= data.len() {
+            fail revision_error("malformed tree $tree_oid: truncated entry mode")
+        }
+        let mode_end = at
+        let mode_text = std.text.from_utf8_slice(data[mode_start..mode_end]) ?? fail revision_error("malformed tree $tree_oid: invalid entry mode")
+        let is_tree = mode_value == 0o40000
+        at += 1 // entry mode terminator
+        if at >= data.len() {
+            fail revision_error("malformed tree $tree_oid: missing entry name")
+        }
+        let name_start = at
+        while at < data.len() && data[at] != 0 {
+            if data[at] == '/' {
+                fail revision_error("malformed tree $tree_oid: slash in entry name")
+            }
+            if at - name_start >= revision_MAX_PATH_BYTES {
+                fail revision_error("malformed tree $tree_oid: entry name is too long")
+            }
+            at += 1
+        }
+        if at >= data.len() || at == name_start {
+            fail revision_error("malformed tree $tree_oid: truncated entry name")
+        }
+        let name_end = at
+        let name_len = name_end - name_start
+        if (name_len == 1 && data[name_start] == '.')
+            || (name_len == 2 && data[name_start] == '.' && data[name_start + 1] == '.') {
+            fail revision_error("malformed tree $tree_oid: unsafe entry name")
+        }
+        at += 1 // entry name terminator
+        if data.len() - at < repo.width {
+            fail revision_error("malformed tree $tree_oid: truncated object id")
+        }
+        let entry_oid = std.enc.hex_str(data[at..at + repo.width])
+        at += repo.width
+        state.entries_seen += 1
+        if state.entries_seen > revision_MAX_TREE_ENTRIES {
+            fail revision_error("revision tree entry limit exceeded")
+        }
+        if groups.is_empty() { continue }
+        if !groups.contains_bytes(data[name_start..name_end]) { continue }
+        let entry_name = std.text.from_utf8_slice(data[name_start..name_end]) ?? continue
+        let .Some(list) = groups.shift_remove(entry_name) else { continue }
+        for req in move list {
+            if req.rel.is_empty() {
+                state.entries.insert(req.full, Entry { mode: mode_text.clone(), oid: entry_oid.clone() })
+            } else if is_tree {
+                children.push_entry(entry_oid.clone(), req)
+            }
+        }
+    }
+    let child_entries = children.into_entries()
+    for (child_oid, child_needs) in move child_entries {
+        revision_collect_tree(repo, child_oid, move child_needs, depth + 1, mut state)?
+    }
+}
+
+priv fn revision_snapshot_resolve(repo: Repo, revision: str, requests: Vec<str>, mut state: RevisionState) -> () needs { std.sys.Fs } fails { RevisionError } {
+    let spec = revision_parse(revision)?
+    let base = revision_resolve_base(repo, spec.base, revision)?
+    if base.unborn {
+        if revision == "HEAD" && spec.steps.is_empty() { return }
+        fail revision_error("revision does not resolve to a commit: $revision")
+    }
+    let require_commit = !spec.steps.is_empty()
+    let resolved = revision_apply_steps(repo, base.oid, spec.steps, mut state)?
+    let tree_oid = revision_tree_of(repo, resolved, require_commit, mut state)?
+    if requests.is_empty() { return }
+    let needs: Vec<RevisionRequest> = []
+    for path in requests {
+        needs.push(RevisionRequest { rel: path.clone(), full: path.clone() })
+    }
+    revision_collect_tree(repo, tree_oid, move needs, 0, mut state)?
+}
+
+/// Resolve `revision` and return the tree entries for `paths`. A valid
+/// revision is still validated when `paths` is empty. Unborn HEAD yields an
+/// empty snapshot; malformed or unsupported input yields a nonempty problem.
+priv fn snapshot(repo: Repo, revision: str, paths: Vec<str>) -> Snapshot needs { std.sys.Fs } {
+    let prepared = revision_prepare_paths(paths)
+    if !prepared.problem.is_empty() {
+        return Snapshot { entries: Map.new(), problem: prepared.problem }
+    }
+    let state = RevisionState { entries: Map.new() }
+    let result = try {
+        revision_snapshot_resolve(repo, revision, prepared.requests, mut state)?
+        state.entries
+    } catch {
+        RevisionError { message } => {
+            return Snapshot { entries: Map.new(), problem: message }
+        },
+    }
+    Snapshot { entries: result, problem: "" }
+}

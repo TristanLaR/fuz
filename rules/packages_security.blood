@@ -1,0 +1,775 @@
+namespace sweep
+
+priv const PACKAGES_SEC_COMPOUND: str = "Security/CompoundHash"
+priv const PACKAGES_SEC_EVAL: str = "Security/Eval"
+priv const PACKAGES_SEC_IO: str = "Security/IoMethods"
+priv const PACKAGES_SEC_JSON: str = "Security/JSONLoad"
+priv const PACKAGES_SEC_MARSHAL: str = "Security/MarshalLoad"
+priv const PACKAGES_SEC_OPEN: str = "Security/Open"
+priv const PACKAGES_SEC_YAML: str = "Security/YAMLLoad"
+
+priv fn packages_unsafe_edit_range(code: str, message: str, start: u64, end: u64,
+                                   edit_start: u64, edit_end: u64, replacement: str) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false })
+    d
+}
+
+priv fn packages_receiver_source(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64], dot_sig: u64) -> str {
+    if packages_receiver_path(tokens, sig, lines, dot_sig) is .Some(range) {
+        return packages_source_range(ctx.source, range)
+    }
+    ""
+}
+
+priv fn packages_eval_receiver_ok(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                  pairs: [u64], lines: [u64], k: u64) -> bool {
+    if k == 0 { return true }
+    let prev = tokens[sig[k - 1]]
+    if !(prev.kind is .Punct && (prev.text == "." || prev.text == "::" || prev.text == "&.")) {
+        return true
+    }
+    if prev.text == "&." { return false }
+    // binding() receiver
+    if prev.text == "." && k >= 4 {
+        let close = k - 2
+        if close < sig.len() && tokens[sig[close]].text == ")" && close < pairs.len()
+            && pairs[close] == close - 1 && tokens[sig[close - 1]].text == "("
+            && packages_ident_is(tokens, sig, close - 2, "binding") {
+            if close - 2 == 0 || !(tokens[sig[close - 3]].text == "." || tokens[sig[close - 3]].text == "&."
+                || tokens[sig[close - 3]].text == "::") {
+                return true
+            }
+        }
+    }
+    let dot_sig = k - 1
+    let recv = packages_receiver_source(ctx, tokens, sig, lines, dot_sig)
+    recv == "binding" || recv == "Kernel" || recv == "::Kernel"
+}
+
+priv fn packages_eval_literal_token(t: sweep.mainspring.Token) -> bool {
+    if t.kind is .Number { return true }
+    if (t.kind is .String || t.kind is .Symbol) && !t.dynamic { return true }
+    t.kind is .Keyword && (t.text == "true" || t.text == "false" || t.text == "nil")
+}
+
+priv fn packages_eval_fragment_literal(frag: str) -> bool {
+    let sub = sweep.mainspring.parse_ruby(frag)
+    let fsig = packages_sig(sub.tokens)
+    if fsig.is_empty() { return false }
+    if fsig.len() == 1 { return packages_eval_literal_token(sub.tokens[fsig[0]]) }
+    if fsig.len() == 2 {
+        let a = sub.tokens[fsig[0]]
+        let b = sub.tokens[fsig[1]]
+        if a.kind is .Punct && (a.text == "-" || a.text == "+") && b.kind is .Number {
+            return true
+        }
+    }
+    false
+}
+
+priv fn packages_eval_recursive_literal(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                        arg: PackagesArg) -> bool {
+    if arg.end_sig != arg.start_sig + 1 { return false }
+    let t = tokens[sig[arg.start_sig]]
+    if !(t.kind is .String) || !t.dynamic { return false }
+    let interps: Vec<sweep.mainspring.Span> = []
+    for span in ctx.syntax.interpolations {
+        if span.start >= t.span.start && span.end <= t.span.end { interps.push(span) }
+    }
+    if interps.is_empty() { return false }
+    for span in interps {
+        let a = std.num.min(span.start, ctx.source.len())
+        let b = std.num.max(a, std.num.min(span.end, ctx.source.len()))
+        if !ctx.source.is_char_boundary(a) || !ctx.source.is_char_boundary(b) { return false }
+        if !packages_eval_fragment_literal(ctx.source[a..b].clone()) { return false }
+    }
+    true
+}
+
+priv fn packages_check_eval(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                            pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_EVAL) { return }
+    for k in packages_method_call_sites(tokens, sig, "eval") {
+        if !packages_eval_receiver_ok(ctx, tokens, sig, pairs, lines, k) { continue }
+        let call = packages_call_args(tokens, sig, pairs, lines, k)
+        if call.args.is_empty() { continue }
+        if call.args[0].kind is .StringLit { continue }
+        if packages_eval_recursive_literal(ctx, tokens, sig, call.args[0]) { continue }
+        let sel = tokens[sig[k]]
+        out.push(Diagnostic.new(PACKAGES_SEC_EVAL,
+            "The use of `eval` is a serious security risk.", sel.span.start, sel.span.end))
+    }
+}
+
+priv fn packages_open_safe_argument(value: str) -> bool {
+    !value.is_empty() && !value.starts_with("|")
+}
+
+priv fn packages_open_interpolated_prefix_safe(raw: str) -> bool {
+    let content_start: u64 = if raw.starts_with("\"") {
+        1
+    } else if raw.starts_with("%") && raw.len() >= 2 {
+        let second = raw.byte(1)
+        if second == 'Q' {
+            if raw.len() < 3 { return false }
+            3
+        } else if (second >= 'A' && second <= 'Z') || (second >= 'a' && second <= 'z')
+            || (second >= '0' && second <= '9') || second == '_' || second == ' '
+            || second == '=' || second == '\n' || second == '\r' || second == '\t' {
+            return false
+        } else {
+            2
+        }
+    } else {
+        return false
+    }
+    if content_start >= raw.len() { return false }
+    let i = content_start
+    let marker = raw.len()
+    let guard: u64 = 0
+    while i < raw.len() && guard < 65536 {
+        guard += 1
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            i += 2
+            continue
+        }
+        if b == '#' && i + 1 < raw.len() {
+            let nb = raw.byte(i + 1)
+            if nb == '{' || nb == '@' || nb == '$' {
+                marker = i
+                break
+            }
+        }
+        i += 1
+    }
+    if marker <= content_start { return false }
+    let first = raw.byte(content_start)
+    first != '|'
+}
+
+priv fn packages_open_safe(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], arg: PackagesArg) -> bool {
+    if arg.kind is .StringLit {
+        return packages_open_safe_argument(tokens[sig[arg.start_sig]].value)
+    }
+    if arg.end_sig == arg.start_sig + 1 {
+        let t = tokens[sig[arg.start_sig]]
+        if t.kind is .String && t.dynamic {
+            return packages_open_interpolated_prefix_safe(t.text)
+        }
+        return false
+    }
+    // A concatenation with a safe literal string receiver, e.g. "foo" + x.
+    if arg.end_sig > arg.start_sig + 1 && tokens[sig[arg.start_sig]].kind is .String
+        && !tokens[sig[arg.start_sig]].dynamic
+        && tokens[sig[arg.start_sig + 1]].text == "+" {
+        // Only a single top-level '+' send with a string receiver is safe.
+        let top_level_ops = packages_count_top_binary_ops(tokens, sig, pairs, arg.start_sig, arg.end_sig)
+        if top_level_ops == 1 {
+            return packages_open_safe_argument(tokens[sig[arg.start_sig]].value)
+        }
+    }
+    false
+}
+
+priv fn packages_count_top_binary_ops(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64],
+                                      start: u64, end: u64) -> u64 {
+    let cap = std.num.min(end, sig.len())
+    let pos = start
+    let count: u64 = 0
+    while pos < cap {
+        let t = tokens[sig[pos]]
+        if t.kind is .Punct && (t.text == "(" || t.text == "[" || t.text == "{") {
+            if pos < pairs.len() && pairs[pos] < cap && pairs[pos] >= pos {
+                pos = pairs[pos] + 1
+                continue
+            }
+        }
+        if t.kind is .Punct && packages_is_binary_op(t.text) && t.text != "=" {
+            count += 1
+        }
+        pos += 1
+    }
+    count
+}
+
+priv fn packages_check_open(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                            pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_OPEN) { return }
+    // Only a send with an argument can be Kernel#open or URI.open.
+    // A destructuring target or a later read named open is a local.
+    let sends: Set<u64> = Set.new()
+    for site in ctx.syntax.calls {
+        if site.local.is_none() && site.assignment.is_none() && !site.arguments.is_empty() &&
+                ctx.selector(site) == "open" {
+            let _ = sends.insert(site.selector.start)
+        }
+    }
+    if sends.is_empty() { return }
+    for k in packages_method_call_sites(tokens, sig, "open") {
+        if !sends.contains(tokens[sig[k]].span.start) { continue }
+        let mut_prefix = "Kernel#"
+        let mut_ok = true
+        if k > 0 {
+            let prev = tokens[sig[k - 1]]
+            if prev.kind is .Punct && prev.text == "&." { continue }
+            if prev.kind is .Punct && (prev.text == "." || prev.text == "::") {
+                let recv = packages_receiver_source(ctx, tokens, sig, lines, k - 1)
+                if recv == "URI" {
+                    mut_prefix = "URI."
+                } else if recv == "::URI" {
+                    mut_prefix = "::URI."
+                } else {
+                    mut_ok = false
+                }
+            }
+        }
+        if !mut_ok { continue }
+        let call = packages_call_args(tokens, sig, pairs, lines, k)
+        if call.args.is_empty() { continue }
+        if packages_open_safe(tokens, sig, pairs, lines, call.args[0]) { continue }
+        let sel = tokens[sig[k]]
+        out.push(Diagnostic.new(PACKAGES_SEC_OPEN,
+            "The use of `${mut_prefix}open` is a serious security risk.",
+            sel.span.start, sel.span.end))
+    }
+}
+
+priv fn packages_check_io_methods(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                  pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_IO) { return }
+    let methods = ["read", "binread", "write", "binwrite", "foreach", "readlines"]
+    for method in methods {
+        for k in packages_method_call_sites(tokens, sig, method) {
+            if k < 2 { continue }
+            let dot = tokens[sig[k - 1]]
+            if !(dot.kind is .Punct && dot.text == ".") { continue }
+            let recv = packages_receiver_path(tokens, sig, lines, k - 1)
+            let .Some(range) = recv else { continue }
+            if packages_source_range(ctx.source, range) != "IO" { continue }
+            let call = packages_call_args(tokens, sig, pairs, lines, k)
+            let mut_allowed = false
+            if !call.args.is_empty() && call.args[0].kind is .StringLit {
+                let value = tokens[sig[call.args[0].start_sig]].value
+                if value.trim().starts_with("|") { mut_allowed = true }
+            }
+            if mut_allowed { continue }
+            let msg = "`File.$method` is safer than `IO.$method`."
+            let diag_start = range.start
+            let diag_end = call.end
+            out.push(packages_unsafe_edit_range(PACKAGES_SEC_IO, msg, diag_start, diag_end,
+                range.start, range.end, "File"))
+        }
+    }
+}
+
+priv fn packages_range_has_sym_pair(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                    start: u64, end: u64, key_name: str) -> bool {
+    let cap = std.num.min(end, sig.len())
+    let pos = start
+    let guard: u64 = 0
+    while pos < cap && guard < 4096 {
+        guard += 1
+        if packages_pair_starts_at(tokens, sig, pos, cap) {
+            if packages_read_pair(tokens, sig, pairs, lines, pos, cap) is .Some(pair) {
+                if pair.key_kind is .Symbol && packages_pair_key_value(tokens, sig, pair) == key_name {
+                    return true
+                }
+            }
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn packages_check_json_load(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                 pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_JSON) { return }
+    let methods = ["load", "restore"]
+    for method in methods {
+        for k in packages_method_call_sites(tokens, sig, method) {
+            if k < 2 { continue }
+            let dot = tokens[sig[k - 1]]
+            if !(dot.kind is .Punct && (dot.text == "." || dot.text == "::")) { continue }
+            let recv = packages_receiver_path(tokens, sig, lines, k - 1)
+            let .Some(range) = recv else { continue }
+            let recv_text = packages_source_range(ctx.source, range)
+            if recv_text != "JSON" && recv_text != "::JSON" { continue }
+            let call = packages_call_args(tokens, sig, pairs, lines, k)
+            if call.args.is_empty() { continue }
+            let mut_offense = false
+            if call.args.len() == 2 && call.args[1].kind is .HashLit {
+                mut_offense = true
+            } else {
+                let has_pair = false
+                for arg in call.args {
+                    if packages_range_has_sym_pair(tokens, sig, pairs, lines, arg.start_sig, arg.end_sig,
+                        "create_additions") {
+                        has_pair = true
+                    }
+                }
+                mut_offense = !has_pair
+            }
+            if !mut_offense { continue }
+            let sel = tokens[sig[k]]
+            out.push(Diagnostic.unsafe_fix(PACKAGES_SEC_JSON,
+                "Prefer `JSON.parse` over `JSON.$method`.",
+                sel.span.start, sel.span.end, "parse"))
+        }
+    }
+}
+
+priv fn packages_is_marshal_dump_expr(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                      start: u64, end: u64) -> bool {
+    if start >= end || start >= sig.len() { return false }
+    let p = start
+    if tokens[sig[p]].text == "::" { p += 1 }
+    if p + 2 >= end || p + 2 >= sig.len() { return false }
+    if !packages_ident_is(tokens, sig, p, "Marshal") { return false }
+    if tokens[sig[p + 1]].text != "." { return false }
+    if !packages_ident_is(tokens, sig, p + 2, "dump") { return false }
+    let call = packages_call_args(tokens, sig, pairs, lines, p + 2)
+    // An outer command argument can stop at the nested selector, before
+    // the arguments of a command-style dump.
+    call.end_sig == end || (end == p + 3 && !call.has_parens && !call.args.is_empty())
+}
+
+priv fn packages_check_marshal_load(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                    pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_MARSHAL) { return }
+    let methods = ["load", "restore"]
+    for method in methods {
+        for k in packages_method_call_sites(tokens, sig, method) {
+            if k < 2 { continue }
+            let dot = tokens[sig[k - 1]]
+            if !(dot.kind is .Punct && (dot.text == "." || dot.text == "::")) { continue }
+            let recv = packages_receiver_path(tokens, sig, lines, k - 1)
+            let .Some(range) = recv else { continue }
+            let recv_text = packages_source_range(ctx.source, range)
+            if recv_text != "Marshal" && recv_text != "::Marshal" { continue }
+            let call = packages_call_args(tokens, sig, pairs, lines, k)
+            if call.args.is_empty() || call.args.len() > 2 { continue }
+            let first = call.args[0]
+            if packages_is_marshal_dump_expr(tokens, sig, pairs, lines, first.start_sig, first.end_sig) {
+                continue
+            }
+            let sel = tokens[sig[k]]
+            out.push(Diagnostic.new(PACKAGES_SEC_MARSHAL,
+                "Avoid using `Marshal.$method`.", sel.span.start, sel.span.end))
+        }
+    }
+}
+
+priv fn packages_check_yaml_load(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                 pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_YAML) { return }
+    let target = packages_target_ruby(ctx)
+    let mm = packages_major_minor(target)
+    if mm.0 > 3 || (mm.0 == 3 && mm.1 > 0) { return }
+    for k in packages_method_call_sites(tokens, sig, "load") {
+        if k < 2 { continue }
+        let dot = tokens[sig[k - 1]]
+        if !(dot.kind is .Punct && (dot.text == "." || dot.text == "::")) { continue }
+        let recv = packages_receiver_path(tokens, sig, lines, k - 1)
+        let .Some(range) = recv else { continue }
+        let recv_text = packages_source_range(ctx.source, range)
+        if recv_text != "YAML" && recv_text != "::YAML" { continue }
+        let sel = tokens[sig[k]]
+        out.push(Diagnostic.unsafe_fix(PACKAGES_SEC_YAML,
+            "Prefer using `YAML.safe_load` over `YAML.load`.",
+            sel.span.start, sel.span.end, "safe_load"))
+    }
+}
+
+@derive(Copy)
+priv struct PackagesMethodSpan {
+    start_sig: u64
+    end_sig: u64
+}
+
+@derive(Copy)
+priv struct PackagesComb {
+    token_sig: u64
+    start_sig: u64
+    end_sig: u64
+    start: u64
+    end: u64
+    in_hash: bool
+}
+
+@derive(Copy)
+priv struct PackagesHashCall {
+    zero: bool
+    end_off: u64
+    end_sig: u64
+}
+
+priv fn packages_hash_zero_args(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                k: u64) -> PackagesHashCall {
+    let method_end = tokens[sig[k]].span.end
+    if k + 1 >= sig.len() {
+        return PackagesHashCall { zero: true, end_off: method_end, end_sig: k + 1 }
+    }
+    let next = k + 1
+    if tokens[sig[next]].text == "(" && tokens[sig[next]].span.start == method_end {
+        let close = if next < pairs.len() { pairs[next] } else { sig.len() }
+        if close == next + 1 && close < sig.len() {
+            return PackagesHashCall { zero: true, end_off: tokens[sig[close]].span.end, end_sig: close + 1 }
+        }
+        return PackagesHashCall { zero: false, end_off: method_end, end_sig: k + 1 }
+    }
+    if packages_newline_between(tokens, sig, lines, k, next) {
+        return PackagesHashCall { zero: true, end_off: method_end, end_sig: next }
+    }
+    let nt = tokens[sig[next]]
+    let terminator = (nt.kind is .Punct && (nt.text == ")" || nt.text == "]" || nt.text == "}"
+        || nt.text == "," || nt.text == ";" || nt.text == "." || nt.text == "&." || nt.text == "::"
+        || nt.text == "{" || packages_is_binary_op(nt.text)))
+        || (nt.kind is .Keyword && (nt.text == "do" || nt.text == "end" || nt.text == "then"
+            || nt.text == "else" || nt.text == "elsif" || nt.text == "when" || nt.text == "if"
+            || nt.text == "unless" || nt.text == "while" || nt.text == "until" || nt.text == "and" || nt.text == "or"))
+    if terminator {
+        return PackagesHashCall { zero: true, end_off: method_end, end_sig: next }
+    }
+    PackagesHashCall { zero: false, end_off: method_end, end_sig: next }
+}
+
+priv fn packages_hash_method_spans(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64]) -> Vec<PackagesMethodSpan> {
+    let out: Vec<PackagesMethodSpan> = []
+    let k: u64 = 0
+    while k < sig.len() {
+        let t = tokens[sig[k]]
+        if t.kind is .Keyword && t.text == "def" {
+            let p = k + 1
+            if p >= sig.len() { k += 1; continue }
+            let method_sig: u64 = if tokens[sig[p]].kind is .Keyword && tokens[sig[p]].text == "self"
+                && p + 2 < sig.len() && tokens[sig[p + 1]].text == "."
+                && (tokens[sig[p + 2]].kind is .Identifier | .Keyword) {
+                p + 2
+            } else if tokens[sig[p]].kind is .Identifier && p + 2 < sig.len()
+                && tokens[sig[p + 1]].text == "."
+                && (tokens[sig[p + 2]].kind is .Identifier | .Keyword) {
+                p + 2
+            } else {
+                p
+            }
+            if method_sig >= sig.len() || tokens[sig[method_sig]].text != "hash" { k += 1; continue }
+            let after = method_sig + 1
+            let mut_empty_args = false
+            if after < sig.len() && tokens[sig[after]].text == "(" && !packages_newline_between(tokens, sig, lines, method_sig, after) {
+                let close = if after < pairs.len() { pairs[after] } else { sig.len() }
+                if close == after + 1 && close < sig.len() { mut_empty_args = true }
+            } else if after >= sig.len() {
+                mut_empty_args = true
+            } else if packages_newline_between(tokens, sig, lines, method_sig, after)
+                || tokens[sig[after]].text == ";" || tokens[sig[after]].text == "=" {
+                mut_empty_args = true
+            }
+            if mut_empty_args {
+                let close = if k < pairs.len() { pairs[k] } else { sig.len() }
+                if close > k && close < sig.len() && tokens[sig[close]].kind is .Keyword && tokens[sig[close]].text == "end" {
+                    out.push(PackagesMethodSpan { start_sig: k, end_sig: close })
+                }
+            }
+        }
+        k += 1
+    }
+    let words = ["define_method", "define_singleton_method"]
+    for word in words {
+        for call_sig in packages_method_call_sites(tokens, sig, word) {
+            let call = packages_call_args(tokens, sig, pairs, lines, call_sig)
+            if call.args.len() != 1 || !(call.args[0].kind is .SymbolLit) { continue }
+            if tokens[sig[call.args[0].start_sig]].value != "hash" { continue }
+            if call.end_sig >= sig.len() { continue }
+            let op = tokens[sig[call.end_sig]]
+            let is_do = op.kind is .Keyword && op.text == "do"
+            let is_brace = op.kind is .Punct && op.text == "{"
+            if !is_do && !is_brace { continue }
+            if packages_newline_between(tokens, sig, lines, call.end_sig - 1, call.end_sig) { continue }
+            let close = if call.end_sig < pairs.len() { pairs[call.end_sig] } else { sig.len() }
+            if close <= call.end_sig || close >= sig.len() { continue }
+            let body_start = call.end_sig + 1
+            let mut_empty = true
+            if body_start < close {
+                let first = tokens[sig[body_start]].text
+                if first == "|" {
+                    // `| |` is empty only when the next token is the closing pipe.
+                    if !(body_start + 1 < close && tokens[sig[body_start + 1]].text == "|") {
+                        mut_empty = false
+                    }
+                } else if first == "||" {
+                    mut_empty = true
+                }
+            }
+            if mut_empty {
+                out.push(PackagesMethodSpan { start_sig: call.end_sig, end_sig: close })
+            }
+        }
+    }
+    out
+}
+
+priv fn packages_in_hash_method(spans: [PackagesMethodSpan], token_sig: u64) -> bool {
+    for span in spans {
+        if token_sig > span.start_sig && token_sig < span.end_sig { return true }
+    }
+    false
+}
+
+priv fn packages_param_pipes(tokens: [sweep.mainspring.Token], sig: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k: u64 = 0
+    while k + 1 < sig.len() {
+        let t = tokens[sig[k]]
+        if (t.kind is .Keyword && t.text == "do") || (t.kind is .Punct && t.text == "{") {
+            if tokens[sig[k + 1]].text == "|" {
+                out.push(k + 1)
+                let j = k + 2
+                while j < sig.len() && j < k + 64 {
+                    if tokens[sig[j]].text == "|" {
+                        out.push(j)
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn packages_is_operand_end_token(t: sweep.mainspring.Token) -> bool {
+    if t.kind is .Identifier | .Number | .String | .Symbol { return true }
+    if t.kind is .Keyword && (t.text == "true" || t.text == "false" || t.text == "nil" || t.text == "self" || t.text == "super") {
+        return true
+    }
+    if t.kind is .Punct && (t.text == ")" || t.text == "]" || t.text == "}") { return true }
+    false
+}
+
+priv fn packages_is_operand_start_token(t: sweep.mainspring.Token) -> bool {
+    if t.kind is .Identifier | .Number | .String | .Symbol { return true }
+    if t.kind is .Keyword && (t.text == "true" || t.text == "false" || t.text == "nil" || t.text == "self" || t.text == "super"
+        || t.text == "defined?") {
+        return true
+    }
+    if t.kind is .Punct && (t.text == "(" || t.text == "[" || t.text == "{" || packages_is_prefix_op(t.text)) {
+        return true
+    }
+    false
+}
+
+priv fn packages_comb_left_start(tokens: [sweep.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64], k: u64) -> u64 {
+    if k == 0 { return 0 }
+    let p = k - 1
+    let guard: u64 = 0
+    while guard < 512 {
+        guard += 1
+        let t = tokens[sig[p]]
+        if t.kind is .Punct && (t.text == ")" || t.text == "]" || t.text == "}") && p < pairs.len() && pairs[p] < p {
+            let close_kind = t.text
+            p = pairs[p]
+            if close_kind == ")" && p > 0 && tokens[sig[p - 1]].span.end == tokens[sig[p]].span.start && (tokens[sig[p - 1]].kind is .Identifier | .Keyword) {
+                p -= 1
+            }
+        }
+        if p >= 2 && (tokens[sig[p - 1]].text == "." || tokens[sig[p - 1]].text == "&."
+            || tokens[sig[p - 1]].text == "::") {
+            p -= 2
+            continue
+        }
+        if p > 0 && !packages_newline_between(tokens, sig, lines, p - 1, p) {
+            let op = tokens[sig[p - 1]].text
+            let arithmetic = match op {
+                "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | ">>" | "<<" => true,
+                _ => false,
+            }
+            if arithmetic && p >= 2 && packages_is_operand_end_token(tokens[sig[p - 2]]) {
+                p -= 2
+                continue
+            }
+        }
+        break
+    }
+    p
+}
+
+priv fn packages_check_compound_hash(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64],
+                                     pairs: [u64], lines: [u64], mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_SEC_COMPOUND) { return }
+    let spans = packages_hash_method_spans(tokens, sig, pairs, lines)
+    let pipes = packages_param_pipes(tokens, sig)
+    let combs: Vec<PackagesComb> = []
+    let k: u64 = 0
+    while k < sig.len() {
+        let t = tokens[sig[k]]
+        if t.kind is .Punct {
+            let is_infix_op = t.text == "^" || t.text == "+" || t.text == "*" || t.text == "|"
+            let is_op_asgn = t.text == "+=" || t.text == "*=" || t.text == "|=" || t.text == "^="
+            if is_infix_op {
+                let prev_dot = k > 0 && tokens[sig[k - 1]].kind is .Punct
+                    && (tokens[sig[k - 1]].text == "." || tokens[sig[k - 1]].text == "&.")
+                if prev_dot {
+                    if tokens[sig[k - 1]].text == "." && k >= 2 && packages_is_operand_end_token(tokens[sig[k - 2]]) {
+                        let dot_sig = k - 1
+                        let call = packages_call_args(tokens, sig, pairs, lines, k)
+                        if call.args.len() == 1 && call.end_sig > k + 1 {
+                            let start_sig = packages_receiver_start_sig(tokens, sig, pairs, lines, dot_sig)
+                            let in_hash = packages_in_hash_method(spans[..], k)
+                            combs.push(PackagesComb {
+                                token_sig: k,
+                                start_sig: start_sig,
+                                end_sig: call.end_sig,
+                                start: tokens[sig[start_sig]].span.start,
+                                end: call.end,
+                                in_hash: in_hash,
+                            })
+                        }
+                    }
+                    k += 1
+                    continue
+                }
+                // Block parameter pipes are not operators.
+                let mut_is_pipe = false
+                if t.text == "|" {
+                    for pidx in pipes {
+                        if pidx == k { mut_is_pipe = true }
+                    }
+                }
+                if !mut_is_pipe && k > 0 && k + 1 < sig.len()
+                    && packages_is_operand_end_token(tokens[sig[k - 1]])
+                    && packages_is_operand_start_token(tokens[sig[k + 1]]) {
+                    let left = packages_comb_left_start(tokens, sig, pairs, lines, k)
+                    let right = packages_operand_end(tokens, sig, pairs, lines, k + 1)
+                    while right + 1 < sig.len() && (tokens[sig[right]].text == "<<" || tokens[sig[right]].text == ">>")
+                        && !packages_newline_between(tokens, sig, lines, right - 1, right) {
+                        let next = packages_operand_end(tokens, sig, pairs, lines, right + 1)
+                        if next <= right + 1 { break }
+                        right = next
+                    }
+                    if right > k + 1 && left < k {
+                        let in_hash = packages_in_hash_method(spans[..], k)
+                        combs.push(PackagesComb {
+                            token_sig: k,
+                            start_sig: left,
+                            end_sig: right,
+                            start: tokens[sig[left]].span.start,
+                            end: tokens[sig[right - 1]].span.end,
+                            in_hash: in_hash,
+                        })
+                    }
+                }
+            } else if is_op_asgn {
+                if k > 0 && k + 1 < sig.len() && packages_is_operand_end_token(tokens[sig[k - 1]])
+                    && packages_is_operand_start_token(tokens[sig[k + 1]]) {
+                    let left = packages_comb_left_start(tokens, sig, pairs, lines, k)
+                    let right = packages_operand_end(tokens, sig, pairs, lines, k + 1)
+                    if right > k + 1 && left < k {
+                        let in_hash = packages_in_hash_method(spans[..], k)
+                        combs.push(PackagesComb {
+                            token_sig: k,
+                            start_sig: left,
+                            end_sig: right,
+                            start: tokens[sig[left]].span.start,
+                            end: tokens[sig[right - 1]].span.end,
+                            in_hash: in_hash,
+                        })
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    // Only the outermost bad combinator in each expression is reported.
+    let i: u64 = 0
+    while i < combs.len() {
+        let c = combs[i]
+        if !c.in_hash { i += 1; continue }
+        let nested = false
+        let j: u64 = 0
+        while j < combs.len() {
+            if j != i {
+                let o = combs[j]
+                if o.start_sig <= c.start_sig && o.end_sig >= c.end_sig
+                    && (o.start_sig < c.start_sig || o.end_sig > c.end_sig || o.token_sig < c.token_sig) {
+                    nested = true
+                }
+            }
+            j += 1
+        }
+        if !nested {
+            out.push(Diagnostic.new(PACKAGES_SEC_COMPOUND,
+                "Use `[...].hash` instead of combining hash values manually.", c.start, c.end))
+        }
+        i += 1
+    }
+    // Monuple array hash calls and redundant inner hashes.
+    let m: u64 = 0
+    while m < sig.len() {
+        if packages_ident_is(tokens, sig, m, "hash") && m >= 2 {
+            let dot = tokens[sig[m - 1]]
+            if dot.kind is .Punct && dot.text == "." {
+                let prev = m - 2
+                if tokens[sig[prev]].text == "]" && prev < pairs.len() && pairs[prev] < prev
+                    && tokens[sig[pairs[prev]]].text == "[" {
+                    let open = pairs[prev]
+                    let direct_array = if open == 0 { true } else if packages_newline_between(tokens, sig, lines, open - 1, open) {
+                        true
+                    } else {
+                        !packages_is_operand_end_token(tokens[sig[open - 1]])
+                    }
+                    if direct_array {
+                        let call = packages_hash_zero_args(tokens, sig, pairs, lines, m)
+                        if call.zero {
+                            let elems = packages_split_sig_ranges(tokens, sig, pairs, open + 1, prev)
+                            if elems.len() == 1 {
+                                out.push(Diagnostic.new(PACKAGES_SEC_COMPOUND,
+                                    "Delegate hash directly without wrapping in an array when only using a single value.",
+                                    tokens[sig[open]].span.start, call.end_off))
+                            }
+                            for el in elems {
+                                if el.end_sig <= el.start_sig + 2 { continue }
+                                let last = el.end_sig - 1
+                                if tokens[sig[last]].text == "hash" {
+                                    let inner_dot = tokens[sig[last - 1]]
+                                    if inner_dot.kind is .Punct && (inner_dot.text == "." || inner_dot.text == "&.")
+                                        && last - 2 >= el.start_sig {
+                                        // A monuple array receiver is already reported as
+                                        // the monuple offense at this exact range.
+                                        let mut_monuple = false
+                                        if tokens[sig[el.start_sig]].text == "[" && el.start_sig < pairs.len()
+                                            && pairs[el.start_sig] == last - 2 {
+                                            let inner_elems = packages_split_sig_ranges(tokens, sig, pairs,
+                                                el.start_sig + 1, last - 2)
+                                            if inner_elems.len() == 1 { mut_monuple = true }
+                                        }
+                                        if !mut_monuple {
+                                            out.push(Diagnostic.new(PACKAGES_SEC_COMPOUND,
+                                                "Calling .hash on elements of a hashed array is redundant.",
+                                                tokens[sig[el.start_sig]].span.start,
+                                                tokens[sig[last]].span.end))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        m += 1
+    }
+}
+
+priv fn check_packages_security(ctx: RuleContext, tokens: [sweep.mainspring.Token], sig: [u64], lines: [u64],
+                                pairs: [u64], mut out: Vec<Diagnostic>) {
+    packages_check_eval(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_open(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_io_methods(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_json_load(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_marshal_load(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_yaml_load(ctx, tokens, sig, pairs, lines, mut out)
+    packages_check_compound_hash(ctx, tokens, sig, pairs, lines, mut out)
+}

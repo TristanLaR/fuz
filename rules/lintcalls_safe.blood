@@ -1,0 +1,803 @@
+namespace sweep
+
+priv const LINT_CALLS_NIL_METHODS: str = " ! != !~ & <=> == === =~ ^ __id__ __send__ class clone define_singleton_method display dup enum_for eql? equal? extend freeze frozen? gem hash inspect instance_eval instance_exec instance_of? instance_variable_defined? instance_variable_get instance_variable_set instance_variables is_a? itself kind_of? method methods nil? object_id private_methods protected_methods public_method public_methods public_send rationalize remove_instance_variable respond_to? send singleton_class singleton_method singleton_methods tap then to_a to_c to_enum to_f to_h to_i to_r to_s yield_self | "
+
+priv fn lintcalls_allowed_methods(ctx: RuleContext, code: str, defaults: Vec<str>) -> Vec<str> {
+    if ctx.options.contains("$code.AllowedMethods") {
+        return ctx.values(code, "AllowedMethods")
+    }
+    defaults.clone()
+}
+
+priv fn lintcalls_chain_allowed(ctx: RuleContext, code: str) -> Vec<str> {
+    let defaults: Vec<str> = ["present?", "blank?", "presence", "try", "try!", "in?"]
+    lintcalls_allowed_methods(ctx, code, defaults)
+}
+
+priv fn lintcalls_consistency_allowed(ctx: RuleContext, code: str) -> Vec<str> {
+    let defaults: Vec<str> = ["present?", "blank?", "presence", "try", "try!"]
+    lintcalls_allowed_methods(ctx, code, defaults)
+}
+
+priv fn lintcalls_method_is_nil(
+    ctx: RuleContext, code: str, method: str, include_in: bool
+) -> bool {
+    let needle = " $method "
+    if LINT_CALLS_NIL_METHODS.contains(needle) { return true }
+    if method == "to_d" { return true }
+    let allowed = if include_in {
+        lintcalls_chain_allowed(ctx, code)
+    } else {
+        lintcalls_consistency_allowed(ctx, code)
+    }
+    for name in allowed {
+        if name == method { return true }
+    }
+    false
+}
+
+priv fn lintcalls_binary_precedence(text: str) -> u64 {
+    match text {
+        "**" => 10,
+        "*" | "/" | "%" => 9,
+        "+" | "-" => 8,
+        "<<" | ">>" => 7,
+        "&" => 6,
+        "|" | "^" => 5,
+        "<" | ">" | "<=" | ">=" => 4,
+        "==" | "!=" | "===" | "<=>" | "=~" | "!~" => 3,
+        "&&" => 2,
+        "||" => 1,
+        _ => 0,
+    }
+}
+
+priv fn lintcalls_command_allowed(ctx: RuleContext, scan: LintcallsScan, span: sweep.mainspring.Span) -> bool {
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    for logical in ctx.syntax.logical {
+        if logical.left == span || logical.right == span {
+            let op = source[logical.operator.start..logical.operator.end]
+            return op == "and" || op == "or"
+        }
+    }
+    for cond in ctx.syntax.conditions {
+        if cond.predicate == span { return source[cond.keyword.start..cond.keyword.end] != "?" }
+    }
+    for call in ctx.syntax.calls {
+        for arg in call.arguments {
+            if arg != span { continue }
+            if call.kind is .Index || call.arguments.len() != 1 { return false }
+            let next = lintcalls_sig_at_or_after(tokens, scan, span.end)
+            if next < scan.sig.len() && tokens[scan.sig[next]].text == "," { return false }
+            return !call.parenthesized || !source[call.span.start..call.span.end].contains("\n")
+        }
+    }
+    let expr = span
+    for assignment in ctx.syntax.assignments {
+        if assignment.value == expr { expr.start = assignment.target.start }
+    }
+    for defn in ctx.syntax.definitions {
+        if defn.endless && defn.span.start < expr.start && defn.span.end == expr.end { return false }
+    }
+    for body in ctx.syntax.bodies {
+        for stmt in body.statements {
+            if stmt.span == expr || stmt.expression == expr { return true }
+        }
+    }
+    for group in ctx.syntax.groupings {
+        for stmt in group.statements { if stmt == span { return true } }
+    }
+    let prev = lintcalls_sig_before(tokens, scan, span.start)
+    if prev != LINT_CALLS_NONE {
+        let word = tokens[scan.sig[prev]].text
+        if word == "case" { return true }
+        if word == "yield" || word == "return" || word == "break" || word == "next" || word == "super" {
+            let next = lintcalls_sig_at_or_after(tokens, scan, span.end)
+            return next >= scan.sig.len() || tokens[scan.sig[next]].text != ","
+        }
+    }
+    false
+}
+
+priv fn lintcalls_chain_guarded(ctx: RuleContext, call: sweep.mainspring.CallSite, safe: str) -> bool {
+    for logic in ctx.syntax.logical {
+        if logic.right != call.span { continue }
+        let op = ctx.source[logic.operator.start..logic.operator.end]
+        if op != "&&" && op != "and" { continue }
+        for lhs in ctx.syntax.calls {
+            if lhs.span != logic.left { continue }
+            if lhs.receiver is .Some(receiver) {
+                if ctx.source[receiver.start..receiver.end] == safe { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn lintcalls_ternary_skip_with_ctx(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    outer_start_byte: u64, safe_nav_source: str
+) -> bool {
+    let before = lintcalls_sig_before(tokens, scan, outer_start_byte)
+    if before == LINT_CALLS_NONE || tokens[scan.sig[before]].text != "?" { return false; }
+    let q = before
+    if q == 0 { return false; }
+    let cond_end = q - 1
+    let cond_start = lintcalls_chain_begin(tokens, scan, cond_end)
+    let start_byte = tokens[scan.sig[cond_start]].span.start
+    let end_byte = tokens[scan.sig[cond_end]].span.end
+    let cond_source = ctx.source[start_byte..end_byte]
+    cond_source.trim() == safe_nav_source.trim()
+}
+
+
+priv fn lintcalls_ternary_else_skip(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    outer_start_byte: u64, safe_nav_source: str
+) -> bool {
+    let before = lintcalls_sig_before(tokens, scan, outer_start_byte)
+    if before == LINT_CALLS_NONE || tokens[scan.sig[before]].text != ":" { return false; }
+    let base_depth = scan.depth[before]
+    let q = before
+    let nesting: u64 = 0
+    let question: u64 = LINT_CALLS_NONE
+    while q > 0 {
+        q -= 1
+        if scan.depth[q] < base_depth { break; }
+        if scan.depth[q] != base_depth { continue; }
+        let t = tokens[scan.sig[q]].text
+        if t == ":" {
+            nesting += 1
+        } else if t == "?" {
+            if nesting == 0 { question = q; break; }
+            nesting -= 1
+        }
+    }
+    if question == LINT_CALLS_NONE || question == 0 { return false; }
+    let cond_end = question - 1
+    let cond_start = lintcalls_chain_begin(tokens, scan, cond_end)
+    let s = tokens[scan.sig[cond_start]].span.start
+    let e = tokens[scan.sig[cond_end]].span.end
+    ctx.source[s..e].trim() == safe_nav_source.trim()
+}
+
+priv fn lintcalls_if_condition_skip(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: LintcallsScan,
+    outer_start_byte: u64, safe_nav_source: str
+) -> bool {
+    let start_sig = lintcalls_sig_at(tokens, scan, outer_start_byte)
+    if start_sig == LINT_CALLS_NONE { return false; }
+    let k = start_sig
+    while k < scan.parent_open.len() {
+        let parent = scan.parent_open[k]
+        if parent == LINT_CALLS_NONE { break; }
+        let p_tok = tokens[scan.sig[parent]]
+        if p_tok.kind is .Keyword && (p_tok.text == "if" || p_tok.text == "unless") {
+            // Condition occupies the remainder of the header line (or up to then).
+            let cond_start = parent + 1
+            let cond_end = cond_start
+            while cond_end < scan.sig.len() {
+                let t = tokens[scan.sig[cond_end]]
+                if t.text == "then" || t.text == ";" || scan.lines[cond_end] != scan.lines[parent] {
+                    break
+                }
+                cond_end += 1
+            }
+            if cond_end > cond_start && cond_end <= start_sig {
+                let s = tokens[scan.sig[cond_start]].span.start
+                let e = tokens[scan.sig[cond_end - 1]].span.end
+                if ctx.source[s..e].trim() == safe_nav_source.trim() {
+                    // Node must be in the body, not the condition.
+                    if tokens[scan.sig[start_sig]].span.start > e { return true; }
+                }
+            }
+        }
+        if parent >= k { break; }
+        k = parent
+    }
+    false
+}
+
+priv fn lintcalls_check_safe_navigation_chain(
+    ctx: RuleContext, scan: LintcallsScan, mut out: Vec<Diagnostic>
+) {
+    let code = "Lint/SafeNavigationChain"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let source = ctx.source
+    let message = "Do not chain ordinary method call after safe navigation operator."
+    let safe_calls: Map<sweep.mainspring.Span, u64> = Map.new()
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !(call.kind is .SafeSend) { continue }
+        let span = call.span
+        if call.block is .Some(block) { span.end = block.end }
+        safe_calls.insert(span, i)
+    }
+    if safe_calls.is_empty() { return }
+    for group in ctx.syntax.groupings {
+        if group.statements.len() != 1 { continue }
+        if safe_calls.get_cloned(group.statements[0]) is .Some(i) {
+            safe_calls.insert(group.span, i)
+        }
+    }
+    for call in ctx.syntax.calls {
+        if call.kind is .Send {
+            let .Some(receiver) = call.receiver else { continue }
+            let .Some(id) = safe_calls.get_cloned(receiver) else { continue }
+            let safe_call = ctx.syntax.calls[id]
+            let method = ctx.selector(call)
+            if lintcalls_method_is_nil(ctx, code, method, true) { continue; }
+            let safe_end = match safe_call.block {
+                .Some(bs) => bs.end,
+                .None => safe_call.span.end,
+            }
+            let safe_source = source[safe_call.span.start..safe_end].clone()
+            if lintcalls_ternary_skip_with_ctx(ctx, tokens, scan, receiver.start, safe_source) {
+                continue
+            }
+            if lintcalls_if_condition_skip(ctx, tokens, scan, receiver.start, safe_source) {
+                continue
+            }
+            if lintcalls_chain_guarded(ctx, call, safe_source) { continue }
+            let dot_span = match call.operator { .Some(s) => s, .None => continue }
+            let diag_start = dot_span.start
+            let diag_end = call.span.end
+            let range_source = source[diag_start..diag_end].clone()
+            let replacement = ""
+            if range_source.starts_with(".") {
+                replacement = "&$range_source"
+            } else {
+                replacement = "&.$range_source"
+            }
+            if lintcalls_ternary_else_skip(ctx, tokens, scan, receiver.start, safe_source) {
+                out.push(Diagnostic.new(code, message, diag_start, diag_end))
+            } else {
+                out.push(lintcalls_unsafe_edit(code, message, diag_start, diag_end,
+                                                diag_start, diag_end, replacement))
+            }
+            continue
+        }
+        if call.kind is .Index {
+            let .Some(receiver) = call.receiver else { continue }
+            let .Some(id) = safe_calls.get_cloned(receiver) else { continue }
+            let safe_call = ctx.syntax.calls[id]
+            let method = if call.assignment is .Some { "[]=" } else { "[]" }
+            if lintcalls_method_is_nil(ctx, code, method, true) { continue; }
+            let safe_end = match safe_call.block {
+                .Some(bs) => bs.end,
+                .None => safe_call.span.end,
+            }
+            let safe_source = source[safe_call.span.start..safe_end].clone()
+            if lintcalls_ternary_skip_with_ctx(ctx, tokens, scan, receiver.start, safe_source) {
+                continue
+            }
+            if lintcalls_if_condition_skip(ctx, tokens, scan, receiver.start, safe_source) {
+                continue
+            }
+            let diag_start = receiver.end
+            let diag_end = call.span.end
+            let args = ""
+            let idx: u64 = 0
+            for a in call.arguments {
+                if idx > 0 { args.push(", ") }
+                args.push(source[a.start..a.end])
+                idx += 1
+            }
+            if call.assignment is .Some(value) {
+                if idx > 0 { args.push(", ") }
+                args.push(source[value.start..value.end])
+                diag_end = value.end
+            }
+            let replacement = "&.${method}($args)"
+            if lintcalls_ternary_else_skip(ctx, tokens, scan, receiver.start, safe_source) {
+                out.push(Diagnostic.new(code, message, diag_start, diag_end))
+            } else {
+                out.push(lintcalls_unsafe_edit(code, message, diag_start, diag_end,
+                                                diag_start, diag_end, replacement))
+            }
+        }
+    }
+    // Binary operator calls whose receiver is a safe navigation expression.
+    for binary in ctx.syntax.operators {
+        if binary.argument is .None { continue }
+        let .Some(id) = safe_calls.get_cloned(binary.receiver) else { continue }
+        let safe_call = ctx.syntax.calls[id]
+        let op = source[binary.operator.start..binary.operator.end]
+        if lintcalls_method_is_nil(ctx, code, op, true) { continue }
+        let wrapper_end = binary.receiver.end
+        let diag_start = wrapper_end
+        let diag_end = binary.span.end
+        let safe_source = source[safe_call.span.start..wrapper_end].clone()
+        if lintcalls_ternary_skip_with_ctx(ctx, tokens, scan, safe_call.span.start, safe_source) {
+            continue
+        }
+        let range_source = source[diag_start..diag_end].clone()
+        let replacement = ""
+        if range_source.starts_with(".") {
+            replacement = "&$range_source"
+        } else {
+            replacement = "&.$range_source"
+        }
+        if lintcalls_ternary_else_skip(ctx, tokens, scan, safe_call.span.start, safe_source) {
+            out.push(Diagnostic.new(code, message, diag_start, diag_end))
+        } else if !lintcalls_command_allowed(ctx, scan, binary.span) {
+            let lhs = source[binary.span.start..diag_start]
+            out.push(lintcalls_unsafe_edit(code, message, diag_start, diag_end,
+                binary.span.start, diag_end, "($lhs$replacement)"))
+        } else {
+            out.push(lintcalls_unsafe_edit(code, message, diag_start, diag_end,
+                                            diag_start, diag_end, replacement))
+        }
+    }
+}
+
+
+// Lint/SafeNavigationConsistency
+
+@derive(Copy)
+priv struct LintcallsLogicNode {
+    is_op: bool
+    is_and: bool = false
+    start_sig: u64 = 0
+    end_sig: u64 = 0
+    left: u64 = LINT_CALLS_NONE
+    right: u64 = LINT_CALLS_NONE
+    parent: u64 = LINT_CALLS_NONE
+}
+
+@derive(Copy)
+priv struct LintcallsLogicOp {
+    rank: u64
+    is_and: bool
+    sig: u64
+}
+
+priv struct LintcallsOperand {
+    in_and: bool
+    is_csend: bool
+    method: str
+    receiver: str
+    dot_start: u64
+    dot_end: u64
+    has_dot: bool
+    plain_dot: bool
+    operator_method: bool
+    full_start: u64
+    full_end: u64
+    nilable: bool
+}
+
+priv fn lintcalls_logic_op_at(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, pos: u64
+) -> (bool, u64, bool) {
+    let tok = tokens[scan.sig[pos]]
+    if tok.text == "&&" && tok.kind is .Punct {
+        return (true, 3, true)
+    }
+    if tok.text == "||" && tok.kind is .Punct {
+        if pos > 0 {
+            let prev = tokens[scan.sig[pos - 1]]
+            if prev.text == "{" || prev.text == "->"
+                || (prev.kind is .Keyword && prev.text == "do") { return (false, 0, false) }
+        }
+        return (true, 2, false)
+    }
+    if tok.kind is .Keyword && (tok.text == "and" || tok.text == "or")
+        && lintcalls_keyword_at(tokens, scan.sig, pos) {
+        return (true, 1, tok.text == "and")
+    }
+    (false, 0, false)
+}
+
+priv fn lintcalls_logic_chain_end(
+    tokens: [sweep.mainspring.Token], scan: LintcallsScan, start_sig: u64
+) -> u64 {
+    let n = scan.sig.len()
+    if start_sig >= n { return start_sig }
+    let base_depth = scan.depth[start_sig]
+    let i = start_sig
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if scan.depth[i] < base_depth { break }
+        if i > start_sig {
+            if scan.lines[i - 1] != scan.lines[i] {
+                let prev = tokens[scan.sig[i - 1]]
+                let prev_cont = prev.text == "." || prev.text == "&." || prev.text == "::"
+                    || prev.text == "," || prev.text == "=" || prev.text == "?"
+                    || prev.text == ":" || prev.text == "=>" || prev.text == "&&"
+                    || prev.text == "||" || prev.text == "and" || prev.text == "or"
+                    || lintcalls_binary_precedence(prev.text) > 0
+                let cur_cont = text == "." || text == "&."
+                if !prev_cont && !cur_cont { break }
+            }
+            if scan.depth[i] == base_depth {
+                if text == ";" || text == "=" || text == "=>" || text == "?" || text == ":"
+                    || text == "," || text == ")" || text == "]" || text == "}"
+                    || (tok.kind is .Keyword && (text == "return" || text == "break"
+                        || text == "next" || text == "yield" || text == "then" || text == "do"
+                        || text == "else" || text == "elsif" || text == "when" || text == "in"
+                        || text == "rescue" || text == "ensure" || text == "begin"
+                        || text == "end" || text == "if" || text == "unless"
+                        || text == "while" || text == "until" || text == "case"
+                        || text == "def" || text == "class" || text == "module")) {
+                    break
+                }
+            }
+        }
+        if text == "(" || text == "[" || text == "{" {
+            let c = lintcalls_close(scan, i)
+            if c != LINT_CALLS_NONE && c >= i && c < n {
+                i = c + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lintcalls_operand_analyze(
+    ctx: RuleContext, scan: LintcallsScan, code: str,
+    start_sig: u64, end_sig: u64, in_and: bool
+) -> Option<LintcallsOperand> {
+    if start_sig >= end_sig || end_sig > scan.sig.len() { return .None }
+    let tokens = ctx.syntax.tokens
+    let source = ctx.source
+    let base_depth = scan.depth[start_sig]
+    // Find a top-level binary operator (the root of an operator send).
+    let bin_op: u64 = LINT_CALLS_NONE
+    let i = start_sig
+    while i < end_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if scan.depth[i] == base_depth {
+            let prec = lintcalls_binary_precedence(text) + if text == ".." || text == "..." { 1 } else { 0 }
+            if prec > 0 {
+                let binary = i > start_sig
+                if binary {
+                    let prev = tokens[scan.sig[i - 1]]
+                    if prev.text == "(" || prev.text == "[" || prev.text == "{"
+                        || prev.text == "," || prev.text == "!" || prev.text == "~"
+                        || prev.text == "+" || prev.text == "-" || prev.text == "=" {
+                        binary = false
+                    }
+                }
+                if binary { bin_op = i }
+            }
+        }
+        if text == "(" || text == "[" || text == "{" {
+            let c = lintcalls_close(scan, i)
+            if c != LINT_CALLS_NONE && c >= i && c < end_sig {
+                i = c + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if bin_op != LINT_CALLS_NONE {
+        if bin_op == start_sig { return .None }
+        let op_tok = tokens[scan.sig[bin_op]]
+        let recv_end = bin_op - 1
+        let recv_start = lintcalls_atom_start(tokens, scan, recv_end)
+        if recv_start != start_sig { return .None }
+        let method = op_tok.text.clone()
+        let r_start = tokens[scan.sig[recv_start]].span.start
+        let r_end = tokens[scan.sig[recv_end]].span.end
+        let receiver = source[r_start..r_end].clone()
+        let nilable = lintcalls_method_is_nil(ctx, code, method, false)
+        return .Some(LintcallsOperand {
+            in_and, is_csend: false, method, receiver,
+            dot_start: 0, dot_end: 0, has_dot: false, plain_dot: false, operator_method: true,
+            full_start: tokens[scan.sig[start_sig]].span.start,
+            full_end: tokens[scan.sig[end_sig - 1]].span.end,
+            nilable,
+        })
+    }
+    if tokens[scan.sig[start_sig]].text == "(" {
+        let close = lintcalls_close(scan, start_sig)
+        if close == end_sig - 1 { return .None; }
+    }
+    let last = end_sig - 1
+    let last_tok = tokens[scan.sig[last]]
+    if last_tok.text == "]" || last_tok.text == "}" || last_tok.text == "end" {
+        return .None
+    }
+    let selector = last
+    if last_tok.text == ")" {
+        let open = lintcalls_open(scan, last)
+        if open == LINT_CALLS_NONE || open <= start_sig { return .None }
+        selector = open - 1
+        if selector < start_sig { return .None }
+    }
+    let sel = tokens[scan.sig[selector]]
+    if !(sel.kind is .Identifier | .Keyword) { return .None }
+    let is_csend = false
+    let has_dot = false
+    let dot_start: u64 = 0
+    let dot_end: u64 = 0
+    let plain_dot = false
+    let receiver = ""
+    if selector > start_sig {
+        let sep = tokens[scan.sig[selector - 1]]
+        if sep.text == "&." || sep.text == "." || sep.text == "::" {
+            if selector < start_sig + 2 { return .None }
+            has_dot = true
+            if sep.text == "." { plain_dot = true }
+            is_csend = sep.text == "&."
+            dot_start = sep.span.start
+            dot_end = sep.span.end
+            let recv_end = selector - 2
+            let recv_start_sig = lintcalls_atom_start(tokens, scan, recv_end)
+            if recv_start_sig != start_sig { return .None }
+            let rs = tokens[scan.sig[recv_start_sig]].span.start
+            let re = tokens[scan.sig[recv_end]].span.end
+            receiver = source[rs..re].clone()
+        }
+    }
+    let method = sel.text.clone()
+    let nilable = is_csend || lintcalls_method_is_nil(ctx, code, method, false)
+    .Some(LintcallsOperand {
+        in_and, is_csend, method, receiver,
+        dot_start, dot_end, has_dot, plain_dot, operator_method: false,
+        full_start: tokens[scan.sig[start_sig]].span.start,
+        full_end: tokens[scan.sig[end_sig - 1]].span.end,
+        nilable,
+    })
+}
+
+// Walk from the common logical parent down to the guard. A right
+// operand only executes if the left operand has the deciding truth value.
+priv fn lintcalls_guard_reaches(ctx: RuleContext, guard: LintcallsOperand, target: LintcallsOperand) -> bool {
+    let truth: u64 = 0
+    let i = ctx.syntax.logical.len()
+    while i > 0 {
+        i -= 1
+        let logic = ctx.syntax.logical[i]
+        if guard.full_start < logic.span.start || guard.full_end > logic.span.end { continue }
+        let op = ctx.source[logic.operator.start..logic.operator.end]
+        let deciding: u64 = if op == "&&" || op == "and" { 1 } else { 2 }
+        if target.full_start >= logic.right.start && target.full_end <= logic.right.end
+            && guard.full_end <= logic.left.end {
+            truth = deciding
+        } else if truth != 0 && truth != deciding {
+            if guard.full_start >= logic.right.start { return false }
+            truth = 3
+        }
+    }
+    truth != 0 && (!guard.is_csend || truth == 1)
+}
+
+priv fn lintcalls_check_safe_navigation_consistency(
+    ctx: RuleContext, scan: LintcallsScan, mut out: Vec<Diagnostic>
+) {
+    let code = "Lint/SafeNavigationConsistency"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let n = scan.sig.len()
+    let reported: Set<u64> = Set.new()
+    let seen_starts: Vec<u64> = []
+    let seen_ends: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < n {
+        let (is_op, _rank, _is_and) = lintcalls_logic_op_at(tokens, scan, pos)
+        if !is_op { pos += 1; continue; }
+        let start_sig = lintcalls_chain_begin(tokens, scan, pos)
+        // The backward scan stops at the deeper arguments of a call.
+        // Resume at its opening delimiter to include the receiver.
+        while lintcalls_open(scan, start_sig) < start_sig {
+            start_sig = lintcalls_chain_begin(tokens, scan, lintcalls_open(scan, start_sig))
+        }
+        let end_sig = lintcalls_logic_chain_end(tokens, scan, start_sig)
+        pos += 1
+        if end_sig <= start_sig { continue; }
+        let dup = false
+        let s: u64 = 0
+        while s < seen_starts.len() {
+            if seen_starts[s] == start_sig && seen_ends[s] == end_sig { dup = true; break; }
+            s += 1
+        }
+        if dup { continue; }
+        seen_starts.push(start_sig)
+        seen_ends.push(end_sig)
+        let base_depth = scan.depth[start_sig]
+        let chain_ops: Vec<LintcallsLogicOp> = []
+        let i = start_sig
+        while i < end_sig {
+            let tok = tokens[scan.sig[i]]
+            if scan.depth[i] == base_depth {
+                let (ok, rank, is_and) = lintcalls_logic_op_at(tokens, scan, i)
+                if ok { chain_ops.push(LintcallsLogicOp { rank, is_and, sig: i }) }
+            }
+            if tok.text == "(" || tok.text == "[" || tok.text == "{" {
+                let c = lintcalls_close(scan, i)
+                if c != LINT_CALLS_NONE && c >= i && c < end_sig {
+                    i = c + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+        if chain_ops.is_empty() { continue; }
+        let nodes: Vec<LintcallsLogicNode> = []
+        let node_stack: Vec<u64> = []
+        let op_stack: Vec<LintcallsLogicOp> = []
+        let seg_start = start_sig
+        let oi: u64 = 0
+        while seg_start <= end_sig {
+            let seg_end = if oi < chain_ops.len() { chain_ops[oi].sig } else { end_sig }
+            if seg_start < seg_end {
+                let idx = nodes.len()
+                nodes.push(LintcallsLogicNode {
+                    is_op: false, start_sig: seg_start, end_sig: seg_end,
+                })
+                node_stack.push(idx)
+            }
+            if oi >= chain_ops.len() { break; }
+            let cur = chain_ops[oi]
+            while op_stack.len() > 0 {
+                let top_op = op_stack[op_stack.len() - 1]
+                if top_op.rank < cur.rank { break; }
+                let _ = op_stack.pop() ?? break
+                if node_stack.len() < 2 { break; }
+                let r = node_stack.pop() ?? break
+                let l = node_stack.pop() ?? break
+                let idx = nodes.len()
+                let ls = nodes[l].start_sig
+                let re = nodes[r].end_sig
+                nodes.push(LintcallsLogicNode {
+                    is_op: true, is_and: top_op.is_and, start_sig: ls, end_sig: re,
+                    left: l, right: r,
+                })
+                nodes[l].parent = idx
+                nodes[r].parent = idx
+                node_stack.push(idx)
+            }
+            op_stack.push(cur)
+            oi += 1
+            seg_start = cur.sig + 1
+        }
+        while op_stack.len() > 0 {
+            let top_op = op_stack.pop() ?? break
+            if node_stack.len() < 2 { break; }
+            let r = node_stack.pop() ?? break
+            let l = node_stack.pop() ?? break
+            let idx = nodes.len()
+            let ls = nodes[l].start_sig
+            let re = nodes[r].end_sig
+            nodes.push(LintcallsLogicNode {
+                is_op: true, is_and: top_op.is_and, start_sig: ls, end_sig: re,
+                left: l, right: r,
+            })
+            nodes[l].parent = idx
+            nodes[r].parent = idx
+            node_stack.push(idx)
+        }
+        if node_stack.len() == 0 { continue; }
+        let ni: u64 = 0
+        while ni < nodes.len() {
+            let node = nodes[ni]
+            ni += 1
+            if !node.is_op { continue; }
+            let operands: Vec<LintcallsOperand> = []
+            let stack: Vec<u64> = [ni - 1]
+            while stack.len() > 0 {
+                let cur = stack.pop() ?? break
+                let c = nodes[cur]
+                if c.is_op {
+                    stack.push(c.right)
+                    stack.push(c.left)
+                    continue
+                }
+                let parent = c.parent
+                let parent_and = if parent != LINT_CALLS_NONE && parent < nodes.len() {
+                    nodes[parent].is_and
+                } else { false }
+                if lintcalls_operand_analyze(ctx, scan, code, c.start_sig, c.end_sig, parent_and)
+                    is .Some(op) {
+                    operands.push(op)
+                }
+            }
+            if operands.len() < 2 { continue; }
+            let processed_keys: Vec<str> = []
+            for idx in 0..operands.len() {
+                let key = operands[idx].receiver.clone()
+                let already = false
+                for k in processed_keys { if k == key { already = true; break; } }
+                if already { continue; }
+                processed_keys.push(key.clone())
+                let group: Vec<u64> = []
+                for j in idx..operands.len() {
+                    if operands[j].receiver == key { group.push(j) }
+                }
+                if group.len() < 2 { continue; }
+                let csend_in_and = LINT_CALLS_NONE
+                let csend_in_or = LINT_CALLS_NONE
+                let send_in_and = LINT_CALLS_NONE
+                let send_in_or = LINT_CALLS_NONE
+                let p: u64 = 0
+                while p < group.len() {
+                    let op = operands[group[p]]
+                    let in_and = op.in_and
+                    let is_csend = op.is_csend
+                    let nilable = op.nilable
+                    if in_and && is_csend && csend_in_and == LINT_CALLS_NONE {
+                        csend_in_and = p
+                    }
+                    if !in_and && is_csend && csend_in_or == LINT_CALLS_NONE {
+                        csend_in_or = p
+                    }
+                    if in_and && !nilable && send_in_and == LINT_CALLS_NONE {
+                        send_in_and = p
+                    }
+                    if !in_and && !nilable && send_in_or == LINT_CALLS_NONE {
+                        send_in_or = p
+                    }
+                    p += 1
+                }
+                if csend_in_and != LINT_CALLS_NONE && csend_in_or != LINT_CALLS_NONE
+                    && csend_in_and < csend_in_or { continue; }
+                let dot_op = ""
+                let begin_pos = LINT_CALLS_NONE
+                if csend_in_and != LINT_CALLS_NONE {
+                    dot_op = "."
+                    let base = csend_in_and
+                    if send_in_and != LINT_CALLS_NONE && send_in_and < base { base = send_in_and }
+                    begin_pos = base + 1
+                } else if send_in_or != LINT_CALLS_NONE && csend_in_or != LINT_CALLS_NONE {
+                    if send_in_or < csend_in_or {
+                        dot_op = "."
+                        begin_pos = send_in_or + 1
+                    } else {
+                        dot_op = "&."
+                        begin_pos = csend_in_or + 1
+                    }
+                } else if send_in_and != LINT_CALLS_NONE && csend_in_or != LINT_CALLS_NONE
+                    && send_in_and < csend_in_or {
+                    dot_op = "."
+                    begin_pos = csend_in_or
+                } else {
+                    continue
+                }
+                if begin_pos == LINT_CALLS_NONE { continue; }
+                let q = begin_pos
+                while q < group.len() {
+                    let op = operands[group[q]]
+                    let appropriate = false
+                    if op.is_csend && dot_op == "&." { appropriate = true; }
+                    if (op.plain_dot || op.operator_method) && dot_op == "." { appropriate = true; }
+                    if !appropriate {
+                        let needed = dot_op == "&."
+                        if !needed {
+                            let g: u64 = 0
+                            while g < q {
+                                let guard = operands[group[g]]
+                                if lintcalls_guard_reaches(ctx, guard, op) {
+                                    needed = true
+                                    break
+                                }
+                                g += 1
+                            }
+                        }
+                        let offset = if op.operator_method { op.full_start } else { op.dot_start }
+                        if needed && !reported.contains(offset) {
+                            let _ = reported.insert(offset)
+                            if op.operator_method {
+                                let message = if dot_op == "." { "Use `.` instead of unnecessary `&.`." } else { "Use `&.` for consistency with safe navigation." }
+                                out.push(Diagnostic.new(code, message, op.full_start, op.full_end))
+                            } else if op.has_dot {
+                                let message = if dot_op == "." { "Use `.` instead of unnecessary `&.`." } else { "Use `&.` for consistency with safe navigation." }
+                                out.push(lintcalls_unsafe_edit(code, message,
+                                    op.dot_start, op.dot_end, op.dot_start, op.dot_end,
+                                    dot_op.clone()))
+                            }
+                        }
+                    }
+                    q += 1
+                }
+            }
+        }
+    }
+}

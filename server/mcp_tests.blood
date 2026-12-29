@@ -1,0 +1,106 @@
+namespace sweep
+
+priv fn mcp_test_call(registry: Registry, tool: str, arguments: str) -> str needs { std.sys.Fs } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"rubocop_$tool\",\"arguments\":$arguments}}"
+    let initialized = false
+    mcp_message(CheckOptions {}, registry, line, mut initialized)
+}
+
+test "mcp stdio handles notifications, malformed messages and multiple requests" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let input = "{bad}\n"
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\r\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":\"list\",\"method\":\"tools/list\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"missing\"}\n")
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+        std.sys.Stdio.Capture.feed_text(input)
+        assert serve_mcp(CheckOptions {}, build_registry()) == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.count(output, "\n") == 5
+        for line in output.lines() { let _ = std.json.Doc.parse(line)? }
+        assert output.contains("-32700") && output.contains("-32601")
+        assert output.contains("2025-06-18") && output.contains("sweep")
+        assert output.contains("rubocop_inspection") && output.contains("rubocop_autocorrection")
+        assert output.contains("rubocop_explain") && output.contains("\"id\":3,\"result\":{}")
+    }
+}
+
+test "mcp validates tool input and returns capped RuboCop offenses" {
+    provide { std.sys.MemFs } {
+        let registry = build_registry()
+        let result = mcp_test_call(registry, "inspection", r#"{"source_code":"x = {a: 1, a: 2}\ny = {b: 1, b: 2}\n","only":["Lint/DuplicateHashKey"],"max_offenses_per_cop":1}"#)
+        assert result.contains("example.rb") && result.contains("unreported_offenses")
+        assert result.contains("Lint/DuplicateHashKey: Duplicated key") && result.contains("start_column")
+        for bad in [r#"{"only":true}"#, r#"{"path":null}"#, r#"{"max_offenses_per_cop":0}"#, r#"{"apply":true}"#] {
+            assert mcp_test_call(registry, "inspection", bad).contains("Invalid arguments:")
+        }
+        assert mcp_test_call(registry, "autocorrection", "{}").contains("Missing required arguments: safety")
+        assert mcp_test_call(registry, "explain", r#"{"cop_names":[]}"#).contains("array size at `/cop_names`")
+        let explanation = mcp_test_call(registry, "explain", r#"{"cop_names":["Lint/DuplicateHashKey","Unknown"]}"#)
+        assert explanation.contains("Properties") && explanation.contains("Unrecognized cop")
+        assert explanation.contains("\"isError\":true")
+    }
+}
+
+test "mcp correction returns inline text and previews disk changes unless explicitly applied" {
+    provide { std.sys.MemFs } {
+        let registry = build_registry()
+        let source = "# rubocop:enable Lint/DuplicateHashKey\n"
+        std.sys.write_text("a.rb", source)?
+        let common = "\"path\":\"a.rb\",\"safety\":true,\"only\":[\"Lint/RedundantCopEnableDirective\"]"
+        let inline = mcp_test_call(registry, "autocorrection", "{$common,\"source_code\":\"x = 1\",\"apply\":true}")
+        assert inline.contains("\"text\":\"x = 1\"")
+        assert std.sys.Fs.read_text("a.rb")? == source
+        let duplicate = mcp_test_call(registry, "autocorrection", "{$common,\"apply\":true,\"apply\":false}")
+        assert duplicate.contains("-32602")
+        let preview = mcp_test_call(registry, "autocorrection", "{$common}")
+        assert preview.contains("--- a/a.rb") && preview.contains("+++ b/a.rb") && preview.contains("corrected_file_count")
+        assert std.sys.Fs.read_text("a.rb")? == source
+        let dry = mcp_test_call(registry, "autocorrection", "{$common,\"apply\":true,\"dry_run\":true}")
+        assert dry == preview
+        let applied = mcp_test_call(registry, "autocorrection", "{$common,\"apply\":true}")
+        assert !applied.contains("diff") && applied.contains("corrected_file_count")
+        assert std.sys.Fs.read_text("a.rb")? != source
+    }
+}
+
+test "mcp confines source and configuration reads to regular workspace paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/workspace/lib")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/data.rb", "private")?
+        std.sys.Fs.symlink("/outside", "/workspace/escape")?
+        std.sys.Fs.symlink("/outside/data.rb", "/workspace/link.rb")?
+        assert !mcp_confined("/workspace", "/workspace/escape/data.rb", true)
+        assert !mcp_confined("/workspace", "/workspace/link.rb", false)
+        assert !mcp_confined("/workspace", "/outside/data.rb", false)
+        assert mcp_confined("/workspace", "/workspace/lib/virtual.rb", true)
+        let parsed = sweep.config.mcp_settings("/workspace/.rubocop.yml", "inherit_from: /outside/private.yml\n")
+        assert !parsed.issues.is_empty()
+    }
+}
+
+test "mcp explanation uses workspace configuration without evaluating project code" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text(".rubocop.yml", "Lint/DuplicateHashKey:\n  Enabled: false\n")?
+        let registry = build_registry()
+        let explanation = mcp_test_call(registry, "explain", r#"{"cop_names":["Lint/DuplicateHashKey"]}"#)
+        assert explanation.contains("Enabled:     false")
+    }
+}
+
+test "mcp negotiates handshake versions once per session" {
+    provide { std.sys.MemFs } {
+        let registry = build_registry()
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "unknown"] {
+            let initialized = false
+            let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$version\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+            let response = mcp_message(CheckOptions {}, registry, request, mut initialized)
+            let expected = if version == "unknown" || version == "2026-07-28" { "2025-11-25" } else { version }
+            assert response.contains("\"protocolVersion\":\"$expected\"")
+            assert response.contains("\"name\":\"sweep\"") && !response.contains("listChanged")
+            assert mcp_message(CheckOptions {}, registry, request, mut initialized).contains("Server already initialized")
+        }
+    }
+}

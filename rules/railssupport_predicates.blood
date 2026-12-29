@@ -1,0 +1,195 @@
+namespace sweep
+
+priv fn railssupport_replace(ctx: RuleContext, code: str, start: u64, end: u64, fix: str, mut out: Vec<Diagnostic>) {
+    out.push(Diagnostic.fix(code, "Use `$fix` instead of `${ctx.source[start..end]}`.", start, end, fix))
+}
+
+priv fn railssupport_predicate(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    let m = ctx.selector(c)
+    let r = ctx.receiver(c)
+    let i = ctx.syntax.token_at(c.span.start)
+    let j = ctx.before(i)
+    let prev = railssupport_token(ctx,j)
+    let neg = prev == "!" || prev == "not"
+    let .Some(st) = ctx.syntax.statement_containing(c.span) else { return }
+    let after = ctx.syntax.token_at(c.span.end)
+    let next = railssupport_token(ctx,ctx.after(ctx.before(after)))
+    let direct = c.span.end == st.end || railssupport_has(["then",";"],next) ||
+                 (after < ctx.syntax.tokens.len() && ctx.syntax.tokens[after].kind is .Newline)
+    if c.kind is .SafeSend {
+        if m == "blank?" && ctx.enabled("Rails/SafeNavigationWithBlank") && (((prev == "if" || prev == "unless") && direct) || next == "?") {
+            let op = c.operator ?? c.selector
+            out.push(Diagnostic.edit("Rails/SafeNavigationWithBlank", "Avoid calling `blank?` with the safe navigation operator in conditionals.", st.start, st.end, op.start, op.end, "."))
+        }
+        return
+    }
+    if m == "include?" {
+        if ctx.enabled("Rails/NegateInclude") && neg && !r.is_empty() && c.arguments.len() == 1 {
+            out.push(Diagnostic.fix("Rails/NegateInclude", "Use `.exclude?` and remove the negation part.", ctx.syntax.tokens[j].span.start, c.span.end, "$r.exclude?(${ctx.argument(c,0)})"))
+        }
+        return
+    }
+    if !c.arguments.is_empty() { return }
+    let prefix = if r.is_empty() { "" } else { "$r." }
+    if m == "empty?" {
+        // Compare the two operands of the same logical expression. Its
+        // boundaries may be inside parentheses, another condition, or a
+        // call argument and need not coincide with a statement boundary.
+        for node in ctx.syntax.logical {
+            if node.right.end != c.span.end || node.right.start > c.span.start { continue }
+            let op = ctx.text(node.operator)
+            let present = op == "&&" || op == "and"
+            let unary = ctx.source[node.right.start..c.span.start].trim_view()
+            if present {
+                if unary != "!" && unary != "not" { continue }
+            } else if !unary.is_empty() && unary != "!!" { continue }
+            let code = if present { "Rails/Present" } else { "Rails/Blank" }
+            let key = if present { "NotNilAndNotEmpty" } else { "NilOrEmpty" }
+            if !ctx.enabled(code) || !ctx.flag(code,key,true) { continue }
+            let lhs = ctx.text(node.left)
+            if present && railssupport_has(["!${prefix}nil?","$r != nil","!!$r",r.to_owned()],lhs) {
+                railssupport_replace(ctx,code,node.span.start,node.span.end,"${prefix}present?",mut out)
+            } else if !present && railssupport_has(["${prefix}nil?","$r == nil","nil == $r","!$r"],lhs) {
+                railssupport_replace(ctx,code,node.span.start,node.span.end,"${prefix}blank?",mut out)
+            }
+        }
+        return
+    }
+    if ctx.enabled("Rails/Presence") && !r.is_empty() { railssupport_presence(ctx,c,st,mut out) }
+    if !neg && (prev != "unless" || !direct) { return }
+    let blank = m == "present?"
+    let code = if blank { "Rails/Blank" } else { "Rails/Present" }
+    if !ctx.enabled(code) { return }
+    let key = if neg { "Not" } else { "Unless" }
+    key.push(if blank { "Present" } else { "Blank" })
+    if !ctx.flag(code,key,true) { return }
+    if blank && neg && r.is_empty() {
+        for d in ctx.syntax.definitions {
+            if d.span.start < c.span.start && d.span.end > c.span.end && ctx.text(d.name) == "blank?" { return }
+        }
+    }
+    let fix = if neg { "" } else { "if " }
+    fix.push(prefix)
+    fix.push(if blank { "blank?" } else { "present?" })
+    railssupport_replace(ctx,code,ctx.syntax.tokens[j].span.start,c.span.end,fix,mut out)
+}
+
+priv fn railssupport_lines(raw: str, separator: str) -> str {
+    let parts: Vec<str> = []
+    for line in raw.split("\n") { parts.push(line.trim()) }
+    std.text.join(parts,separator)
+}
+
+priv fn railssupport_presence(ctx: RuleContext, c: sweep.mainspring.CallSite, statement: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    let st = statement
+    let wrap = false
+    let prev = ctx.before(ctx.syntax.token_at(c.span.start))
+    let keyword = railssupport_token(ctx,prev)
+    let qmark = ctx.after(ctx.before(ctx.syntax.token_at(c.span.end)))
+    if railssupport_token(ctx,qmark) == "?" {
+        let start = if keyword == "!" { ctx.syntax.tokens[prev].span.start } else { c.span.start }
+        for parent in ctx.syntax.calls {
+            if parent.span.start >= start || parent.span.end <= c.span.end { continue }
+            for arg in parent.arguments {
+                if arg.start == start && arg.end <= st.end {
+                    st = arg
+                    wrap = !parent.parenthesized
+                }
+            }
+        }
+        if st.start != start {
+            let op = railssupport_token(ctx,ctx.before(ctx.syntax.token_at(start)))
+            if op != "=" && op != "return" { return }
+            st.start = start
+        }
+    } else if keyword == "if" || keyword == "unless" {
+        let op = railssupport_token(ctx,ctx.before(prev))
+        let comparison = railssupport_has(["<",">","<=",">=","==","!=","===","<=>","=~","!~"],op)
+        if comparison || op == "&&" || op == "||" || op == "=" {
+            st.start = ctx.syntax.tokens[prev].span.start
+            wrap = comparison || op == "&&"
+        }
+    }
+    for token in ctx.tokens_in(st) {
+        if token.kind is .Comment { return }
+    }
+    let r = ctx.receiver(c)
+    let before = ctx.source[st.start..c.span.start].trim()
+    let positive = ctx.selector(c) == "present?"
+    let yes = ""
+    let no = "nil"
+    let current = ctx.text(st).to_owned()
+    if before == "" || before == "!" {
+        if before == "!" { positive = !positive }
+        let q = qmark
+        if railssupport_token(ctx,q) != "?" { return }
+        current = railssupport_lines(current," ")
+        let depth: u64 = 0
+        for t in ctx.tokens_in(st) {
+            if t.span.start < ctx.syntax.tokens[q].span.end { continue }
+            if railssupport_has(["(","[","{"],t.text) { depth += 1 }
+            if railssupport_has([")","]","}"],t.text) {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            if depth == 0 && t.text == ":" {
+                yes = ctx.source[ctx.syntax.tokens[q].span.end..t.span.start].trim()
+                no = ctx.source[t.span.end..st.end].trim()
+                break
+            }
+        }
+    } else if before == "if" || before == "unless" {
+        if before == "unless" { positive = !positive }
+        let end = ctx.before(ctx.syntax.token_at(st.end))
+        if railssupport_token(ctx,end) != "end" { return }
+        if qmark >= end || !ctx.source[c.span.end..ctx.syntax.tokens[qmark].span.start].contains("\n") { return }
+        let stop = ctx.syntax.tokens[end].span.start
+        yes = ctx.source[c.span.end..stop].trim()
+        for t in ctx.tokens_in(st) {
+            if t.text == "else" && t.span.start > c.span.end {
+                yes = ctx.source[c.span.end..t.span.start].trim()
+                no = ctx.source[t.span.end..stop].trim()
+                break
+            }
+        }
+        if current.contains("\n") { current = "${ctx.source[st.start..c.selector.end]} ... end" }
+    } else {
+        let j = ctx.before(ctx.syntax.token_at(c.span.start))
+        let prev = railssupport_token(ctx,j)
+        if c.span.end != st.end || (prev != "if" && prev != "unless") { return }
+        if prev == "unless" { positive = !positive }
+        yes = ctx.source[st.start..ctx.syntax.tokens[j].span.start].trim()
+    }
+    let value = if positive { yes.clone() } else { no.clone() }
+    let other = if positive { no.clone() } else { yes.clone() }
+    let fix = "$r.presence"
+    if value == r || (r.contains("\n") && value == railssupport_lines(r,"")) {
+        if other != "nil" {
+            if other.is_empty() || other.contains("\n") || other.contains(";") { return }
+            for token in ctx.tokens_in(st) {
+                if token.span.start > c.span.end && railssupport_has(["if","unless","elsif","rescue","while","until","?"], token.text) {
+                    if token.text != "?" || qmark >= ctx.syntax.tokens.len() || token.span.start != ctx.syntax.tokens[qmark].span.start { return }
+                }
+            }
+            for child in ctx.syntax.calls {
+                if child.span.start < c.span.end || child.span.end > st.end || child.parenthesized || child.arguments.is_empty() || child.kind is .Index { continue }
+                if ctx.text(child.span) == other && child.selector.end < child.arguments[0].start {
+                    other = "${ctx.source[child.span.start..child.selector.end]}(${ctx.source[child.arguments[0].start..child.span.end]})"
+                    break
+                }
+            }
+            fix.push(" || $other")
+            if wrap { fix = "($fix)" }
+        }
+    } else if other == "nil" && value.starts_with("$r.") && !value.contains(" = ") {
+        let found = false
+        for child in ctx.syntax.calls {
+            if child.span.start >= st.start && child.span.end <= st.end && ctx.receiver(child) == r && ctx.text(child.span) == value && child.assignment.is_none() { found = true }
+        }
+        if !found { return }
+        fix.push("&.${value[r.len()+1..]}")
+    } else { return }
+    let preferred = railssupport_lines(fix,"")
+    current = railssupport_lines(current,"")
+    out.push(Diagnostic.fix("Rails/Presence", "Use `$preferred` instead of `$current`.", st.start, st.end, fix))
+}

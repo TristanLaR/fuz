@@ -1,0 +1,501 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Documentation helpers
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_stmt_sig_range(ctx: RuleContext, model: StyleclassesModel, stmt: sweep.mainspring.Span) -> (u64, u64) {
+    let from = styleclasses_sig_at_or_after(ctx, model, stmt.start)
+    let to = styleclasses_sig_at_or_after(ctx, model, stmt.end)
+    if from >= to { return (from, from) }
+    (from, to - 1)
+}
+
+priv fn styleclasses_is_const_name_text(text: str) -> bool {
+    !text.is_empty() && std.text.is_ascii_upper(text.byte(0))
+}
+
+priv fn styleclasses_statement_const_assign(ctx: RuleContext, model: StyleclassesModel, stmt: sweep.mainspring.Span) -> bool {
+    let (from, to) = styleclasses_stmt_sig_range(ctx, model, stmt)
+    if from > to { return false }
+    let mut_i = from
+    if styleclasses_text(ctx, model, mut_i) == "::" { mut_i += 1 }
+    if mut_i > to { return false }
+    let tok = ctx.syntax.tokens[model.sig[mut_i]]
+    if !(tok.kind is .Identifier) || !styleclasses_is_const_name_text(tok.text) { return false }
+    mut_i += 1
+    while mut_i <= to && styleclasses_text(ctx, model, mut_i) == "::" && mut_i + 1 <= to {
+        let nt = ctx.syntax.tokens[model.sig[mut_i + 1]]
+        if !(nt.kind is .Identifier) || !styleclasses_is_const_name_text(nt.text) { return false }
+        mut_i += 2
+    }
+    if mut_i > to { return false }
+    let op = styleclasses_text(ctx, model, mut_i)
+    op == "=" || op == "||="
+}
+
+priv fn styleclasses_statement_is_const_visibility(ctx: RuleContext, model: StyleclassesModel, stmt: sweep.mainspring.Span) -> bool {
+    let (from, to) = styleclasses_stmt_sig_range(ctx, model, stmt)
+    if from > to { return false }
+    let name = styleclasses_text(ctx, model, from)
+    if name != "public_constant" && name != "private_constant" { return false }
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.span.start == stmt.start && c.selector.start == stmt.start
+            && c.receiver.is_none() && c.arguments.len() == 1 {
+            let first = c.arguments[0]
+            let idx = ctx.syntax.single_token(first) ?? return false
+            let tok = ctx.syntax.tokens[idx]
+            return tok.kind is .Symbol || (tok.kind is .String && !tok.dynamic)
+        }
+        mut_c += 1
+    }
+    false
+}
+
+priv fn styleclasses_statement_is_include_only(ctx: RuleContext, model: StyleclassesModel, stmt: sweep.mainspring.Span) -> bool {
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.span.start == stmt.start && c.receiver.is_none() && c.arguments.len() == 1 {
+            let name = ctx.text(c.selector)
+            if name == "include" || name == "extend" || name == "prepend" {
+                if styleclasses_const_path_span(ctx, model, c.arguments[0]) { return true }
+            }
+        }
+        mut_c += 1
+    }
+    false
+}
+
+priv fn styleclasses_statement_is_class_or_module(defs: [StyleclassesDefInfo], stmt: sweep.mainspring.Span) -> bool {
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if (d.kind is .Class | .Module) && d.span.start == stmt.start { return true }
+        mut_i += 1
+    }
+    false
+}
+
+priv fn styleclasses_nodoc_on_line(ctx: RuleContext, model: StyleclassesModel, line: u64, require_all: bool) -> bool {
+    for c in ctx.syntax.comments {
+        let cline = styleclasses_line_of(model, c.start)
+        if cline != line { continue }
+        let text = ctx.source[c.start..c.end].clone()
+        if !text.starts_with("#") { continue }
+        let mut_p: u64 = 1
+        while mut_p < text.len() && (text.byte(mut_p) == ' ' || text.byte(mut_p) == '\t') { mut_p += 1 }
+        let rest = text[mut_p..]
+        if !rest.starts_with(":nodoc:") { continue }
+        if !require_all { return true }
+        let mut_q: u64 = 7
+        let tail = rest[mut_q..].trim()
+        if tail == "all" { return true }
+    }
+    false
+}
+
+priv fn styleclasses_doc_identifier(ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], idx: u64) -> str {
+    let d = defs[idx]
+    let chain: Vec<u64> = []
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let o = defs[mut_i]
+        if (o.kind is .Class | .Module) && o.span.start <= d.span.start && d.span.end <= o.span.end {
+            chain.push(mut_i)
+        }
+        mut_i += 1
+    }
+    // Outer definitions first.
+    let out = ""
+    let mut_c: u64 = 0
+    while mut_c < chain.len() {
+        let mut_best = mut_c
+        let mut_j = mut_c + 1
+        while mut_j < chain.len() {
+            if defs[chain[mut_j]].span.start < defs[chain[mut_best]].span.start { mut_best = mut_j }
+            mut_j += 1
+        }
+        if mut_best != mut_c {
+            let tmp = chain[mut_c]
+            chain[mut_c] = chain[mut_best]
+            chain[mut_best] = tmp
+        }
+        let name = ctx.text(defs[chain[mut_c]].name).to_owned()
+        if !out.is_empty() { out.push("::") }
+        out.push(name)
+        mut_c += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Style/Documentation
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_check_documentation(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/Documentation"
+    if !ctx.enabled(code) { return }
+    let allowed_constants = ctx.values(code, "AllowedConstants")
+    let defs = model.defs
+    // Postfix conditions own the preceding comments and make the statement
+    // conditional, so it no longer counts as a plain namespace member.
+    let guarded: Map<u64, bool> = Map.new()
+    for body in ctx.syntax.bodies {
+        for st in body.statements {
+            if st.expression.end < st.span.end {
+                let _ = guarded.insert(st.span.start, true)
+            }
+        }
+    }
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if !(d.kind is .Class | .Module) { mut_i += 1; continue }
+        if d.kind is .Class && !d.has_body { mut_i += 1; continue }
+        let stmts = if d.has_body {
+            styleclasses_direct_statements(ctx, d.body_start, d.body_end)
+        } else { [] }
+        // namespace?(body)
+        let mut_namespace = false
+        if !stmts.is_empty() {
+            mut_namespace = true
+            for st in stmts {
+                let is_const = styleclasses_statement_const_assign(ctx, model, st)
+                    || styleclasses_statement_is_class_or_module(defs, st)
+                    || (stmts.len() > 1 && styleclasses_statement_is_const_visibility(ctx, model, st))
+                if !is_const || guarded.contains(st.start) { mut_namespace = false }
+            }
+        }
+        if mut_namespace { mut_i += 1; continue }
+        if !guarded.contains(d.span.start) && styleclasses_documentation_comment(ctx, model, d.span.start) { mut_i += 1; continue }
+        let name = ctx.text(d.name).to_owned()
+        let short = styleclasses_last_const_segment(name.clone())
+        let mut_allowed = false
+        for a in allowed_constants { if a == short { mut_allowed = true } }
+        if mut_allowed { mut_i += 1; continue }
+        // nodoc_self_or_outer_module?
+        let line = styleclasses_line_of(model, d.span.start)
+        let mut_nodoc = styleclasses_nodoc_on_line(ctx, model, line, false)
+        if !mut_nodoc {
+            for outer in defs {
+                if (outer.kind is .Class | .Module) && outer.span.start < d.span.start && d.span.end <= outer.span.end
+                    && styleclasses_nodoc_on_line(ctx, model, styleclasses_line_of(model, outer.span.start), true) {
+                    mut_nodoc = true
+                    break
+                }
+            }
+        }
+        if mut_nodoc { mut_i += 1; continue }
+        // include_statement_only?
+        if !stmts.is_empty() {
+            let mut_only_include = true
+            for st in stmts {
+                if !styleclasses_statement_is_include_only(ctx, model, st) { mut_only_include = false }
+            }
+            if mut_only_include { mut_i += 1; continue }
+        }
+        let identifier = styleclasses_doc_identifier(ctx, model, defs, mut_i)
+        let kind_text = if d.kind is .Class { "class" } else { "module" }
+        let message = "Missing top-level documentation comment for `$kind_text $identifier`."
+        out.push(Diagnostic.new(code, message, d.span.start, d.name.end))
+        mut_i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/DocumentDynamicEvalDefinition
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_heredoc_delimiter(opening: str) -> str {
+    if !opening.starts_with("<<") { return "" }
+    let mut_i: u64 = 2
+    if mut_i < opening.len() && (opening.byte(mut_i) == '-' || opening.byte(mut_i) == '~') { mut_i += 1 }
+    if mut_i >= opening.len() { return "" }
+    let b = opening.byte(mut_i)
+    let quoted = b == '"' || b == '\'' || b == '`'
+    let quote = b
+    if quoted { mut_i += 1 }
+    let start = mut_i
+    while mut_i < opening.len() {
+        let c = opening.byte(mut_i)
+        if quoted {
+            if c == quote { break }
+        } else if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            break
+        }
+        mut_i += 1
+    }
+    opening[start..mut_i].clone()
+}
+
+priv fn styleclasses_heredoc_body(
+    ctx: RuleContext, model: StyleclassesModel, open_span: sweep.mainspring.Span
+) -> (u64, u64, u64) {
+    // Returns (body_start, body_end_without_terminator, terminator_line_start).
+    let open_text = ctx.source[open_span.start..open_span.end].clone()
+    let delim = styleclasses_heredoc_delimiter(open_text)
+    if delim.is_empty() { return (0, 0, 0) }
+    let mut_at = open_span.end
+    while mut_at < ctx.source.len() && ctx.source.byte(mut_at) != '\n' { mut_at += 1 }
+    if mut_at >= ctx.source.len() { return (0, 0, 0) }
+    let body_start = mut_at + 1
+    let mut_line_start = body_start
+    while mut_line_start <= ctx.source.len() {
+        let mut_line_end = mut_line_start
+        while mut_line_end < ctx.source.len() && ctx.source.byte(mut_line_end) != '\n' { mut_line_end += 1 }
+        let line = styleclasses_line_text_from_bytes(ctx.source, mut_line_start, mut_line_end)
+        if line.trim() == delim {
+            return (body_start, mut_line_start, mut_line_start)
+        }
+        if mut_line_end >= ctx.source.len() { break }
+        mut_line_start = mut_line_end + 1
+    }
+    (body_start, ctx.source.len(), ctx.source.len())
+}
+
+priv fn styleclasses_line_text_from_bytes(source: str, start: u64, end: u64) -> view str {
+    if end > start && source.byte(end - 1) == '\r' { return source[start..end - 1] }
+    source[start..end]
+}
+
+priv fn styleclasses_line_without_ws(source: str, start: u64, end: u64) -> str {
+    let out = ""
+    let mut_i = start
+    while mut_i < end {
+        let b = source.byte(mut_i)
+        if b == '\\' && mut_i + 2 < end && source.byte(mut_i + 1) == '#' && source.byte(mut_i + 2) == '{' {
+            mut_i += 1
+            continue
+        }
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            let stop = mut_i + 1
+            while stop < end && source.byte(stop) >= 128 && source.byte(stop) < 192 { stop += 1 }
+            out.push(source[mut_i..stop])
+            mut_i = stop
+            continue
+        }
+        mut_i += 1
+    }
+    out
+}
+
+priv fn styleclasses_interp_ranges(
+    ctx: RuleContext, content_start: u64, content_end: u64, interps: [sweep.mainspring.Span]
+) -> Vec<sweep.mainspring.Span> {
+    let out: Vec<sweep.mainspring.Span> = []
+    for sp in interps {
+        if sp.start < content_start || sp.end > content_end { continue }
+        let mut_s = sp.start
+        let mut_e = sp.end
+        if mut_s >= content_start + 2 && ctx.source[mut_s - 2..mut_s] == "#{" {
+            mut_s -= 2
+            if mut_e < content_end && ctx.source.byte(mut_e) == '}' { mut_e += 1 }
+        } else if mut_s > content_start && ctx.source.byte(mut_s - 1) == '#' {
+            mut_s -= 1
+        }
+        out.push(sweep.mainspring.Span { start: mut_s, end: mut_e })
+    }
+    out
+}
+
+priv fn styleclasses_template_segments(ctx: RuleContext, content_start: u64, content_end: u64, interps: [sweep.mainspring.Span]) -> Vec<str> {
+    // Build static template segments around interpolation spans, dropping
+    // comments and whitespace. Each interpolation is a wildcard boundary.
+    let ranges = styleclasses_interp_ranges(ctx, content_start, content_end, interps)
+    let segments: Vec<str> = []
+    let mut_i = content_start
+    let mut_cur = ""
+    while mut_i < content_end {
+        let mut_interp = STYLECLASSES_NONE
+        for sp in ranges {
+            if mut_i >= sp.start && mut_i < sp.end { mut_interp = sp.end }
+        }
+        if mut_interp != STYLECLASSES_NONE {
+            if !mut_cur.is_empty() { segments.push(mut_cur.clone()); mut_cur = "" }
+            mut_i = mut_interp
+            continue
+        }
+        let b = ctx.source.byte(mut_i)
+        if b == '#' {
+            let next_is_brace = mut_i + 1 < content_end && ctx.source.byte(mut_i + 1) == '{'
+            if !next_is_brace {
+                while mut_i < content_end && ctx.source.byte(mut_i) != '\n' { mut_i += 1 }
+                continue
+            }
+        }
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            if b == '\\' && mut_i + 2 < content_end && ctx.source.byte(mut_i + 1) == '#' && ctx.source.byte(mut_i + 2) == '{' {
+                mut_i += 1
+                continue
+            }
+            let stop = mut_i + 1
+            while stop < content_end && ctx.source.byte(stop) >= 128 && ctx.source.byte(stop) < 192 { stop += 1 }
+            mut_cur.push(ctx.source[mut_i..stop])
+            mut_i = stop
+            continue
+        }
+        mut_i += 1
+    }
+    if !mut_cur.is_empty() { segments.push(mut_cur.clone()) }
+    segments
+}
+
+priv fn styleclasses_contains_segments(candidate: str, segments: [str]) -> bool {
+    let cursor: u64 = 0
+    for seg in segments {
+        if seg.is_empty() { continue }
+        let at = candidate.find_from(seg, cursor) ?? return false
+        cursor = at + seg.len()
+    }
+    true
+}
+
+priv fn styleclasses_comment_blocks(
+    ctx: RuleContext, model: StyleclassesModel, lines: [(u64, u64)]
+) -> Vec<str> {
+    // lines are (line_start_byte, line_end_byte) pairs. Adjacent comment lines
+    // without intervening non-comment lines merge into a single block.
+    let blocks: Vec<str> = []
+    let mut_cur = ""
+    let mut_prev_line: u64 = STYLECLASSES_NONE
+    for pair in lines {
+        let line = styleclasses_line_text_from_bytes(ctx.source, pair.0, pair.1)
+        let at = styleclasses_trimmed_comment_offset(line)
+        let is_comment = at < line.len() && line.byte(at) == '#'
+            && !(at + 1 < line.len() && line.byte(at + 1) == '{')
+        let line_no = styleclasses_line_of(model, pair.0)
+        if is_comment {
+            let text = line[at + 1..].clone()
+            if !mut_cur.is_empty() && mut_prev_line != STYLECLASSES_NONE && line_no == mut_prev_line + 1 {
+                mut_cur.push("\n")
+                mut_cur.push(text)
+            } else {
+                if !mut_cur.is_empty() { blocks.push(mut_cur.clone()) }
+                mut_cur = text
+            }
+            mut_prev_line = line_no
+        } else {
+            if !mut_cur.is_empty() { blocks.push(mut_cur.clone()); mut_cur = "" }
+            mut_prev_line = STYLECLASSES_NONE
+        }
+    }
+    if !mut_cur.is_empty() { blocks.push(mut_cur.clone()) }
+    blocks
+}
+
+priv fn styleclasses_check_document_dynamic_eval(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/DocumentDynamicEvalDefinition"
+    if !ctx.enabled(code) { return }
+    let mut_ci: u64 = 0
+    while mut_ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[mut_ci]
+        let sel = ctx.text(call.selector)
+        if !(sel == "eval" || sel == "class_eval" || sel == "module_eval" || sel == "instance_eval") {
+            mut_ci += 1; continue
+        }
+        if call.arguments.is_empty() { mut_ci += 1; continue }
+        let arg = call.arguments[0]
+        let tok_idx = ctx.syntax.single_token(arg) ?? { mut_ci += 1; continue }
+        let tok = ctx.syntax.tokens[tok_idx]
+        if !(tok.kind is .String) || !tok.dynamic { mut_ci += 1; continue }
+        let is_heredoc = tok.text.starts_with("<<")
+        let mut_content_start = arg.start
+        let mut_content_end = arg.end
+        let mut_body_start: u64 = 0
+        let mut_term_start: u64 = 0
+        let mut_interps: Vec<sweep.mainspring.Span> = []
+        if is_heredoc {
+            let hb = styleclasses_heredoc_body(ctx, model, arg)
+            mut_body_start = hb.0
+            mut_content_start = hb.0
+            mut_content_end = hb.1
+            mut_term_start = hb.2
+            if mut_content_end <= mut_content_start { mut_ci += 1; continue }
+            for sp in ctx.syntax.interpolations {
+                if sp.start >= mut_content_start && sp.end <= mut_content_end { mut_interps.push(sp) }
+            }
+        } else {
+            // Strip surrounding quotes from the string token.
+            if arg.end > arg.start + 1 {
+                let first = ctx.source.byte(arg.start)
+                if first == '"' || first == '\'' {
+                    mut_content_start = arg.start + 1
+                    mut_content_end = arg.end - 1
+                }
+            }
+            for sp in ctx.syntax.interpolations {
+                if sp.start >= arg.start && sp.end <= arg.end { mut_interps.push(sp) }
+            }
+        }
+        if mut_interps.is_empty() { mut_ci += 1; continue }
+        // inline_comment_docs?: every interpolation line has a non-interpolation `#`.
+        let mut_all_inline = true
+        for sp in mut_interps {
+            let line = styleclasses_line_of(model, sp.start)
+            let text = styleclasses_line_text(ctx.source, model, line)
+            let mut_found = false
+            let mut_i: u64 = 0
+            while mut_i < text.len() {
+                if text.byte(mut_i) == '#' {
+                    let next_brace = mut_i + 1 < text.len() && text.byte(mut_i + 1) == '{'
+                    if !next_brace { mut_found = true }
+                }
+                mut_i += 1
+            }
+            if !mut_found { mut_all_inline = false }
+        }
+        if mut_all_inline { mut_ci += 1; continue }
+        if is_heredoc {
+            // Gather comment blocks from heredoc body lines.
+            let mut_lines: Vec<(u64, u64)> = []
+            let mut_ls = mut_body_start
+            while mut_ls < mut_term_start {
+                let mut_le = mut_ls
+                while mut_le < mut_term_start && ctx.source.byte(mut_le) != '\n' { mut_le += 1 }
+                mut_lines.push((mut_ls, mut_le))
+                if mut_le >= mut_term_start { break }
+                mut_ls = mut_le + 1
+            }
+            for c in ctx.syntax.comments {
+                if c.start >= call.span.start && c.end <= call.span.end {
+                    let cl = styleclasses_line_of(model, c.start)
+                    let ls = styleclasses_line_start(model, cl)
+                    let le = styleclasses_line_end(ctx.source, model, cl)
+                    mut_lines.push((ls, le))
+                }
+            }
+            let blocks = styleclasses_comment_blocks(ctx, model, mut_lines)
+            if !blocks.is_empty() {
+                let segments = styleclasses_template_segments(ctx, mut_content_start, mut_content_end, mut_interps)
+                let mut_docs = false
+                for block in blocks {
+                    let candidate = styleclasses_line_without_ws(block, 0, block.len())
+                    if styleclasses_contains_segments(candidate, segments) { mut_docs = true }
+                }
+                if !mut_docs {
+                    // Also try all comments joined, as RuboCop does.
+                    let joined = ""
+                    for block in blocks { joined.push(block); joined.push("\n") }
+                    let candidate = styleclasses_line_without_ws(joined, 0, joined.len())
+                    if styleclasses_contains_segments(candidate, segments) { mut_docs = true }
+                }
+                if mut_docs { mut_ci += 1; continue }
+            }
+        }
+        out.push(Diagnostic.new(code, "Add a comment block showing its appearance if interpolated.",
+            call.selector.start, call.selector.end))
+        mut_ci += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_check_docs(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    styleclasses_check_documentation(ctx, model, mut out)
+    styleclasses_check_document_dynamic_eval(ctx, model, mut out)
+}

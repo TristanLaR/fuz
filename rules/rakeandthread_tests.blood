@@ -1,0 +1,124 @@
+namespace sweep
+
+priv fn rakeandthread_test_order(a: Diagnostic, b: Diagnostic) -> Ordering { a.start.cmp(b.start) }
+
+priv fn rakeandthread_test(source: str, code: str) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, [code.clone()])
+    let out: Vec<Diagnostic> = []
+    check_rakeandthread(ctx, mut out)
+    out.sort_by(rakeandthread_test_order)
+    out
+}
+
+test "rakeandthread namespace paths and source locations" {
+    let source = "namespace :build do\n  task :assets\nend\ntask 'build:assets'\n"
+    let out = rakeandthread_test(source, "Rake/DuplicateTask")
+    assert out.len() == 1
+    assert out[0].message == "Task `build:assets` is defined at both example.rb:2 and example.rb:4."
+    assert source[out[0].start..out[0].end] == "task 'build:assets'"
+    let ns = rakeandthread_test("namespace :db do; end\nnamespace 'db' do; end", "Rake/DuplicateNamespace")
+    assert ns.len() == 1 && ns[0].message == "Namespace `db` is defined at both example.rb:1 and example.rb:2."
+    assert rakeandthread_test("namespace :x do; task :build; end\ntask :build", "Rake/DuplicateTask").is_empty()
+}
+
+test "rakeandthread task descriptions and enclosing definitions" {
+    let source = "desc 'Compile'\ntask :compile\ntask default: :compile\ntask ci: [:compile]\ntask :release"
+    let out = rakeandthread_test(source, "Rake/Desc")
+    assert out.len() == 1 && source[out[0].start..out[0].end] == "task :release"
+    let nested = "task :build do\n  module Tools\n    def run; end\n  end\n  def helper; end\nend"
+    let classes = rakeandthread_test(nested, "Rake/ClassDefinitionInTask")
+    assert classes.len() == 1 && classes[0].message == "Do not define a module in rake task, because it will be defined to the top level."
+    let methods = rakeandthread_test(nested, "Rake/MethodDefinitionInTask")
+    assert methods.len() == 1 && nested[methods[0].start..methods[0].end] == "def helper; end"
+}
+
+test "rakeandthread process wide calls distinguish qualified constants and blocks" {
+    let source = "FileUtils&.cd(path) { work }\nDir.chdir(path, &block)\n::Dir.chdir(path)"
+    let code = "ThreadSafety/DirChdir"
+    let ctx = rule_test_context(source, [code.clone()])
+    let _ = ctx.options.insert("$code.AllowCallWithBlock", ["true"])
+    let out: Vec<Diagnostic> = []
+    check_rakeandthread(ctx, mut out)
+    assert out.len() == 1 && out[0].message == "Avoid using `Dir.chdir` due to its process-wide effect."
+    assert rakeandthread_test("Thread.start { work }\nOther::Thread.new", "ThreadSafety/NewThread").len() == 1
+    assert rakeandthread_test("ENV['x'] = 'y'\nENV.delete('old')\nENV.fetch('x')", "ThreadSafety/EnvMutation").len() == 2
+    let callbacks = rakeandthread_test("(Admin::Site)&.set_callback(:save)\nsite.skip_callback(:save)", "ThreadSafety/ActiveSupportCallbacks")
+    assert callbacks.len() == 1 && callbacks[0].message == "Avoid process-wide ActiveSupport callback mutation with `(Admin::Site)&.set_callback`."
+}
+
+test "rakeandthread shared state and method boundaries" {
+    let source = "class Store\n  class << self\n    attr_writer :key\n    def load; @key; end\n  end\n  def read; @key; end\nend"
+    assert rakeandthread_test(source, "ThreadSafety/ClassAndModuleAttributes").len() == 1
+    assert rakeandthread_test(source, "ThreadSafety/ClassInstanceVariable").len() == 1
+    let lazy = rakeandthread_test("def lock = @@lock ||= Monitor.new\ndef guarded; LOCK.synchronize { @m ||= Mutex.new }; end", "ThreadSafety/LazySynchronizationPrimitive")
+    assert lazy.len() == 1 && lazy[0].start == 11 && lazy[0].end == 33
+    assert rakeandthread_test("remove_method :run\ndef run; end\nremove_method :read\ndef write; end", "ThreadSafety/MethodRedefinition").len() == 1
+}
+
+test "rakeandthread middleware application and concurrent state" {
+    let source = "class Audit\n  def initialize(app)\n    @app = app\n    @safe = Concurrent::Map.new\n    @count = 0\n  end\n  def call(env)\n    @safe.clear\n    @count += 1\n    @app.call(env)\n  end\nend"
+    let code = "ThreadSafety/RackMiddlewareInstanceVariable"
+    let out = rakeandthread_test(source, code)
+    assert out.len() == 2
+    assert source[out[0].start..out[0].end] == "@count = 0" && source[out[1].start..out[1].end] == "@count"
+    let ctx = rule_test_context(source, [code.clone()])
+    let _ = ctx.options.insert("$code.AllowedIdentifiers", ["count"])
+    let allowed: Vec<Diagnostic> = []
+    check_rakeandthread(ctx, mut allowed)
+    assert allowed.is_empty()
+    assert rakeandthread_test("instance_variable_set(:@state, 1)\ninstance_variable_get(key)", code).len() == 1
+}
+
+test "rakeandthread class literals and strict constructors use unsafe corrections" {
+    let source = "class Cache\n  @a = []\n  @b = Store.new\n  @c = Queue.new\n  def read; @d = {}; end\nend"
+    let code = "ThreadSafety/MutableClassInstanceVariable"
+    let out = rakeandthread_test(source, code)
+    assert out.len() == 1
+    let .Some(edit) = out[0].edit else { assert false
+        return }
+    assert !edit.safe && edit.start == out[0].end && edit.end == edit.start && edit.replacement == ".freeze"
+    let ctx = rule_test_context(source, [code.clone()])
+    let _ = ctx.options.insert("$code.EnforcedStyle", ["strict"])
+    let strict: Vec<Diagnostic> = []
+    check_rakeandthread(ctx, mut strict)
+    assert strict.len() == 2 && source[strict[1].start..strict[1].end] == "Store.new"
+}
+
+test "rakeandthread hash task names and dynamic namespaces" {
+    assert rakeandthread_test("task({ :ship => [:build] })\ntask release: [:test]", "Rake/Desc").is_empty()
+    assert rakeandthread_test("task({ :ship => :build })\ntask :ship", "Rake/DuplicateTask").len() == 1
+    assert rakeandthread_test("namespace name do; task :run; task :run; end", "Rake/DuplicateTask").is_empty()
+}
+
+test "rakeandthread multiple values and interpolated reads" {
+    let code = "ThreadSafety/MutableClassInstanceVariable"
+    let source = "class Box\n  @a, @b, @c = 'x', [1, 2], 3\n  @range = 1..5\nend"
+    let out = rakeandthread_test(source, code)
+    assert out.len() == 3
+    assert source[out[0].start..out[0].end] == "'x'" && source[out[1].start..out[1].end] == "[1, 2]"
+    let .Some(edit) = out[2].edit else { assert false
+        return }
+    assert edit.replacement == "(1..5).freeze" && !edit.safe
+    let read = rakeandthread_test("def self.title; \"#{@name}\"; end", "ThreadSafety/ClassInstanceVariable")
+    assert read.len() == 1 && read[0].start == 19 && read[0].end == 24
+}
+
+test "rakeandthread class attribute configuration and frozen strings" {
+    let code = "ThreadSafety/ClassAndModuleAttributes"
+    let ctx = rule_test_context("class C; class_attribute :cache; mattr_writer :name; end", [code.clone()])
+    let _ = ctx.options.insert("$code.ActiveSupportClassAttributeAllowed", ["true"])
+    let out: Vec<Diagnostic> = []
+    check_rakeandthread(ctx, mut out)
+    assert out.len() == 1 && ctx.source[out[0].start..out[0].end] == "mattr_writer :name"
+    assert rakeandthread_test("# frozen_string_literal: true\nclass C; @name = 'ok'; end", "ThreadSafety/MutableClassInstanceVariable").is_empty()
+}
+
+test "rakeandthread class factories inside dynamic methods isolate singleton definitions" {
+    let code = "ThreadSafety/ClassInstanceVariable"
+    for factory in ["Class.new", "Struct.new(:id)", "Data.define(:id)"] {
+        let source = "define_method(:build) do\n  $factory do\n    def self.lookup\n      @cache\n    end\n  end\nend"
+        assert rakeandthread_test(source, code).len() == 1
+    }
+    assert rakeandthread_test("define_method(:build) { @cache }", code).is_empty()
+    assert rakeandthread_test("define_method(:build) { Class.new { def lookup; @cache; end } }", code).is_empty()
+}

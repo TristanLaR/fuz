@@ -1,0 +1,188 @@
+namespace sweep.config
+
+// Expand config globs a component at a time. Skip hidden entries unless the
+// component requests them and never follow recursive directory symlinks.
+priv fn inherited_glob(dir: str, parts: [str], index: u64, depth: u64, mut matches: Vec<str>,
+                       mut issue: str) needs { std.sys.Fs } {
+    if !issue.is_empty() { return }
+    if depth > 96 || matches.len() >= 4096 {
+        issue = "Configuration glob expansion limit exceeded."
+        return
+    }
+    if index == parts.len() {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) ?? return
+        if stat.kind is .File { matches.push(dir.clone()) }
+        return
+    }
+    let part = parts[index]
+    if !is_dynamic_ref(part) {
+        let child = std.path.join(dir, part)
+        inherited_glob(child, parts, index + 1, depth + 1, mut matches, mut issue)
+        return
+    }
+    let deep = part == "**" && index + 1 < parts.len()
+    if deep { inherited_glob(dir, parts, index + 1, depth + 1, mut matches, mut issue) }
+    let stat = std.sys.Fs.lstat(dir) ?? return
+    if !(stat.kind is .Dir) { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            issue = "Cannot read $dir: ${std.sys.IoKind.message(kind)}"
+            return
+        },
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") && !part.starts_with(".") { continue }
+        if deep {
+            if !(entry.kind is .Dir) { continue }
+        } else if !sweep.discovery.glob_matches(part, entry.name) { continue }
+        let child = std.path.join(dir, entry.name)
+        let next = if deep { index } else { index + 1 }
+        inherited_glob(child, parts, next, depth + 1, mut matches, mut issue)
+        if !issue.is_empty() { return }
+    }
+}
+
+priv fn valid_gem_id(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn handle_inherit_gem(file: str, node: YamlNode, mut cfg: ParsedConfig, mut state: LoadState) {
+    let .Map(gems) = node.kind else {
+        push_issue(mut state, file, node.line, "inherit_gem must map gem names to config paths.")
+        return
+    }
+    let refs: Vec<InheritRef> = []
+    for gem in gems {
+        if !valid_gem_id(gem.key) || gem.key == "rubocop" {
+            push_issue(mut state, file, gem.line, "Cannot inherit configuration from gem '${gem.key}'.")
+            continue
+        }
+        let paths = extract_values(file, "inherit_gem", gem.value, false, mut state)
+        if !paths.ok { continue }
+        for raw in paths.values {
+            let path = std.path.normalize(raw)
+            if raw.is_empty() || is_abs_path(raw) || is_remote_ref(raw) || path == ".." ||
+                path.starts_with("../") || is_dynamic_ref(raw) {
+                push_issue(mut state, file, gem.line, "Invalid relative configuration path for ${gem.key}: $raw")
+                continue
+            }
+            refs.push(InheritRef { path, line: gem.line, gem: gem.key.clone() })
+        }
+    }
+    cfg.inherit_gem = move refs
+}
+
+// Only inspect package metadata. Never execute a gemspec, Gemfile, or code
+// loaded by a gem. Prefer a version pinned in the nearest Bundler lockfile.
+priv fn locked_gem_version(dir: str, name: str) -> str needs { std.sys.Fs } {
+    for file in ["Gemfile.lock", "gems.locked"] {
+        let lock = std.sys.Fs.read_text(std.path.join(dir, file)) ?? continue
+        for row in lock.lines() {
+            let line = row.trim_end()
+            let start = "    $name ("
+            if line.starts_with(start) && line.ends_with(")") && line.len() > start.len() + 1 {
+                return line[start.len()..line.len() - 1].clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn local_gem_config(root: str, ref: InheritRef) -> Option<str> needs { std.sys.Fs } {
+    let dir = root.clone()
+    let version = ""
+    loop {
+        if version.is_empty() { version = locked_gem_version(dir, ref.gem) }
+        let locations = ["vendor/gems", "vendor/bundle/gems", "vendor/bundle/ruby/*/gems", "gems"]
+        for relative in locations {
+            let base = std.path.join(dir, relative)
+            let suffix = if version.is_empty() { "*" } else { version.clone() }
+            let matches: Vec<str> = []
+            for gem_dir in [ref.gem.clone(), "${ref.gem}-$suffix"] {
+                let pattern = std.path.join(std.path.join(base, gem_dir), ref.path)
+                let parts = pattern.split("/")
+                let issue = ""
+                inherited_glob("/", parts, 1, 0, mut matches, mut issue)
+                if !issue.is_empty() { return .None }
+                if matches.len() == 1 { return .Some(matches[0].clone()) }
+                if matches.len() > 1 { return .None }
+            }
+        }
+        let parent = dir_of(dir)
+        if parent.is_empty() || parent == dir { return .None }
+        dir = parent
+    }
+    .None
+}
+
+// Dir.glob sorts each brace alternative separately. Keep their source order
+// because later inherited files take precedence over earlier ones.
+priv fn import_patterns(pattern: str, depth: u64, mut patterns: Vec<str>) -> bool {
+    if depth > 64 || patterns.len() >= 4096 { return false }
+    let open = pattern.find("{") ?? {
+        patterns.push(pattern.clone())
+        return true
+    }
+    let nesting: u64 = 0
+    let start = open + 1
+    let alternatives: Vec<str> = []
+    for i in start..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' { nesting += 1; continue }
+        if b == '}' && nesting > 0 { nesting -= 1; continue }
+        if nesting > 0 || (b != ',' && b != '}') { continue }
+        alternatives.push(pattern[start..i].clone())
+        start = i + 1
+        if b == '}' {
+            for alt in alternatives {
+                let expanded = "${pattern[0..open]}$alt${pattern[start..pattern.len()]}"
+                if !import_patterns(expanded, depth + 1, mut patterns) { return false }
+            }
+            return true
+        }
+    }
+    patterns.push(pattern.clone())
+    true
+}
+
+priv fn resolve_inheritance(file: str, parsed: ParsedConfig, mut state: LoadState)
+    -> Vec<InheritRef> needs { std.sys.Fs } {
+    let refs: Vec<InheritRef> = []
+    for item in parsed.inherit_gem {
+        if local_gem_config(dir_of(file), item) is .Some(path) {
+            refs.push(InheritRef { path, line: item.line })
+        } else {
+            push_issue(mut state, file, item.line,
+                "Cannot resolve a unique local inherit_gem configuration for '${item.gem}': ${item.path}")
+        }
+    }
+    for item in parsed.inherit_from {
+        if !is_dynamic_ref(item.path) { refs.push(item.clone()); continue }
+        let patterns: Vec<str> = []
+        if !import_patterns(item.path, 0, mut patterns) {
+            push_issue(mut state, file, item.line, "Configuration glob expansion limit exceeded.")
+            continue
+        }
+        for pattern in patterns {
+            let matches: Vec<str> = []
+            let issue = ""
+            inherited_glob("/", pattern.split("/"), 1, 0, mut matches, mut issue)
+            if !issue.is_empty() || refs.len() + matches.len() > 4096 {
+                if issue.is_empty() { issue = "Configuration glob expansion limit exceeded." }
+                push_issue(mut state, file, item.line, issue)
+                break
+            }
+            matches.sort()
+            matches.dedup()
+            for path in matches { refs.push(InheritRef { path: path.clone(), line: item.line }) }
+        }
+    }
+    refs
+}

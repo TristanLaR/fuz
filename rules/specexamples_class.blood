@@ -1,0 +1,121 @@
+namespace sweep
+
+priv fn specexamples_snake(ctx: RuleContext, word: str) -> str {
+    let fallback = if word == "RuboCop" || word == "RSpec" { std.text.lower(word) } else { "" }
+    let custom = ctx.option("RSpec/SpecFilePathFormat", "CustomTransform.$word", fallback)
+    if !custom.is_empty() || ctx.options.get_view("RSpec/SpecFilePathFormat.CustomTransform.$word").is_some() { return custom }
+    let result = ""
+    let i: u64 = 0
+    while i < word.len() {
+        let end = rule_char_end(word, i)
+        if i > 0 && measures_has_upper_ascii_byte(word.byte(i)) && (!measures_has_upper_ascii_byte(word.byte(i - 1)) || (end < word.len() && measures_is_ascii_lower(word.byte(end)))) {
+            result.push("_")
+        }
+        result.push(word[i..end].clone())
+        i = end
+    }
+    std.text.lower(result)
+}
+
+priv fn specexamples_path(ctx: RuleContext, c: sweep.mainspring.CallSite, count: u64, mut out: Vec<Diagnostic>) {
+    if !ctx.file.ends_with("_spec.rb") && ctx.enabled("RSpec/SpecFilePathSuffix") {
+        out.push(Diagnostic.new("RSpec/SpecFilePathSuffix", "Spec path should end with `_spec.rb`.", 0, 0))
+    }
+    let code = "RSpec/SpecFilePathFormat"
+    if count != 1 || !ctx.enabled(code) || specexamples_ignore(ctx, c, code, "IgnoreMetadata") { return }
+    let name = ctx.argument(c, 0).to_owned()
+    if !specexamples_const(name) { return }
+    let paths: Vec<str> = []
+    for d in ctx.syntax.definitions {
+        if d.span.start < c.span.start && d.span.end > c.span.end && (d.kind is .Module | .Class) {
+            for part in ctx.text(d.name).to_owned().split("::") {
+                let segment = specexamples_snake(ctx, part)
+                if !segment.is_empty() { paths.push(segment) }
+            }
+        }
+    }
+    for part in name.split("::") {
+        let segment = specexamples_snake(ctx, part)
+        if !segment.is_empty() { paths.push(segment) }
+    }
+    let path = std.text.join(paths, "/")
+    let arg = ctx.argument(c, 1).to_owned()
+    let pattern = ""
+    let method = ""
+    if specexamples_string(arg) && !ctx.flag(code, "IgnoreMethods", false) {
+        for i in 1..arg.len() - 1 {
+            let b = arg.byte(i)
+            if b == ' ' || b == '\t' { method.push("_") }
+            else if measures_is_word_byte(b) { method.push(arg[i..i + 1].clone()) }
+        }
+        pattern = ".*$method"
+        method = "*$method"
+    }
+    let file = ctx.file.replace("/_", "_")
+    let prefix = "(^|/)$path"
+    if measures_regex_match("$prefix[^a-zA-Z0-9]$pattern[^/]*_spec\\.rb\\z", file, false) || (method.is_empty() && measures_regex_match("$prefix\\_spec\\.rb\\z", file, false)) { return }
+    let suffix = "$path$method*_spec.rb"
+    out.push(Diagnostic.new(code, "Spec path should end with `$suffix`.", c.span.start, c.span.end))
+}
+
+priv fn specexamples_class(ctx: RuleContext, c: sweep.mainspring.CallSite, roles: Vec<SpecExamplesRole>, mut out: Vec<Diagnostic>) {
+    let code = "RSpec/DescribedClass"
+    let .Some(b) = c.block else { return }
+    let name = ctx.argument(c, 0).to_owned()
+    if !specexamples_const(name) { return }
+    let explicit = ctx.option(code, "EnforcedStyle", "described_class") == "explicit"
+    let names: Vec<str> = [if explicit { "described_class" } else { name.clone() }]
+    if !explicit && !name.starts_with("::") {
+        let qualified = name.clone()
+        let parts: Vec<str> = []
+        for d in ctx.syntax.definitions {
+            if d.span.start < c.span.start && d.span.end > c.span.end && (d.kind is .Module | .Class) {
+                for part in ctx.text(d.name).to_owned().split("::") {
+                    if !part.is_empty() { parts.push(part.clone()) }
+                }
+            }
+        }
+        let j = parts.len()
+        while j > 0 {
+            j -= 1
+            let part = parts[j].clone()
+            qualified = "$part::$qualified"
+            names.push(qualified.clone())
+        }
+    }
+    let to = if explicit { name.clone() } else { "described_class" }
+    let skip = ctx.flag(code, "SkipBlocks", false)
+    let only = ctx.flag(code, "OnlyStaticConstants", true)
+    let tokens = ctx.syntax.tokens
+    for i in ctx.syntax.token_at(b.start)..ctx.syntax.token_at(b.end) {
+        let start = tokens[i].span.start
+        if !(tokens[i].kind is .Identifier | .Punct) { continue }
+        let from = ""
+        for candidate in names {
+            if rule_starts_at(ctx.source, start, candidate) { from = candidate.clone() }
+        }
+        if from.is_empty() { continue }
+        let end = start + from.len()
+        let next = ctx.syntax.token_at(end)
+        if next == 0 || tokens[next - 1].span.end != end { continue }
+        let before = ctx.before(i)
+        if before < tokens.len() && (tokens[before].text == "::" || tokens[before].text == ".") { continue }
+        let after = ctx.after(next - 1)
+        if only && after < tokens.len() && tokens[after].text == "::" { continue }
+        let ignore = false
+        for d in ctx.syntax.definitions {
+            if d.span.start > b.start && d.span.start < start && start < d.span.end { ignore = true }
+        }
+        for j in 0..roles.len() {
+            let child = ctx.syntax.calls[j]
+            if child.span.start <= b.start || child.span.start > start { continue }
+            let r = roles[j]
+            if r.name == "describe" && child.block.is_some() && specexamples_const(ctx.argument(child, 0).to_owned()) && (child.span.end >= end || specexamples_encloses(child, start)) { ignore = true }
+            if !specexamples_encloses(child, start) { continue }
+            let recv = ctx.receiver(child).to_owned()
+            let evals: Vec<str> = ["class_eval", "module_eval", "instance_eval", "class_exec", "module_exec", "instance_exec"]
+            if (skip && !(r.group || r.example || r.setup || r.shared || r.include_example)) || evals.contains(r.name) || (r.name == "new" && (recv == "Class" || recv == "Module" || recv == "Struct")) || (r.name == "define" && recv == "Data") { ignore = true }
+        }
+        if !ignore { out.push(Diagnostic.unsafe_fix(code, "Use `$to` instead of `$from`.", start, end, to)) }
+    }
+}

@@ -1,0 +1,185 @@
+namespace sweep
+
+priv fn compatibility_invocation(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    match args[0] {
+        "check" | "clean" | "format" | "fmt" | "rule" | "rules" | "server" | "lsp"
+        | "help" | "version" | "--help" | "-h" | "--version" | "-v" | "-V" | "--verbose-version" => false,
+        _ => true,
+    }
+}
+
+priv fn option_separator(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+// Ruby Shellwords boundaries without expansion or command execution.
+priv fn option_words(input: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let active = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 0 { return .None }
+        if quote == 0 && option_separator(b) {
+            if active { words.push(move word); word = ""; active = false }
+            i += 1
+            continue
+        }
+        active = true
+        if b == quote { quote = 0; i += 1; continue }
+        if quote == 0 && (b == '"' || b == '\'') { quote = b; i += 1; continue }
+        if b == '\\' && quote != '\'' {
+            if i + 1 == input.len() { return .None }
+            let after = input.byte(i + 1)
+            if after == 0 { return .None }
+            if quote == 0 || after == '$' || after == '`' || after == '"' || after == '\\' || after == '\n' {
+                i += 1
+            }
+        }
+        let next = i + std.text.decode_char(input, i).len
+        word.push(input[i..next])
+        i = next
+    }
+    if quote != 0 { return .None }
+    if active { words.push(move word) }
+    .Some(move words)
+}
+
+// Keep write targets, destructive modes and services explicit on the CLI.
+priv fn implicit_unsafe(arg: str) -> bool {
+    let end = arg.find("=") ?? arg.len()
+    match arg[..end] {
+        "-o" | "--out" | "--output-file" | "--cache-root" | "--cache-dir"
+        | "-a" | "--safe-auto-correct" | "--autocorrect" | "--auto-correct" | "--fix"
+        | "-A" | "--autocorrect-all" | "--auto-correct-all" | "-x" | "--fix-layout"
+        | "--unsafe-fixes" | "--disable-uncorrectable" | "--fix-only" | "--init"
+        | "--auto-gen-config" | "--regenerate-todo" | "--lsp" | "--mcp" => true,
+        _ => false,
+    }
+}
+
+priv fn add_option_defaults(mut args: Vec<str>, source: str, name: str) -> Option<str> {
+    let words = option_words(source) ?? return .Some("Malformed argument list in $name.")
+    let problem = ""
+    for word in split_short_args(words, true) {
+        let option = rubocop_option(word, mut problem)
+        if !problem.is_empty() { return .Some(problem) }
+        if implicit_unsafe(option) { return .Some("Pass $word directly on the command line instead of via $name.") }
+    }
+    for word in words { args.push(word.clone()) }
+    .None
+}
+
+priv fn default_arguments(original: Vec<str>, mut args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !compatibility_invocation(original) || has_option(original, "--isolated") {
+        args = original.clone()
+        return .None
+    }
+    args.push("rubocop")
+    let exists = try {
+        let info = std.sys.Fs.lstat(".rubocop")?
+        if !(info.kind is .Dir | .File) { return .Some("Refusing a non-regular .rubocop options file.") }
+        info.kind is .File
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { return .Some("Cannot access .rubocop.") }
+            false
+        },
+    }
+    if exists {
+        let config = std.sys.Fs.read_text(".rubocop") ?? return .Some("Cannot read .rubocop as UTF-8.")
+        if add_option_defaults(mut args, config, ".rubocop") is .Some(err) { return .Some(err) }
+    }
+    let env = std.os.env("RUBOCOP_OPTS") ?? ""
+    if !env.is_empty() {
+        if add_option_defaults(mut args, env, "RUBOCOP_OPTS") is .Some(err) { return .Some(err) }
+    }
+    let start: u64 = if original[0] == "rubocop" { 1 } else { 0 }
+    for i in start..original.len() { args.push(original[i].clone()) }
+    .None
+}
+
+priv fn compatibility_error(problem: str) -> Outcome {
+    Outcome { exit_code: 2, stderr: "$problem\n" }
+}
+
+priv fn option_error(problem: str) -> Outcome {
+    let help = "\nFor usage information, use --help"
+    if problem.starts_with("missing value for ") {
+        let flag = problem["missing value for ".len()..]
+        if flag == "--only" || flag == "--except" {
+            return compatibility_error("$flag argument should be [COP1,COP2,...].")
+        }
+        return compatibility_error("missing argument: $flag$help")
+    }
+    if problem.starts_with("unknown option: ") {
+        return compatibility_error("invalid option: ${problem["unknown option: ".len()..]}$help")
+    }
+    if problem.starts_with("invalid argument: ") { return compatibility_error("$problem$help") }
+    if problem.starts_with("unknown format '") {
+        return compatibility_error("Formatter \"${problem["unknown format '".len()..problem.len()-1]}\" not found.")
+    }
+    if problem.starts_with("empty rule in ") { return compatibility_error("Unrecognized cop or department: .") }
+    compatibility_error(problem)
+}
+
+priv fn selector_error(opts: CheckOptions, registry: Registry, cwd: str, problem: str) -> Outcome needs { std.sys.Fs } {
+    if !opts.rubocop { return error_outcome(opts.format, opts.file, "UnsupportedRule", problem) }
+    let unknown = problem["unsupported rule: ".len()..].clone()
+    let message = "Unrecognized cop or department: $unknown."
+    let names: Vec<str> = []
+    for name in registry.cops.keys_view() {
+        if !registry.plugins.contains(department(name)) { names.push(name.clone()) }
+    }
+    names.sort()
+    let guesses = spelling_suggestions(unknown, names)
+    if !guesses.is_empty() { message.push("\nDid you mean? ${std.text.join(guesses, ", ")}") }
+    let result = compatibility_error(message)
+    if opts.command is .Check {
+        let ws = find_targets(opts, registry, cwd)
+        if opts.format is .Rubocop && opts.output.is_empty() {
+            result.stdout = rubocop_json([], ws.targets.len(), opts.target_ruby)
+        }
+        let warnings = pending_warning(opts, registry, ws)
+        if !warnings.is_empty() { result.stderr = "$warnings${result.stderr}" }
+    }
+    result
+}
+
+priv fn selector_warnings(registry: Registry, names: Vec<str>, flag: str) -> str {
+    let out = ""
+    for name in names {
+        if name.contains("/") || name == "all" || name == "ALL" || is_department(registry, name) { continue }
+        out.push("$flag option: Warning: no department given for $name.\n")
+    }
+    out
+}
+
+test "arguments split quoted project and environment options without expansion" {
+    let source = r###"--only 'Style/StringLiterals' -c my\ folder/ü.yml "--x=\$literal" "x\q" '' a"b"'c'"###
+    let .Some(words) = option_words(source) else { assert false; return }
+    assert words == ["--only", "Style/StringLiterals", "-c", "my folder/ü.yml", r#"--x=$literal"#, "x\\q", "", "abc"]
+    assert option_words("'unclosed").is_none()
+    assert option_words("x\\").is_none()
+    assert option_words("bad\0value").is_none()
+    assert !compatibility_invocation(["check", "one.rb"])
+    assert compatibility_invocation(["rubocop"])
+    assert compatibility_invocation(["-fjson"])
+}
+
+test "arguments reject write switches hidden in compound defaults" {
+    for source in ["-a", "-fjson -A", "--out=log", "-Po/tmp/report", "--auto-gen-config", "--init"] {
+        let args: Vec<str> = []
+        assert add_option_defaults(mut args, source, ".rubocop").is_some()
+    }
+    let args: Vec<str> = ["rubocop"]
+    assert add_option_defaults(mut args, "--only Layout --fail-level warning", ".rubocop").is_none()
+    assert add_option_defaults(mut args, "--only Lint --fail-level error", "RUBOCOP_OPTS").is_none()
+    args.push("--fail-level")
+    args.push("info")
+    let .Check(opts) = parse(args) else { assert false; return }
+    assert opts.rules == ["Lint"] && opts.fail_level == "info"
+}

@@ -1,0 +1,180 @@
+namespace sweep.mainspring
+
+// Whether the bytes immediately after `<<` can begin a heredoc identifier.
+priv fn heredoc_start_like(source: str, at: u64) -> bool {
+    let p = at
+    if p >= source.len() { return false }
+    let b = source.byte(p)
+    if b == '~' || b == '-' {
+        p += 1
+        if p >= source.len() { return false }
+    }
+    let first = source.byte(p)
+    if first == '"' || first == '\'' || first == '`' { return true }
+    is_ident_continue(first)
+}
+
+// Parse a heredoc opening token. Returns the final offset of the opener on its
+// line and the information needed to scan the body after the line newline.
+priv fn parse_heredoc_opener(source: str, start: u64, version: RubyVersion) -> (u64, HeredocOpen) fails { ParseIssue } {
+    let at = start + 2
+    let indent = false
+    if at < source.len() && (source.byte(at) == '~' || source.byte(at) == '-') {
+        indent = true
+        at += 1
+    }
+    if at >= source.len() {
+        fail malformed(Span { start, end: source.len() }, "Unterminated heredoc.")
+    }
+    let first = source.byte(at)
+    if first == '"' || first == '\'' || first == '`' {
+        let interpolate = first != '\''
+        let bytes = std.bytes.Bytes.new()
+        let p = at + 1
+        let closed = false
+        while p < source.len() {
+            let b = source.byte(p)
+            if b == first {
+                closed = true
+                p += 1
+                break
+            }
+            if b == '\n' || b == '\r' {
+                fail malformed(at_byte(at), "Unterminated heredoc identifier.")
+            }
+            if b == '\\' && p + 1 < source.len() {
+                let next = source.byte(p + 1)
+                if next == '\n' || next == '\r' {
+                    fail malformed(at_byte(at), "Unterminated heredoc identifier.")
+                }
+                if next == '\\' || next == first {
+                    bytes.push_byte(next)
+                    p += 2
+                    continue
+                }
+                if interpolate {
+                    let next_at = literal_escape(source, p, mut bytes, version)?
+                    p = next_at
+                    continue
+                }
+                bytes.push_byte('\\')
+                p += 1
+                continue
+            }
+            bytes.push_byte(b)
+            p += 1
+        }
+        if !closed {
+            fail malformed(at_byte(at), "Unterminated heredoc identifier.")
+        }
+        let ident = bytes.into_str() ?? fail unsupported(
+            Span { start: at, end: p }, "Non-UTF-8 heredoc identifier."
+        )
+        let name = Span { start: at + 1, end: p - 1 }
+        return (p, HeredocOpen { ident, name, indent, interpolate, start, end: p })
+    }
+    let end = source.skip_bytes(at, is_ident_continue)
+    if end == at {
+        fail malformed(at_byte(at), "Invalid heredoc identifier.")
+    }
+    let name = Span { start: at, end }
+    return (end, HeredocOpen { ident: source[at..end].clone(), name, indent, interpolate: true, start, end })
+}
+
+// Openers share a queue until the physical newline, even when an
+// interpolation or quote closes first. A body has its own queue, so its
+// children finish before the next opener from the parent line.
+priv fn nested_heredocs(source: str, start: u64, mut literals: LiteralScan, depth: u64,
+                        collect: bool, mut pending: Vec<HeredocOpen>) -> u64 fails { ParseIssue } {
+    let at = start
+    let queue = std.mem.take(mut pending)
+    for open in queue {
+        if depth >= LEX_MAX_DEPTH {
+            fail unsupported(at_byte(open.start), "Heredoc nesting exceeds the supported depth.")
+        }
+        at = scan_heredoc_body(source, at, open.ident, open.indent, open.interpolate,
+                               open.name, mut literals, depth + 1, collect)?
+    }
+    at
+}
+
+// Scan a heredoc body and its terminator line. The returned offset is past the
+// terminator's newline (or EOF), so the whole body becomes one opaque token.
+priv fn scan_heredoc_body(
+    source: str, body_start: u64, ident: str, indent: bool, interpolate: bool,
+    name: Span, mut literals: LiteralScan, depth: u64, collect: bool
+) -> u64 fails { ParseIssue } {
+    let at = body_start
+    let line_start = true
+    let pending: Vec<HeredocOpen> = []
+    let dummy = std.bytes.Bytes.new()
+    while at < source.len() {
+        if line_start {
+            if !pending.is_empty() {
+                at = nested_heredocs(source, at, mut literals, depth, collect, mut pending)?
+                continue
+            }
+            let line_end = source.find_from("\n", at) ?? source.len()
+            let content_end = if line_end < source.len() && line_end > at && source.byte(line_end - 1) == '\r' {
+                line_end - 1
+            } else {
+                line_end
+            }
+            let p = if indent {
+                source.skip_bytes(at) { b => b == ' ' || b == '\t' }
+            } else {
+                at
+            }
+            if p <= content_end && content_end - p == ident.len() && source[p..content_end] == ident {
+                if line_end < source.len() { return line_end + 1 }
+                return line_end
+            }
+            line_start = false
+        }
+        let b = source.byte(at)
+        if b == '\n' {
+            at += 1
+            line_start = true
+            continue
+        }
+        if b == '\r' && at + 1 < source.len() && source.byte(at + 1) == '\n' {
+            at += 2
+            line_start = true
+            continue
+        }
+        if interpolate && b == '\\' && at + 1 < source.len() {
+            let next_at = literal_escape(source, at, mut dummy, literals.version)?
+            let skipped_newline = next_at > at && source.byte(next_at - 1) == '\n'
+            at = next_at
+            if skipped_newline { line_start = true }
+            continue
+        }
+        if interpolate && b == '#' && at + 1 < source.len() {
+            let next = source.byte(at + 1)
+            if next == '{' {
+                if depth >= LEX_MAX_DEPTH {
+                    fail unsupported(Span { start: at, end: at + 2 }, "String interpolation nesting exceeds the supported depth.")
+                }
+                let after = scan_interpolation(source, at, depth + 1, mut literals, collect, mut pending)?
+                at = after
+                line_start = false
+                continue
+            }
+            if next == '@' || next == '$' {
+                if shorthand_var_end(source, at + 1) is .Some(var_end) {
+                    if collect { literals.interpolations.push(Span { start: at + 1, end: var_end }) }
+                    at = var_end
+                    line_start = false
+                    continue
+                }
+            }
+        }
+        at += 1
+        line_start = false
+    }
+    fail unterminated_heredoc(name, ident)
+}
+
+priv fn unterminated_heredoc(name: Span, ident: str) -> ParseIssue {
+    malformed(name, "unterminated heredoc; can't find string \"$ident\" anywhere before EOF")
+}

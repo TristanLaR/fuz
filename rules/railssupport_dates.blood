@@ -1,0 +1,101 @@
+namespace sweep
+
+priv fn railssupport_range(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    if c.receiver.is_none() || c.kind is .SafeSend { return }
+    let unit = ctx.selector(c).to_owned()[13..]
+    if !railssupport_has(["day","week","month","quarter","year"], unit) { return }
+    let i = ctx.after(ctx.before(ctx.syntax.token_at(c.span.end)))
+    if railssupport_token(ctx, i) != ".." { return }
+    let j = ctx.after(i)
+    if j >= ctx.syntax.tokens.len() { return }
+    for rhs in ctx.syntax.calls {
+        if rhs.span.start != ctx.syntax.tokens[j].span.start || ctx.selector(rhs) != "end_of_$unit" || ctx.receiver(rhs) != ctx.receiver(c) || rhs.kind is .SafeSend { continue }
+        let prefer = "${ctx.receiver(c)}.all_$unit"
+        if !c.arguments.is_empty() || !rhs.arguments.is_empty() {
+            if unit != "week" || c.arguments.len() != 1 || rhs.arguments.len() != 1 || ctx.argument(c,0) != ctx.argument(rhs,0) { return }
+            prefer.push("(${ctx.argument(c,0)})")
+        }
+        out.push(Diagnostic.fix("Rails/ExpandedDateRange", "Use `$prefer` instead.", c.span.start, rhs.span.end, prefer))
+    }
+}
+
+priv fn railssupport_travel(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    if ctx.selector(c) == "travel_to" {
+        if !ctx.enabled("Rails/FreezeTime") || c.arguments.is_empty() { return }
+        let arg = c.arguments[0]
+        let now = false
+        for a in ctx.syntax.calls {
+            if a.span.start != arg.start || a.span.end > arg.end || !a.arguments.is_empty() { continue }
+            if !railssupport_has(["Time","::Time","DateTime","::DateTime","Time.zone","::Time.zone"], ctx.receiver(a)) || !railssupport_has(["now","new","current"],ctx.selector(a)) { continue }
+            now = railssupport_has(["",".in_time_zone",".to_time"],ctx.source[a.span.end..arg.end])
+            if now { break }
+        }
+        if !now { return }
+        let last = ctx.argument(c,c.arguments.len()-1)
+        let fix = if last.starts_with("&") { "freeze_time($last)" } else { "freeze_time" }
+        out.push(Diagnostic.fix("Rails/FreezeTime", "Use `freeze_time` instead of `travel_to`.", c.span.start, c.span.end, fix))
+    } else if ctx.enabled("Rails/RedundantTravelBack") {
+        let found = false
+        for d in ctx.syntax.definitions {
+            if d.kind is .Method && ctx.text(d.name) == "teardown" && d.span.start < c.span.start && d.span.end > c.span.end { found = true }
+        }
+        for a in ctx.syntax.calls {
+            if a.block is .Some(b) {
+                if ctx.selector(a) == "after" && b.start < c.span.start && b.end > c.span.end { found = true }
+            }
+        }
+        if !found { return }
+        let start = c.span.start
+        while start > 0 && ctx.source.byte(start-1) != 10 { start -= 1 }
+        let end = c.span.end
+        while end < ctx.source.len() && ctx.source.byte(end) != 10 { end += 1 }
+        if end < ctx.source.len() { end += 1 }
+        out.push(Diagnostic.edit("Rails/RedundantTravelBack", "Redundant `travel_back` detected.", c.span.start, c.span.end, start, end, ""))
+    }
+}
+
+priv fn railssupport_relative(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    if !c.arguments.is_empty() || c.block.is_some() || c.kind is .SafeSend { return }
+    let .Some(st) = ctx.syntax.statement_containing(c.span) else { return }
+    let i = ctx.syntax.token_at(st.start)
+    let name = railssupport_token(ctx,i)
+    for a in ctx.syntax.assignments {
+        if !a.multiple || a.target.start != st.start || c.span.start < a.value.start || c.span.end > a.value.end { continue }
+        let target = i
+        let depth: u64 = 0
+        for t in ctx.tokens_in(a.value) {
+            if t.span.start >= c.span.start { break }
+            if railssupport_has(["(","[","{"],t.text) { depth += 1 }
+            if railssupport_has([")","]","}"],t.text) {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            if depth == 0 && t.text == "," {
+                let comma = ctx.after(target)
+                if railssupport_token(ctx,comma) != "," { return }
+                target = ctx.after(comma)
+            }
+        }
+        let lhs = railssupport_token(ctx,target)
+        if lhs.is_empty() || lhs.byte(0) < 65 || lhs.byte(0) > 90 || ctx.syntax.tokens[target].span.end > a.target.end { return }
+        if !railssupport_has([",","="],railssupport_token(ctx,ctx.after(target))) { return }
+        out.push(Diagnostic.new("Rails/RelativeDateConstant", "Do not assign `${ctx.selector(c)}` to constants as it will be evaluated only once.",ctx.syntax.tokens[target].span.start,c.span.end))
+        return
+    }
+    if name.is_empty() || name.byte(0) < 65 || name.byte(0) > 90 { return }
+    let j = ctx.after(i)
+    let op = railssupport_token(ctx,j)
+    if op != "=" && op != "||=" { return }
+    let m = ctx.selector(c)
+    let msg = "Do not assign `$m` to constants as it will be evaluated only once."
+    if op == "||=" {
+        out.push(Diagnostic.new("Rails/RelativeDateConstant", msg, st.start, st.end))
+        return
+    }
+    let indent = ""
+    let start = st.start
+    while start > 0 && ctx.source.byte(start-1) != 10 { start -= 1; indent.push(" ") }
+    let rhs = ctx.source[ctx.syntax.tokens[ctx.after(j)].span.start..st.end]
+    let fix = "def self.${std.text.ascii_lower_str(name.to_owned())}\n$indent$indent$rhs\n${indent}end"
+    out.push(Diagnostic.fix("Rails/RelativeDateConstant", msg, st.start, st.end, fix))
+}

@@ -1,0 +1,219 @@
+namespace sweep
+
+priv fn railssupport_delegate(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Rails/Delegate"
+    for d in ctx.syntax.definitions {
+        if !(d.kind is .Method) || d.receiver.is_some() { continue }
+        let owner = ctx.syntax.scopes[d.scope].parent
+        let prev = ctx.before(ctx.syntax.token_at(d.span.start))
+        if railssupport_has(["private","protected","module_function"],railssupport_token(ctx,prev)) { continue }
+        let private_method = false
+        for a in ctx.syntax.calls {
+            if owner != .Some(a.scope) || a.receiver.is_some() { continue }
+            if ctx.selector(a) == "module_function" { private_method = true; break }
+            if a.span.start >= d.span.start || !a.arguments.is_empty() { continue }
+            if railssupport_has(["private","protected"],ctx.selector(a)) { private_method = true }
+            if ctx.selector(a) == "public" { private_method = false }
+        }
+        if private_method { continue }
+        let first = ctx.after(ctx.before(ctx.syntax.token_at((d.parameters ?? d.name).end)))
+        if railssupport_token(ctx,first) == ";" || railssupport_token(ctx,first) == "=" { first = ctx.after(first) }
+        let last = ctx.before(ctx.syntax.token_at(d.span.end))
+        if !d.endless { last = ctx.before(last) }
+        if railssupport_token(ctx,last) == ";" { last = ctx.before(last) }
+        if first >= ctx.syntax.tokens.len() || last >= ctx.syntax.tokens.len() { continue }
+        let params: Vec<str> = []
+        if d.parameters is .Some(p) {
+            for t in ctx.tokens_in(p) {
+                if !(t.kind is .Whitespace | .Newline) && !railssupport_has(["(",")",","], t.text) { params.push(t.text.clone()) }
+            }
+        }
+        let name = ctx.text(d.name)
+        // Infix operators have no CallSite. Require a single receiver and forwarded local.
+        let op = ctx.after(first)
+        if params.len() == 1 && ctx.after(op) == last && railssupport_token(ctx,op) == name &&
+            railssupport_has(["+","-","*","/","%","**","<<",">>","&","|","^","<",">","<=",">=","<=>","==","===","!=","=~","!~"],name) &&
+            (ctx.syntax.tokens[first].kind is .Identifier || railssupport_token(ctx,first) == "self") &&
+            params[0] == railssupport_token(ctx,last) && params[0] != railssupport_token(ctx,first) {
+            let receiver = railssupport_token(ctx,first)
+            let to = if receiver == "self" { "self" } else { ":$receiver" }
+            out.push(Diagnostic.edit(code,"Use `delegate` to define delegations.",d.span.start,d.span.start+3,d.span.start,d.span.end,"delegate :$name, to: $to"))
+            continue
+        }
+        for c in ctx.syntax.calls {
+            if c.span.start != ctx.syntax.tokens[first].span.start || (c.assignment ?? c.span).end != ctx.syntax.tokens[last].span.end || c.kind is .SafeSend || c.receiver.is_none() { continue }
+            let r = ctx.receiver(c)
+            if (r.contains(".") && r != "self.class" && !r.starts_with("self.class::")) || r.contains("(") || r.contains("[") || r.starts_with("'") || r.starts_with("\"") { continue }
+            let m = if c.kind is .Index { "[]" } else { ctx.selector(c).to_owned() }
+            let argc = c.arguments.len()
+            if c.assignment is .Some(rhs) {
+                if railssupport_token(ctx,ctx.before(ctx.syntax.token_at(rhs.start))) != "=" || params.len() != argc + 1 || params[argc] != ctx.text(rhs) { continue }
+                m.push("=")
+            } else if params.len() != argc { continue }
+            let target = if r == "self.class" { "class" } else { r.to_owned() }
+            if r.starts_with("self.class::") {
+                let suffix = r[12..]
+                if suffix.is_empty() || !std.text.is_ascii_upper(suffix.byte(0)) || suffix.contains(".") { continue }
+                target = "::$suffix"
+            }
+            let prefixed = name == "${target}_$m" && r != "self"
+            if name != m && !(prefixed && ctx.flag(code,"EnforceForPrefixed",true)) { continue }
+            if params.contains(r) { continue }
+            let matches = true
+            for i in 0..argc {
+                if params[i] != ctx.argument(c,i) { matches = false }
+            }
+            if !matches { continue }
+            let to = if r == "self" { "self" } else if target.contains("::") { ":'$target'" } else { ":$target" }
+            let fix = "delegate :$m, to: $to"
+            if prefixed { fix.push(", prefix: true") }
+            out.push(Diagnostic.edit(code,"Use `delegate` to define delegations.",d.span.start,d.span.start+3,d.span.start,d.span.end,fix))
+        }
+    }
+}
+
+priv fn railssupport_block(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    let m = ctx.selector(c)
+    let compact = railssupport_has(["reject","delete_if","filter","select","keep_if"],m)
+    if compact && !ctx.enabled("Rails/CompactBlank") { return }
+    if m == "with_options" && !ctx.enabled("Rails/RedundantReceiverInWithOptions") { return }
+    if !compact && m != "with_options" && !ctx.enabled("Rails/IndexBy") && !ctx.enabled("Rails/IndexWith") { return }
+    if m == "filter" || m == "to_h" {
+        let version = ctx.option("AllCops", "TargetRubyVersion", "2.7").split(".")
+        if version.len() > 1 && version[0] == "2" && (std.num.parse_u64(version[1]) ?? 7) < 6 { return }
+    }
+    let pred = if m == "reject" || m == "delete_if" { "blank?" } else { "present?" }
+    let prefer = if m == "delete_if" || m == "keep_if" { "compact_blank!" } else { "compact_blank" }
+    let .Some(b) = c.block else {
+        if compact && c.arguments.len() == 1 && ctx.argument(c,0) == "&:$pred" {
+            out.push(Diagnostic.fix("Rails/CompactBlank","Use `$prefer` instead.",c.selector.start,c.span.end,prefer))
+        }
+        return
+    }
+    let open = ctx.syntax.token_at(b.start)
+    let close = ctx.before(ctx.syntax.token_at(b.end))
+    let first = ctx.after(open)
+    let params: Vec<str> = []
+    let header = ctx.syntax.tokens[open].span
+    header.start = header.end
+    if railssupport_token(ctx,first) == "|" {
+        header.start = ctx.syntax.tokens[first].span.start
+        first = ctx.after(first)
+        while first < close && railssupport_token(ctx,first) != "|" {
+            if railssupport_token(ctx,first) != "," { params.push(railssupport_token(ctx,first).to_owned()) }
+            first = ctx.after(first)
+        }
+        if first >= close { return }
+        header.end = ctx.syntax.tokens[first].span.end
+        first = ctx.after(first)
+    } else if !compact {
+        for token in ctx.tokens_in(b) {
+            if railssupport_has(["_2","_3","_4","_5","_6","_7","_8","_9"],token.text) { return }
+        }
+        params.push(if ctx.text(b).contains("_1") { "_1" } else { "it" })
+    }
+    if first >= close || params.is_empty() { return }
+    let body = sweep.mainspring.Span { start: ctx.syntax.tokens[first].span.start, end: ctx.syntax.tokens[ctx.before(close)].span.end }
+    if compact {
+        if params.len() <= 2 && ctx.text(body) == "${params[params.len()-1]}.$pred" && c.arguments.is_empty() {
+            out.push(Diagnostic.fix("Rails/CompactBlank","Use `$prefer` instead.",c.selector.start,b.end,prefer))
+        }
+    } else if m == "with_options" {
+        railssupport_options_block(ctx,params[0],header,body,mut out)
+    } else {
+        railssupport_index(ctx,c,params,header,body,b,mut out)
+    }
+}
+
+priv fn railssupport_options_block(ctx: RuleContext, arg: str, header: sweep.mainspring.Span, body: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    let edits: Vec<Diagnostic> = []
+    let start = header.start
+    while start > 0 && ctx.source.byte(start-1) == 32 { start -= 1 }
+    for a in ctx.syntax.calls {
+        if a.span.start < body.start || a.span.end > body.end { continue }
+        if a.block.is_some() { return }
+        if a.local.is_some() || (a.kind is .Bare && ctx.selector(a) == arg) { continue }
+        if ctx.receiver(a) != arg { return }
+        let .Some(r) = a.receiver else { return }
+        let .Some(op) = a.operator else { return }
+        let d = Diagnostic.edit("Rails/RedundantReceiverInWithOptions","Redundant receiver in `with_options`.",r.start,r.end,r.start,op.end,"")
+        // Remove the shared parameter once so the batch can apply every receiver edit.
+        if edits.is_empty() && header.start != header.end {
+            d.edit = .Some(Edit { start, end: op.end, replacement: ctx.source[header.end..r.start].clone() })
+            d.parts = [Edit { start, end: header.end, replacement: "" }, Edit { start: r.start, end: op.end, replacement: "" }]
+        }
+        edits.push(d)
+    }
+    for d in edits { out.push(d.clone()) }
+}
+
+priv fn railssupport_index(ctx: RuleContext, c: sweep.mainspring.CallSite, params: Vec<str>, header: sweep.mainspring.Span, body: sweep.mainspring.Span, b: sweep.mainspring.Span, mut out: Vec<Diagnostic>) {
+    let m = ctx.selector(c)
+    let el = params[0]
+    let key = ""
+    let value = ""
+    let desc = "each_with_object"
+    let start = c.span.start
+    let end = b.end
+    let keep_to_h = false
+    if m == "each_with_object" {
+        if params.len() != 2 || c.arguments.len() != 1 || ctx.argument(c,0) != "{}" { return }
+        for a in ctx.syntax.calls {
+            if !(a.kind is .Index) || a.span.start != body.start || ctx.receiver(a) != params[1] || a.arguments.len() != 1 { continue }
+            let .Some(rhs) = a.assignment else { continue }
+            if rhs.end != body.end { continue }
+            key = ctx.argument(a,0).to_owned()
+            value = ctx.text(rhs).to_owned()
+            for t in ctx.tokens_in(body) {
+                if t.span.start > body.start && t.text == params[1] { return }
+            }
+        }
+    } else {
+        if params.len() != 1 || !c.arguments.is_empty() || !ctx.text(body).starts_with("[") || !ctx.text(body).ends_with("]") { return }
+        let depth: u64 = 0
+        for t in ctx.tokens_in(body) {
+            if railssupport_has(["(","[","{"],t.text) { depth += 1 }
+            if railssupport_has([")","]","}"],t.text) {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            if depth == 1 && t.text == "," {
+                if !key.is_empty() { return }
+                key = ctx.source[body.start+1..t.span.start].trim()
+                value = ctx.source[t.span.end..body.end-1].trim()
+            }
+        }
+        desc = "to_h { ... }"
+        if m != "to_h" {
+            let found = false
+            for a in ctx.syntax.calls {
+                if a.kind is .Index && railssupport_has(["Hash","::Hash"],ctx.receiver(a)) && a.arguments.len() == 1 && a.arguments[0].start == c.span.start && a.arguments[0].end == b.end {
+                    desc = "Hash[map { ... }]"
+                    start = a.span.start
+                    end = a.span.end
+                    found = true
+                } else if ctx.selector(a) == "to_h" && a.arguments.is_empty() {
+                    if a.receiver is .Some(r) {
+                        if r.start == c.span.start && r.end == b.end {
+                            desc = "map { ... }.to_h"
+                            end = a.span.end
+                            keep_to_h = a.block.is_some()
+                            found = true
+                        }
+                    }
+                }
+            }
+            if !found { return }
+        }
+    }
+    if key.is_empty() || value.is_empty() || key == value || (key != el && value != el) { return }
+    let by = value == el
+    let code = if by { "Rails/IndexBy" } else { "Rails/IndexWith" }
+    if !ctx.enabled(code) { return }
+    let method = if by { "index_by" } else { "index_with" }
+    let expr = if by { key.clone() } else { value.clone() }
+    let args = if header.start == header.end { "" } else { "|$el|" }
+    let fix = "${ctx.source[c.span.start..c.selector.start]}$method${ctx.source[c.span.end..header.start]}$args${ctx.source[header.end..body.start]}$expr${ctx.source[body.end..b.end]}"
+    let edit_end = if keep_to_h { b.end } else { end }
+    out.push(Diagnostic.edit(code,"Prefer `$method` over `$desc`.",start,end,start,edit_end,fix))
+}

@@ -1,0 +1,790 @@
+namespace sweep
+
+// Shared token, literal, block and call-site helpers for the Performance
+// collection cops. All offsets are zero-based UTF-8 byte offsets with an
+// exclusive end into the original source.
+
+priv const PE_NONE: u64 = 18446744073709551615
+
+priv struct PeModel {
+    sig: Vec<u64>
+    line_starts: Vec<u64>
+}
+
+priv struct PeBlock {
+    open_start: u64
+    open_end: u64
+    close_start: u64
+    close_end: u64
+    open_pos: u64
+    close_pos: u64
+    brace: bool
+    has_params: bool
+    param_from: u64
+    param_to: u64
+    body_from: u64
+    body_to: u64
+    body_start: u64
+    body_end: u64
+}
+
+priv struct PeEdit {
+    start: u64
+    end: u64
+    replacement: str
+    safe: bool = true
+}
+
+priv fn pe_is_trivia(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Whitespace | .Newline | .Comment | .Data | .Eof
+}
+
+priv fn pe_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    starts
+}
+
+priv fn pe_model(ctx: RuleContext) -> PeModel {
+    let sig: Vec<u64> = []
+    let tokens = ctx.syntax.tokens
+    for i in 0..tokens.len() {
+        if !pe_is_trivia(tokens[i].kind) { sig.push(i) }
+    }
+    PeModel { sig, line_starts: pe_line_starts(ctx.source) }
+}
+
+priv fn pe_tok_text(ctx: RuleContext, m: PeModel, pos: u64) -> view str {
+    if pos >= m.sig.len() { return "" }
+    ctx.syntax.tokens[m.sig[pos]].text
+}
+
+priv fn pe_tok_start(ctx: RuleContext, m: PeModel, pos: u64) -> u64 {
+    if pos >= m.sig.len() { return ctx.source.len() }
+    ctx.syntax.tokens[m.sig[pos]].span.start
+}
+
+priv fn pe_tok_end(ctx: RuleContext, m: PeModel, pos: u64) -> u64 {
+    if pos >= m.sig.len() { return ctx.source.len() }
+    ctx.syntax.tokens[m.sig[pos]].span.end
+}
+
+priv fn pe_pos_at_or_after(ctx: RuleContext, m: PeModel, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = m.sig.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let tok = ctx.syntax.tokens[m.sig[mid]]
+        if tok.span.start < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn pe_pos_at(ctx: RuleContext, m: PeModel, offset: u64) -> u64 {
+    let pos = pe_pos_at_or_after(ctx, m, offset)
+    if pos < m.sig.len() && pe_tok_start(ctx, m, pos) == offset { return pos }
+    PE_NONE
+}
+
+priv fn pe_span_sig(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> (u64, u64) {
+    let from = pe_pos_at_or_after(ctx, m, span.start)
+    let to = pe_pos_at_or_after(ctx, m, span.end)
+    (from, to)
+}
+
+priv fn pe_line_for(ctx: RuleContext, m: PeModel, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = m.line_starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.line_starts[mid] <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn pe_line_start(ctx: RuleContext, m: PeModel, offset: u64) -> u64 {
+    let line = pe_line_for(ctx, m, offset)
+    if line == 0 { return 0 }
+    m.line_starts[line - 1]
+}
+
+priv fn pe_line_end_including_newline(ctx: RuleContext, m: PeModel, offset: u64) -> u64 {
+    let line = pe_line_for(ctx, m, offset)
+    if line < m.line_starts.len() { return m.line_starts[line] }
+    ctx.source.len()
+}
+
+priv fn pe_leading_spaces(ctx: RuleContext, m: PeModel, offset: u64) -> str {
+    let at = pe_line_start(ctx, m, offset)
+    let line_end = pe_line_end_including_newline(ctx, m, offset)
+    let stop = at
+    while stop < line_end {
+        let b = ctx.source.byte(stop)
+        if b != ' ' && b != '\t' { break }
+        stop += 1
+    }
+    ctx.source[at..stop].clone()
+}
+
+priv fn pe_slice_sig(ctx: RuleContext, m: PeModel, from: u64, to: u64) -> str {
+    if from >= to || from >= m.sig.len() { return "" }
+    let stop = std.num.min(to, m.sig.len())
+    let start_byte = pe_tok_start(ctx, m, from)
+    let end_byte = pe_tok_end(ctx, m, stop - 1)
+    ctx.source[start_byte..end_byte].clone()
+}
+
+priv fn pe_trim_span(ctx: RuleContext, span: sweep.mainspring.Span) -> str {
+    ctx.source[span.start..span.end].trim().clone()
+}
+
+priv fn pe_match_pair(ctx: RuleContext, m: PeModel, pos: u64, open: str, close: str) -> u64 {
+    if pos >= m.sig.len() || pe_tok_text(ctx, m, pos) != open { return PE_NONE }
+    let depth: u64 = 0
+    let i = pos
+    while i < m.sig.len() {
+        let t = pe_tok_text(ctx, m, i)
+        if t == open { depth += 1 }
+        else if t == close {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    PE_NONE
+}
+
+priv fn pe_call_full_end(call: sweep.mainspring.CallSite) -> u64 {
+    if call.block is .Some(b) { return b.end }
+    call.span.end
+}
+
+priv fn pe_call_is_send_like(call: sweep.mainspring.CallSite) -> bool {
+    call.kind is .Send | .SafeSend
+}
+
+priv fn pe_call_name(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
+    ctx.selector(call).to_owned()
+}
+
+priv fn pe_call_is(ctx: RuleContext, call: sweep.mainspring.CallSite, name: str) -> bool {
+    !(call.kind is .Index) && ctx.selector(call) == name
+}
+
+// Find the call whose complete expression (including an attached block) is
+// exactly the given span.
+priv fn pe_find_call_receiver(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    for i in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.span.start == span.start && pe_call_full_end(c) == span.end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pe_find_call_exact(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    for i in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.span == span { return .Some(i) }
+    }
+    .None
+}
+
+priv fn pe_call_is_block_pass(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    if span.start >= span.end || span.start >= ctx.source.len() { return false }
+    ctx.source.byte(span.start) == '&'
+}
+
+priv fn pe_call_block_pass_arg(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Option<sweep.mainspring.Span> {
+    if call.arguments.is_empty() { return .None }
+    let last = call.arguments[call.arguments.len() - 1]
+    if pe_call_is_block_pass(ctx, last) { return .Some(last) }
+    .None
+}
+
+priv fn pe_block_pass_symbol(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> Option<str> {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from || to - from != 2 { return .None }
+    if pe_tok_text(ctx, m, from) != "&" { return .None }
+    let tok = ctx.syntax.tokens[m.sig[from + 1]]
+    if !(tok.kind is .Symbol) || tok.dynamic { return .None }
+    if tok.span.end != span.end { return .None }
+    .Some(tok.value.clone())
+}
+
+priv fn pe_symbol_literal(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> Option<str> {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from || to - from != 1 { return .None }
+    let tok = ctx.syntax.tokens[m.sig[from]]
+    if !(tok.kind is .Symbol) || tok.dynamic { return .None }
+    if tok.span.start != span.start || tok.span.end != span.end { return .None }
+    .Some(tok.value.clone())
+}
+
+priv fn pe_int_literal(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> Option<i64> {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return .None }
+    let count = to - from
+    let neg = false
+    let idx = from
+    if count == 2 {
+        let sign = pe_tok_text(ctx, m, from)
+        if sign == "-" || sign == "+" {
+            neg = sign == "-"
+            idx = from + 1
+            if pe_tok_end(ctx, m, from) != pe_tok_start(ctx, m, idx) { return .None }
+        } else { return .None }
+    } else if count > 2 { return .None }
+    let tok = ctx.syntax.tokens[m.sig[idx]]
+    if !(tok.kind is .Number) || tok.floating { return .None }
+    let raw = tok.value
+    let value = std.num.parse_i64(raw) ?? return .None
+    if neg {
+        if value == -9223372036854775808 { return .Some(value) }
+        return .Some(-value)
+    }
+    .Some(value)
+}
+
+priv fn pe_is_ident_byte_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn pe_is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn pe_simple_ident(text: str) -> bool {
+    if text.is_empty() { return false }
+    let b = text.byte(0)
+    if !pe_is_ident_byte_start(b) { return false }
+    if std.text.is_ascii_upper(b) { return false }
+    let i: u64 = 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if !pe_is_ident_byte(c) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn pe_constant_path(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> bool {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return false }
+    let i = from
+    let expect_name = true
+    if pe_tok_text(ctx, m, i) == "::" { i += 1 }
+    if i >= to { return false }
+    while i < to {
+        let tok = ctx.syntax.tokens[m.sig[i]]
+        if expect_name {
+            if !(tok.kind is .Identifier) || tok.text.is_empty() ||
+                !std.text.is_ascii_upper(tok.text.byte(0)) { return false }
+            expect_name = false
+            i += 1
+        } else {
+            if pe_tok_text(ctx, m, i) != "::" { return false }
+            expect_name = true
+            i += 1
+        }
+    }
+    !expect_name
+}
+
+priv fn pe_block_info(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> PeBlock {
+    let open_pos = pe_pos_at(ctx, m, span.start)
+    if open_pos == PE_NONE {
+        return PeBlock { open_start: span.start, open_end: span.start, close_start: span.end,
+            close_end: span.end, open_pos: PE_NONE, close_pos: PE_NONE, brace: false,
+            has_params: false, param_from: 0, param_to: 0, body_from: 0, body_to: 0,
+            body_start: span.end, body_end: span.end }
+    }
+    let after = pe_pos_at_or_after(ctx, m, span.end)
+    let close_pos = if after > 0 { after - 1 } else { open_pos }
+    let open_text = pe_tok_text(ctx, m, open_pos)
+    let brace = open_text == "{"
+    let open_start = pe_tok_start(ctx, m, open_pos)
+    let open_end = pe_tok_end(ctx, m, open_pos)
+    let close_start = pe_tok_start(ctx, m, close_pos)
+    let close_end = pe_tok_end(ctx, m, close_pos)
+    let has_params = false
+    let pfrom = open_pos + 1
+    let pto = open_pos + 1
+    let body_from = open_pos + 1
+    let body_to = close_pos
+    let next = open_pos + 1
+    if next < close_pos {
+        let t = pe_tok_text(ctx, m, next)
+        if t == "||" {
+            body_from = next + 1
+        } else if t == "|" {
+            let j = next + 1
+            let found = false
+            while j < close_pos {
+                if pe_tok_text(ctx, m, j) == "|" { found = true; break }
+                j += 1
+            }
+            if found {
+                has_params = true
+                pfrom = next + 1
+                pto = j
+                body_from = j + 1
+            }
+        }
+    }
+    let bs = close_start
+    let be = close_start
+    if body_from < body_to {
+        bs = pe_tok_start(ctx, m, body_from)
+        be = pe_tok_end(ctx, m, body_to - 1)
+    }
+    PeBlock { open_start, open_end, close_start, close_end, open_pos, close_pos, brace,
+        has_params, param_from: pfrom, param_to: pto, body_from, body_to,
+        body_start: bs, body_end: be }
+}
+
+priv fn pe_block_params(ctx: RuleContext, m: PeModel, b: PeBlock) -> Vec<str> {
+    let out: Vec<str> = []
+    if !b.has_params || b.param_from >= b.param_to { return out }
+    let depth: u64 = 0
+    let start = b.param_from
+    let i = b.param_from
+    while i < b.param_to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if t == "," && depth == 0 {
+            if i > start {
+                out.push(pe_slice_sig(ctx, m, start, i).trim().clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < b.param_to {
+        out.push(pe_slice_sig(ctx, m, start, b.param_to).trim().clone())
+    }
+    out
+}
+
+priv fn pe_body_site_for_block(ctx: RuleContext, block_span: sweep.mainspring.Span) -> Option<u64> {
+    for i in 0..ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.opener.start == block_span.start { return .Some(i) }
+    }
+    .None
+}
+
+// The block body when it is exactly one plain expression without modifiers.
+priv fn pe_block_single_expr(ctx: RuleContext, block_span: sweep.mainspring.Span) -> Option<sweep.mainspring.Span> {
+    let .Some(site_idx) = pe_body_site_for_block(ctx, block_span) else { return .None }
+    let body = ctx.syntax.bodies[site_idx]
+    if body.statements.len() != 1 { return .None }
+    let st = body.statements[0]
+    if st.span.start != st.expression.start || st.span.end != st.expression.end { return .None }
+    .Some(st.expression)
+}
+
+priv fn pe_literal_kind(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> str {
+    let tokens = ctx.syntax.tokens
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return "other" }
+    if to == from + 1 {
+        let tok = tokens[m.sig[from]]
+        if tok.kind is .String {
+            let text = tok.text
+            if text.starts_with("%w") || text.starts_with("%W") ||
+                text.starts_with("%i") || text.starts_with("%I") { return "array" }
+            if text.starts_with("%r") || text.starts_with("%x") { return "other" }
+            if text.starts_with("%s") {
+                if tok.dynamic { return "other" }
+                return "sym"
+            }
+            if text.starts_with("%") {
+                if tok.dynamic { return "dstr" }
+                return "str"
+            }
+            if tok.dynamic { return "dstr" }
+            return "str"
+        }
+        if tok.kind is .Symbol {
+            if tok.dynamic { return "dsym" }
+            return "sym"
+        }
+        if tok.kind is .Number {
+            if tok.floating { return "float" }
+            return "int"
+        }
+        if tok.text == "true" || tok.text == "false" { return "bool" }
+        if tok.text == "nil" { return "nil" }
+        return "other"
+    }
+    let first = pe_tok_text(ctx, m, from)
+    if first == "[" {
+        let close = pe_match_pair(ctx, m, from, "[", "]")
+        if close != PE_NONE && close == to - 1 { return "array" }
+    }
+    if first == "{" {
+        let close = pe_match_pair(ctx, m, from, "{", "}")
+        if close != PE_NONE && close == to - 1 { return "hash" }
+    }
+    // Adjacent string literals.
+    let all_str = true
+    let any_dynamic = false
+    let i = from
+    while i < to {
+        let tok = tokens[m.sig[i]]
+        if !(tok.kind is .String) { all_str = false; break }
+        if tok.dynamic { any_dynamic = true }
+        i += 1
+    }
+    if all_str {
+        if any_dynamic { return "dstr" }
+        return "str"
+    }
+    "other"
+}
+
+priv fn pe_percent_words(text: str) -> u64 {
+    if text.len() < 3 { return 0 }
+    let at: u64 = 1
+    let first = text.byte(at)
+    if std.text.is_ascii_alpha(first) { at += 1 }
+    if at >= text.len() { return 0 }
+    let open = text.byte(at)
+    let close: u8 = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        _ => open,
+    }
+    at += 1
+    let end = if text.len() > at && text.byte(text.len() - 1) == close { text.len() - 1 } else { text.len() }
+    let count: u64 = 0
+    let in_word = false
+    let i = at
+    while i < end {
+        let b = text.byte(i)
+        if b == '\\' {
+            in_word = true
+            i += 2
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn pe_literal_element_count(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> u64 {
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind != "array" && kind != "hash" { return 0 }
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return 0 }
+    let tokens = ctx.syntax.tokens
+    if to == from + 1 && tokens[m.sig[from]].kind is .String {
+        return pe_percent_words(tokens[m.sig[from]].text)
+    }
+    let open = pe_tok_text(ctx, m, from)
+    let close = if open == "[" { "]" } else { "}" }
+    if to - from < 2 || pe_tok_text(ctx, m, to - 1) != close { return 0 }
+    if to - from == 2 { return 0 }
+    let depth: u64 = 0
+    let count: u64 = 1
+    let i = from + 1
+    while i < to - 1 {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if t == "," && depth == 0 {
+            if i + 1 < to - 1 { count += 1 }
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn pe_literal_has_splat(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span, double: bool) -> bool {
+    let kind = pe_literal_kind(ctx, m, span)
+    if kind != "array" && kind != "hash" { return false }
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from + 1 { return false }
+    let tokens = ctx.syntax.tokens
+    if to == from + 1 && tokens[m.sig[from]].kind is .String { return false }
+    let open = pe_tok_text(ctx, m, from)
+    let close = if open == "[" { "]" } else { "}" }
+    if to - from < 2 || pe_tok_text(ctx, m, to - 1) != close { return false }
+    let depth: u64 = 0
+    let i = from + 1
+    while i < to - 1 {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            let want = if double { "**" } else { "*" }
+            if t == want {
+                let prev = pe_tok_text(ctx, m, i - 1)
+                if prev == "[" || prev == "{" || prev == "," { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+
+priv fn pe_hash_pair_is_label(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> bool {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return false }
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if t == "=>" { return false }
+            if t == ":" && i > from {
+                let prev_tok = ctx.syntax.tokens[m.sig[i - 1]]
+                let colon_tok = ctx.syntax.tokens[m.sig[i]]
+                if (prev_tok.kind is .Identifier | .Keyword | .String) &&
+                    prev_tok.span.end == colon_tok.span.start { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn pe_is_hash_pair_span(ctx: RuleContext, m: PeModel, span: sweep.mainspring.Span) -> bool {
+    let (from, to) = pe_span_sig(ctx, m, span)
+    if to <= from { return false }
+    if pe_tok_text(ctx, m, from) == "**" { return true }
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = pe_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            if t == "=>" { return true }
+            if t == ":" && i > from {
+                let prev = ctx.syntax.tokens[m.sig[i - 1]]
+                let tok = ctx.syntax.tokens[m.sig[i]]
+                if (prev.kind is .Identifier | .Keyword | .String) &&
+                    prev.span.end == tok.span.start { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Ruby implicit keyword arguments are recorded as one span per pair by the
+// parser. They are a single argument node in the AST.
+priv fn pe_logical_arg_count(ctx: RuleContext, call: sweep.mainspring.CallSite) -> u64 {
+    let n = call.arguments.len()
+    if n == 0 { return 0 }
+    let m = pe_model(ctx)
+    let i: u64 = 0
+    while i < n {
+        if pe_is_hash_pair_span(ctx, m, call.arguments[i]) { return i + 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn pe_first_argument_span(ctx: RuleContext, call: sweep.mainspring.CallSite) -> Option<sweep.mainspring.Span> {
+    if call.arguments.is_empty() { return .None }
+    let m = pe_model(ctx)
+    let first = call.arguments[0]
+    if pe_is_hash_pair_span(ctx, m, first) {
+        let last = call.arguments[call.arguments.len() - 1]
+        return .Some(sweep.mainspring.Span { start: first.start, end: last.end })
+    }
+    .Some(first)
+}
+
+priv fn pe_block_has_statements(ctx: RuleContext, block_span: sweep.mainspring.Span) -> bool {
+    let .Some(site_idx) = pe_body_site_for_block(ctx, block_span) else { return false }
+    !ctx.syntax.bodies[site_idx].statements.is_empty()
+}
+
+priv fn pe_extend_left_whitespace(ctx: RuleContext, offset: u64) -> u64 {
+    let at = offset
+    while at > 0 {
+        let b = ctx.source.byte(at - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { at -= 1 } else { break }
+    }
+    at
+}
+
+priv fn pe_diag(code: str, message: str, start: u64, end: u64) -> Diagnostic {
+    Diagnostic.new(code, message, start, end)
+}
+
+priv fn pe_fix(code: str, message: str, start: u64, end: u64, replacement: str) -> Diagnostic {
+    Diagnostic.fix(code, message, start, end, replacement)
+}
+
+priv fn pe_unsafe_fix(code: str, message: str, start: u64, end: u64, replacement: str) -> Diagnostic {
+    Diagnostic.unsafe_fix(code, message, start, end, replacement)
+}
+
+priv fn pe_edit(code: str, message: str, start: u64, end: u64,
+                edit_start: u64, edit_end: u64, replacement: str, safe: bool) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone(), safe })
+    d
+}
+
+priv fn pe_seed(start: u64, end: u64, replacement: str, safe: bool) -> PeEdit {
+    PeEdit { start, end, replacement: replacement.clone(), safe }
+}
+
+priv fn pe_combine(ctx: RuleContext, code: str, message: str, off_start: u64, off_end: u64,
+                   edits: Vec<PeEdit>) -> Diagnostic {
+    if edits.is_empty() { return Diagnostic.new(code, message, off_start, off_end) }
+    let sorted: Vec<PeEdit> = []
+    for e in edits {
+        sorted.push(PeEdit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: e.safe })
+    }
+    let n = sorted.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = PeEdit { start: sorted[i].start, end: sorted[i].end,
+            replacement: sorted[i].replacement.clone(), safe: sorted[i].safe }
+        let j = i
+        while j > 0 {
+            let a = sorted[j - 1]
+            if a.start > cur.start || (a.start == cur.start && a.end > cur.end) {
+                let pa = sorted[j - 1]
+                sorted[j] = PeEdit { start: pa.start, end: pa.end, replacement: pa.replacement.clone(), safe: pa.safe }
+                j -= 1
+            } else { break }
+        }
+        sorted[j] = cur
+        i += 1
+    }
+    let min_start = sorted[0].start
+    let max_end = sorted[n - 1].end
+    let safe = true
+    for e in sorted { if !e.safe { safe = false } }
+    let text = ""
+    let cur = min_start
+    for e in sorted {
+        if e.start < cur && e.end <= cur { continue }
+        if e.start > cur { text.push(ctx.source[cur..e.start]) }
+        text.push(e.replacement)
+        if e.end > cur { cur = e.end }
+    }
+    if max_end > cur { text.push(ctx.source[cur..max_end]) }
+    let d = Diagnostic.new(code, message, off_start, off_end)
+    d.edit = .Some(Edit { start: min_start, end: max_end, replacement: text.clone(), safe })
+    d
+}
+
+priv fn pe_sort_diags(mut v: Vec<Diagnostic>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a = v[j - 1]
+            let b = v[j]
+            let swap = a.start > b.start || (a.start == b.start && a.end > b.end) ||
+                (a.start == b.start && a.end == b.end && a.message > b.message)
+            if swap {
+                v.swap(j - 1, j)
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+}
+
+priv fn pe_target_version(ctx: RuleContext) -> u64 {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "3.4")
+    let parts = raw.split(".")
+    if parts.len() < 2 { return 30400 }
+    let major = std.num.parse_u64(parts[0]) ?? 3
+    let minor = std.num.parse_u64(parts[1]) ?? 4
+    major * 10000 + minor * 100
+}
+
+// Local variable names assigned anywhere at or before an offset in a rough
+// scope scan. Used only to distinguish parser lvars from receiverless sends.
+priv fn pe_known_locals(ctx: RuleContext, m: PeModel, before: u64) -> Set<str> {
+    let locals: Set<str> = Set.new()
+    let tokens = ctx.syntax.tokens
+    let limit = pe_pos_at_or_after(ctx, m, before)
+    let i: u64 = 0
+    while i < limit {
+        let raw = m.sig[i]
+        let tok = tokens[raw]
+        if tok.kind is .Identifier && !tok.text.is_empty() &&
+            !std.text.is_ascii_upper(tok.text.byte(0)) {
+            if i + 1 < limit && pe_tok_text(ctx, m, i + 1) == "=" {
+                let _ = locals.insert(tok.text.clone())
+            }
+        }
+        if tok.kind is .Identifier && i + 2 < limit &&
+            pe_tok_text(ctx, m, i + 1) == "," && pe_tok_text(ctx, m, i + 2) == "=" {
+            let _ = locals.insert(tok.text.clone())
+        }
+        i += 1
+    }
+    // Block parameters visible before the offset.
+    for b in ctx.syntax.bodies {
+        if b.opener.start >= before { continue }
+        let close_end = ctx.syntax.body_end(b.primary).start
+        if close_end <= before { continue }
+        // Parameters appear between the opener and the body header.
+        let idx = pe_pos_at_or_after(ctx, m, b.opener.end)
+        if idx < m.sig.len() && pe_tok_text(ctx, m, idx) == "|" {
+            idx += 1
+            while idx < m.sig.len() && pe_tok_text(ctx, m, idx) != "|" {
+                if tokens[m.sig[idx]].kind is .Identifier {
+                    let _ = locals.insert(tokens[m.sig[idx]].text.clone())
+                }
+                idx += 1
+            }
+        }
+    }
+    // Method parameters.
+    for d in ctx.syntax.definitions {
+        if d.kind is .Method {
+            let .Some(ps) = d.parameters else { continue }
+            if ps.start > before { continue }
+            let (from, to) = pe_span_sig(ctx, m, ps)
+            let j = from
+            while j < to {
+                let tok = tokens[m.sig[j]]
+                if tok.kind is .Identifier && !std.text.is_ascii_upper(tok.text.byte(0)) {
+                    let _ = locals.insert(tok.text.clone())
+                }
+                j += 1
+            }
+        }
+    }
+    locals
+}
+
+priv fn pe_is_lvar_name(ctx: RuleContext, m: PeModel, name: str, before: u64) -> bool {
+    if pe_known_locals(ctx, m, before).contains(name) { return true }
+    false
+}

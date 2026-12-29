@@ -1,0 +1,903 @@
+namespace sweep
+
+// ---------- shared expression scanners ----------
+
+priv fn alignment_binary_cross_text(text: str) -> bool {
+    match text {
+        "&&" | "||" | "and" | "or" | "+" | "-" | "*" | "/" | "%" | "**"
+        | "==" | "!=" | "===" | "=~" | "!~" | "<" | ">" | "<=" | ">=" | "<=>"
+        | "<<" | ">>" | "&" | "|" | "^" | ".." | "..." => true,
+        _ => false,
+    }
+}
+
+priv fn alignment_boundary_keyword(text: str) -> bool {
+    match text {
+        "if" | "unless" | "while" | "until" | "for" | "case" | "when" | "in"
+        | "else" | "elsif" | "do" | "then" | "begin" | "rescue" | "ensure"
+        | "return" | "break" | "next" | "redo" | "retry" | "yield" | "class"
+        | "module" | "def" | "end" | "and" | "or" => true,
+        _ => false,
+    }
+}
+
+priv fn alignment_op_precedence(text: str) -> u64 {
+    match text {
+        "and" | "or" => 1,
+        "||" => 2,
+        "&&" => 3,
+        ".." | "..." => 4,
+        "==" | "!=" | "===" | "=~" | "!~" | "<" | ">" | "<=" | ">=" | "<=>" => 5,
+        "|" => 6,
+        "^" => 7,
+        "&" => 8,
+        "<<" | ">>" => 9,
+        "+" | "-" => 10,
+        "*" | "/" | "%" => 11,
+        "**" => 12,
+        _ => 0,
+    }
+}
+
+// Scan backwards across binary operators and receiver chains to find the start
+// of the whole lhs/expression ending at end_sig. Operators looser than
+// `min_prec` belong to an outer expression and stop the scan.
+priv fn alignment_expr_start_all(ctx: RuleContext, model: alignment_Model,
+                                  container: u64, end_sig: u64, min_prec: u64) -> u64 {
+    let s = alignment_atom_start(ctx, model, container, end_sig)
+    let guard: u64 = 0
+    while guard < 256 {
+        guard += 1
+        if s == 0 { break }
+        let j = s
+        let prev: u64 = alignment_none()
+        let prev_direct: u64 = alignment_none()
+        let crossed_newline: u64 = alignment_none()
+        while j > 0 {
+            j -= 1
+            if model.sig[j].kind is .Newline {
+                if crossed_newline == alignment_none() { crossed_newline = j }
+                continue
+            }
+            prev_direct = j
+            let child_close = alignment_block_closing_at(model, j)
+            if child_close != alignment_none() && model.blocks[child_close].parent == container {
+                prev = model.blocks[child_close].open_sig
+            } else {
+                prev = j
+            }
+            break
+        }
+        if prev == alignment_none() { break }
+        if crossed_newline != alignment_none() {
+            if !alignment_newline_continues_at(ctx, model.sig, crossed_newline) { break }
+        }
+        let pt = alignment_text(ctx, model, prev)
+        // Adjacent string literals concatenate into one value.
+        if model.sig[s].kind is .String && model.sig[prev].kind is .String {
+            s = prev
+            continue
+        }
+        if pt == "." || pt == "&." || pt == "::" {
+            if pt == "::" && alignment_colon2_is_rooted(ctx, model, prev) {
+                s = prev
+                break
+            }
+            let r = alignment_prev_code(model, prev)
+            if r == alignment_none() { break }
+            s = alignment_atom_start(ctx, model, container, r)
+            continue
+        }
+        if pt == "!" || pt == "~" || pt == "not" {
+            s = prev
+            continue
+        }
+        if pt == "-" || pt == "+" {
+            let r = alignment_prev_code(model, prev)
+            if r == alignment_none() || !alignment_token_ends_expr(ctx, model, r) {
+                s = prev
+                continue
+            }
+        }
+        // Word logical operators bind more loosely than assignment.
+        if min_prec == 1 && alignment_assignment_op(pt) {
+            let lhs = alignment_prev_code(model, prev)
+            if lhs == alignment_none() { break }
+            s = alignment_atom_start(ctx, model, container, lhs)
+            continue
+        }
+        if alignment_binary_cross_text(pt) {
+            if alignment_op_precedence(pt) < min_prec { break }
+            let r = alignment_prev_code(model, prev)
+            if r == alignment_none() { break }
+            s = alignment_atom_start(ctx, model, container, r)
+            continue
+        }
+        let open_block = alignment_block_opening_at(model, s)
+        if open_block != alignment_none() && model.blocks[open_block].parent == container {
+            let okind = model.blocks[open_block].kind
+            if okind is .Bracket | .Paren {
+                let prevtok = model.sig[prev_direct]
+                let adjacent = prevtok.end == model.sig[s].start
+                let dpt = alignment_text(ctx, model, prev_direct)
+                if adjacent && (prevtok.kind is .Identifier || dpt == ")" || dpt == "]" || dpt == "}"
+                    || dpt == "yield" || dpt == "super" || dpt == "defined?") {
+                    s = alignment_atom_start(ctx, model, container, prev_direct)
+                    continue
+                }
+                let prevtok2 = model.sig[prev]
+                let adjacent2 = prevtok2.end == model.sig[s].start
+                if adjacent2 && (prevtok2.kind is .Identifier || pt == ")" || pt == "]" || pt == "}"
+                    || pt == "yield" || pt == "super" || pt == "defined?") {
+                    s = alignment_atom_start(ctx, model, container, prev)
+                    continue
+                }
+            } else if okind is .BraceBlock | .DoBlock {
+                if !(model.sig[prev].kind is .Newline) && !alignment_is_operator_text(pt)
+                    && pt != "return" && pt != "if" && pt != "unless" {
+                    s = alignment_atom_start(ctx, model, container, prev)
+                    continue
+                }
+            }
+        }
+        break
+    }
+    s
+}
+
+// Scan backwards for an assignment operator whose right-hand-side begins at or
+// before from_sig within the same statement at this container level.
+priv fn alignment_find_assignment_back(ctx: RuleContext, model: alignment_Model,
+                                        container: u64, from_sig: u64) -> Option<(u64, u64)> {
+    let j = from_sig
+    let guard: u64 = 0
+    while guard < 256 {
+        guard += 1
+        if j == 0 { break }
+        let p = j
+        let prev: u64 = alignment_none()
+        let crossed_newline: u64 = alignment_none()
+        while p > 0 {
+            p -= 1
+            if model.sig[p].kind is .Newline {
+                if crossed_newline == alignment_none() { crossed_newline = p }
+                continue
+            }
+            let child_close = alignment_block_closing_at(model, p)
+            if child_close != alignment_none() && model.blocks[child_close].parent == container {
+                prev = model.blocks[child_close].open_sig
+            } else {
+                prev = p
+            }
+            break
+        }
+        if prev == alignment_none() { break }
+        if crossed_newline != alignment_none() {
+            if !alignment_newline_continues_at(ctx, model.sig, crossed_newline) { break }
+        }
+        let pt = alignment_text(ctx, model, prev)
+        if alignment_assignment_op(pt) {
+            let rhs = alignment_next_code(model, prev + 1)
+            if rhs < model.sig.len() { return .Some((prev, rhs)) }
+            return .None
+        }
+        if pt == ";" || pt == "(" || pt == "[" || pt == "{" || pt == "," || pt == "=>"
+            || pt == "?" || pt == ":" || alignment_boundary_keyword(pt) {
+            break
+        }
+        let open_block = alignment_block_opening_at(model, prev)
+        if open_block != alignment_none() && model.blocks[open_block].parent == container {
+            let okind = model.blocks[open_block].kind
+            if okind is .Paren | .Bracket | .HashBrace | .BraceBlock {
+                break
+            }
+        }
+        j = prev
+        // If prev was a child block open, continue before the block's open.
+        if open_block != alignment_none() {
+            j = open_block
+        }
+    }
+    .None
+}
+
+priv fn alignment_inside_parens(model: alignment_Model, sig_index: u64) -> bool {
+    let b = alignment_block_containing(model, sig_index)
+    let guard: u64 = 0
+    while b != 0 && guard < 64 {
+        guard += 1
+        if model.blocks[b].kind is .Paren { return true }
+        b = model.blocks[b].parent
+    }
+    false
+}
+
+@derive(Copy)
+priv struct alignment_KwCtx {
+    exists: bool
+    kw_sig: u64
+    cond_start_sig: u64
+    cond_end_sig: u64 // exclusive sig index
+    postfix: bool
+}
+
+priv fn alignment_scan_modifier_kw(ctx: RuleContext, model: alignment_Model,
+                                    from_sig: u64, expr_start_sig: u64,
+                                    expr_end_sig: u64) -> alignment_KwCtx {
+    let j = from_sig
+    let guard: u64 = 0
+    while j > 0 && guard < 512 {
+        guard += 1
+        let p = alignment_prev_code(model, j)
+        if p == alignment_none() { break }
+        let k = j
+        while k > p + 1 {
+            k -= 1
+            if model.sig[k].kind is .Newline {
+                if !alignment_newline_continues_at(ctx, model.sig, k) {
+                    return alignment_KwCtx { exists: false, kw_sig: 0, cond_start_sig: 0, cond_end_sig: 0, postfix: false }
+                }
+            }
+        }
+        let text = alignment_text(ctx, model, p)
+        if (text == "if" || text == "unless" || text == "while" || text == "until") {
+            let cs = alignment_next_code(model, p + 1)
+            if cs < model.sig.len() && cs <= expr_start_sig {
+                return alignment_KwCtx {
+                    exists: true, kw_sig: p,
+                    cond_start_sig: cs, cond_end_sig: expr_end_sig, postfix: true,
+                }
+            }
+        }
+        if text == "return" {
+            let cs = alignment_next_code(model, p + 1)
+            if cs < model.sig.len() && cs <= expr_start_sig {
+                return alignment_KwCtx {
+                    exists: true, kw_sig: p,
+                    cond_start_sig: cs, cond_end_sig: expr_end_sig, postfix: false,
+                }
+            }
+        }
+        if text == ";" || text == "do" || text == "then" || text == "begin" { break }
+        if alignment_boundary_keyword(text) && text != "return" && text != "break"
+            && text != "next" && text != "yield" {
+            break
+        }
+        j = p
+    }
+    alignment_KwCtx { exists: false, kw_sig: 0, cond_start_sig: 0, cond_end_sig: 0, postfix: false }
+}
+
+priv fn alignment_find_kw_context(ctx: RuleContext, model: alignment_Model,
+                                   container: u64, expr_start_sig: u64,
+                                   expr_end_sig: u64) -> alignment_KwCtx {
+    // Walk enclosing blocks looking for an If/Unless/While/Until/For whose
+    // condition/collection contains the expression.
+    let b = container
+    let guard: u64 = 0
+    while b != 0 && guard < 64 {
+        guard += 1
+        let kind = model.blocks[b].kind
+        if kind is .If | .Unless | .While | .Until | .For {
+            let segs = model.blocks[b].segments.len()
+            for s in 0..segs {
+                let seg = model.blocks[b].segments[s]
+                let is_header = if s == 0 { true } else { seg.kind is .Elsif }
+                if !is_header { continue }
+                if seg.header_pending { continue }
+                if seg.body_start == 0 { continue }
+                let term = seg.body_start - 1
+                let header_kw = if s == 0 { model.blocks[b].open_sig } else { seg.kw_sig }
+                let kw_text = alignment_text(ctx, model, header_kw)
+                if kind is .For && s == 0 {
+                    // collection is after `in`
+                    let in_sig = alignment_find_token_in(ctx, model, header_kw + 1, term, "in")
+                    if in_sig == alignment_none() { continue }
+                    let cs = alignment_next_code(model, in_sig + 1)
+                    if cs < term && cs <= expr_start_sig && expr_end_sig <= term {
+                        return alignment_KwCtx {
+                            exists: true, kw_sig: header_kw,
+                            cond_start_sig: cs, cond_end_sig: term, postfix: false,
+                        }
+                    }
+                } else if kind is .For {
+                    continue
+                } else {
+                    let cs = alignment_next_code(model, header_kw + 1)
+                    if cs < term && cs <= expr_start_sig && expr_end_sig <= term {
+                        let _ = kw_text
+                        return alignment_KwCtx {
+                            exists: true, kw_sig: header_kw,
+                            cond_start_sig: cs, cond_end_sig: term, postfix: false,
+                        }
+                    }
+                }
+            }
+        }
+        b = model.blocks[b].parent
+    }
+    // Postfix conditionals (`return if a || b`) and `return a || b` are not
+    // parsed as blocks. An expression in a block body still sees a modifier
+    // keyword enclosing the block call.
+    let direct = alignment_scan_modifier_kw(ctx, model, expr_start_sig, expr_start_sig, expr_end_sig)
+    if direct.exists { return direct }
+    let b2 = container
+    let guard_b: u64 = 0
+    while b2 != 0 && guard_b < 64 {
+        guard_b += 1
+        let kind2 = model.blocks[b2].kind
+        if kind2 is .DoBlock | .BraceBlock {
+            let via_block = alignment_scan_modifier_kw(ctx, model,
+                model.blocks[b2].open_sig, expr_start_sig, expr_end_sig)
+            if via_block.exists { return via_block }
+        }
+        b2 = model.blocks[b2].parent
+    }
+    alignment_KwCtx { exists: false, kw_sig: 0, cond_start_sig: 0, cond_end_sig: 0, postfix: false }
+}
+
+priv fn alignment_find_token_in(ctx: RuleContext, model: alignment_Model,
+                                 lo: u64, hi: u64, text: str) -> u64 {
+    let i = lo
+    while i < hi && i < model.sig.len() {
+        if alignment_is(ctx, model, i, text) { return i }
+        i += 1
+    }
+    alignment_none()
+}
+
+priv fn alignment_kw_message_tail(ctx: RuleContext, model: alignment_Model, kw_sig: u64) -> str {
+    let keyword = alignment_text(ctx, model, kw_sig)
+    let kind = if keyword == "for" { "collection" } else { "condition" }
+    let article = if keyword.starts_with("i") || keyword.starts_with("u") { "an" } else { "a" }
+    "a $kind in $article `$keyword` statement"
+}
+
+// Command-call argument context (for aligned operation indentation).
+priv fn alignment_in_command_args(ctx: RuleContext, model: alignment_Model,
+                                   expr_start_sig: u64) -> bool {
+    let prev = alignment_prev_code(model, expr_start_sig)
+    if prev == alignment_none() { return false }
+    if model.sig[prev].kind is .Identifier {
+        return model.sig[prev].line == model.sig[expr_start_sig].line
+    }
+    if !alignment_is(ctx, model, prev, ",") { return false }
+    let pos = prev
+    // A preceding argument can itself start on a continuation line.
+    while pos > 0 {
+        if model.sig[pos - 1].kind is .Newline {
+            let comma = alignment_prev_code(model, pos)
+            if comma == alignment_none() || !alignment_is(ctx, model, comma, ",") { break }
+            pos = comma
+            continue
+        }
+        pos -= 1
+        if alignment_is(ctx, model, pos, "[") || alignment_is(ctx, model, pos, "{") { return false }
+    }
+    model.sig[pos].kind is .Identifier
+}
+
+// ---------- MultilineOperationIndentation ----------
+
+// Binary sends can receive an operation directly or inside an array.
+priv fn alignment_operation_argument(ctx: RuleContext, model: alignment_Model,
+                                      container: u64, lhs: u64) -> bool {
+    if alignment_in_command_args(ctx, model, lhs) { return true }
+    let start = lhs
+    let parent = container
+    loop {
+        let prev = alignment_prev_code(model, start)
+        if prev != alignment_none() && model.sig[prev].line == model.sig[start].line {
+            let op = alignment_text(ctx, model, prev)
+            if alignment_op_precedence(op) >= 5 { return true }
+        }
+        if parent == 0 || !(model.blocks[parent].kind is .Bracket) { break }
+        start = model.blocks[parent].open_sig
+        parent = model.blocks[parent].parent
+    }
+    false
+}
+
+priv fn alignment_rhs_operand_end(ctx: RuleContext, model: alignment_Model,
+                                   container: u64, rhs_start: u64) -> u64 {
+    let n = model.sig.len()
+    let i = rhs_start
+    let last = rhs_start
+    let op = alignment_prev_code(model, rhs_start)
+    let precedence = if op == alignment_none() { 0 } else { alignment_op_precedence(alignment_text(ctx, model, op)) }
+    while i < n {
+        if model.sig[i].kind is .Newline {
+            if alignment_newline_continues_at(ctx, model.sig, i) { i += 1; continue }
+            break
+        }
+        let text = alignment_text(ctx, model, i)
+        if i > rhs_start && (alignment_is(ctx, model, i - 1, ".") || alignment_is(ctx, model, i - 1, "&.")) {
+            last = i
+            i += 1
+            continue
+        }
+        if text == "do" {
+            // A command surrounding the operation can own this block.
+            for call in ctx.syntax.calls {
+                if call.span.start != model.sig[rhs_start].start { continue }
+                if call.block is .Some(span) {
+                    if span.start == model.sig[i].start {
+                        let block = alignment_block_opening_at(model, i)
+                        if block != alignment_none() && model.blocks[block].close_sig < n {
+                            return model.blocks[block].close_sig
+                        }
+                    }
+                }
+            }
+            break
+        }
+        if i == rhs_start && text == "begin" {
+            let block = alignment_block_opening_at(model, i)
+            if block != alignment_none() && model.blocks[block].close_sig < n {
+                return model.blocks[block].close_sig
+            }
+        }
+        let command = model.sig[rhs_start].kind is .Identifier && rhs_start + 1 < n
+            && model.sig[rhs_start].end < model.sig[rhs_start + 1].start
+            && alignment_token_ends_expr(ctx, model, rhs_start + 1)
+        if (text == "," && !command) || text == ";" || text == "?" || text == ":"
+            || text == "else" || text == "elsif" || text == "when" || text == "in"
+            || text == "rescue" || text == "ensure" || text == "then" || text == "do"
+            || text == "end" {
+            break
+        }
+        if i > rhs_start && alignment_binary_cross_text(text) && alignment_op_precedence(text) <= precedence { break }
+        if alignment_assignment_op(text) && precedence != 1 { break }
+        if alignment_boundary_keyword(text) { break }
+        let child = alignment_block_opening_at(model, i)
+        if child != alignment_none() && model.blocks[child].parent == container {
+            let close = model.blocks[child].close_sig
+            if close < n {
+                last = close
+                i = close + 1
+                continue
+            }
+        }
+        last = i
+        i += 1
+    }
+    last
+}
+
+priv fn check_alignment_multiline_operation(ctx: RuleContext, model: alignment_Model,
+                                             mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineOperationIndentation") { return }
+    let style = ctx.option("Layout/MultilineOperationIndentation", "EnforcedStyle", "aligned")
+    let width = alignment_width_option(ctx, "Layout/MultilineOperationIndentation")
+    let default_width = ctx.number("Layout/IndentationWidth", "Width", 2)
+    let n = model.sig.len()
+    for i in 0..n {
+        let text = alignment_text(ctx, model, i)
+        let logical = text == "&&" || text == "||" || text == "and" || text == "or"
+        let binary = alignment_binary_cross_text(text)
+            && text != ".." && text != "..."
+        if !(logical || binary) { continue }
+        if alignment_in_alias_line(ctx, model, i) { continue }
+        if alignment_is_block_param_pipe(ctx, model, i) { continue }
+        let lhs_end = alignment_prev_code(model, i)
+        if lhs_end == alignment_none() { continue }
+        // A binary operator needs a left operand atom, not an opener/keyword.
+        let lhs_tok = model.sig[lhs_end]
+        let lhs_text = alignment_text(ctx, model, lhs_end)
+        let lhs_ok = lhs_tok.kind is .Identifier | .Number | .String | .Symbol
+            || lhs_text == ")" || lhs_text == "]" || lhs_text == "}"
+            || lhs_text == "true" || lhs_text == "false" || lhs_text == "nil"
+            || lhs_text == "self"
+        if !lhs_ok { continue }
+        let rhs_start = alignment_next_code(model, i + 1)
+        if rhs_start >= n { continue }
+        if !alignment_begins_line(ctx.source, model.starts, model.sig[rhs_start].start) { continue }
+        // `a *b`/`a &b` are splat/block args, not binary operations.
+        if (text == "*" || text == "**" || text == "&")
+            && model.sig[i].end == model.sig[rhs_start].start { continue }
+        let container = alignment_block_containing(model, i)
+
+        if text == "|" && container != 0 && model.blocks[container].kind is .DoBlock | .BraceBlock {
+            if alignment_after_block_params_at(ctx, model.sig, model.blocks[container].open_sig) == i + 1 { continue }
+        }
+        if alignment_inside_parens(model, i) { continue }
+        let lhs_start = alignment_expr_start_all(ctx, model, container, lhs_end,
+            alignment_op_precedence(text))
+        let rhs_end = alignment_rhs_operand_end(ctx, model, container, rhs_start)
+        let kw = alignment_find_kw_context(ctx, model, container, lhs_start, rhs_end + 1)
+        let assign = if text == "and" || text == "or" {
+            Option<(u64, u64)>.None
+        } else {
+            alignment_find_assignment_back(ctx, model, container, lhs_start)
+        }
+        let assignment_exists = assign.is_some()
+        let assignment_begins_line = if assign is .Some(a) {
+            let (op, rhs) = a
+            alignment_begins_line(ctx.source, model.starts, model.sig[rhs].start)
+                && model.sig[rhs].line > model.sig[op].line
+        } else { false }
+        let should_align = false
+        if assignment_begins_line {
+            should_align = true
+        } else if style == "aligned" {
+            if kw.exists || assignment_exists {
+                should_align = true
+            } else if alignment_operation_argument(ctx, model, container, lhs_start) {
+                should_align = true
+            }
+        }
+        let lhs_line_indent = alignment_line_indent_width(ctx.source, model.starts,
+            model.sig[lhs_start].line)
+        let correct_ind: u64 = if kw.exists && (!kw.postfix || alignment_is(ctx, model, kw.kw_sig, "while")
+            || alignment_is(ctx, model, kw.kw_sig, "until")) { width + default_width } else { width }
+        let rhs_col = model.sig[rhs_start].col
+        let correct_col: u64 = if should_align {
+            model.sig[lhs_start].col
+        } else {
+            lhs_line_indent + correct_ind
+        }
+        if correct_col == rhs_col { continue }
+        let what: str = if kw.exists {
+            alignment_kw_message_tail(ctx, model, kw.kw_sig)
+        } else if assignment_exists {
+            "an expression in an assignment"
+        } else {
+            "an expression"
+        };
+        let msg = if should_align {
+            "Align the operands of $what spanning multiple lines."
+        } else {
+            let used = rhs_col.to_i64() - lhs_line_indent.to_i64()
+            "Use $correct_ind (not $used) spaces for indenting $what spanning multiple lines."
+        };
+        let span = sweep.mainspring.Span {
+            start: model.sig[rhs_start].start, end: model.sig[rhs_end].end,
+        };
+        let delta = alignment_i64_delta(correct_col, rhs_col)
+        let d = Diagnostic.new("Layout/MultilineOperationIndentation", msg, span.start, span.end)
+        out.push(alignment_shift(ctx, model, move d, span.start, span.end, delta))
+    }
+}
+
+// ---------- MultilineMethodCallIndentation ----------
+
+priv fn alignment_find_enclosing_pair(ctx: RuleContext, model: alignment_Model,
+                                       target_sig: u64) -> Option<(alignment_Pair, u64)> {
+    let b = alignment_block_containing(model, target_sig)
+    if b == 0 || !(model.blocks[b].kind is .HashBrace | .Paren) { return .None }
+    let block = model.blocks[b]
+    for item in alignment_split_items(ctx, model, b, block.open_sig + 1, block.close_sig) {
+        if item.start_sig > target_sig || target_sig >= item.end_sig { continue }
+        if alignment_parse_pair(ctx, model, b, item) is .Some(p) {
+            if !p.kwsplat && p.val_start <= target_sig { return .Some((p, b)) }
+        }
+    }
+    .None
+}
+
+priv fn alignment_first_dot_in_chain(ctx: RuleContext, model: alignment_Model,
+                                      container: u64, chain_start: u64,
+                                      current_dot: u64) -> u64 {
+    let i = chain_start
+    let n = model.sig.len()
+    while i <= current_dot && i < n {
+        if model.sig[i].kind is .Newline { i += 1; continue }
+        let child = alignment_block_opening_at(model, i)
+        if child != alignment_none() && model.blocks[child].parent == container {
+            let close = model.blocks[child].close_sig
+            if close < n { i = close + 1; continue }
+        }
+        let t = alignment_text(ctx, model, i)
+        if t == "." || t == "&." { return i }
+        i += 1
+    }
+    current_dot
+}
+
+priv fn alignment_prev_is_binary_receiver(ctx: RuleContext, model: alignment_Model,
+                                           chain_start: u64) -> bool {
+    let p = alignment_prev_code(model, chain_start)
+    if p == alignment_none() { return false }
+    let pt = alignment_text(ctx, model, p)
+    if pt == "|" && alignment_is_block_param_close_at(ctx, model.sig, p) { return false }
+    if pt == "&&" || pt == "||" || pt == "and" || pt == "or" { return false }
+    alignment_binary_cross_text(pt)
+}
+
+priv fn alignment_chain_start_expr(ctx: RuleContext, model: alignment_Model,
+                                    container: u64, receiver_end: u64) -> u64 {
+    alignment_scan_expr_start(ctx, model, container, receiver_end, false)
+}
+
+priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment_Model,
+                                               mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/MultilineMethodCallIndentation") { return }
+    let style = ctx.option("Layout/MultilineMethodCallIndentation", "EnforcedStyle", "aligned")
+    let width = alignment_width_option(ctx, "Layout/MultilineMethodCallIndentation")
+    let default_width = ctx.number("Layout/IndentationWidth", "Width", 2)
+    let n = model.sig.len()
+    for i in 0..n {
+        let text = alignment_text(ctx, model, i)
+        if text != "." && text != "&." { continue }
+        let selector = alignment_next_code(model, i + 1)
+        if selector >= n { continue }
+        let sel_text = alignment_text(ctx, model, selector)
+        let implicit_call = sel_text == "("
+        let rhs_start_sig = if implicit_call || model.sig[i].line == model.sig[selector].line {
+            i
+        } else { selector }
+        let rhs_start_byte = model.sig[rhs_start_sig].start
+        let rhs_end_byte = if rhs_start_sig == i && !implicit_call && model.sig[selector].line == model.sig[i].line {
+            model.sig[selector].end
+        } else { model.sig[selector].end }
+        if !alignment_begins_line(ctx.source, model.starts, rhs_start_byte) { continue }
+        let container = alignment_block_containing(model, i)
+
+        let receiver_end = alignment_prev_code(model, i)
+        if receiver_end == alignment_none() { continue }
+        // A call chained directly after a multiline block is the receiver's
+        // own semantic base in RuboCop, so its indentation is always valid in
+        // aligned style.
+        let recv_block = alignment_block_closing_at(model, receiver_end)
+        if style == "aligned" && recv_block != alignment_none() {
+            let rkind = model.blocks[recv_block].kind
+            if rkind is .DoBlock | .BraceBlock {
+                let ropen = model.blocks[recv_block].open_sig
+                if model.sig[ropen].line != model.sig[receiver_end].line { continue }
+            }
+        }
+        let chain_start = alignment_chain_start_expr(ctx, model, container, receiver_end)
+        let chain_tok = model.sig[chain_start]
+        let pair = alignment_find_enclosing_pair(ctx, model, chain_start)
+        if pair.is_none() && alignment_inside_parens(model, i) { continue }
+        let outer_assignment = false
+        if pair is .Some(found) {
+            let parent = found.1
+            if model.blocks[parent].kind is .HashBrace { parent = model.blocks[parent].parent }
+            if parent != 0 && model.blocks[parent].kind is .Paren {
+                let call = alignment_prev_code(model, model.blocks[parent].open_sig)
+                if call != alignment_none() {
+                    let dot = alignment_prev_code(model, call)
+                    if dot != alignment_none() && (alignment_is(ctx, model, dot, ".") || alignment_is(ctx, model, dot, "&.")) {
+                        let recv = alignment_prev_code(model, dot)
+                        if recv != alignment_none() && model.sig[recv].line != model.sig[call].line { continue }
+                    }
+                    outer_assignment = alignment_find_assignment_back(ctx, model, model.blocks[parent].parent, call).is_some()
+                }
+            }
+        }
+        let rhs_col = model.sig[rhs_start_sig].col
+        let rhs_source = ctx.source[rhs_start_byte..rhs_end_byte].clone()
+        let first_dot = alignment_first_dot_in_chain(ctx, model, container, chain_start, i)
+        let receiver = alignment_block_opening_at(model, chain_start)
+        let grouped = receiver != alignment_none() && model.blocks[receiver].kind is .Paren
+        let hash = receiver != alignment_none() && model.blocks[receiver].kind is .HashBrace
+        let array = receiver != alignment_none() && model.blocks[receiver].kind is .Bracket
+        let after_block = false
+        let attached = alignment_block_opening_at(model, selector + 1)
+        let has_block = attached != alignment_none() && model.blocks[attached].kind is .BraceBlock | .DoBlock
+        let single_line_block = has_block && model.blocks[attached].close_sig < n
+            && model.sig[model.blocks[attached].close_sig].line == model.sig[selector].line
+        let previous_dot = first_dot
+        let cursor = chain_start
+        while cursor < i {
+            let child = alignment_block_opening_at(model, cursor)
+            if child != alignment_none() {
+                let block = model.blocks[child]
+                if block.close_sig >= i { break }
+                if block.kind is .DoBlock | .BraceBlock && model.sig[cursor].line != model.sig[block.close_sig].line {
+                    let dot = alignment_next_code(model, block.close_sig + 1)
+                    if dot < i && (alignment_is(ctx, model, dot, ".") || alignment_is(ctx, model, dot, "&.")) {
+                        first_dot = dot
+                        after_block = true
+                    }
+                }
+                cursor = block.close_sig + 1
+            } else {
+                if alignment_is(ctx, model, cursor, ".") || alignment_is(ctx, model, cursor, "&.") { previous_dot = cursor }
+                cursor += 1
+            }
+        }
+        let first_dot_tok = model.sig[first_dot]
+        let method = alignment_next_code(model, first_dot + 1)
+        if method >= n { continue }
+        let first_dot_source = ctx.source[first_dot_tok.start..model.sig[method].end].clone()
+        let leading_dot = rhs_start_sig == i && !implicit_call && model.sig[i].line == model.sig[selector].line;
+        let before_chain = alignment_prev_code(model, chain_start)
+        let prev_text = if before_chain == alignment_none() { "" } else { alignment_text(ctx, model, before_chain) }
+        let splat = if prev_text == "*" || prev_text == "**" { prev_text.len() } else { 0 }
+        let on_close = receiver != alignment_none() && model.blocks[receiver].close_sig < n
+            && model.sig[model.blocks[receiver].close_sig].line == first_dot_tok.line
+        let block_receiver = recv_block != alignment_none() && model.blocks[recv_block].kind is .BraceBlock | .DoBlock
+
+        // Contexts.
+        let kw = alignment_find_kw_context(ctx, model, container, chain_start,
+            selector + 1)
+        let assign = alignment_find_assignment_back(ctx, model, container, chain_start)
+        let assignment_exists = assign.is_some() || outer_assignment
+        let assignment_begins_line = if assign is .Some(a) {
+            let (op, rhs) = a
+            alignment_begins_line(ctx.source, model.starts, model.sig[rhs].start)
+                && model.sig[rhs].line > model.sig[op].line
+        } else { false }
+        let operation_receiver = alignment_prev_is_binary_receiver(ctx, model, chain_start)
+        let kw_special = kw.exists && model.sig[rhs_start_sig].line <= model.sig[kw.cond_end_sig - 1].line;
+        let lhs_line_indent = alignment_line_indent_width(ctx.source, model.starts, chain_tok.line);
+        if !leading_dot && before_chain != alignment_none() && model.sig[before_chain].kind is .Identifier
+            && model.sig[before_chain].line == chain_tok.line {
+            let prior = alignment_prev_code(model, before_chain)
+            if prior != alignment_none() && (alignment_is(ctx, model, prior, ".") || alignment_is(ctx, model, prior, "&.")) {
+                lhs_line_indent = alignment_line_indent_width(ctx.source, model.starts, model.sig[prior].line)
+            }
+        }
+        let correct_ind: u64 = if kw_special && !kw.postfix { width + default_width } else { width };
+
+        // Determine whether base exists for this style.
+        let has_base = false
+        let base_col: u64 = 0
+        let base_line: u64 = 0
+        let base_source: str = ""
+        if style == "aligned" {
+            // semantic base
+            if leading_dot && before_chain != alignment_none() && model.sig[before_chain].kind is .Identifier {
+                let command_dot = alignment_prev_code(model, before_chain)
+                if command_dot != alignment_none() && alignment_is(ctx, model, command_dot, ".")
+                    && model.sig[command_dot].col == rhs_col { continue }
+            }
+            if leading_dot && previous_dot < i && model.sig[previous_dot].line + 1 == model.sig[i].line
+                && model.sig[previous_dot].col == rhs_col && model.sig[previous_dot].line > chain_tok.line
+                && (has_block || block_receiver) && !pair.is_some() { continue }
+            if leading_dot && first_dot < i && (pair.is_some() || !alignment_is(ctx, model, method, "("))
+                && (after_block || (on_close && array) || (hash && pair.is_some())
+                    || (block_receiver && first_dot_tok.line == model.sig[receiver_end].line)
+                    || (first_dot_tok.line == chain_tok.line && (!grouped || block_receiver || single_line_block))) {
+                has_base = true
+                base_col = first_dot_tok.col
+                base_line = first_dot_tok.line
+                base_source = first_dot_source
+            }
+            // A block on either side of a continuation makes the preceding
+            // leading selector the alignment base, even during correction.
+            if leading_dot && (has_block || block_receiver) && pair.is_none() && previous_dot < i
+                && alignment_begins_line(ctx.source, model.starts, model.sig[previous_dot].start) {
+                let prev = model.sig[previous_dot]
+                let name = alignment_next_code(model, previous_dot + 1)
+                if name < i && model.sig[name].line == prev.line && !alignment_is(ctx, model, name, "(") {
+                    has_base = true
+                    base_col = prev.col
+                    base_line = prev.line
+                    base_source = ctx.source[prev.start..model.sig[name].end].clone()
+                }
+            }
+            if !has_base && style == "aligned" {
+                if kw.exists {
+                    let c = model.sig[kw.cond_start_sig]
+                    let lend = alignment_line_end_in(ctx.source, model.starts, c.line)
+                    has_base = true
+                    base_col = c.col
+                    base_line = c.line
+                    base_source = ctx.source[c.start..lend].clone()
+                } else if assign is .Some(a) {
+                    let (op, rhs) = a
+                    let rt = model.sig[rhs]
+                    let lend = alignment_line_end_in(ctx.source, model.starts, rt.line)
+                    has_base = true
+                    base_col = rt.col
+                    base_line = rt.line
+                    base_source = ctx.source[rt.start..lend].clone()
+                    let _ = op
+                } else if operation_receiver {
+                    let lend = alignment_line_end_in(ctx.source, model.starts, chain_tok.line)
+                    has_base = true
+                    base_col = chain_tok.col
+                    base_line = chain_tok.line
+                    base_source = ctx.source[chain_tok.start..lend].clone()
+                }
+            }
+            if pair is .Some(pp) {
+                let (p, _cb) = pp
+                // hash pair aligned: base falls back to lhs source range
+                if !has_base {
+                    let lend = alignment_line_end_in(ctx.source, model.starts, chain_tok.line)
+                    has_base = true
+                    base_col = chain_tok.col
+                    base_line = chain_tok.line
+                    base_source = ctx.source[chain_tok.start..lend].clone()
+                }
+                let _ = p
+            }
+        } else if style == "indented_relative_to_receiver" {
+            has_base = true
+            base_col = chain_tok.col
+            base_line = chain_tok.line
+            let lend = alignment_line_end_in(ctx.source, model.starts, chain_tok.line)
+            let last = alignment_prev_code(model, first_dot)
+            if last != alignment_none() && last >= chain_start { lend = std.num.min(lend, model.sig[last].end) }
+            base_source = ctx.source[chain_tok.start..lend].clone()
+            if first_dot < i && (hash || (grouped && on_close)) {
+                base_col = first_dot_tok.col
+                base_line = first_dot_tok.line
+                base_source = first_dot_source
+            }
+        }
+
+        let correct_col: u64 = 0
+        let msg: str = ""
+        let skip = false
+        if has_base {
+            if style == "aligned" {
+                correct_col = base_col
+                msg = "Align `$rhs_source` with `$base_source` on line $base_line."
+            } else {
+                correct_col = base_col + width - std.num.min(splat, width)
+                msg = "Indent `$rhs_source` $width spaces more than `$base_source` on line $base_line."
+            }
+        } else {
+            // no base
+            if pair is .Some(pp) && style == "indented" {
+                // @hash_pair_base_column handling when base receiver is a hash
+                let (p, _cb) = pp
+                let is_hash_receiver = {
+                    let b = alignment_block_opening_at(model, chain_start)
+                    b != alignment_none() && model.blocks[b].kind is .HashBrace
+                };
+                if is_hash_receiver {
+                    let key_col = model.sig[p.start_sig].col
+                    correct_col = key_col + width * 2
+                    let used = rhs_col.to_i64() - (key_col + width).to_i64()
+                    let what = if kw.exists {
+                        alignment_kw_message_tail(ctx, model, kw.kw_sig)
+                    } else if assignment_exists {
+                        "an expression in an assignment"
+                    } else { "an expression" }
+                    msg = "Use $width (not $used) spaces for indenting $what spanning multiple lines."
+                    let _ = correct_col
+                } else {
+                    correct_col = lhs_line_indent + correct_ind
+                    let used = rhs_col.to_i64() - lhs_line_indent.to_i64()
+                    let what = if kw.exists {
+                        alignment_kw_message_tail(ctx, model, kw.kw_sig)
+                    } else if assignment_exists {
+                        "an expression in an assignment"
+                    } else { "an expression" }
+                    msg = "Use $correct_ind (not $used) spaces for indenting $what spanning multiple lines."
+                }
+            } else {
+                correct_col = lhs_line_indent + correct_ind
+                let used = rhs_col.to_i64() - lhs_line_indent.to_i64()
+                let what = if kw.exists {
+                    alignment_kw_message_tail(ctx, model, kw.kw_sig)
+                } else if assignment_exists {
+                    "an expression in an assignment"
+                } else { "an expression" }
+                msg = "Use $correct_ind (not $used) spaces for indenting $what spanning multiple lines."
+                let _ = assignment_begins_line
+            }
+        }
+        if skip { continue }
+        if correct_col == rhs_col { continue }
+        let delta = alignment_i64_delta(correct_col, rhs_col)
+        let edit_end = rhs_end_byte
+        let edit_block = attached
+        // An argument list can sit between the selector and its block.
+        // This does not change the alignment base for the selector.
+        if attached != alignment_none() && model.blocks[attached].kind is .Paren {
+            let close = model.blocks[attached].close_sig
+            if close < n && model.sig[close].line == model.sig[selector].line {
+                edit_block = alignment_block_opening_at(model, close + 1)
+            }
+        }
+        let shift_block = edit_block != alignment_none() &&
+            model.blocks[edit_block].kind is .BraceBlock | .DoBlock
+        if shift_block && model.blocks[edit_block].close_sig < n {
+            edit_end = model.sig[model.blocks[edit_block].close_sig].end
+        }
+        let d = Diagnostic.new("Layout/MultilineMethodCallIndentation", msg, rhs_start_byte, rhs_end_byte)
+        // For a send with a block the selector's entire line is shifted.
+        // For an ordinary call the selector range is the first anchor.
+        let edit_start = if shift_block {
+            alignment_line_start(model.starts, model.sig[rhs_start_sig].line)
+        } else { rhs_start_byte }
+        out.push(alignment_shift(ctx, model, move d, edit_start, edit_end, delta))
+    }
+}

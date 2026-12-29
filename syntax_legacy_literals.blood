@@ -1,0 +1,158 @@
+namespace sweep
+
+// The lexer retains a failed token as Other through EOF. A queued heredoc
+// instead keeps its opener token, even when its body cannot be scanned.
+priv fn legacy_literal_syntax(ctx: RuleContext) -> Option<Vec<Diagnostic>> {
+    if ctx.syntax.issues.is_empty() { return .None }
+    let issue = ctx.syntax.issues[0]
+    if issue.unsupported { return .None }
+    let msg = issue.message
+    let at = issue.span.start
+    let end = issue.span.end
+    let s = ctx.source
+    let unclosed = msg.starts_with("unterminated heredoc;") || msg.starts_with("unterminated string") ||
+        msg.starts_with("unterminated symbol;") || msg.starts_with("unterminated quoted string;") ||
+        msg.starts_with("unterminated list;") || msg.starts_with("unterminated regexp") ||
+        msg == "expected a closing delimiter for the `%x` or backtick string" ||
+        msg == "Unterminated percent literal." || msg == "Invalid percent literal delimiter."
+    if msg == "unexpected token \\" {
+        return .Some([syntax_finding(ctx, "bare backslash only allowed before newline", at, end)])
+    }
+    if msg == "invalid symbol" && at > 0 && s.byte(at - 1) == ':' {
+        return .Some([syntax_finding(ctx, "unexpected token tCOLON", at - 1, at)])
+    }
+    if ctx.syntax.issues.len() > 1 {
+        let next = ctx.syntax.issues[1].message
+        if unclosed && (next.starts_with("unexpected end-of-input") || next.contains("close the embedded expression")) {
+            return .Some([syntax_finding(ctx, "unexpected token $$end", s.len(), s.len())])
+        }
+        if !msg.starts_with("unterminated list;") { return .None }
+    }
+    if msg == "invalid hex escape sequence" {
+        let d = syntax_finding(ctx, "invalid hex escape", at, end)
+        d.report_extension = 3
+        return .Some([d])
+    }
+    if msg == "empty Unicode escape sequence" {
+        if end == at + 4 { return .Some([syntax_finding(ctx, "invalid Unicode escape", at, end)]) }
+        return .Some([syntax_finding(ctx, "unterminated Unicode escape", end - 2, end - 1)])
+    }
+    if msg.starts_with("invalid Unicode list: /") {
+        if ctx.syntax.version.at_least(3, 2) { return .None }
+        let open = s[at..end].find("\\u{") ?? return .None
+        let close = s[at + open..end].find("}") ?? return .None
+        return .Some([syntax_finding(ctx, "invalid Unicode escape", at + open, at + open + close + 1)])
+    }
+    if msg.starts_with("invalid Unicode escape sequence") || msg.starts_with("invalid Unicode list:") {
+        if msg.contains("Multiple codepoints") && end > at {
+            return .Some([syntax_finding(ctx, "unterminated Unicode escape", end - 1, end)])
+        }
+        return legacy_unicode_error(ctx, at, end)
+    }
+    if msg.starts_with("unknown regexp options: ") {
+        let rows: Vec<Diagnostic> = [syntax_finding(ctx, msg, at + 1, end)]
+        if end < s.len() && s.byte(end) == '(' {
+            rows.push(syntax_finding(ctx, "unexpected token tLPAREN2", end, end + 1))
+        }
+        return .Some(rows)
+    }
+    for token in ctx.syntax.tokens {
+        if token.span.start > at { break }
+        if token.span.end <= at && at != s.len() { continue }
+        let start = token.span.start
+        if unclosed && (token.kind is .Other || token.text.starts_with("<<")) {
+            return .Some([syntax_finding(ctx, "unterminated string meets end of file", start, start)])
+        }
+        if !(token.kind is .Other) { continue }
+        if std.text.is_ascii_digit(s.byte(start)) {
+            return legacy_number_error(ctx, start, at, end, msg)
+        }
+        if (token.text.starts_with("/") || token.text.starts_with("%r")) && msg.contains(": /") {
+            // Mainspring embeds the original pattern in the error. Ruby's
+            // parser validates it with only extended mode enabled.
+            let body = (msg.find(": /") ?? return .None) + 3
+            let slash = msg.rfind("/") ?? return .None
+            if slash < body { return .None }
+            let first = start + (if s.byte(start) == '/' { 1 } else { 3 })
+            let close = first + (slash - body)
+            if close >= s.len() || !s.is_char_boundary(close) || s[first..close] != msg[body..slash] { return .None }
+            let flags = if msg[slash + 1..].contains("x") { "x" } else { "" }
+            let reason = msg[..slash + 1]
+            let rows: Vec<Diagnostic> = [syntax_finding(ctx, "$reason$flags", start, close + 1)]
+            if msg.starts_with("invalid Unicode range: /") {
+                legacy_regexp_codepoint(ctx, first, close, mut rows)
+            }
+            return .Some(rows)
+        }
+    }
+    .None
+}
+
+priv fn legacy_unicode_error(ctx: RuleContext, at: u64, end: u64) -> Option<Vec<Diagnostic>> {
+    let s = ctx.source
+    if s[at..].starts_with("\\u") && !s[at..].starts_with("\\u{") {
+        return .Some([syntax_finding(ctx, "invalid Unicode escape", at, end)])
+    }
+    let slash = s[..end].rfind("\\u{") ?? return .None
+    if at != slash && at != end && end - at <= 6 {
+        // The scanner rejects surrogates as well as values above U+10FFFF.
+        let scalar: u64 = 0
+        for i in at..end { scalar = scalar * 16 + std.num.digit_value(s.byte(i)).to_u64() }
+        let reason = if scalar > 0x10ffff { "invalid Unicode codepoint (too large)" } else { "invalid Unicode escape" }
+        return .Some([syntax_finding(ctx, reason, at, end)])
+    }
+    let first = slash + 3
+    // The legacy scanner consumes a malformed word through the next
+    // horizontal separator or closing brace. EOF has a virtual column.
+    let pos = s.skip_bytes(end) { b => b != '}' && b != ' ' && b != '\t' }
+    if pos < s.len() && s.byte(pos) == '}' && at == first && at == end {
+        return .Some([syntax_finding(ctx, "invalid Unicode escape", slash, pos + 1)])
+    }
+    if pos < s.len() && pos > first &&
+        (at != end || s.byte(pos) != '}' || s[end..pos].contains("\n")) {
+        pos = s.floor_char_boundary(pos - 1)
+    }
+    let d = syntax_finding(ctx, "unterminated Unicode escape", pos, pos)
+    if pos == s.len() {
+        d.start = pos
+        d.report_extension = 1
+    }
+    .Some([d])
+}
+
+priv fn legacy_number_error(ctx: RuleContext, start: u64, at: u64, end: u64, msg: str) -> Option<Vec<Diagnostic>> {
+    let s = ctx.source
+    let octal = s.byte(start) == '0' && start + 1 < s.len() &&
+        (std.text.is_ascii_digit(s.byte(start + 1)) || s.byte(start + 1) == 'o' || s.byte(start + 1) == 'O' || s.byte(start + 1) == '_')
+    if msg.ends_with("numeric literal without digits") {
+        if s.byte(end - 1) == '_' { return .Some([syntax_finding(ctx, "trailing `_' in number", end - 1, end)]) }
+        if octal && end < s.len() && (s.byte(end) == '8' || s.byte(end) == '9') {
+            return .Some([syntax_finding(ctx, "invalid octal digit", end, end + 1)])
+        }
+        let rows: Vec<Diagnostic> = [syntax_finding(ctx, "numeric literal without digits", at, end)]
+        let stop = s.skip_bytes(end, std.text.is_ascii_digit)
+        if stop > end { rows.push(syntax_finding(ctx, "unexpected token tINTEGER", end, stop)) }
+        return .Some(rows)
+    }
+    if msg == "unexpected integer, expecting end-of-input" && octal {
+        return .Some([syntax_finding(ctx, "invalid octal digit", at, at + 1)])
+    }
+    if msg == "invalid exponent" && end >= start + 2 {
+        let name = if s.byte(end - 2) == 'E' { "tCONSTANT" } else { "tIDENTIFIER" }
+        return .Some([syntax_finding(ctx, "unexpected token $name", end - 2, end - 1)])
+    }
+    if msg == "invalid underscore placement in number" || msg == "trailing '_' in number" {
+        let rows: Vec<Diagnostic> = [syntax_finding(ctx, "trailing `_' in number", at, end)]
+        let stop = s.skip_bytes(end, std.text.is_ascii_digit)
+        if stop > end { rows.push(syntax_finding(ctx, "unexpected token tINTEGER", end, stop)) }
+        return .Some(rows)
+    }
+    let reason = match msg {
+        "unexpected local variable or method, expecting end-of-input" => "unexpected token tIDENTIFIER",
+        "unexpected constant, expecting end-of-input" => "unexpected token tCONSTANT",
+        "unexpected integer, expecting end-of-input" => "unexpected token tINTEGER",
+        "unexpected fraction part after numeric literal" => "no .<digit> floating literal anymore; put 0 before dot",
+        _ => return .None,
+    }
+    .Some([syntax_finding(ctx, reason, at, end)])
+}

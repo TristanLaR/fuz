@@ -1,0 +1,1359 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Shared accessor/statement helpers
+// ---------------------------------------------------------------------------
+
+priv struct StyleclassesAccessorMacro {
+    call_idx: u64
+    selector: str
+    stmt_index: u64
+    stmt_start: u64
+    stmt_end: u64
+    start: u64
+    end: u64
+    args: Vec<sweep.mainspring.Span>
+    names: Vec<str>
+    visibility: str
+}
+
+priv fn styleclasses_direct_send_call(
+    ctx: RuleContext, stmt: sweep.mainspring.Span
+) -> Option<u64> {
+    let mut_i: u64 = 0
+    while mut_i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_i]
+        if c.span.start == stmt.start && c.span.end == stmt.end && c.block is .None {
+            return .Some(mut_i)
+        }
+        if c.block is .Some(blk) {
+            if c.span.start == stmt.start && blk.end == stmt.end { return .None }
+        }
+        mut_i += 1
+    }
+    .None
+}
+
+priv fn styleclasses_scope_statements(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], d: StyleclassesDefInfo
+) -> Vec<sweep.mainspring.Span> {
+    if !d.has_body { return [] }
+    styleclasses_direct_statements(ctx, d.body_start, d.body_end)
+}
+
+priv fn styleclasses_macro_visibility(
+    ctx: RuleContext, model: StyleclassesModel, stmts: [sweep.mainspring.Span], stmt_index: u64
+) -> str {
+    styleclasses_stmt_visibility_by_block(ctx, model, stmts, stmt_index)
+}
+
+priv fn styleclasses_collect_macros(
+    ctx: RuleContext, model: StyleclassesModel, stmts: Vec<sweep.mainspring.Span>, allowed: str
+) -> Vec<StyleclassesAccessorMacro> {
+    let out: Vec<StyleclassesAccessorMacro> = []
+    let mut_i: u64 = 0
+    while mut_i < stmts.len() {
+        let st = stmts[mut_i]
+        let cidx_opt = styleclasses_direct_send_call(ctx, st)
+        if cidx_opt is .Some(cidx) {
+            let c = ctx.syntax.calls[cidx]
+            if c.receiver.is_none() {
+                let sel = ctx.text(c.selector).to_owned()
+                let mut_ok = false
+                if allowed == "attr" {
+                    mut_ok = sel == "attr_reader" || sel == "attr_writer" || sel == "attr"
+                } else if allowed == "accessor" {
+                    mut_ok = sel == "attr_reader" || sel == "attr_writer"
+                        || sel == "attr_accessor" || sel == "attr"
+                }
+                if mut_ok {
+                    let args: Vec<sweep.mainspring.Span> = []
+                    let names: Vec<str> = []
+                    for a in c.arguments {
+                        args.push(sweep.mainspring.Span { start: a.start, end: a.end })
+                        names.push(ctx.source[a.start..a.end].clone())
+                    }
+                    let vis = styleclasses_stmt_visibility_by_block(ctx, model, stmts, mut_i)
+                    out.push(StyleclassesAccessorMacro {
+                        call_idx: cidx, selector: sel, stmt_index: mut_i,
+                        stmt_start: st.start, stmt_end: st.end,
+                        start: c.span.start, end: c.span.end, args, names,
+                        visibility: vis.clone(),
+                    })
+                }
+            }
+        }
+        mut_i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Style/AccessorGrouping
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_ag_comment_before_line(
+    ctx: RuleContext, model: StyleclassesModel, offset: u64
+) -> bool {
+    let line = styleclasses_line_of(model, offset)
+    if line <= 1 { return false }
+    let text = styleclasses_line_text(ctx.source, model, line - 1)
+    styleclasses_is_comment_line(text)
+}
+
+priv fn styleclasses_ag_previous_stmt(
+    stmts: [sweep.mainspring.Span], idx: u64
+) -> u64 {
+    if idx == 0 { return STYLECLASSES_NONE }
+    idx - 1
+}
+
+priv fn styleclasses_ag_prev_send_info(
+    ctx: RuleContext, model: StyleclassesModel, stmts: [sweep.mainspring.Span], idx: u64,
+    mut out_method: Vec<str>
+) -> bool {
+    // Returns true when the previous expression is a send node, filling its
+    // method name into out_method[0]. Non-send previous expressions return false.
+    let _ = out_method
+    if idx == 0 { return false }
+    let st = stmts[idx - 1]
+    let cidx_opt = styleclasses_direct_send_call(ctx, st)
+    if cidx_opt is .Some(cidx) {
+        let c = ctx.syntax.calls[cidx]
+        out_method.push(ctx.text(c.selector).to_owned())
+        return true
+    }
+    // A block expression: previous_expression becomes its send child.
+    let mut_i: u64 = 0
+    while mut_i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_i]
+        if c.span.start == st.start {
+            if c.block is .Some(blk) {
+                if blk.end == st.end {
+                    out_method.push(ctx.text(c.selector).to_owned())
+                    return true
+                }
+            }
+        }
+        mut_i += 1
+    }
+    false
+}
+
+priv fn styleclasses_ag_prev_line_last(
+    ctx: RuleContext, model: StyleclassesModel, stmts: [sweep.mainspring.Span], idx: u64
+) -> u64 {
+    if idx == 0 { return 0 }
+    let st = stmts[idx - 1]
+    styleclasses_line_of(model, st.end)
+}
+
+priv fn styleclasses_ag_groupable(
+    ctx: RuleContext, model: StyleclassesModel, stmts: [sweep.mainspring.Span], macro: StyleclassesAccessorMacro
+) -> bool {
+    if macro.stmt_index == 0 { return true }
+    let prev_idx = macro.stmt_index - 1
+    let prev_st = stmts[prev_idx]
+    let prev_line = styleclasses_line_of(model, prev_st.end)
+    let node_line = styleclasses_line_of(model, macro.start)
+    // Same-line comment starting with #: on previous expression.
+    let comment_start = styleclasses_trailing_comment_start(ctx, model, prev_st.start)
+    if comment_start != STYLECLASSES_NONE {
+        let line_end = styleclasses_line_end(ctx.source, model, styleclasses_line_of(model, comment_start))
+        let comment = ctx.source[comment_start..line_end].clone()
+        if comment.starts_with("#:") { return false }
+    }
+    let mut_methods: Vec<str> = []
+    let is_send = styleclasses_ag_prev_send_info(ctx, model, stmts, macro.stmt_index, mut mut_methods)
+    if !is_send { return true }
+    if mut_methods.is_empty() { return true }
+    let pm = mut_methods[0].clone()
+    if pm == "attr_reader" || pm == "attr_writer" || pm == "attr_accessor" || pm == "attr" {
+        return true
+    }
+    if pm == "private" || pm == "protected" || pm == "public" || pm == "module_function" {
+        return true
+    }
+    node_line - prev_line > 1
+}
+
+priv fn styleclasses_ag_groupable_siblings(
+    ctx: RuleContext, model: StyleclassesModel, stmts: [sweep.mainspring.Span],
+    macros: [StyleclassesAccessorMacro], macro_idx: u64
+) -> Vec<u64> {
+    let node = macros[macro_idx]
+    let out: Vec<u64> = []
+    let mut_i: u64 = 0
+    while mut_i < macros.len() {
+        let sib = macros[mut_i]
+        if sib.selector == node.selector && sib.visibility == node.visibility
+            && styleclasses_ag_groupable(ctx, model, stmts, sib)
+            && !styleclasses_ag_comment_before_line(ctx, model, sib.start) {
+            out.push(mut_i)
+        }
+        mut_i += 1
+    }
+    out
+}
+
+// RuboCop skips a declaration when both a constant assignment and another
+// eligible sibling follow it. The constant can even follow the entire group.
+priv fn styleclasses_ag_skip(
+    macros: [StyleclassesAccessorMacro], siblings: [u64], index: u64, last_constant: u64
+) -> bool {
+    index != siblings[siblings.len() - 1] && macros[index].stmt_index < last_constant
+}
+
+priv fn styleclasses_separate_accessor_replacement(
+    ctx: RuleContext, model: StyleclassesModel, macro: StyleclassesAccessorMacro, stop: u64
+) -> str {
+    let out = ""
+    let indent = styleclasses_leading_whitespace(ctx.source, model, macro.start)
+    let single = styleclasses_line_of(model, macro.start) == styleclasses_line_of(model, macro.end)
+    let previous = macro.start
+    for index in 0..macro.args.len() {
+        let arg = macro.args[index]
+        let line = styleclasses_line_of(model, arg.end)
+        let limit = if single { stop } else { styleclasses_line_end(ctx.source, model, line) }
+        if index > 0 {
+            out.push("\n")
+            if macro.names[index] != macro.names[0] { out.push(indent) }
+        }
+        for comment in ctx.syntax.comments {
+            if comment.start >= previous && comment.end <= limit && comment.end <= stop {
+                out.push(ctx.source[comment.start..comment.end])
+                out.push("\n")
+                if index > 0 { out.push(indent) }
+            }
+        }
+        previous = limit
+        out.push(macro.selector)
+        out.push(" ")
+        out.push(ctx.source[arg.start..arg.end])
+    }
+    out
+}
+
+priv fn styleclasses_check_accessor_grouping(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/AccessorGrouping"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "grouped")
+    let defs = model.defs
+    let mut_si: u64 = 0
+    while mut_si < defs.len() {
+        let d = defs[mut_si]
+        if !(d.kind is .Class | .Module | .SingletonClass) { mut_si += 1; continue }
+        let stmts = styleclasses_scope_statements(ctx, model, defs, d)
+        let macros = styleclasses_collect_macros(ctx, model, stmts, "accessor")
+        let last_constant: u64 = 0
+        if style == "grouped" && macros.len() > 1 {
+            let pos = stmts.len()
+            while pos > macros[0].stmt_index + 1 {
+                pos -= 1
+                if styleclasses_statement_const_assign(ctx, model, stmts[pos]) {
+                    let (from, to) = styleclasses_stmt_sig_range(ctx, model, stmts[pos])
+                    let op = from
+                    while op < to && styleclasses_text(ctx, model, op) != "=" && styleclasses_text(ctx, model, op) != "||=" { op += 1 }
+                    if styleclasses_text(ctx, model, op) == "=" { last_constant = pos; break }
+                }
+            }
+        }
+        let mut_mi: u64 = 0
+        while mut_mi < macros.len() {
+            let node = macros[mut_mi]
+            let skip = styleclasses_ag_comment_before_line(ctx, model, node.start)
+                || !styleclasses_ag_groupable(ctx, model, stmts, node)
+            if !skip {
+                let mut_check = false
+                if style == "grouped" {
+                    let sibs = styleclasses_ag_groupable_siblings(ctx, model, stmts, macros, mut_mi)
+                    if sibs.len() > 1 { mut_check = true }
+                } else {
+                    if node.args.len() > 1 { mut_check = true }
+                }
+                if mut_check {
+                    let accessor = node.selector.clone()
+                    let message = if style == "grouped" {
+                        "Group together all `$accessor` attributes."
+                    } else {
+                        "Use one attribute per `$accessor`."
+                    }
+                    let mut_edits: Vec<StyleclassesEdit> = []
+                    if style == "grouped" {
+                        let sibs = styleclasses_ag_groupable_siblings(ctx, model, stmts, macros, mut_mi)
+                        if !styleclasses_ag_skip(macros, sibs, mut_mi, last_constant)
+                            && (mut_mi == sibs[0] || styleclasses_ag_skip(macros, sibs, sibs[0], last_constant)) {
+                            let names: Vec<str> = []
+                            for si in sibs {
+                                let sm = macros[si]
+                                for nm in sm.names {
+                                    let mut_dup = false
+                                    for ex in names { if ex == nm { mut_dup = true } }
+                                    if !mut_dup { names.push(nm.clone()) }
+                                }
+                            }
+                            let replacement = ""
+                            replacement.push(accessor.clone())
+                            replacement.push(" ")
+                            let mut_k: u64 = 0
+                            while mut_k < names.len() {
+                                if mut_k > 0 { replacement.push(", ") }
+                                replacement.push(names[mut_k].clone())
+                                mut_k += 1
+                            }
+                            mut_edits.push(styleclasses_edit(node.start, node.end, replacement))
+                        } else {
+                            // Remove node with preceding whitespace back to the previous non-space byte.
+                            let mut_start = node.start
+                            while mut_start > 0 && styleclasses_is_space_byte(ctx.source.byte(mut_start - 1)) {
+                                mut_start -= 1
+                            }
+                            mut_edits.push(styleclasses_edit(mut_start, node.end, ""))
+                        }
+                    } else {
+                        let stop = node.end
+                        let limit = styleclasses_line_end(ctx.source, model, styleclasses_line_of(model, node.end))
+                        for comment in ctx.syntax.comments {
+                            if comment.start >= node.end && comment.end <= limit && ctx.source[node.end..comment.start].trim().is_empty() {
+                                stop = comment.end
+                            }
+                        }
+                        let replacement = styleclasses_separate_accessor_replacement(ctx, model, node, stop)
+                        mut_edits.push(styleclasses_edit(node.start, stop, replacement))
+                    }
+                    out.push(styleclasses_diag(code, message, node.start, node.end,
+                        ctx.source, mut_edits, true))
+                }
+            }
+            mut_mi += 1
+        }
+        mut_si += 1
+    }
+}
+
+priv fn styleclasses_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// ---------------------------------------------------------------------------
+// Style/BisectedAttrAccessor
+// ---------------------------------------------------------------------------
+
+// A reader and writer can be separated by comments and other declarations.
+// Plan one atomic rewrite per visibility group, leaving unrelated lines free.
+priv fn styleclasses_bisected_edits(ctx: RuleContext, model: StyleclassesModel,
+                                  macros: [StyleclassesAccessorMacro], group: [u64],
+                                  common: Vec<str>) -> Vec<StyleclassesEdit> {
+    let edits: Vec<StyleclassesEdit> = []
+    let readers: Set<str> = Set.new()
+    let writers: Set<str> = Set.new()
+    for index in group {
+        let m = macros[index]
+        let writer = m.selector == "attr_writer"
+        let both: Vec<str> = []
+        let rest: Vec<str> = []
+        for name in m.names {
+            if common.contains(name) { both.push(name.clone()) }
+            else { rest.push(name.clone()) }
+        }
+        if both.is_empty() { continue }
+        // Only simple, static declarations can be combined without changing
+        // evaluation order or discarding a comment or a second statement.
+        for arg in m.args {
+            let pos = ctx.syntax.single_token(arg) ?? return []
+            let token = ctx.syntax.tokens[pos]
+            if !(token.kind is .Symbol | .String) || token.dynamic { return [] }
+        }
+        for name in both {
+            if writer {
+                if !writers.insert(name.clone()) { return [] }
+            } else if !readers.insert(name.clone()) { return [] }
+        }
+        let line = styleclasses_line_of(model, m.start)
+        let start = styleclasses_line_start(model, line)
+        let end = styleclasses_line_end(ctx.source, model, line)
+        if m.end > end || !ctx.source[start..m.start].trim_view().is_empty()
+            || !ctx.source[m.end..end].trim_view().is_empty() { return [] }
+        let indent = ctx.source[start..m.start]
+        let next = if end < ctx.source.len() { end + 1 } else { end }
+        let text = ""
+        if !writer { text.push("${indent}attr_accessor ${std.text.join(both, ", ")}\n") }
+        if !rest.is_empty() {
+            let kind = if writer { "attr_writer" } else { "attr_reader" }
+            text.push("$indent$kind ${std.text.join(rest, ", ")}\n")
+        }
+        edits.push(styleclasses_edit(start, next, text))
+    }
+    edits
+}
+
+priv fn styleclasses_check_bisected_attr(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/BisectedAttrAccessor"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let mut_si: u64 = 0
+    while mut_si < defs.len() {
+        let d = defs[mut_si]
+        if !(d.kind is .Class | .Module | .SingletonClass) { mut_si += 1; continue }
+        let stmts = styleclasses_scope_statements(ctx, model, defs, d)
+        let macros = styleclasses_collect_macros(ctx, model, stmts, "attr")
+        // Group by visibility preserving first-seen order.
+        let vis_order: Vec<str> = []
+        let mut_i: u64 = 0
+        while mut_i < macros.len() {
+            let v = macros[mut_i].visibility.clone()
+            let mut_found = false
+            for ov in vis_order { if ov == v { mut_found = true } }
+            if !mut_found { vis_order.push(v) }
+            mut_i += 1
+        }
+        for vis in vis_order {
+            let group: Vec<u64> = []
+            let mut_j: u64 = 0
+            while mut_j < macros.len() {
+                if macros[mut_j].visibility == vis { group.push(mut_j) }
+                mut_j += 1
+            }
+            // Find intersection of reader and writer attribute names.
+            let mut_bisected: Vec<str> = []
+            let mut_k: u64 = 0
+            while mut_k < group.len() {
+                let m = macros[group[mut_k]]
+                if m.selector == "attr_reader" || m.selector == "attr" {
+                    for nm in m.names {
+                        let mut_seen = false
+                        for b in mut_bisected { if b == nm { mut_seen = true } }
+                        if mut_seen { continue }
+                        // Is it also written?
+                        let mut_written = false
+                        let mut_w: u64 = 0
+                        while mut_w < group.len() {
+                            let wm = macros[group[mut_w]]
+                            if wm.selector == "attr_writer" {
+                                for wn in wm.names { if wn == nm { mut_written = true } }
+                            }
+                            mut_w += 1
+                        }
+                        if mut_written { mut_bisected.push(nm.clone()) }
+                    }
+                }
+                mut_k += 1
+            }
+            if mut_bisected.is_empty() { continue }
+            let first = out.len()
+            for gi in group {
+                let m = macros[gi]
+                let is_reader = m.selector == "attr_reader" || m.selector == "attr"
+                let is_writer = m.selector == "attr_writer"
+                if !is_reader && !is_writer { continue }
+                let mut_a: u64 = 0
+                while mut_a < mut_bisected.len() {
+                    let name = mut_bisected[mut_a].clone()
+                    let mut_arg_idx = STYLECLASSES_NONE
+                    let mut_b: u64 = 0
+                    while mut_b < m.names.len() {
+                        if m.names[mut_b] == name { mut_arg_idx = mut_b; break }
+                        mut_b += 1
+                    }
+                    if mut_arg_idx != STYLECLASSES_NONE {
+                        let arg = m.args[mut_arg_idx]
+                        let message = "Combine both accessors into `attr_accessor $name`."
+                        out.push(Diagnostic.new(code, message, arg.start, arg.end))
+                    }
+                    mut_a += 1
+                }
+            }
+            if ctx.correcting && first < out.len() {
+                let edits = styleclasses_bisected_edits(ctx, model, macros, group, mut_bisected)
+                if edits.len() > 1 {
+                    let d = out[first]
+                    let action = styleclasses_diag(code, d.message, d.start, d.end, ctx.source, edits, true)
+                    action.batch_only = true
+                    out[first] = move action
+                }
+            }
+        }
+        mut_si += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/MixinGrouping
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_is_mixin_name(name: str) -> bool {
+    name == "extend" || name == "include" || name == "prepend"
+}
+
+priv fn styleclasses_mixin_call_text(
+    ctx: RuleContext, method_name: str, arguments_source: str, parenthesized: bool
+) -> str {
+    if parenthesized { return "$method_name($arguments_source)" }
+    "$method_name $arguments_source"
+}
+
+priv fn styleclasses_check_mixin_grouping(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/MixinGrouping"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "separated")
+    let defs = model.defs
+    let mut_si: u64 = 0
+    while mut_si < defs.len() {
+        let d = defs[mut_si]
+        if !(d.kind is .Class | .Module) { mut_si += 1; continue }
+        let stmts = styleclasses_scope_statements(ctx, model, defs, d)
+        // Direct send nodes in class/module body.
+        let mut_macros: Vec<u64> = []
+        let mut_i: u64 = 0
+        while mut_i < stmts.len() {
+            match styleclasses_direct_send_call(ctx, stmts[mut_i]) {
+                .Some(cidx) => {
+                    let c = ctx.syntax.calls[cidx]
+                    if c.receiver.is_none() && styleclasses_is_mixin_name(ctx.text(c.selector)) {
+                        mut_macros.push(cidx)
+                    }
+                },
+                .None => (),
+            }
+            mut_i += 1
+        }
+        for cidx in mut_macros {
+            let node = ctx.syntax.calls[cidx]
+            if node.arguments.is_empty() { continue }
+            let method_name = ctx.text(node.selector).to_owned()
+            // Sibling mixins with the same method name.
+            let siblings: Vec<u64> = []
+            for sc in mut_macros {
+                let s = ctx.syntax.calls[sc]
+                if s.receiver.is_none() && ctx.text(s.selector) == method_name {
+                    siblings.push(sc)
+                }
+            }
+            let message = if style == "separated" {
+                "Put `$method_name` mixins in separate statements."
+            } else {
+                "Put `$method_name` mixins in a single statement."
+            }
+            let mut_edits: Vec<StyleclassesEdit> = []
+            if style == "separated" {
+                if node.arguments.len() == 1 { continue }
+                let mut_rev: Vec<u64> = []
+                let mut_a = node.arguments.len()
+                while mut_a > 0 {
+                    mut_a -= 1
+                    mut_rev.push(mut_a)
+                }
+                let first = node.arguments[mut_rev[0]]
+                let first_src = ctx.source[first.start..first.end].clone()
+                let replacement = styleclasses_mixin_call_text(ctx, method_name.clone(), first_src, node.parenthesized)
+                let indent = styleclasses_leading_whitespace(ctx.source, model, node.span.start)
+                let mut_k: u64 = 1
+                while mut_k < mut_rev.len() {
+                    let arg = node.arguments[mut_rev[mut_k]]
+                    let arg_src = ctx.source[arg.start..arg.end].clone()
+                    let call = styleclasses_mixin_call_text(ctx, method_name, arg_src, node.parenthesized)
+                    replacement.push("\n")
+                    replacement.push(indent)
+                    replacement.push(call)
+                    mut_k += 1
+                }
+                mut_edits.push(styleclasses_edit(node.span.start, node.span.end, replacement))
+            } else {
+                if siblings.len() <= 1 { continue }
+                if siblings[0] == cidx {
+                    let names = ""
+                    let mut_k: u64 = siblings.len()
+                    let mut_first = true
+                    while mut_k > 0 {
+                        mut_k -= 1
+                        let sm = ctx.syntax.calls[siblings[mut_k]]
+                        for arg in sm.arguments {
+                            if !mut_first { names.push(", ") }
+                            mut_first = false
+                            names.push(ctx.source[arg.start..arg.end])
+                        }
+                    }
+                    let mut_paren = false
+                    for sc in siblings {
+                        if ctx.syntax.calls[sc].parenthesized { mut_paren = true }
+                    }
+                    let replacement = styleclasses_mixin_call_text(ctx, method_name.clone(), names, mut_paren)
+                    mut_edits.push(styleclasses_edit(node.span.start, node.span.end, replacement))
+                } else {
+                    // Remove this mixin plus preceding whitespace up to the previous mixin.
+                    let mut_prev: u64 = 0
+                    let mut_k: u64 = 0
+                    while mut_k < siblings.len() {
+                        if siblings[mut_k] == cidx {
+                            if mut_k > 0 { mut_prev = siblings[mut_k - 1] }
+                            break
+                        }
+                        mut_k += 1
+                    }
+                    let prev = ctx.syntax.calls[mut_prev]
+                    let mut_start = node.span.start
+                    let between = ctx.source[prev.span.end..node.span.start].clone()
+                    let mut_all_ws = true
+                    let mut_b: u64 = 0
+                    while mut_b < between.len() {
+                        let ch = between.byte(mut_b)
+                        if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' { mut_all_ws = false }
+                        mut_b += 1
+                    }
+                    if mut_all_ws { mut_start = prev.span.end }
+                    mut_edits.push(styleclasses_edit(mut_start, node.span.end, ""))
+                }
+            }
+            out.push(styleclasses_diag(code, message, node.span.start, node.span.end,
+                ctx.source, mut_edits, true))
+        }
+        mut_si += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/TrivialAccessors
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_trivial_default_allowed() -> Vec<str> {
+    [
+        "to_ary", "to_a", "to_c", "to_enum", "to_h", "to_hash", "to_i", "to_int",
+        "to_io", "to_open", "to_path", "to_proc", "to_r", "to_regexp", "to_str",
+        "to_s", "to_sym",
+    ]
+}
+
+priv fn styleclasses_trivial_top_level_single(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], d: StyleclassesDefInfo
+) -> bool {
+    // node.parent.nil? only when the file has a single top-level expression.
+    let has_scope = styleclasses_enclosing_scope_idx(defs, d.span.start) != STYLECLASSES_NONE;
+    if has_scope { return false }
+    // Any enclosing block makes the def non-root.
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.block is .Some(blk) {
+            if blk.start <= d.span.start && d.span.end <= blk.end { return false }
+        }
+        mut_c += 1
+    }
+    // Count top-level statements.
+    let top = styleclasses_direct_statements(ctx, 0, ctx.source.len())
+    top.len() == 1 && top[0].start == d.span.start && top[0].end == d.span.end
+}
+
+priv fn styleclasses_trivial_in_module_or_eval(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], d: StyleclassesDefInfo
+) -> bool {
+    // Walk enclosing containers from innermost outward.
+    let mut_best_kind = ""
+    let mut_best_len: u64 = STYLECLASSES_NONE
+    let mut_best_call: u64 = STYLECLASSES_NONE
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let o = defs[mut_i]
+        if o.kind is .Module && o.span.start <= d.span.start && d.span.end <= o.span.end {
+            let len = o.span.end - o.span.start
+            if len < mut_best_len { mut_best_len = len; mut_best_kind = "module" }
+        }
+        if (o.kind is .Class | .SingletonClass) && o.span.start <= d.span.start && d.span.end <= o.span.end {
+            let len = o.span.end - o.span.start
+            if len < mut_best_len { mut_best_len = len; mut_best_kind = "class" }
+        }
+        mut_i += 1
+    }
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.block is .Some(blk) {
+            if blk.start <= d.span.start && d.span.end <= blk.end {
+                let len = blk.end - blk.start
+                if len < mut_best_len {
+                    mut_best_len = len
+                    mut_best_kind = "block"
+                    mut_best_call = mut_c
+                }
+            }
+        }
+        mut_c += 1
+    }
+    if mut_best_kind == "module" { return true }
+    if mut_best_kind == "class" { return false }
+    if mut_best_kind == "block" {
+        let c = ctx.syntax.calls[mut_best_call]
+        if ctx.text(c.selector) == "instance_eval" { return true }
+    }
+    false
+}
+
+priv fn styleclasses_trivial_names_match(ctx: RuleContext, d: StyleclassesDefInfo, body_text: str) -> bool {
+    let name = ctx.text(d.name).to_owned()
+    let mut_stem = name.clone()
+    if mut_stem.ends_with("=") || mut_stem.ends_with("?") || mut_stem.ends_with("!") {
+        mut_stem = mut_stem[..mut_stem.len() - 1].clone()
+    }
+    if body_text.starts_with("@") && body_text.len() > 1 {
+        return mut_stem == body_text[1..]
+    }
+    false
+}
+
+priv fn styleclasses_trivial_reader(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> (bool, str) {
+    // Returns (looks_like_reader, body_text)
+    if d.has_params || !d.has_body { return (false, "") }
+    if d.body_sig_start != d.body_sig_end { return (false, "") }
+    let tok = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+    if tok.kind is .Identifier && tok.text.starts_with("@") && !tok.text.starts_with("@@") && tok.text.len() > 1 {
+        return (true, tok.text.clone())
+    }
+    (false, "")
+}
+
+priv fn styleclasses_trivial_writer(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> bool {
+    if !d.has_body { return false }
+    let params = styleclasses_def_params(ctx, model, d)
+    if params.len() != 1 || params[0].kind != "arg" { return false }
+    if d.body_sig_end < d.body_sig_start || d.body_sig_end - d.body_sig_start != 2 { return false }
+    let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+    let t1 = ctx.syntax.tokens[model.sig[d.body_sig_start + 1]]
+    let t2 = ctx.syntax.tokens[model.sig[d.body_sig_end]]
+    if !(t0.kind is .Identifier) || !t0.text.starts_with("@") || t0.text.starts_with("@@") { return false }
+    if t1.text != "=" { return false }
+    if t2.kind is .Identifier && t2.text == ctx.source[params[0].name_start..params[0].name_end] { return true }
+    false
+}
+
+priv fn styleclasses_trivial_method_name(d: StyleclassesDefInfo, ctx: RuleContext) -> str {
+    ctx.text(d.name).to_owned()
+}
+
+priv fn styleclasses_trivial_predicate(name: str) -> bool {
+    name.ends_with("?")
+}
+
+priv fn styleclasses_trivial_dsl_writer(name: str) -> bool {
+    // dsl_writer? = !node.assignment_method?
+    let mut_assign = styleclasses_is_setter_name(name);
+    !mut_assign
+}
+
+priv fn styleclasses_check_trivial_accessors(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrivialAccessors"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let exact_name = ctx.flag(code, "ExactNameMatch", true)
+    let allow_predicates = ctx.flag(code, "AllowPredicates", true)
+    let allow_dsl_writers = ctx.flag(code, "AllowDSLWriters", true)
+    let ignore_class = ctx.flag(code, "IgnoreClassMethods", false)
+    let allowed_methods = styleclasses_allowed_method_list(ctx, code, styleclasses_trivial_default_allowed())
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if d.kind != .Method { mut_i += 1; continue }
+        if styleclasses_trivial_top_level_single(ctx, model, defs, d) { mut_i += 1; continue }
+        if styleclasses_trivial_in_module_or_eval(ctx, model, defs, d) { mut_i += 1; continue }
+        if ignore_class && d.receiver is .Some(_) { mut_i += 1; continue }
+        let method_name = styleclasses_trivial_method_name(d, ctx)
+        if method_name == "initialize" { mut_i += 1; continue }
+        let mut_allowed_name = false
+        for a in allowed_methods { if a == method_name { mut_allowed_name = true } }
+        let mut_is_reader = false
+        let mut_body_text = ""
+        let (looks_r, body_text) = styleclasses_trivial_reader(ctx, model, d)
+        if looks_r {
+            let name_match = styleclasses_trivial_names_match(ctx, d, body_text.clone())
+            if exact_name && !name_match { mut_allowed_name = true }
+            if allow_predicates && styleclasses_trivial_predicate(method_name.clone()) { mut_allowed_name = true }
+            if !mut_allowed_name {
+                mut_is_reader = true
+                mut_body_text = body_text
+            }
+        }
+        let mut_is_writer = false
+        if !mut_is_reader && styleclasses_trivial_writer(ctx, model, d) {
+            let body_text2 = "@"
+            let mut_name2 = method_name.clone()
+            let mut_stem = mut_name2
+            if mut_stem.ends_with("=") || mut_stem.ends_with("?") || mut_stem.ends_with("!") {
+                mut_stem = mut_stem[..mut_stem.len() - 1].clone()
+            }
+            let mut_name_match = false
+            let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+            if t0.text.len() > 1 && t0.text[1..] == mut_stem { mut_name_match = true }
+            if exact_name && !mut_name_match { mut_allowed_name = true }
+            if allow_dsl_writers && styleclasses_trivial_dsl_writer(method_name.clone()) {
+                mut_allowed_name = true
+            }
+            if !mut_allowed_name {
+                mut_is_writer = true
+            }
+            let _ = body_text2
+        }
+        if mut_is_reader || mut_is_writer {
+            let kind = if mut_is_writer {
+                if styleclasses_trivial_dsl_writer(method_name.clone()) { "" } else { "writer" }
+            } else { "reader" }
+            let message_kind = if mut_is_reader { "reader" } else { "writer" }
+            let message = "Use `attr_${message_kind}` to define trivial ${message_kind} methods."
+            let mut_edits: Vec<StyleclassesEdit> = []
+            // Autocorrect only when names match, not predicate, and kind known.
+            let mut_name_match = if mut_is_reader {
+                styleclasses_trivial_names_match(ctx, d, mut_body_text.clone())
+            } else {
+                let mut_stem = method_name.clone()
+                if mut_stem.ends_with("=") { mut_stem = mut_stem[..mut_stem.len() - 1].clone() }
+                let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+                t0.text.len() > 1 && t0.text[1..] == mut_stem
+            };
+            let parent_is_send = styleclasses_def_inline_modifier_stmt(ctx, model, defs, d);
+            if !parent_is_send && mut_name_match && !styleclasses_trivial_predicate(method_name.clone())
+                && !kind.is_empty() {
+                let attr_name = method_name.clone()
+                let mut_trimmed = attr_name
+                if mut_trimmed.ends_with("=") { mut_trimmed = mut_trimmed[..mut_trimmed.len() - 1].clone() }
+                let accessor = "attr_${kind} :$mut_trimmed"
+                if d.receiver is .Some(recv) {
+                    if ctx.source[recv.start..recv.end] == "self" {
+                        let indent = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+                        let replacement = "class << self\n${indent}  $accessor\n${indent}end"
+                        mut_edits.push(styleclasses_edit(d.span.start, d.span.end, replacement))
+                    }
+                } else {
+                    mut_edits.push(styleclasses_edit(d.span.start, d.span.end, accessor))
+                }
+            }
+            out.push(styleclasses_diag(code, message, d.keyword_start, d.keyword_end,
+                ctx.source, mut_edits, true))
+        }
+        mut_i += 1
+    }
+}
+
+priv fn styleclasses_def_inline_modifier_stmt(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], d: StyleclassesDefInfo
+) -> bool {
+    let stmts = styleclasses_def_scope_stmts(ctx, model, defs, d)
+    for st in stmts {
+        if st.start <= d.span.start && d.span.end <= st.end && st.start < d.span.start {
+            let p = styleclasses_sig_at_byte(ctx, model, st.start)
+            if p != STYLECLASSES_NONE {
+                let t = styleclasses_text(ctx, model, p)
+                if t == "private" || t == "protected" || t == "public" || t == "module_function"
+                    || t == "ruby2_keywords" || t == "private_class_method" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Style/AccessModifierDeclarations
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_amd_visibility_allowed(t: str) -> bool {
+    t == "private" || t == "protected" || t == "public" || t == "module_function"
+}
+
+priv fn styleclasses_amd_scope_direct(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo],
+    cidx: u64
+) -> Vec<sweep.mainspring.Span> {
+    let call = ctx.syntax.calls[cidx]
+    let offset = call.span.start
+    // Nearest enclosing scope definition.
+    let mut_best = STYLECLASSES_NONE
+    let mut_len: u64 = STYLECLASSES_NONE
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if d.span.start <= offset && offset < d.span.end {
+            let len = d.span.end - d.span.start
+            if len < mut_len { mut_len = len; mut_best = mut_i }
+        }
+        mut_i += 1
+    }
+    if mut_best != STYLECLASSES_NONE {
+        let d = defs[mut_best]
+        if d.kind is .Method { return [] }
+        if d.has_body { return styleclasses_direct_statements(ctx, d.body_start, d.body_end) }
+        return []
+    }
+    styleclasses_direct_statements(ctx, 0, ctx.source.len())
+}
+
+priv fn styleclasses_amd_call_at_stmt(ctx: RuleContext, stmt: sweep.mainspring.Span) -> u64 {
+    let mut_i: u64 = 0
+    while mut_i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_i]
+        if c.span.start == stmt.start && c.span.end == stmt.end && c.block is .None { return mut_i }
+        mut_i += 1
+    }
+    STYLECLASSES_NONE
+}
+
+priv fn styleclasses_amd_arg_is_symbol(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let idx = ctx.syntax.single_token(span) ?? return false
+    ctx.syntax.tokens[idx].kind is .Symbol
+}
+
+priv fn styleclasses_amd_is_percent_symbol_array(text: str) -> bool {
+    text.starts_with("%i") || text.starts_with("%I")
+}
+
+priv fn styleclasses_amd_access_modifier_with_symbol_full(ctx: RuleContext, model: StyleclassesModel, call: sweep.mainspring.CallSite) -> bool {
+    if call.arguments.is_empty() { return false }
+    let mut_all_sym = true
+    for arg in call.arguments {
+        if !styleclasses_amd_arg_is_symbol(ctx, arg) { mut_all_sym = false }
+    }
+    if mut_all_sym { return true }
+    if call.arguments.len() == 1 {
+        let arg = call.arguments[0]
+        let first = styleclasses_sig_at_or_after(ctx, model, arg.start)
+        if first == STYLECLASSES_NONE || first >= model.sig.len() { return false }
+        let ft = ctx.syntax.tokens[model.sig[first]]
+        if ft.text == "*" {
+            let stop = styleclasses_sig_at_or_after(ctx, model, arg.end)
+            if first + 1 < stop {
+                let next = ctx.syntax.tokens[model.sig[first + 1]]
+                if next.text == "[" { return false }
+                if next.kind is .String {
+                    return styleclasses_amd_is_percent_symbol_array(next.text)
+                }
+                if next.kind is .Number || next.kind is .Symbol || next.kind is .String { return false }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn styleclasses_amd_access_modifier_with_attr(ctx: RuleContext, call: sweep.mainspring.CallSite) -> bool {
+    if call.arguments.len() != 1 { return false }
+    let arg = call.arguments[0]
+    let mut_i: u64 = 0
+    while mut_i < ctx.syntax.calls.len() {
+        let inner = ctx.syntax.calls[mut_i]
+        if inner.span.start == arg.start && inner.span.end == arg.end && inner.receiver.is_none() {
+            let sel = ctx.text(inner.selector)
+            if (sel == "attr" || sel == "attr_reader" || sel == "attr_writer" || sel == "attr_accessor")
+                && !inner.arguments.is_empty() {
+                return true
+            }
+        }
+        mut_i += 1
+    }
+    false
+}
+
+priv fn styleclasses_amd_access_modifier_with_alias(ctx: RuleContext, call: sweep.mainspring.CallSite) -> bool {
+    if call.arguments.len() != 1 { return false }
+    let arg = call.arguments[0]
+    let mut_i: u64 = 0
+    while mut_i < ctx.syntax.calls.len() {
+        let inner = ctx.syntax.calls[mut_i]
+        if inner.span.start == arg.start && inner.span.end == arg.end && inner.receiver.is_none()
+            && ctx.text(inner.selector) == "alias_method" && inner.arguments.len() == 2 {
+            return true
+        }
+        mut_i += 1
+    }
+    false
+}
+
+priv fn styleclasses_amd_dynamic_method_list(ctx: RuleContext, model: StyleclassesModel, call: sweep.mainspring.CallSite) -> bool {
+    let mut_has_splat = false
+    for arg in call.arguments {
+        let first = styleclasses_sig_at_or_after(ctx, model, arg.start)
+        if first < model.sig.len() && styleclasses_text(ctx, model, first) == "*" { mut_has_splat = true }
+    }
+    mut_has_splat && !styleclasses_amd_access_modifier_with_symbol_full(ctx, model, call)
+}
+
+priv fn styleclasses_amd_allowed(
+    ctx: RuleContext, model: StyleclassesModel, call: sweep.mainspring.CallSite
+) -> bool {
+    let allow_symbols = ctx.flag("Style/AccessModifierDeclarations", "AllowModifiersOnSymbols", true)
+    let allow_attrs = ctx.flag("Style/AccessModifierDeclarations", "AllowModifiersOnAttrs", true)
+    let allow_alias = ctx.flag("Style/AccessModifierDeclarations", "AllowModifiersOnAliasMethod", true)
+    if styleclasses_amd_dynamic_method_list(ctx, model, call) { return true }
+    if allow_symbols && styleclasses_amd_access_modifier_with_symbol_full(ctx, model, call) { return true }
+    if allow_attrs && styleclasses_amd_access_modifier_with_attr(ctx, call) { return true }
+    if allow_alias && styleclasses_amd_access_modifier_with_alias(ctx, call) { return true }
+    false
+}
+
+priv fn styleclasses_amd_find_corresponding(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo],
+    call: sweep.mainspring.CallSite, scope_stmts: Vec<sweep.mainspring.Span>
+) -> Vec<sweep.mainspring.Span> {
+    let out: Vec<sweep.mainspring.Span> = []
+    if styleclasses_amd_access_modifier_with_symbol_full(ctx, model, call) {
+        let mut_names: Vec<str> = []
+        for arg in call.arguments {
+            let idx = ctx.syntax.single_token(arg) ?? continue
+            let tok = ctx.syntax.tokens[idx]
+            if tok.kind is .Symbol { mut_names.push(tok.value.clone()) }
+        }
+        for st in scope_stmts {
+            let p = styleclasses_sig_at_or_byte(ctx, model, st.start)
+            if p == STYLECLASSES_NONE || styleclasses_text(ctx, model, p) != "def" { continue }
+            let mut_di = STYLECLASSES_NONE
+            let mut_i: u64 = 0
+            while mut_i < defs.len() {
+                let d = defs[mut_i]
+                if d.kind is .Method && d.receiver.is_none() && d.span.start == st.start { mut_di = mut_i }
+                mut_i += 1
+            }
+            if mut_di == STYLECLASSES_NONE { continue }
+            let d = defs[mut_di]
+            let dname = ctx.text(d.name).to_owned()
+            let mut_match = false
+            for nm in mut_names { if nm == dname { mut_match = true } }
+            if mut_match { out.push(d.span) }
+        }
+        if out.len() == mut_names.len() { return out }
+        return []
+    }
+    if !call.arguments.is_empty() {
+        let arg = call.arguments[0]
+        out.push(sweep.mainspring.Span { start: arg.start, end: arg.end })
+    }
+    out
+}
+
+priv fn styleclasses_sig_at_or_byte(ctx: RuleContext, model: StyleclassesModel, offset: u64) -> u64 {
+    let pos = styleclasses_sig_at_or_after(ctx, model, offset)
+    if pos < model.sig.len() && ctx.syntax.tokens[model.sig[pos]].span.start == offset { return pos }
+    STYLECLASSES_NONE
+}
+
+priv fn styleclasses_amd_find_bare_modifier(
+    ctx: RuleContext, model: StyleclassesModel, call: sweep.mainspring.CallSite,
+    scope_stmts: [sweep.mainspring.Span]
+) -> Option<sweep.mainspring.Span> {
+    for st in scope_stmts {
+        let cidx = styleclasses_amd_call_at_stmt(ctx, st)
+        if cidx == STYLECLASSES_NONE { continue }
+        let c = ctx.syntax.calls[cidx]
+        if c.receiver.is_none() && ctx.text(c.selector) == ctx.text(call.selector) && c.arguments.is_empty() {
+            return .Some(c.span)
+        }
+    }
+    .None
+}
+
+priv fn styleclasses_amd_range_with_lines(
+    ctx: RuleContext, model: StyleclassesModel, start: u64, end: u64
+) -> (u64, u64) {
+    let line_start = styleclasses_line_of(model, start)
+    let line_end = styleclasses_line_of(model, end)
+    let mut_ls = styleclasses_line_start(model, line_start)
+    // Documentation can span blank lines. Only extend the removal to a
+    // parsed comment, so a hash inside a heredoc cannot consume source.
+    let prev = line_start
+    while prev > 1 {
+        prev -= 1
+        let text = styleclasses_line_text(ctx.source, model, prev).trim()
+        if text.is_empty() { continue }
+        if !text.starts_with("#") { break }
+        if prev <= 2 && (text.starts_with("#!") || text.contains("frozen_string_literal:")
+            || text.contains("coding:") || text.contains("coding=")) { break }
+        let ls = styleclasses_line_start(model, prev)
+        let le = styleclasses_line_end(ctx.source, model, prev)
+        let found = for comment in ctx.syntax.comments {
+            if comment.start >= ls && comment.end <= le { break true }
+        } else { false }
+        if !found { break }
+        mut_ls = ls
+    }
+    let le = styleclasses_whole_lines_end(ctx.source, model, line_end)
+    (mut_ls, le)
+}
+
+priv fn styleclasses_amd_own_lines(
+    ctx: RuleContext, model: StyleclassesModel, start: u64, end: u64
+) -> bool {
+    // A trailing comment belongs at the original site. Remove only the
+    // expression in that case, leaving the surrounding comments intact.
+    let ls = styleclasses_line_start(model, styleclasses_line_of(model, start))
+    let le = styleclasses_line_end(ctx.source, model, styleclasses_line_of(model, end))
+    ctx.source[ls..start].trim().is_empty() && ctx.source[end..le].trim().is_empty()
+}
+
+priv fn styleclasses_amd_remove_ranges(
+    ctx: RuleContext, model: StyleclassesModel, ranges: [(u64, u64)]
+) -> Vec<StyleclassesEdit> {
+    let edits: Vec<StyleclassesEdit> = []
+    for pair in ranges {
+        edits.push(styleclasses_edit(pair.0, pair.1, ""))
+    }
+    edits
+}
+
+priv fn styleclasses_amd_inlinable(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo],
+    grouped_defs: [sweep.mainspring.Span], scope_stmts: [sweep.mainspring.Span]
+) -> bool {
+    if grouped_defs.is_empty() { return false }
+    for gd in grouped_defs {
+        // Locate the definition info.
+        let mut_i: u64 = 0
+        while mut_i < defs.len() {
+            let d = defs[mut_i]
+            if d.kind is .Method && d.span.start == gd.start && d.span.end == gd.end {
+                if d.endless && d.has_body {
+                    let body = ctx.source[d.body_start..d.body_end].clone()
+                    let legacy = ctx.option("AllCops", "TargetRubyVersion", "3.4") < "4.0"
+                    if legacy && (body.starts_with("not ") || body.starts_with("not\t")) { return false }
+                    for call in ctx.syntax.calls {
+                        if call.span.start < d.body_start || call.span.end > d.body_end { continue }
+                        if call.block is .Some(block) {
+                            if ctx.text(block).starts_with("do") { return false }
+                        }
+                        if legacy && call.span.start == d.body_start && !call.parenthesized
+                            && !call.arguments.is_empty() && call.selector.end < call.arguments[0].start {
+                            return false
+                        }
+                    }
+                }
+            }
+            mut_i += 1
+        }
+    }
+    true
+}
+
+priv fn styleclasses_amd_select_grouped_defs(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo],
+    call: sweep.mainspring.CallSite, scope_stmts: [sweep.mainspring.Span]
+) -> Vec<sweep.mainspring.Span> {
+    let out: Vec<sweep.mainspring.Span> = []
+    let mut_past = false
+    for st in scope_stmts {
+        if st.start == call.span.start && st.end == call.span.end { mut_past = true; continue }
+        if !mut_past { continue }
+        let cidx = styleclasses_amd_call_at_stmt(ctx, st)
+        if cidx != STYLECLASSES_NONE {
+            let c = ctx.syntax.calls[cidx]
+            if c.receiver.is_none() && styleclasses_amd_visibility_allowed(ctx.text(c.selector))
+                && c.arguments.is_empty() {
+                break
+            }
+        }
+        let p = styleclasses_sig_at_or_byte(ctx, model, st.start)
+        if p == STYLECLASSES_NONE || styleclasses_text(ctx, model, p) != "def" { continue }
+        let mut_i: u64 = 0
+        while mut_i < defs.len() {
+            let d = defs[mut_i]
+            if d.kind is .Method && d.receiver.is_none() && d.span.start == st.start && d.span.end == st.end {
+                out.push(d.span)
+                break
+            }
+            mut_i += 1
+        }
+    }
+    out
+}
+
+priv fn styleclasses_check_access_modifier(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/AccessModifierDeclarations"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "group")
+    let defs = model.defs
+    let mut_ci: u64 = 0
+    while mut_ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[mut_ci]
+        if !(call.kind is .Send | .Bare) { mut_ci += 1; continue }
+        if call.receiver.is_some() { mut_ci += 1; continue }
+        let sel = ctx.text(call.selector).to_owned()
+        if !styleclasses_amd_visibility_allowed(sel.clone()) { mut_ci += 1; continue }
+        // Must be a direct statement of a macro scope.
+        let scope_stmts = styleclasses_amd_scope_direct(ctx, model, defs, mut_ci)
+        let mut_is_direct = false
+        for st in scope_stmts {
+            if st.start == call.span.start && st.end == call.span.end { mut_is_direct = true }
+        }
+        if !mut_is_direct { mut_ci += 1; continue }
+        if styleclasses_amd_allowed(ctx, model, call) { mut_ci += 1; continue }
+        let inlined = !call.arguments.is_empty()
+        let mut_offense = false
+        let mut_is_offense = false
+        if style == "group" {
+            if inlined {
+                // A lone top-level symbol declaration has no parent scope.
+                if scope_stmts.len() == 1 && styleclasses_amd_access_modifier_with_symbol_full(ctx, model, call) {
+                    let nested = for d in defs {
+                        if d.span.start < call.span.start && call.span.end <= d.span.end { break true }
+                    } else { false }
+                    if !nested { mut_ci += 1; continue }
+                }
+                // right_siblings_same_inline_method?
+                let mut_suppressed = false
+                for st in scope_stmts {
+                    if st.start <= call.span.start { continue }
+                    let ocidx = styleclasses_amd_call_at_stmt(ctx, st)
+                    if ocidx == STYLECLASSES_NONE { continue }
+                    let other = ctx.syntax.calls[ocidx]
+                    if other.receiver.is_some() || ctx.text(other.selector) != sel { continue }
+                    if other.arguments.is_empty() { continue }
+                    if styleclasses_amd_allowed(ctx, model, other) { continue }
+                    let ofd = styleclasses_amd_find_corresponding(ctx, model, defs, other, scope_stmts)
+                    if !ofd.is_empty() { mut_suppressed = true }
+                }
+                if !mut_suppressed { mut_is_offense = true }
+            }
+        } else {
+            if !inlined {
+                let grouped = styleclasses_amd_select_grouped_defs(ctx, model, defs, call, scope_stmts.clone())
+                if styleclasses_amd_inlinable(ctx, model, defs, grouped.clone(), scope_stmts.clone()) {
+                    mut_is_offense = true
+                }
+            }
+        }
+        if !mut_is_offense {
+            let _ = mut_offense
+            mut_ci += 1; continue
+        }
+        mut_offense = true
+        let message = if style == "group" {
+            "`$sel` should not be inlined in method definitions."
+        } else {
+            "`$sel` should be inlined in method definitions."
+        }
+        let mut_edits: Vec<StyleclassesEdit> = []
+        if style == "group" {
+            let fd = styleclasses_amd_find_corresponding(ctx, model, defs, call, scope_stmts.clone())
+            if !fd.is_empty() {
+                let mut_source = ""
+                // Documentation on a symbol list belongs before the first moved method.
+                if fd[0].start < call.span.start || fd[0].end > call.span.end {
+                    let lines = styleclasses_amd_range_with_lines(ctx, model, call.span.start, call.span.end)
+                    for comment in ctx.syntax.comments {
+                        if comment.start >= lines.0 && comment.end <= call.span.start {
+                            if !mut_source.is_empty() { mut_source.push("\n") }
+                            mut_source.push(ctx.text(comment))
+                        }
+                    }
+                }
+                for defspan in fd.clone() {
+                    if !mut_source.is_empty() { mut_source.push("\n") }
+                    let anchor = if defspan.start >= call.span.start && defspan.end <= call.span.end {
+                        call.span.start
+                    } else { defspan.start }
+                    let lines = styleclasses_amd_range_with_lines(ctx, model, anchor, defspan.end)
+                    for comment in ctx.syntax.comments {
+                        if comment.start >= lines.0 && comment.end <= anchor {
+                            mut_source.push(ctx.text(comment))
+                            mut_source.push("\n")
+                        }
+                    }
+                    mut_source.push(ctx.source[defspan.start..defspan.end])
+                }
+                let bare = styleclasses_amd_find_bare_modifier(ctx, model, call, scope_stmts.clone())
+                let mut_ancestor = STYLECLASSES_NONE
+                let mut_anc_len: u64 = STYLECLASSES_NONE
+                let mut_i: u64 = 0
+                while mut_i < defs.len() {
+                    let o = defs[mut_i]
+                    if (o.kind is .Class | .Module | .SingletonClass)
+                        && o.span.start <= call.span.start && call.span.end <= o.span.end {
+                        let len = o.span.end - o.span.start
+                        if len < mut_anc_len { mut_anc_len = len; mut_ancestor = mut_i }
+                    }
+                    mut_i += 1
+                }
+                let replace_call = bare.is_none() && mut_ancestor == STYLECLASSES_NONE
+                if bare is .Some(bspan) {
+                    let ins = "\n\n$mut_source"
+                    mut_edits.push(styleclasses_edit(bspan.end, bspan.end, ins))
+                } else if mut_ancestor != STYLECLASSES_NONE {
+                    let anc = defs[mut_ancestor]
+                    let mut_ins = "${sel}\n\n$mut_source\n"
+                    // insert_before_end
+                    let begins_line = !styleclasses_line_has_code_before(ctx.source, model, anc.end_start)
+                    let mut_full = ""
+                    if !begins_line { mut_full.push("\n") }
+                    mut_full.push(mut_ins)
+                    mut_edits.push(styleclasses_edit(anc.end_start, anc.end_start, mut_full))
+                } else {
+                    let replacement = "${sel}\n\n$mut_source"
+                    // This is a replacement in place. The following newline
+                    // remains outside it and must not be removed as well.
+                    let lines = styleclasses_amd_range_with_lines(ctx, model, call.span.start, call.span.end)
+                    let start = if lines.0 < styleclasses_line_start(model, styleclasses_line_of(model, call.span.start)) {
+                        lines.0
+                    } else { call.span.start }
+                    mut_edits.push(styleclasses_edit(start, call.span.end, replacement))
+                }
+                // Only remove nodes that were moved to another location.
+                let mut_ranges: Vec<(u64, u64)> = []
+                for defspan in fd {
+                    if defspan.start >= call.span.start && defspan.end <= call.span.end { continue }
+                    if styleclasses_amd_own_lines(ctx, model, defspan.start, defspan.end) {
+                        let r = styleclasses_amd_range_with_lines(ctx, model, defspan.start, defspan.end)
+                        mut_ranges.push(r)
+                    } else {
+                        mut_ranges.push((defspan.start, defspan.end))
+                    }
+                }
+                if !replace_call {
+                    if styleclasses_amd_own_lines(ctx, model, call.span.start, call.span.end) {
+                        mut_ranges.push(styleclasses_amd_range_with_lines(ctx, model, call.span.start, call.span.end))
+                    } else {
+                        mut_ranges.push((call.span.start, call.span.end))
+                    }
+                }
+                let re = styleclasses_amd_remove_ranges(ctx, model, mut_ranges)
+                for e in re { mut_edits.push(e.clone()) }
+            }
+        } else {
+            let grouped = styleclasses_amd_select_grouped_defs(ctx, model, defs, call, scope_stmts.clone())
+            // Determine parent begin or not: with multiple direct statements parent is begin.
+            let mut_begin = scope_stmts.len() > 1;
+            if mut_begin {
+                // Next statement after the modifier.
+                let mut_next_start: u64 = 0
+                let mut_found_next = false;
+                for st in scope_stmts {
+                    if st.start > call.span.start && !mut_found_next {
+                        mut_next_start = st.start
+                        mut_found_next = true
+                    }
+                }
+                if mut_found_next {
+                    for comment in ctx.syntax.comments {
+                        if comment.start >= call.span.end && comment.start < mut_next_start && styleclasses_line_of(model, comment.start) > styleclasses_line_of(model, call.span.end) {
+                            mut_next_start = comment.start
+                        }
+                    }
+                    mut_edits.push(styleclasses_edit(call.span.start, mut_next_start, ""))
+                } else {
+                    mut_edits.push(styleclasses_edit(call.span.start, call.span.end, ""))
+                }
+            } else {
+                mut_edits.push(styleclasses_edit(call.span.start, call.span.end, ""))
+            }
+            for gd in grouped {
+                mut_edits.push(styleclasses_edit(gd.start, gd.start, "$sel "))
+            }
+        }
+        let diagnostic = styleclasses_diag(code, message, call.selector.start, call.selector.end,
+            ctx.source, mut_edits, false)
+        out.push(diagnostic)
+        let _ = mut_offense
+        mut_ci += 1
+    }
+}
+
+
+priv fn styleclasses_check_access(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    styleclasses_check_accessor_grouping(ctx, model, mut out)
+    styleclasses_check_bisected_attr(ctx, model, mut out)
+    styleclasses_check_mixin_grouping(ctx, model, mut out)
+    styleclasses_check_trivial_accessors(ctx, model, mut out)
+    styleclasses_check_access_modifier(ctx, model, mut out)
+}

@@ -1,0 +1,759 @@
+namespace sweep
+
+// Autocorrection helpers for Style/SingleLineMethods. The pinned cop turns a
+// single-line method into an endless definition when the configured style and
+// body allow it, and otherwise breaks the body and `end` across lines.
+
+priv fn stylemethods_slm_is_arithmetic(name: str) -> bool {
+    match name {
+        "+" | "-" | "*" | "/" | "%" | "**" => true,
+        _ => false,
+    }
+}
+
+priv fn stylemethods_slm_is_comparison(name: str) -> bool {
+    match name {
+        "==" | "===" | "!=" | "<=" | ">=" | ">" | "<" => true,
+        _ => false,
+    }
+}
+
+priv fn stylemethods_slm_is_operator_name(name: str) -> bool {
+    match name {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<" | ">>"
+        | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "+@" | "-@" | "!@" | "~@" | "[]" | "[]="
+        | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+priv fn stylemethods_slm_is_assignment_method(name: str) -> bool {
+    name.ends_with("=") && !stylemethods_slm_is_comparison(name)
+}
+
+priv fn stylemethods_slm_target_ge_30(ctx: RuleContext) -> bool {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "2.7")
+    let value = version_value(raw) ?? 20007
+    value >= 30000
+}
+
+priv fn stylemethods_slm_endless_mentioned(ctx: RuleContext) -> bool {
+    for key in ctx.options.keys_view() {
+        if key.starts_with("Style/EndlessMethod.") { return true }
+    }
+    false
+}
+
+// Config#cop_enabled? checks the truthiness of the resolved `Enabled` value.
+// The pinned default for Style/EndlessMethod is `pending`, which is truthy,
+// even when NewCops disables pending cops for selection. Only an explicit
+// false, a disabled department, or DisabledByDefault can disable it here.
+priv fn stylemethods_slm_endless_cop_enabled(ctx: RuleContext) -> bool {
+    let state = ctx.option("Style/EndlessMethod", "Enabled", "")
+    if state == "true" { return true }
+    if state == "false" { return false }
+    if !state.is_empty() { return true }
+    let dept = ctx.option("Style", "Enabled", "")
+    if dept == "false" { return false }
+    let disabled_default = ctx.flag("AllCops", "DisabledByDefault", false)
+    let enabled_default = ctx.flag("AllCops", "EnabledByDefault", false)
+    if disabled_default {
+        if dept == "true" { return true }
+        if stylemethods_slm_endless_mentioned(ctx) { return true }
+        return false
+    }
+    if enabled_default { return true }
+    true
+}
+
+priv fn stylemethods_slm_disallow_endless(ctx: RuleContext) -> bool {
+    if !stylemethods_slm_endless_cop_enabled(ctx) { return true }
+    ctx.option("Style/EndlessMethod", "EnforcedStyle", "allow_single_line") == "disallow"
+}
+
+priv fn stylemethods_slm_body_id(ctx: RuleContext, def_start: u64) -> Option<u64> {
+    let token_end = def_start + 3
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.opener.start == def_start && b.opener.end == token_end &&
+            b.header.start == def_start && b.header.end == token_end {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stylemethods_slm_nested_region(scan: StyleMethodsScan, pos: u64, start_sig: u64) -> bool {
+    let i: u64 = 0
+    while i < scan.regions.len() {
+        let r = scan.regions[i]
+        if r.open >= start_sig && r.open < pos &&
+            (r.close == std.u64.MAX || pos < r.close) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_top_comma(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, span: sweep.mainspring.Span
+) -> bool {
+    if span.start >= span.end { return false }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    let end_sig = stylemethods_sig_of_byte(scan, tokens, span.end - 1)
+    if start_sig >= scan.sig.len() || end_sig >= scan.sig.len() { return false }
+    let depth: u64 = 0
+    let i = start_sig
+    while i <= end_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        let nested = stylemethods_slm_nested_region(scan, i, start_sig)
+        if depth == 0 && !nested && text == "," { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_rhs_multiple(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, span: sweep.mainspring.Span
+) -> bool {
+    if span.start >= span.end { return false }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    if start_sig >= scan.sig.len() { return false }
+    if tokens[scan.sig[start_sig]].text == "*" { return true }
+    stylemethods_slm_top_comma(tokens, scan, span)
+}
+
+priv fn stylemethods_slm_strip_rescue(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, span: sweep.mainspring.Span
+) -> sweep.mainspring.Span {
+    if span.start >= span.end { return span }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    let end_sig = stylemethods_sig_of_byte(scan, tokens, span.end - 1)
+    if start_sig >= scan.sig.len() || end_sig >= scan.sig.len() { return span }
+    let depth: u64 = 0
+    let i = start_sig
+    while i <= end_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        let nested = stylemethods_slm_nested_region(scan, i, start_sig)
+        if depth == 0 && !nested && tok.kind is .Keyword && text == "rescue" {
+            if i > start_sig {
+                let prev = tokens[scan.sig[i - 1]]
+                return sweep.mainspring.Span { start: span.start, end: prev.span.end }
+            }
+        }
+        i += 1
+    }
+    span
+}
+
+priv fn stylemethods_slm_unwrap_rhs(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    value: sweep.mainspring.Span
+) -> sweep.mainspring.Span {
+    let span = value
+    let guard: u64 = 0
+    while guard < 32 {
+        let stripped = stylemethods_slm_strip_rescue(tokens, scan, span)
+        if stripped.start != span.start || stripped.end != span.end {
+            span = stripped
+            continue
+        }
+        let matched: Option<u64> = .None
+        let i: u64 = 0
+        while i < ctx.syntax.assignments.len() {
+            let a = ctx.syntax.assignments[i]
+            if a.target.start == span.start && a.value.end == span.end {
+                matched = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if matched is .Some(ai) {
+            let inner = ctx.syntax.assignments[ai]
+            if inner.value.start == span.start && inner.value.end == span.end { break }
+            span = inner.value
+            guard += 1
+            continue
+        }
+        break
+    }
+    span
+}
+
+priv fn stylemethods_slm_call_is_command(
+    ctx: RuleContext, call: sweep.mainspring.CallSite
+) -> bool {
+    if call.kind is .Invoke || call.kind is .Index || call.kind is .Bare { return false }
+    if call.arguments.is_empty() { return false }
+    if call.parenthesized { return false }
+    if call.assignment.is_some() { return false }
+    let sel = ctx.selector(call)
+    if stylemethods_slm_is_operator_name(sel) { return false }
+    if stylemethods_slm_is_assignment_method(sel) { return false }
+    true
+}
+
+priv fn stylemethods_slm_call_for_expr(
+    ctx: RuleContext, span: sweep.mainspring.Span
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.expression() == span { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn stylemethods_slm_command_expr(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> bool {
+    if stylemethods_slm_call_for_expr(ctx, span) is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        return stylemethods_slm_call_is_command(ctx, c)
+    }
+    false
+}
+
+priv fn stylemethods_slm_body_is_command(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> bool {
+    stylemethods_slm_command_expr(ctx, tokens, scan, span)
+}
+
+priv fn stylemethods_slm_statement_matches(ctx: RuleContext, def_start: u64, def_end: u64) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        let j: u64 = 0
+        while j < b.statements.len() {
+            let s = b.statements[j].span
+            if s.start == def_start && s.end == def_end { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_command_position(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    def_start: u64, def_end: u64
+) -> bool {
+    let (has_parent, _) = stylemethods_slm_parent_call(ctx, def_start, def_end)
+    if has_parent { return false }
+    if stylemethods_slm_statement_matches(ctx, def_start, def_end) { return true }
+    let i: u64 = 0
+    while i < ctx.syntax.assignments.len() {
+        let a = ctx.syntax.assignments[i]
+        if a.value.start == def_start && a.value.end == def_end { return true }
+        i += 1
+    }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, def_start)
+    if start_sig < scan.sig.len() && start_sig > 0 &&
+        tokens[scan.sig[start_sig - 1]].text == "(" {
+        let end_sig = stylemethods_sig_of_byte(scan, tokens, def_end - 1)
+        if end_sig + 1 < scan.sig.len() && tokens[scan.sig[end_sig + 1]].text == ")" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stylemethods_slm_parent_call(
+    ctx: RuleContext, def_start: u64, def_end: u64
+) -> (bool, bool) {
+    let found = false
+    let paren = false
+    let best: u64 = std.u64.MAX
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        let j: u64 = 0
+        while j < c.arguments.len() {
+            let a = c.arguments[j]
+            if a.start <= def_start && def_end <= a.end {
+                let width = a.end - a.start
+                if width < best {
+                    best = width
+                    found = true
+                    paren = c.parenthesized
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    (found, paren)
+}
+
+priv fn stylemethods_slm_has_command_do_block(
+    ctx: RuleContext, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.block is .Some(block) {
+            if block.start >= span.start && block.end <= span.end &&
+                source[block.start..block.end].starts_with("do") {
+                if stylemethods_slm_call_is_command(ctx, c) { return true }
+                if c.receiver.is_none() && c.kind is .Send {
+                    let first_sig = stylemethods_sig_of_byte(scan, tokens, c.span.start)
+                    if first_sig < scan.sig.len() {
+                        let first_text = tokens[scan.sig[first_sig]].text
+                        if first_text == "super" || first_text == "yield" {
+                            let count: u64 = 0
+                            let p = first_sig
+                            while p < scan.sig.len() {
+                                let t = tokens[scan.sig[p]]
+                                if t.span.start >= block.start { break }
+                                if t.span.start >= c.span.start { count += 1 }
+                                p += 1
+                            }
+                            if count > 1 { return true }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_has_any_do_block(
+    ctx: RuleContext, source: str, span: sweep.mainspring.Span
+) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.block is .Some(block) {
+            if block.start >= span.start && block.end <= span.end &&
+                source[block.start..block.end].starts_with("do") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_bang_command(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> bool {
+    if span.start >= span.end { return false }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    if start_sig >= scan.sig.len() || tokens[scan.sig[start_sig]].text != "!" { return false }
+    let i: u64 = 0
+    while i < ctx.syntax.operators.len() {
+        let op = ctx.syntax.operators[i]
+        if op.span == span && tokens[scan.sig[start_sig]].span == op.operator {
+            return stylemethods_slm_command_expr(ctx, tokens, scan, op.receiver)
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_omitted_hash_end(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, span: sweep.mainspring.Span
+) -> bool {
+    if span.start >= span.end { return false }
+    let end_sig = stylemethods_sig_of_byte(scan, tokens, span.end - 1)
+    if end_sig >= scan.sig.len() { return false }
+    let tok = tokens[scan.sig[end_sig]]
+    if tok.text != ":" { return false }
+    if end_sig == 0 { return false }
+    let prev = tokens[scan.sig[end_sig - 1]]
+    prev.span.end == tok.span.start
+}
+
+priv fn stylemethods_slm_top_pattern(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, span: sweep.mainspring.Span
+) -> bool {
+    if span.start >= span.end { return false }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    let end_sig = stylemethods_sig_of_byte(scan, tokens, span.end - 1)
+    if start_sig >= scan.sig.len() || end_sig >= scan.sig.len() { return false }
+    let depth: u64 = 0
+    let i = start_sig
+    while i <= end_sig {
+        let tok = tokens[scan.sig[i]]
+        let text = tok.text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        }
+        let nested = stylemethods_slm_nested_region(scan, i, start_sig)
+        if depth == 0 && !nested {
+            if tok.kind is .Keyword && text == "in" { return true }
+            if text == "=>" { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_whole_group(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.groupings.len() {
+        let g = ctx.syntax.groupings[i]
+        if g.span == span { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_assignment_for(
+    ctx: RuleContext, span: sweep.mainspring.Span
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.assignments.len() {
+        let a = ctx.syntax.assignments[i]
+        if a.target.start == span.start && a.value.end == span.end {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stylemethods_slm_call_for_target(
+    ctx: RuleContext, target: sweep.mainspring.Span
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.span.start == target.start && c.span.end == target.end &&
+            (c.kind is .Send || c.kind is .SafeSend || c.kind is .Index) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stylemethods_slm_require_parentheses(
+    ctx: RuleContext, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> bool {
+    if stylemethods_slm_assignment_for(ctx, span) is .Some(ai) {
+        let a = ctx.syntax.assignments[ai]
+        let op_text = ctx.source[a.operator.start..a.operator.end]
+        if op_text != "=" { return false }
+        if stylemethods_slm_call_for_target(ctx, a.target) is .Some(ci) {
+            let c = ctx.syntax.calls[ci]
+            if c.kind is .Index { return true }
+            if c.kind is .Send { return true }
+        }
+        return false
+    }
+    if stylemethods_slm_call_for_expr(ctx, span) is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        if c.block.is_some() { return false }
+        if c.kind is .SafeSend || c.kind is .Index || c.kind is .Bare { return false }
+        if c.kind is .Invoke {
+            return !c.arguments.is_empty()
+        }
+        if c.receiver.is_none() {
+            let sel = ctx.selector(c)
+            if sel == "yield" || sel == "super" { return false }
+        }
+        if c.arguments.is_empty() { return false }
+        let name = ctx.selector(c)
+        if stylemethods_slm_is_arithmetic(name) || stylemethods_slm_is_comparison(name) {
+            return false
+        }
+        return true
+    }
+    let oi: u64 = 0
+    while oi < ctx.syntax.operators.len() {
+        let op = ctx.syntax.operators[oi]
+        if op.span == span {
+            if op.argument is .Some(arg) {
+                let _ = arg
+                let name = ctx.source[op.operator.start..op.operator.end]
+                if stylemethods_slm_is_arithmetic(name) || stylemethods_slm_is_comparison(name) {
+                    return false
+                }
+                return true
+            }
+            return false
+        }
+        oi += 1
+    }
+    false
+}
+
+priv fn stylemethods_slm_body_source(
+    ctx: RuleContext, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    span: sweep.mainspring.Span
+) -> str {
+    if stylemethods_slm_assignment_for(ctx, span) is .Some(ai) {
+        let a = ctx.syntax.assignments[ai]
+        let op_text = source[a.operator.start..a.operator.end].clone()
+        if op_text != "=" { return source[span.start..span.end].clone() }
+        if stylemethods_slm_call_for_target(ctx, a.target) is .Some(ci) {
+            let c = ctx.syntax.calls[ci]
+            if c.kind is .Index || c.kind is .Send {
+                let recv = if c.receiver is .Some(rs) { source[rs.start..rs.end].clone() } else { "" }
+                let rhs = source[a.value.start..a.value.end].clone()
+                let method = if c.kind is .Index {
+                    "[]="
+                } else {
+                    "${ctx.selector(c)}="
+                }
+                let args = ""
+                if c.kind is .Index {
+                    let first = true
+                    for arg in c.arguments {
+                        if !first { args.push(", ") }
+                        args.push(source[arg.start..arg.end])
+                        first = false
+                    }
+                    if !first { args.push(", ") }
+                    args.push(rhs)
+                } else {
+                    args.push(rhs)
+                }
+                if !recv.is_empty() { return "${recv}.${method}(${args})" }
+                return "${method}(${args})"
+            }
+        }
+        return source[span.start..span.end].clone()
+    }
+    if stylemethods_slm_call_for_expr(ctx, span) is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        if c.block.is_none() && (c.kind is .Send || c.kind is .Invoke || c.kind is .Index) {
+            let reserved = c.receiver.is_none() &&
+                (ctx.selector(c) == "yield" || ctx.selector(c) == "super")
+            if !reserved && !c.arguments.is_empty() {
+                let method = if c.kind is .Invoke { "call" } else if c.kind is .Index { "[]" } else { ctx.selector(c).to_owned() }
+                if !stylemethods_slm_is_arithmetic(method) && !stylemethods_slm_is_comparison(method) {
+                    let args = ""
+                    let first = true
+                    for arg in c.arguments {
+                        if !first { args.push(", ") }
+                        args.push(source[arg.start..arg.end])
+                        first = false
+                    }
+                    let call_text = "${method}(${args})"
+                    if c.receiver is .Some(rs) {
+                        return "${source[rs.start..rs.end]}.${call_text}"
+                    }
+                    return call_text
+                }
+            }
+        }
+        return source[span.start..span.end].clone()
+    }
+    let oi: u64 = 0
+    while oi < ctx.syntax.operators.len() {
+        let op = ctx.syntax.operators[oi]
+        if op.span == span {
+            let method = source[op.operator.start..op.operator.end].clone()
+            if op.argument is .Some(arg) &&
+                !stylemethods_slm_is_arithmetic(method) && !stylemethods_slm_is_comparison(method) {
+                let recv = source[op.receiver.start..op.receiver.end].clone()
+                let arg_text = source[arg.start..arg.end].clone()
+                return "${recv}.${method}(${arg_text})"
+            }
+            return source[span.start..span.end].clone()
+        }
+        oi += 1
+    }
+    source[span.start..span.end].clone()
+}
+
+priv fn stylemethods_slm_capture_token(text: str) -> bool {
+    match text {
+        "." | "&." | "::" | "[" | "(" | ".." | "..." | "?" | "rescue"
+        | "+" | "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^"
+        | "==" | "===" | "!=" | "=~" | "!~" | "<" | "<=" | ">" | ">=" | "<=>"
+        | "&&" | "||" => true,
+        _ => false,
+    }
+}
+
+priv fn stylemethods_slm_captures_following(
+    tokens: [sweep.mainspring.Token], scan: StyleMethodsScan, def_end: u64
+) -> bool {
+    if def_end == 0 { return false }
+    let last_sig = stylemethods_sig_of_byte(scan, tokens, def_end - 1)
+    if last_sig + 1 >= scan.sig.len() { return false }
+    let next = last_sig + 1
+    let tok = tokens[scan.sig[next]]
+    let text = tok.text
+    if scan.lines[next] != scan.lines[last_sig] {
+        return text == "." || text == "&." || text == "::"
+    }
+    stylemethods_slm_capture_token(text)
+}
+
+priv fn stylemethods_slm_maybe_endless(
+    ctx: RuleContext, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    def_start: u64, def_end: u64, def_name: str, body_id: u64
+) -> bool {
+    if !stylemethods_slm_target_ge_30(ctx) { return false }
+    if stylemethods_slm_disallow_endless(ctx) { return false }
+    if stylemethods_slm_is_assignment_method(def_name) { return false }
+    if stylemethods_slm_captures_following(tokens, scan, def_end) { return false }
+    if ctx.syntax.bodies[body_id].next_branch.is_some() { return false }
+    let count = ctx.syntax.bodies[body_id].statements.len()
+    if count != 1 { return false }
+    let stmt = ctx.syntax.bodies[body_id].statements[0]
+    let span = stmt.span
+    let expr = stmt.expression
+    if expr.end < span.end { return false }
+    if stylemethods_slm_whole_group(ctx, span) { return false }
+    if span.start >= span.end { return false }
+    let start_sig = stylemethods_sig_of_byte(scan, tokens, span.start)
+    if start_sig >= scan.sig.len() { return false }
+    let first_tok = tokens[scan.sig[start_sig]]
+    if first_tok.kind is .Keyword {
+        let first = first_tok.text
+        // A nested endless definition cannot carry a command call into
+        // another endless body without changing Ruby's parse.
+        if first == "def" {
+            for nested in ctx.syntax.definitions {
+                if nested.endless && nested.span.start == span.start {
+                    for call in ctx.syntax.calls {
+                        if call.span.start > nested.name.end && call.expression().end == span.end &&
+                            stylemethods_slm_call_is_command(ctx, call) { return false }
+                    }
+                }
+            }
+        }
+        if first == "if" || first == "unless" || first == "while" || first == "until"
+            || first == "begin" || first == "return" || first == "break" || first == "next" {
+            return false
+        }
+    }
+    for t in ctx.syntax.ternaries {
+        if t.span == span { return false }
+    }
+    for l in ctx.syntax.logical {
+        if l.span == span {
+            let op = source[l.operator.start..l.operator.end]
+            if op == "and" || op == "or" { return false }
+        }
+    }
+    if stylemethods_slm_top_pattern(tokens, scan, span) { return false }
+    if stylemethods_slm_omitted_hash_end(tokens, scan, span) { return false }
+    if stylemethods_slm_assignment_for(ctx, span) is .Some(ai) {
+        let a = ctx.syntax.assignments[ai]
+        if a.multiple { return false }
+        let rhs = stylemethods_slm_unwrap_rhs(ctx, tokens, scan, a.value)
+        if stylemethods_slm_rhs_multiple(tokens, scan, rhs) { return false }
+        if stylemethods_slm_command_expr(ctx, tokens, scan, rhs) { return false }
+    }
+    if stylemethods_slm_bang_command(ctx, tokens, scan, span) { return false }
+    if stylemethods_slm_has_command_do_block(ctx, source, tokens, scan, span) { return false }
+    let require_parens = stylemethods_slm_require_parentheses(ctx, tokens, scan, span)
+    if !require_parens && stylemethods_slm_body_is_command(ctx, tokens, scan, span) {
+        if !stylemethods_slm_command_position(ctx, tokens, scan, def_start, def_end) {
+            return false
+        }
+    }
+    if stylemethods_slm_has_any_do_block(ctx, source, span) {
+        let (parent, paren) = stylemethods_slm_parent_call(ctx, def_start, def_end)
+        if parent && !paren { return false }
+    }
+    true
+}
+
+priv fn stylemethods_slm_indentation_width(ctx: RuleContext) -> u64 {
+    let own = ctx.option("Style/SingleLineMethods", "IndentationWidth", "")
+    if !own.is_empty() { return std.num.parse_u64(own) ?? 2 }
+    let layout = ctx.option("Layout/IndentationWidth", "Width", "")
+    if !layout.is_empty() { return std.num.parse_u64(layout) ?? 2 }
+    2
+}
+
+priv fn stylemethods_slm_endless_replacement(
+    ctx: RuleContext, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    def_site: sweep.mainspring.DefinitionSite, body_id: u64
+) -> str {
+    let keyword_sig = stylemethods_sig_of_byte(scan, tokens, def_site.span.start)
+    let keyword = tokens[scan.sig[keyword_sig]]
+    let raw = source[keyword.span.end..def_site.name.start]
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    let receiver = raw[at..raw.len()].clone()
+    let name = source[def_site.name.start..def_site.name.end].clone()
+    let args = if def_site.parameters is .Some(p) {
+        let ps = source[p.start..p.end].clone()
+        if ps.starts_with("(") { ps } else { "(${ps})" }
+    } else {
+        "()"
+    }
+    let stmt = ctx.syntax.bodies[body_id].statements[0].span
+    let body = stylemethods_slm_body_source(ctx, source, tokens, scan, stmt)
+    "def ${receiver}${name}${args} = ${body}"
+}
+
+priv fn stylemethods_slm_multiline_diag(
+    ctx: RuleContext, source: str, tokens: [sweep.mainspring.Token], scan: StyleMethodsScan,
+    def_start: u64, def_end: u64, body_id: u64, code: str, message: str
+) -> Diagnostic {
+    let column = stylemethods_column(source, scan.line_starts, def_start)
+    let width = stylemethods_slm_indentation_width(ctx)
+    let inner_indent = stylemethods_indent_str(column + width)
+    let outer_indent = stylemethods_indent_str(column)
+    let edits: Vec<(u64, u64, str)> = []
+    if ctx.syntax.bodies[body_id].next_branch.is_some() {
+        let count = ctx.syntax.bodies[body_id].statements.len()
+        if count > 0 {
+            let part = ctx.syntax.bodies[body_id].statements[0].span
+            edits.push((part.start, part.start, "\n${inner_indent}"))
+        } else if ctx.syntax.bodies[body_id].next_branch is .Some(branch) {
+            let header = ctx.syntax.bodies[branch].header
+            edits.push((header.start, header.start, "\n${inner_indent}"))
+        }
+    } else {
+        let count = ctx.syntax.bodies[body_id].statements.len()
+        let i: u64 = 0
+        while i < count {
+            let part = ctx.syntax.bodies[body_id].statements[i].span
+            edits.push((part.start, part.start, "\n${inner_indent}"))
+            i += 1
+        }
+    }
+    let end_sig = stylemethods_sig_of_byte(scan, tokens, def_end - 1)
+    let end_token = tokens[scan.sig[end_sig]]
+    edits.push((end_token.span.start, end_token.span.start, "\n${outer_indent}"))
+    let line = stylemethods_line_of(scan.line_starts, def_start)
+    for c in ctx.syntax.comments {
+        if stylemethods_line_of(scan.line_starts, c.start) == line {
+            let text = source[c.start..c.end].clone()
+            edits.push((def_start, def_start, "${text}\n${outer_indent}"))
+            edits.push((c.start, c.end, ""))
+            break
+        }
+    }
+    stylemethods_replace_all_edits(source, edits, def_start, def_end, code, message, true)
+}

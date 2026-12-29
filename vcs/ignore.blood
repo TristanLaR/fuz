@@ -1,0 +1,947 @@
+namespace sweep.vcs
+
+// Git ignore/index support for Sweep's `--changed` implementation.
+//
+// The index parser accepts the on-disk v2, v3 and v4 formats for both SHA-1
+// and SHA-256 repositories. Ignore matching follows Git's worktree
+// `.gitignore` / `$GIT_COMMON_DIR/info/exclude` rules without spawning Git or
+// walking the worktree: callers supply the relative candidate paths they want
+// classified. Reads are bounded and never follow symlinks.
+
+priv const IGNORE_MAX_INDEX: u64 = 134_217_728
+priv const IGNORE_MAX_FILE: u64 = 1_048_576
+priv const IGNORE_MAX_RULES: u64 = 32_768
+priv const IGNORE_MAX_PATTERN: u64 = 4_096
+priv const IGNORE_MAX_PATH: u64 = 8_192
+priv const IGNORE_MAX_WORK: u64 = 50_000_000
+
+@derive(Copy)
+priv struct IgnoreByteRange {
+    lo: u8
+    hi: u8
+}
+
+@derive(Copy)
+priv enum IgnoreSegTok {
+    Lit(u8),
+    Any,
+    Star,
+    Class { start: u64, count: u64, negated: bool }
+}
+
+priv struct IgnorePatSeg {
+    globstar: bool
+    tokens: Vec<IgnoreSegTok>
+}
+
+priv struct IgnoreRule {
+    anchored: bool
+    dir_only: bool
+    negated: bool
+    segments: Vec<IgnorePatSeg>
+    ranges: Vec<IgnoreByteRange>
+}
+
+priv struct IgnoreRules {
+    rules: Vec<IgnoreRule>
+    problem: str
+}
+
+@derive(Copy)
+priv struct IgnoreRange {
+    start: u64
+    end: u64
+}
+
+priv struct IgnoreFile {
+    data: Vec<u8>
+    present: bool
+    problem: str
+}
+
+priv struct IgnoreParsedIndex {
+    tracked: Set<str>
+    problem: str
+}
+
+priv struct IgnoreVerdict {
+    ignored: bool
+    problem: str
+}
+
+priv fn ignore_join(base: str, leaf: str) -> str {
+    if base.is_empty() { return leaf.clone() }
+    if base.byte(base.len() - 1) == '/' { return "${base}${leaf}" }
+    "${base}/${leaf}"
+}
+
+priv fn ignore_read_u16(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+
+priv fn ignore_read_u32(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) |
+        (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+// Git's offset varint: every continuation byte bumps the accumulated value by
+// one before shifting it left by seven bits.
+priv fn ignore_decode_varint(data: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    if at >= limit { return .None }
+    let cur = data[at]
+    let next = at + 1
+    let acc = (cur & 127).to_u64()
+    if (cur & 128) == 0 { return .Some((acc, next)) }
+    while (cur & 128) != 0 {
+        acc = acc + 1
+        if acc == 0 || (acc >> 57) != 0 { return .None }
+        if next >= limit { return .None }
+        cur = data[next]
+        next += 1
+        acc = (acc << 7) + (cur & 127).to_u64()
+    }
+    .Some((acc, next))
+}
+
+priv fn ignore_path_problem(path: str) -> str {
+    if path.is_empty() { return "empty relative path" }
+    if path.len() > IGNORE_MAX_PATH { return "relative path is too long" }
+    if path.byte(0) == '/' { return "path is not relative: $path" }
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        if i < path.len() && path.byte(i) == 0 {
+            return "path contains a NUL byte"
+        }
+        if i == path.len() || path.byte(i) == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0 { return "path has an empty segment: $path" }
+            if seg_len == 1 && path.byte(seg_start) == '.' {
+                return "path is not normalized: $path"
+            }
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return "path contains '..': $path"
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
+    let tracked: Set<str> = Set.new<str>()
+    if width != 20 && width != 32 {
+        return IgnoreParsedIndex { tracked, problem: "unsupported repository object width" }
+    }
+    if data.len() < 12 + width {
+        return IgnoreParsedIndex { tracked, problem: "index file is too short" }
+    }
+    if data[0] != 'D' || data[1] != 'I' || data[2] != 'R' || data[3] != 'C' {
+        return IgnoreParsedIndex { tracked, problem: "index has an invalid signature" }
+    }
+    let version = ignore_read_u32(data, 4)
+    if version != 2 && version != 3 && version != 4 {
+        return IgnoreParsedIndex {
+            tracked,
+            problem: "unsupported index version ${version}",
+        }
+    }
+    let body_end = data.len() - width
+    if width == 32 {
+        let hash = std.crypto.Sha256.new()
+        hash.update(data[0..body_end])
+        let digest = hash.finish()
+        let i: u64 = 0
+        while i < 32 {
+            if digest[i] != data[body_end + i] {
+                return IgnoreParsedIndex { tracked, problem: "index SHA-256 checksum mismatch" }
+            }
+            i += 1
+        }
+    } else {
+        let hash = std.crypto.Sha1.new()
+        hash.update(data[0..body_end])
+        let digest = hash.finish()
+        let i: u64 = 0
+        while i < 20 {
+            if digest[i] != data[body_end + i] {
+                return IgnoreParsedIndex { tracked, problem: "index SHA-1 checksum mismatch" }
+            }
+            i += 1
+        }
+    }
+
+    let count = ignore_read_u32(data, 8)
+    let fixed = 40 + width + 2
+    let pos: u64 = 12
+    let prev_name: Vec<u8> = []
+    let remaining = count
+    while remaining > 0 {
+        remaining -= 1
+        let entry_start = pos
+        if pos + fixed > body_end {
+            return IgnoreParsedIndex { tracked, problem: "index entry header is truncated" }
+        }
+        let mode = ignore_read_u32(data, pos + 24)
+        let flags = ignore_read_u16(data, pos + 40 + width)
+        let name_bits = flags & 0x0FFF
+        let has_ext = (flags & 0x4000) != 0
+        let header = if version >= 3 && has_ext { fixed + 2 } else { fixed }
+        if pos + header > body_end {
+            return IgnoreParsedIndex { tracked, problem: "index entry flags are truncated" }
+        }
+        if (mode & 0o170000) == 0o040000 {
+            return IgnoreParsedIndex {
+                tracked,
+                problem: "sparse index directory entries are not supported",
+            }
+        }
+        let next_pos: u64 = 0
+        if version == 4 {
+            let decoded = ignore_decode_varint(data, pos + header, body_end)
+            let .Some(pair) = decoded else {
+                return IgnoreParsedIndex { tracked, problem: "invalid v4 path prefix varint" }
+            }
+            let strip = pair.0
+            let suffix_at = pair.1
+            if strip > prev_name.len() {
+                return IgnoreParsedIndex { tracked, problem: "v4 path prefix exceeds previous path" }
+            }
+            let nul = suffix_at
+            while nul < body_end && data[nul] != 0 {
+                if nul - suffix_at > IGNORE_MAX_PATH {
+                    return IgnoreParsedIndex { tracked, problem: "index path is too long" }
+                }
+                nul += 1
+            }
+            if nul >= body_end {
+                return IgnoreParsedIndex { tracked, problem: "v4 path is not NUL-terminated" }
+            }
+            let kept = prev_name.len() - strip
+            let suffix_len = nul - suffix_at
+            if kept + suffix_len > IGNORE_MAX_PATH {
+                return IgnoreParsedIndex { tracked, problem: "index path is too long" }
+            }
+            let name_bytes: Vec<u8> = Vec.with_capacity(kept + suffix_len)
+            let i: u64 = 0
+            while i < kept {
+                name_bytes.push(prev_name[i])
+                i += 1
+            }
+            let j = suffix_at
+            while j < nul {
+                name_bytes.push(data[j])
+                j += 1
+            }
+            let name = try {
+                std.text.from_utf8_slice(name_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => {
+                    return IgnoreParsedIndex {
+                        tracked,
+                        problem: "index path is not valid UTF-8",
+                    }
+                },
+            }
+            let bad = ignore_path_problem(name)
+            if !bad.is_empty() {
+                return IgnoreParsedIndex { tracked, problem: "malformed index path: $bad" }
+            }
+            let _ = tracked.insert(name)
+            prev_name = name_bytes
+            next_pos = nul + 1
+        } else {
+            let start = pos + header
+            let actual_len: u64 = if name_bits < 0x0FFF {
+                name_bits
+            } else {
+                let mut_len: u64 = 0
+                while start + mut_len < body_end && data[start + mut_len] != 0 {
+                    if mut_len > IGNORE_MAX_PATH {
+                        return IgnoreParsedIndex { tracked, problem: "index path is too long" }
+                    }
+                    mut_len += 1
+                }
+                if start + mut_len >= body_end {
+                    return IgnoreParsedIndex {
+                        tracked,
+                        problem: "index path is not NUL-terminated",
+                    }
+                }
+                mut_len
+            }
+            if actual_len > IGNORE_MAX_PATH {
+                return IgnoreParsedIndex { tracked, problem: "index path is too long" }
+            }
+            if start + actual_len >= body_end {
+                return IgnoreParsedIndex { tracked, problem: "index entry path is truncated" }
+            }
+            if data[start + actual_len] != 0 {
+                return IgnoreParsedIndex {
+                    tracked,
+                    problem: "index entry path lacks a NUL terminator",
+                }
+            }
+            let name = try {
+                std.text.from_utf8_slice(data[start..start + actual_len])?
+            } catch {
+                std.Malformed { .. } => {
+                    return IgnoreParsedIndex {
+                        tracked,
+                        problem: "index path is not valid UTF-8",
+                    }
+                },
+            }
+            let bad = ignore_path_problem(name)
+            if !bad.is_empty() {
+                return IgnoreParsedIndex { tracked, problem: "malformed index path: $bad" }
+            }
+            let _ = tracked.insert(name)
+            let raw_len = header + actual_len + 1
+            let padded = ((raw_len + 7) / 8) * 8
+            next_pos = entry_start + padded
+        }
+        if next_pos <= entry_start || next_pos > body_end {
+            return IgnoreParsedIndex { tracked, problem: "index entry extends past the file" }
+        }
+        pos = next_pos
+    }
+    IgnoreParsedIndex { tracked, problem: "" }
+}
+
+priv fn ignore_trim_line(bytes: [u8], start: u64, end: u64) -> u64 {
+    let last = end
+    if last > start && bytes[last - 1] == '\r' { last -= 1 }
+    while last > start && bytes[last - 1] == ' ' {
+        let slashes: u64 = 0
+        let k = last - 1
+        while k > start && bytes[k - 1] == '\\' {
+            slashes += 1
+            k -= 1
+        }
+        if slashes % 2 == 1 { break }
+        last -= 1
+    }
+    last
+}
+
+priv fn ignore_slash_segment_end(bytes: [u8], seg_start: u64, slash: u64) -> u64 {
+    let slashes: u64 = 0
+    let k = slash
+    while k > seg_start && bytes[k - 1] == '\\' {
+        slashes += 1
+        k -= 1
+    }
+    if slashes % 2 == 1 { slash - 1 } else { slash }
+}
+
+priv fn ignore_bytes_equal_lit(bytes: [u8], from: u64, to: u64, lit: str) -> bool {
+    if to - from != lit.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if bytes[from + i] != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ignore_add_posix_class(
+    bytes: [u8], from: u64, to: u64, mut ranges: Vec<IgnoreByteRange>
+) -> bool {
+    if ignore_bytes_equal_lit(bytes, from, to, "alpha") {
+        ranges.push(IgnoreByteRange { lo: 'a', hi: 'z' })
+        ranges.push(IgnoreByteRange { lo: 'A', hi: 'Z' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "digit") {
+        ranges.push(IgnoreByteRange { lo: '0', hi: '9' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "alnum") {
+        ranges.push(IgnoreByteRange { lo: 'a', hi: 'z' })
+        ranges.push(IgnoreByteRange { lo: 'A', hi: 'Z' })
+        ranges.push(IgnoreByteRange { lo: '0', hi: '9' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "lower") {
+        ranges.push(IgnoreByteRange { lo: 'a', hi: 'z' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "upper") {
+        ranges.push(IgnoreByteRange { lo: 'A', hi: 'Z' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "xdigit") {
+        ranges.push(IgnoreByteRange { lo: '0', hi: '9' })
+        ranges.push(IgnoreByteRange { lo: 'a', hi: 'f' })
+        ranges.push(IgnoreByteRange { lo: 'A', hi: 'F' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "space") {
+        ranges.push(IgnoreByteRange { lo: 9, hi: 13 })
+        ranges.push(IgnoreByteRange { lo: ' ', hi: ' ' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "blank") {
+        ranges.push(IgnoreByteRange { lo: 9, hi: 9 })
+        ranges.push(IgnoreByteRange { lo: ' ', hi: ' ' })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "cntrl") {
+        ranges.push(IgnoreByteRange { lo: 0, hi: 31 })
+        ranges.push(IgnoreByteRange { lo: 127, hi: 127 })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "punct") {
+        ranges.push(IgnoreByteRange { lo: 33, hi: 47 })
+        ranges.push(IgnoreByteRange { lo: 58, hi: 64 })
+        ranges.push(IgnoreByteRange { lo: 91, hi: 96 })
+        ranges.push(IgnoreByteRange { lo: 123, hi: 126 })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "graph") {
+        ranges.push(IgnoreByteRange { lo: 33, hi: 126 })
+        return true
+    }
+    if ignore_bytes_equal_lit(bytes, from, to, "print") {
+        ranges.push(IgnoreByteRange { lo: 32, hi: 126 })
+        return true
+    }
+    false
+}
+
+priv fn ignore_parse_class(
+    bytes: [u8], at: u64, to: u64, mut ranges: Vec<IgnoreByteRange>
+) -> Option<(IgnoreSegTok, u64)> {
+    let j = at + 1
+    let negated = false
+    if j < to && (bytes[j] == '!' || bytes[j] == '^') {
+        negated = true
+        j += 1
+    }
+    let start = ranges.len()
+    let first = true
+    while j < to {
+        if bytes[j] == ']' && !first {
+            j += 1
+            let count = ranges.len() - start
+            return .Some((IgnoreSegTok.Class { start, count, negated }, j))
+        }
+        if bytes[j] == '[' && j + 1 < to && bytes[j + 1] == ':' {
+            let name_start = j + 2
+            let k = name_start
+            let found = false
+            while k + 1 < to {
+                if bytes[k] == ':' && bytes[k + 1] == ']' {
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if !found { return .None }
+            if !ignore_add_posix_class(bytes, name_start, k, mut ranges) { return .None }
+            j = k + 2
+            first = false
+            continue
+        }
+        let lo: u8 = 0
+        let after: u64 = 0
+        if bytes[j] == '\\' {
+            if j + 1 >= to { return .None }
+            lo = bytes[j + 1]
+            after = j + 2
+        } else {
+            lo = bytes[j]
+            after = j + 1
+        }
+        if after + 1 < to && bytes[after] == '-' && bytes[after + 1] != ']' {
+            let hi_start = after + 1
+            let hi: u8 = 0
+            let hi_after: u64 = 0
+            if bytes[hi_start] == '\\' {
+                if hi_start + 1 >= to { return .None }
+                hi = bytes[hi_start + 1]
+                hi_after = hi_start + 2
+            } else {
+                hi = bytes[hi_start]
+                hi_after = hi_start + 1
+            }
+            if lo <= hi { ranges.push(IgnoreByteRange { lo, hi }) }
+            j = hi_after
+        } else {
+            ranges.push(IgnoreByteRange { lo, hi: lo })
+            j = after
+        }
+        first = false
+    }
+    .None
+}
+
+priv fn ignore_tokenize_segment(
+    bytes: [u8], from: u64, to: u64, mut ranges: Vec<IgnoreByteRange>
+) -> Option<Vec<IgnoreSegTok>> {
+    let tokens: Vec<IgnoreSegTok> = []
+    let i: u64 = from
+    while i < to {
+        let c = bytes[i]
+        if c == '\\' {
+            if i + 1 >= to { return .None }
+            tokens.push(IgnoreSegTok.Lit(bytes[i + 1]))
+            i += 2
+            continue
+        }
+        if c == '*' {
+            while i < to && bytes[i] == '*' { i += 1 }
+            tokens.push(IgnoreSegTok.Star)
+            continue
+        }
+        if c == '?' {
+            tokens.push(IgnoreSegTok.Any)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            let parsed = ignore_parse_class(bytes, i, to, mut ranges)
+            let .Some(pair) = parsed else { return .None }
+            tokens.push(pair.0)
+            i = pair.1
+            continue
+        }
+        tokens.push(IgnoreSegTok.Lit(c))
+        i += 1
+    }
+    .Some(tokens)
+}
+
+priv fn ignore_parse_rule(bytes: [u8], start: u64, end: u64) -> Option<IgnoreRule> {
+    if start >= end { return .None }
+    if bytes[start] == '#' { return .None }
+    let p = start
+    let negated = false
+    if bytes[p] == '!' {
+        negated = true
+        p += 1
+        if p >= end { return .None }
+    }
+    let stop = end
+    let dir_only = false
+    if stop > p && bytes[stop - 1] == '/' {
+        dir_only = true
+        stop -= 1
+    }
+    if stop <= p { return .None }
+    let anchored = false
+    if bytes[p] == '/' {
+        anchored = true
+        p += 1
+        if p >= stop { return .None }
+    }
+    let scan_slash = p
+    while scan_slash < stop {
+        if bytes[scan_slash] == '/' { anchored = true }
+        scan_slash += 1
+    }
+    let segments: Vec<IgnorePatSeg> = []
+    let ranges: Vec<IgnoreByteRange> = []
+    let seg_start = p
+    let scan = p
+    while scan <= stop {
+        if scan == stop || bytes[scan] == '/' {
+            let seg_end = if scan == stop {
+                stop
+            } else {
+                ignore_slash_segment_end(bytes, seg_start, scan)
+            }
+            if seg_end <= seg_start { return .None }
+            let double_star = anchored && seg_end - seg_start == 2 &&
+                bytes[seg_start] == '*' && bytes[seg_start + 1] == '*'
+            if double_star {
+                segments.push(IgnorePatSeg { globstar: true, tokens: [] })
+            } else {
+                let toks = ignore_tokenize_segment(bytes, seg_start, seg_end, mut ranges)
+                let .Some(tokens) = toks else { return .None }
+                segments.push(IgnorePatSeg { globstar: false, tokens })
+            }
+            seg_start = scan + 1
+        }
+        scan += 1
+    }
+    if segments.is_empty() { return .None }
+    .Some(IgnoreRule { anchored, dir_only, negated, segments, ranges })
+}
+
+priv fn ignore_parse_rules(bytes: [u8]) -> IgnoreRules {
+    let rules: Vec<IgnoreRule> = []
+    let i: u64 = 0
+    let len = bytes.len()
+    while i < len {
+        let line_start = i
+        while i < len && bytes[i] != '\n' { i += 1 }
+        let line_end = i
+        if i < len { i += 1 }
+        let end = ignore_trim_line(bytes, line_start, line_end)
+        if end - line_start > IGNORE_MAX_PATTERN {
+            return IgnoreRules { rules: [], problem: "ignore pattern is too long" }
+        }
+        if end > line_start {
+            match ignore_parse_rule(bytes, line_start, end) {
+                .Some(rule) => {
+                    if rules.len() >= IGNORE_MAX_RULES {
+                        return IgnoreRules {
+                            rules: [],
+                            problem: "ignore file has too many rules",
+                        }
+                    }
+                    rules.push(rule)
+                },
+                .None => (),
+            }
+        }
+    }
+    IgnoreRules { rules, problem: "" }
+}
+
+priv fn ignore_class_contains(ranges: Vec<IgnoreByteRange>, start: u64, count: u64, negated: bool, b: u8) -> bool {
+    let hit = false
+    let i: u64 = 0
+    while i < count {
+        let r = ranges[start + i]
+        if b >= r.lo && b <= r.hi {
+            hit = true
+            break
+        }
+        i += 1
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn ignore_seg_closure(tokens: Vec<IgnoreSegTok>, mut states: Vec<bool>) {
+    let m = tokens.len()
+    let i: u64 = 0
+    while i < m {
+        if states[i] && tokens[i] is .Star {
+            states[i + 1] = true
+        }
+        i += 1
+    }
+}
+
+priv fn ignore_seg_matches(
+    tokens: Vec<IgnoreSegTok>, ranges: Vec<IgnoreByteRange>, text: str, from: u64, to: u64,
+    mut budget: u64
+) -> bool {
+    let m = tokens.len()
+    if m == 0 { return from == to }
+    let cost = (to - from + 1) * (m + 1)
+    if cost >= budget {
+        budget = 0
+        return false
+    }
+    budget -= cost
+    let states = std.Vec.filled(m + 1, false)
+    states[0] = true
+    ignore_seg_closure(tokens, mut states)
+    let pos = from
+    while pos < to {
+        let b = text.byte(pos)
+        let next = std.Vec.filled(m + 1, false)
+        let i: u64 = 0
+        while i < m {
+            if states[i] {
+                match tokens[i] {
+                    .Lit(v) => if v == b { next[i + 1] = true },
+                    .Any => next[i + 1] = true,
+                    .Star => next[i] = true,
+                    .Class { start, count, negated } => {
+                        if ignore_class_contains(ranges, start, count, negated, b) {
+                            next[i + 1] = true
+                        }
+                    },
+                }
+            }
+            i += 1
+        }
+        ignore_seg_closure(tokens, mut next)
+        states = next
+        pos += 1
+    }
+    states[m]
+}
+
+priv fn ignore_basename_start(text: str, start: u64, end: u64) -> u64 {
+    let at = start
+    let p = start
+    while p < end {
+        if text.byte(p) == '/' { at = p + 1 }
+        p += 1
+    }
+    at
+}
+
+priv fn ignore_rule_matches(
+    rule: IgnoreRule, base: str, candidate: str, is_dir: bool, mut budget: u64
+) -> bool {
+    if rule.dir_only && !is_dir { return false }
+    let rel_start: u64 = 0
+    if !base.is_empty() {
+        if candidate.len() <= base.len() { return false }
+        if !candidate.starts_with(base) { return false }
+        if candidate.byte(base.len()) != '/' { return false }
+        rel_start = base.len() + 1
+    }
+    let rel_end = candidate.len()
+    if rel_start >= rel_end { return false }
+    if !rule.anchored {
+        let bstart = ignore_basename_start(candidate, rel_start, rel_end)
+        if bstart >= rel_end { return false }
+        for seg in rule.segments {
+            if seg.globstar { return false }
+            return ignore_seg_matches(
+                seg.tokens, rule.ranges, candidate, bstart, rel_end, mut budget
+            )
+        }
+        return false
+    }
+    let cands: Vec<IgnoreRange> = []
+    let seg_start = rel_start
+    let p = rel_start
+    while p <= rel_end {
+        if p == rel_end || candidate.byte(p) == '/' {
+            if p <= seg_start { return false }
+            cands.push(IgnoreRange { start: seg_start, end: p })
+            seg_start = p + 1
+        }
+        p += 1
+    }
+    let n = cands.len()
+    let m = rule.segments.len()
+    if n == 0 || m == 0 { return false }
+    let next_row = std.Vec.filled(n + 1, false)
+    next_row[n] = true
+    let pi = m
+    while pi > 0 {
+        pi -= 1
+        let .Some(seg) = rule.segments.get_view(pi) else { return false }
+        let cur = std.Vec.filled(n + 1, false)
+        if seg.globstar {
+            if pi + 1 == m {
+                let si: u64 = 0
+                while si < n {
+                    cur[si] = true
+                    si += 1
+                }
+            } else {
+                cur[n] = next_row[n]
+                let si = n
+                while si > 0 {
+                    si -= 1
+                    cur[si] = next_row[si] || cur[si + 1]
+                }
+            }
+        } else {
+            let si = n
+            while si > 0 {
+                si -= 1
+                let r = cands[si]
+                if next_row[si + 1] &&
+                    ignore_seg_matches(
+                        seg.tokens, rule.ranges, candidate, r.start, r.end, mut budget
+                    ) {
+                    cur[si] = true
+                }
+            }
+        }
+        next_row = cur
+    }
+    next_row[0]
+}
+
+priv fn ignore_layer_match(
+    rules: Vec<IgnoreRule>, base: str, candidate: str, is_dir: bool, mut budget: u64
+) -> Option<bool> {
+    let found: Option<bool> = .None
+    for rule in rules {
+        if budget == 0 { break }
+        if ignore_rule_matches(rule, base, candidate, is_dir, mut budget) {
+            found = if rule.negated { .Some(false) } else { .Some(true) }
+        }
+    }
+    found
+}
+
+priv fn ignore_check(
+    active: Vec<str>, cache: Map<str, Vec<IgnoreRule>>, info_rules: Vec<IgnoreRule>,
+    candidate: str, is_dir: bool, mut budget: u64
+) -> bool {
+    let i = active.len()
+    while i > 0 {
+        if budget == 0 { return false }
+        i -= 1
+        let .Some(base) = active.get_view(i) else { continue }
+        let entry = cache.get_view(base)
+        if entry is .Some(rules) {
+            match ignore_layer_match(rules, base, candidate, is_dir, mut budget) {
+                .Some(v) => return v,
+                .None => (),
+            }
+        }
+    }
+    if budget == 0 { return false }
+    match ignore_layer_match(info_rules, "", candidate, is_dir, mut budget) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn ignore_read_file(
+    path: str, max_bytes: u64, strict: bool, label: str
+) -> IgnoreFile needs { std.sys.Fs } {
+    let meta = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return IgnoreFile { data: [], present: false, problem: "" } }
+            return IgnoreFile {
+                data: [],
+                present: false,
+                problem: "cannot access $label: ${std.sys.IoKind.message(kind)}",
+            }
+        },
+    }
+    if !(meta.kind is .File) {
+        if strict {
+            return IgnoreFile {
+                data: [],
+                present: false,
+                problem: "$label is not a regular file",
+            }
+        }
+        return IgnoreFile { data: [], present: false, problem: "" }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return IgnoreFile { data: [], present: false, problem: "" } }
+            return IgnoreFile {
+                data: [],
+                present: false,
+                problem: "cannot read $label: ${std.sys.IoKind.message(kind)}",
+            }
+        },
+    }
+    IgnoreFile { data: raw.into_vec(), present: true, problem: "" }
+}
+
+priv fn ignore_load_gitignore(root: str, base: str) -> IgnoreRules needs { std.sys.Fs } {
+    let dir = if base.is_empty() { root.clone() } else { ignore_join(root, base) }
+    let path = ignore_join(dir, ".gitignore")
+    let file = ignore_read_file(path, IGNORE_MAX_FILE, false, ".gitignore")
+    if !file.problem.is_empty() {
+        return IgnoreRules { rules: [], problem: file.problem }
+    }
+    if !file.present {
+        return IgnoreRules { rules: [], problem: "" }
+    }
+    ignore_parse_rules(file.data.view_of())
+}
+
+priv fn ignore_path_ignored(
+    root: str, path: str, mut cache: Map<str, Vec<IgnoreRule>>, info_rules: Vec<IgnoreRule>,
+    mut budget: u64
+) -> IgnoreVerdict needs { std.sys.Fs } {
+    let active: Vec<str> = []
+    active.push("")
+    let pos: u64 = 0
+    while pos < path.len() {
+        if path.byte(pos) == '/' {
+            let prefix = path[0..pos].clone()
+            if ignore_check(active, cache, info_rules, prefix, true, mut budget) {
+                return IgnoreVerdict { ignored: true, problem: "" }
+            }
+            if budget == 0 {
+                return IgnoreVerdict { ignored: false, problem: "ignore matching exceeded work limit" }
+            }
+            if !cache.contains(prefix.clone()) {
+                let loaded = ignore_load_gitignore(root, prefix)
+                if !loaded.problem.is_empty() {
+                    return IgnoreVerdict { ignored: false, problem: loaded.problem }
+                }
+                cache.insert(prefix.clone(), move loaded.rules)
+            }
+            active.push(prefix)
+        }
+        pos += 1
+    }
+    let ignored = ignore_check(active, cache, info_rules, path, false, mut budget)
+    if budget == 0 {
+        return IgnoreVerdict { ignored: false, problem: "ignore matching exceeded work limit" }
+    }
+    IgnoreVerdict { ignored, problem: "" }
+}
+
+priv fn visible_paths(repo: Repo, paths: Vec<str>) -> Visibility needs { std.sys.Fs } {
+    let tracked: Set<str> = Set.new<str>()
+    let untracked: Set<str> = Set.new<str>()
+    if repo.width != 20 && repo.width != 32 {
+        return Visibility {
+            tracked,
+            untracked,
+            problem: "unsupported repository object width ${repo.width}",
+        }
+    }
+    for path in paths {
+        let bad = ignore_path_problem(path)
+        if !bad.is_empty() {
+            return Visibility { tracked, untracked, problem: bad }
+        }
+    }
+    let index_path = ignore_join(repo.git_dir, "index")
+    let index_file = ignore_read_file(index_path, IGNORE_MAX_INDEX, true, "index")
+    if !index_file.problem.is_empty() {
+        return Visibility { tracked, untracked, problem: index_file.problem }
+    }
+    let index_tracked: Set<str> = Set.new<str>()
+    if index_file.present {
+        let parsed = ignore_parse_index(repo.width, index_file.data.view_of())
+        if !parsed.problem.is_empty() {
+            return Visibility { tracked, untracked, problem: parsed.problem }
+        }
+        index_tracked = parsed.tracked
+    }
+    let exclude_path = ignore_join(ignore_join(repo.common_dir, "info"), "exclude")
+    let exclude_file = ignore_read_file(exclude_path, IGNORE_MAX_FILE, false, "info/exclude")
+    if !exclude_file.problem.is_empty() {
+        return Visibility { tracked, untracked, problem: exclude_file.problem }
+    }
+    let info_rules: Vec<IgnoreRule> = []
+    if exclude_file.present {
+        let parsed = ignore_parse_rules(exclude_file.data.view_of())
+        if !parsed.problem.is_empty() {
+            return Visibility { tracked, untracked, problem: parsed.problem }
+        }
+        info_rules = parsed.rules
+    }
+    let cache: Map<str, Vec<IgnoreRule>> = Map.new()
+    let root_rules = ignore_load_gitignore(repo.root, "")
+    if !root_rules.problem.is_empty() {
+        return Visibility { tracked, untracked, problem: root_rules.problem }
+    }
+    cache.insert("", move root_rules.rules)
+    let budget: u64 = IGNORE_MAX_WORK
+    for path in paths {
+        if index_tracked.contains(path.clone()) {
+            let _ = tracked.insert(path.clone())
+            continue
+        }
+        let verdict = ignore_path_ignored(repo.root, path, mut cache, info_rules, mut budget)
+        if !verdict.problem.is_empty() {
+            return Visibility { tracked, untracked, problem: verdict.problem }
+        }
+        if !verdict.ignored {
+            let _ = untracked.insert(path.clone())
+        }
+    }
+    Visibility { tracked, untracked, problem: "" }
+}

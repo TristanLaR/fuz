@@ -1,0 +1,174 @@
+namespace sweep
+
+priv fn indexed_parent_namespace(name: str) -> str {
+    let separator = name.rfind("::") ?? return ""
+    name[..separator].clone()
+}
+
+priv fn indexed_resolve(index: ProjectIndex, owner: str, name: str) -> Option<str> {
+    if !indexed_const_path(name) { return .None }
+    let scope = if name.starts_with("::") { "" } else { owner.clone() }
+    loop {
+        let candidate = indexed_qualified(scope, name)
+        if index.members.contains(candidate) { return .Some(candidate) }
+        if scope.is_empty() { break }
+        scope = indexed_parent_namespace(scope)
+    }
+    .None
+}
+
+priv fn indexed_superclass(index: ProjectIndex, klass: str) -> Option<str> {
+    let parent = index.parents.get_cloned(klass) ?? return .None
+    indexed_resolve(index, indexed_parent_namespace(klass), parent)
+}
+
+priv struct IndexChain {
+    prefixes: Vec<str> = []
+    complete: bool = true
+}
+
+// Each prefix includes its dispatch separator. Both include and extend
+// contribute instance methods from the referenced module.
+priv fn indexed_walk(index: ProjectIndex, owner: str, sep: str, mut chain: IndexChain) {
+    let prefix = "$owner$sep"
+    if chain.prefixes.contains(prefix) { return }
+    if chain.prefixes.len() >= 128 { chain.complete = false; return }
+    chain.prefixes.push(prefix.clone())
+    if index.incomplete.contains(owner) || index.incomplete.contains(prefix) { chain.complete = false }
+    if index.mixins.get_view(prefix) is .Some(edges) {
+        let i = edges.len()
+        while i > 0 {
+            i -= 1
+            let .Some(path) = indexed_resolve(index, owner, edges[i]) else {
+                chain.complete = false
+                continue
+            }
+            indexed_walk(index, path, "#", mut chain)
+        }
+    }
+    if indexed_superclass(index, owner) is .Some(parent) {
+        if chain.prefixes.contains("$parent$sep") { chain.complete = false; return }
+        indexed_walk(index, parent, sep, mut chain)
+    } else if index.parents.get_view(owner) is .Some(base) {
+        if base != "Object" && base != "::Object" && base != "BasicObject" && base != "::BasicObject" {
+            chain.complete = false
+        }
+    }
+}
+
+priv fn indexed_ancestors(index: ProjectIndex, owner: str, sep: str) -> IndexChain {
+    let chain = IndexChain {}
+    indexed_walk(index, owner, sep, mut chain)
+    chain
+}
+
+priv fn indexed_method_prefix(index: ProjectIndex, chain: IndexChain, start: u64, name: str) -> Option<str> {
+    for i in start..chain.prefixes.len() {
+        let prefix = chain.prefixes[i]
+        if index.members.contains("$prefix$name") { return .Some(prefix.clone()) }
+    }
+    .None
+}
+
+priv fn indexed_literal_names(ctx: RuleContext) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for token in ctx.syntax.tokens {
+        if !(token.kind is .Symbol | .String) { continue }
+        let i: u64 = 0
+        while i < token.text.len() {
+            let b = token.text.byte(i)
+            if !std.text.is_ascii_alpha(b) && b != '_' { i += 1; continue }
+            let start = i
+            i += 1
+            while i < token.text.len() {
+                let ch = token.text.byte(i)
+                if !std.text.is_ascii_alnum(ch) && ch != '_' { break }
+                i += 1
+            }
+            if i < token.text.len() && (token.text.byte(i) == '!' || token.text.byte(i) == '?') { i += 1 }
+            let _ = names.insert(token.text[start..i].clone())
+        }
+    }
+    names
+}
+
+// Jaro-Winkler scores are scaled to millionths. Bound identifier length to
+// keep edit distance comparisons cheap even on generated Ruby files.
+priv fn indexed_similarity(left: str, right: str) -> u64 {
+    if left == right { return 1000000 }
+    if left.is_empty() || right.is_empty() { return 0 }
+    let max_len = std.num.max(left.len(), right.len())
+    if max_len > 128 { return 0 }
+    let radius = std.num.max(max_len / 2, 1) - 1
+    let hit = std.Vec.filled(right.len(), false)
+    let seen: Vec<u8> = []
+    for i in 0..left.len() {
+        let from = if i < radius { 0u64 } else { i - radius }
+        let stop = std.num.min(i + radius + 1, right.len())
+        if from >= stop { continue }
+        for j in from..stop {
+            if !hit[j] && left.byte(i) == right.byte(j) {
+                hit[j] = true
+                seen.push(left.byte(i))
+                break
+            }
+        }
+    }
+    let count = seen.len()
+    if count == 0 { return 0 }
+    let differences: u64 = 0
+    let at: u64 = 0
+    for j in 0..hit.len() {
+        if !hit[j] { continue }
+        if seen[at] != right.byte(j) { differences += 1 }
+        at += 1
+    }
+    let jaro = (count * 1000000 / left.len() + count * 1000000 / right.len() +
+                (count - differences / 2) * 1000000 / count) / 3
+    if jaro < 700000 { return jaro }
+    let common: u64 = 0
+    while common < 4 && common < left.len() && common < right.len() && left.byte(common) == right.byte(common) {
+        common += 1
+    }
+    jaro + common * (1000000 - jaro) / 10
+}
+
+priv fn indexed_distance(a: str, b: str) -> u64 {
+    let costs = std.Vec.filled(b.len() + 1, 0u64)
+    for j in 0..costs.len() { costs[j] = j }
+    for i in 0..a.len() {
+        let prior = costs[0]
+        costs[0] = i + 1
+        for j in 0..b.len() {
+            let edit = if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 }
+            let next = std.num.min(prior + edit, std.num.min(costs[j], costs[j + 1]) + 1)
+            prior = costs[j + 1]
+            costs[j + 1] = next
+        }
+    }
+    costs[b.len()]
+}
+
+priv fn indexed_suggestion(index: ProjectIndex, prefixes: Vec<str>, name: str) -> Option<str> {
+    if name.len() > 128 { return .None }
+    let needle = std.text.lower(name)
+    let cutoff = if needle.len() > 3 { 834000u64 } else { 770000u64 }
+    let best = ""
+    let score: u64 = 0
+    for prefix in prefixes {
+        let .Some(names) = index.names.get_view(prefix) else { continue }
+        for term in names[..] {
+            if term == name { return .None }
+            if term.len() > 128 { continue }
+            let alt = std.text.lower(term)
+            if indexed_similarity(alt, needle) < cutoff { continue }
+            let distance = indexed_distance(alt, needle)
+            let weight = if distance <= (needle.len() + 3) / 4 { 1000000u64 }
+                         else if distance < std.num.min(needle.len(), alt.len()) { 0u64 }
+                         else { continue }
+            let rank = indexed_similarity(term, needle) + weight
+            if rank >= score { best = term.clone(); score = rank }
+        }
+    }
+    if best.is_empty() { .None } else { .Some(best) }
+}

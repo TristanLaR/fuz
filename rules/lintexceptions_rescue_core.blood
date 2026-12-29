@@ -1,0 +1,341 @@
+namespace sweep
+
+@derive(Copy)
+priv struct LintexceptionsSpan {
+    start: u64
+    end: u64
+    sig_start: u64
+    sig_end: u64
+}
+
+priv struct LintexceptionsResbody {
+    rescue_sig: u64
+    exceptions: Vec<LintexceptionsSpan>
+    variable_sig: u64
+    variable_start: u64
+    variable_end: u64
+    body_start: u64
+    body_end: u64
+    start: u64
+    end: u64
+    modifier: bool
+    block_idx: u64
+}
+
+priv fn lintexceptions_clause_level(tokens: [sweep.mainspring.Token], sig: [u64],
+                         lines: [u64], pos: u64) -> bool {
+    if pos == 0 { return true }
+    if lines[pos] != lines[pos - 1] { return true }
+    let prev = tokens[sig[pos - 1]].text
+    prev == ";" || prev == "then" || prev == "begin" || prev == "else"
+}
+
+priv fn lintexceptions_block_limit(scan: LintexceptionsScan, block_idx: u64) -> u64 {
+    if block_idx == std.u64.MAX || block_idx >= scan.blocks.len() { return scan.sig.len() }
+    let c = scan.blocks[block_idx].close
+    if c == std.u64.MAX { scan.sig.len() } else { c }
+}
+
+// Skip a nested block or bracket group starting at `pos`.
+priv fn lintexceptions_skip_group(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                       pos: u64, limit: u64) -> u64 {
+    let bi = scan.open_block[pos]
+    if bi != std.u64.MAX {
+        let c = scan.blocks[bi].close
+        if c != std.u64.MAX && c < limit { return c + 1 }
+        return limit
+    }
+    let t = tokens[scan.sig[pos]].text
+    if t == "(" || t == "[" || t == "{" {
+        let c = lintexceptions_match_close(tokens, scan.sig, pos)
+        if c < limit { return c + 1 }
+        return limit
+    }
+    pos + 1
+}
+
+// Find the first clause keyword (`rescue`, `else`, `ensure`) at the same body
+// level as a rescue starting after `from`, stopping at `limit`.
+priv fn lintexceptions_rescue_clause_end(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                              from: u64, limit: u64) -> u64 {
+    let j = from
+    while j < limit {
+        let bi = scan.open_block[j]
+        if bi != std.u64.MAX {
+            let c = scan.blocks[bi].close
+            if c != std.u64.MAX && c < limit { j = c + 1; continue }
+            return limit
+        }
+        let t = tokens[scan.sig[j]].text
+        if t == "(" || t == "[" || t == "{" {
+            let c = lintexceptions_match_close(tokens, scan.sig, j)
+            if c < limit { j = c + 1; continue }
+            return limit
+        }
+        if tokens[scan.sig[j]].kind is .Keyword
+            && (t == "rescue" || t == "else" || t == "ensure")
+            && !lintexceptions_member_before(tokens, scan.sig, j)
+            && !lintexceptions_label_before_colon(tokens, scan.sig, j)
+            && lintexceptions_clause_level(tokens, scan.sig, scan.lines, j) {
+            return j
+        }
+        j += 1
+    }
+    limit
+}
+
+// End of a modifier rescue's body expression.
+priv fn lintexceptions_modifier_rescue_end(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                                from: u64) -> u64 {
+    let j = from
+    let n = scan.sig.len()
+    let depth: u64 = 0
+    while j < n {
+        let bi = scan.open_block[j]
+        if bi != std.u64.MAX {
+            let c = scan.blocks[bi].close
+            if c != std.u64.MAX { j = c + 1; continue }
+            return j
+        }
+        let tok = tokens[scan.sig[j]]
+        let t = tok.text
+        if depth == 0 && j > from {
+            if scan.lines[j] != scan.lines[j - 1] {
+                let prev = tokens[scan.sig[j - 1]].text
+                let cont = prev == "," || prev == "." || prev == "&." || prev == "::"
+                    || prev == "&&" || prev == "||" || prev == "and" || prev == "or"
+                    || prev == "+" || prev == "-" || prev == "*" || prev == "/" || prev == "%"
+                    || prev == "?" || prev == ":" || prev == "=" || prev == "=>"
+                    || prev == "(" || prev == "[" || prev == "{"
+                if !cont { return j }
+            }
+            if t == ")" || t == "]" || t == "}" || t == "," || t == ";" { return j }
+            if tok.kind is .Keyword &&
+                (t == "if" || t == "unless" || t == "while" || t == "until"
+                    || t == "rescue" || t == "else" || t == "elsif" || t == "ensure"
+                    || t == "when" || t == "in" || t == "end")
+                && !lintexceptions_member_before(tokens, scan.sig, j)
+                && !lintexceptions_label_before_colon(tokens, scan.sig, j) {
+                return j
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        j += 1
+    }
+    j
+}
+
+// Parse a non-modifier rescue clause starting at `rescue_sig`.
+priv fn lintexceptions_parse_resbody(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                          rescue_sig: u64, block_idx: u64) -> LintexceptionsResbody {
+    let sig = scan.sig
+    let lines = scan.lines
+    let limit = lintexceptions_block_limit(scan, block_idx)
+    let j = lintexceptions_rescue_clause_end(tokens, scan, rescue_sig + 1, limit)
+    let exceptions: Vec<LintexceptionsSpan> = []
+    let variable_sig: u64 = std.u64.MAX
+    let variable_start: u64 = 0
+    let variable_end: u64 = 0
+    let k = rescue_sig + 1
+    let pending = k
+    // Empty header when the body starts on the next line, at a separator, or
+    // at the end of the clause.
+    let empty_header = pending >= j || lines[pending] != lines[rescue_sig]
+        || tokens[sig[pending]].text == ";" || tokens[sig[pending]].text == "then"
+        || tokens[sig[pending]].text == "=>"
+    if !empty_header {
+        let segment_start = pending
+        let at = pending
+        // Parse comma-separated exception expressions on the header lines.
+        while at < j {
+            if lines[at] != lines[rescue_sig] && at > segment_start
+                && tokens[sig[at - 1]].text != "," {
+                break
+            }
+            let t = tokens[sig[at]].text
+            if t == ";" || t == "then" { break }
+            if t == "=>" { break }
+            if t == "," {
+                if segment_start < at {
+                    exceptions.push(LintexceptionsSpan {
+                        start: tokens[sig[segment_start]].span.start,
+                        end: tokens[sig[at - 1]].span.end,
+                        sig_start: segment_start, sig_end: at,
+                    })
+                }
+                at += 1
+                segment_start = at
+                continue
+            }
+            if t == "(" || t == "[" || t == "{" {
+                let c = lintexceptions_match_close(tokens, sig, at)
+                if c < j { at = c + 1; continue }
+            }
+            at += 1
+        }
+        if segment_start < at {
+            exceptions.push(LintexceptionsSpan {
+                start: tokens[sig[segment_start]].span.start,
+                end: tokens[sig[at - 1]].span.end,
+                sig_start: segment_start, sig_end: at,
+            })
+        }
+        pending = at
+    }
+    // Optional exception variable after `=>`.
+    if pending < j && tokens[sig[pending]].text == "=>" {
+        let v = pending + 1
+        if v < j {
+            variable_sig = v
+            variable_start = tokens[sig[v]].span.start
+            variable_end = tokens[sig[v]].span.end
+            pending = v + 1
+        }
+    }
+    // Consume header separators before the body.
+    let separator = if pending < j && tokens[sig[pending]].text == ";" {
+        tokens[sig[pending]].span.end
+    } else { 0u64 }
+    if pending < j && (tokens[sig[pending]].text == "then" || tokens[sig[pending]].text == ";") {
+        pending += 1
+    }
+    while pending < j && tokens[sig[pending]].text == ";" { pending += 1 }
+    let body_start = pending
+    let body_end = j
+    while body_end > body_start && tokens[sig[body_end - 1]].text == ";" { body_end -= 1 }
+    let end_byte = if body_end > body_start {
+            tokens[sig[body_end - 1]].span.end
+        } else if separator > 0 {
+            separator
+        } else if variable_sig != std.u64.MAX {
+            variable_end
+        } else if exceptions.len() > 0 {
+            exceptions[exceptions.len() - 1].end
+        } else {
+            tokens[sig[rescue_sig]].span.end
+        }
+    LintexceptionsResbody {
+        rescue_sig, exceptions, variable_sig, variable_start, variable_end,
+        body_start, body_end,
+        start: tokens[sig[rescue_sig]].span.start, end: end_byte,
+        modifier: false, block_idx,
+    }
+}
+
+priv fn lintexceptions_parse_modifier_resbody(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                                   rescue_sig: u64) -> LintexceptionsResbody {
+    let end_sig = lintexceptions_modifier_rescue_end(tokens, scan, rescue_sig + 1)
+    let body_start = rescue_sig + 1
+    let body_end = end_sig
+    while body_end > body_start && tokens[scan.sig[body_end - 1]].text == ";" { body_end -= 1 }
+    let end_byte = if body_end > body_start {
+            tokens[scan.sig[body_end - 1]].span.end
+        } else {
+            tokens[scan.sig[rescue_sig]].span.end
+        }
+    LintexceptionsResbody {
+        rescue_sig, exceptions: [], variable_sig: std.u64.MAX,
+        variable_start: 0, variable_end: 0,
+        body_start, body_end,
+        start: tokens[scan.sig[rescue_sig]].span.start, end: end_byte,
+        modifier: true, block_idx: lintexceptions_enclosing(scan, rescue_sig),
+    }
+}
+
+priv fn lintexceptions_resbodies(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan) -> Vec<LintexceptionsResbody> {
+    let out: Vec<LintexceptionsResbody> = []
+    let sig = scan.sig
+    let lines = scan.lines
+    let i: u64 = 0
+    while i < sig.len() {
+        let tok = tokens[sig[i]]
+        if tok.kind is .Keyword && tok.text == "rescue"
+            && !lintexceptions_member_before(tokens, sig, i)
+            && !lintexceptions_label_before_colon(tokens, sig, i) {
+            if lintexceptions_clause_level(tokens, sig, lines, i) {
+                let block_idx = lintexceptions_enclosing(scan, i)
+                out.push(lintexceptions_parse_resbody(tokens, scan, i, block_idx))
+            } else {
+                out.push(lintexceptions_parse_modifier_resbody(tokens, scan, i))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// Nearest enclosing begin/def/block for comment suppression checks.
+priv fn lintexceptions_enclosing_comment_ancestor(scan: LintexceptionsScan, block_idx: u64) -> u64 {
+    let b = block_idx
+    while b != std.u64.MAX && b < scan.blocks.len() {
+        let kind = scan.blocks[b].kind
+        if kind is .Begin | .Def | .DoBlock | .BraceBlock { return b }
+        b = scan.blocks[b].parent
+    }
+    std.u64.MAX
+}
+
+priv fn lintexceptions_line_is_comment(source: str, scan: LintexceptionsScan, line: u64) -> bool {
+    if line == 0 || line > scan.line_starts.len() { return false }
+    let start = lintexceptions_line_start_of(scan, line)
+    let end = lintexceptions_line_end_of(source, scan, line)
+    let at = start
+    while at < end && (source.byte(at) == ' ' || source.byte(at) == '\t') { at += 1 }
+    at < end && source.byte(at) == '#'
+}
+
+priv fn lintexceptions_comment_between(source: str, scan: LintexceptionsScan, body: LintexceptionsResbody) -> bool {
+    let ancestor = lintexceptions_enclosing_comment_ancestor(scan, body.block_idx)
+    if ancestor == std.u64.MAX { return false }
+    let close = scan.blocks[ancestor].close
+    if close == std.u64.MAX { return false }
+    let end_line = scan.lines[close]
+    let first_line = lintexceptions_line_of_byte(scan, body.start)
+    let line = first_line
+    while line < end_line {
+        if lintexceptions_line_is_comment(source, scan, line) { return true }
+        line += 1
+    }
+    false
+}
+
+// Top-level ensure clause body for the block containing `block_idx`, if any.
+// Returns (found, body_start_sig, body_end_sig).
+priv fn lintexceptions_ensure_body(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                        block_idx: u64) -> (bool, u64, u64) {
+    let sig = scan.sig
+    let lines = scan.lines
+    let limit = lintexceptions_block_limit(scan, block_idx)
+    let start = if block_idx != std.u64.MAX && block_idx < scan.blocks.len() {
+        let b = scan.blocks[block_idx]
+        let h = b.body_start
+        if h < limit { h } else { b.open + 1 }
+    } else { 0 }
+    let j = start
+    while j < limit {
+        let bi = scan.open_block[j]
+        if bi != std.u64.MAX {
+            let c = scan.blocks[bi].close
+            if c != std.u64.MAX && c < limit { j = c + 1; continue }
+            return (false, 0, 0)
+        }
+        let t = tokens[sig[j]].text
+        if t == "(" || t == "[" || t == "{" {
+            let c = lintexceptions_match_close(tokens, sig, j)
+            if c < limit { j = c + 1; continue }
+            return (false, 0, 0)
+        }
+        if tokens[sig[j]].kind is .Keyword && t == "ensure"
+            && !lintexceptions_member_before(tokens, sig, j)
+            && !lintexceptions_label_before_colon(tokens, sig, j)
+            && lintexceptions_clause_level(tokens, sig, lines, j) {
+            // ensure body runs to the end of the block
+            let end = limit
+            while end > j + 1 && tokens[sig[end - 1]].text == ";" { end -= 1 }
+            return (true, j + 1, end)
+        }
+        j += 1
+    }
+    (false, 0, 0)
+}

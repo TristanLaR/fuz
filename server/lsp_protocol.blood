@@ -1,0 +1,464 @@
+namespace sweep
+
+// Wire, JSON, URI and position helpers for the stdio language server. Every
+// function here is pure except the framed stdio reader/writer, so protocol
+// edge cases can be tested without a running editor.
+
+priv const LSP_MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+priv const LSP_MAX_HEADER_BYTES: u64 = 64 * 1024
+
+@derive(Copy, Eq)
+priv struct LspPosition {
+    line: u64
+    character: u64
+}
+
+@derive(Copy, Eq)
+priv struct LspRange {
+    start: LspPosition
+    end: LspPosition
+}
+
+@derive(Copy)
+priv enum LspAction {
+    Continue,
+    Stop { code: u8 },
+}
+
+priv enum LspFrame {
+    Message { text: str },
+    BadUtf8,
+    Eof,
+    ProtocolError { message: str },
+}
+
+priv struct LspIncoming {
+    has_id: bool
+    id_raw: str
+    method: str
+    has_params: bool
+    params: str
+}
+
+priv enum LspParsed {
+    ParseError { message: str },
+    InvalidRequest { id_raw: str, has_id: bool, message: str },
+    Ok { incoming: LspIncoming },
+}
+
+priv fn lsp_json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn lsp_decode_utf8(bytes: [u8]) -> Option<str> {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn lsp_find_header_end(data: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    let n = data.len()
+    while i + 1 < n {
+        if data[i] == 13 && data[i + 1] == 10 {
+            if i + 3 < n && data[i + 2] == 13 && data[i + 3] == 10 {
+                return .Some((i, i + 4))
+            }
+        }
+        if data[i] == 10 && data[i + 1] == 10 {
+            return .Some((i, i + 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn lsp_is_decimal(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn lsp_parse_content_length(header_text: str) -> Option<u64> {
+    let found = false
+    let length = 0u64
+    for raw_line in header_text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .None
+        let name = line[..colon].trim()
+        let value = line[colon + 1..].trim()
+        if std.text.eq_ignore_ascii_case(name, "content-length") {
+            if found || !lsp_is_decimal(value) { return .None }
+            let parsed = std.num.parse_u64(value) ?? return .None
+            found = true
+            length = parsed
+        }
+    }
+    if !found { return .None }
+    .Some(length)
+}
+
+priv fn lsp_read_chunk(mut buffer: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } {
+    try {
+        Option.Some(std.sys.Stdio.read_in(mut buffer)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+// Read one Content-Length frame without letting a hostile or broken client
+// grow memory past the frame cap. Leftover bytes stay buffered for the next
+// message.
+priv fn lsp_read_frame(mut buffer: std.bytes.Bytes) -> LspFrame needs { std.sys.Stdio } {
+    loop {
+        let data = buffer.view_of()
+        let end_opt = lsp_find_header_end(data)
+        if end_opt is .Some(pair) {
+            let term_start = pair.0
+            let body_start = pair.1
+            if term_start > LSP_MAX_HEADER_BYTES {
+                return LspFrame.ProtocolError { message: "header exceeds size limit" }
+            }
+            let header_opt = lsp_decode_utf8(data[..term_start])
+            let .Some(header_text) = header_opt else {
+                return LspFrame.ProtocolError { message: "headers are not valid UTF-8" }
+            }
+            let length_opt = lsp_parse_content_length(header_text)
+            let .Some(length) = length_opt else {
+                return LspFrame.ProtocolError { message: "invalid or missing Content-Length header" }
+            }
+            if length > LSP_MAX_FRAME_BYTES {
+                return LspFrame.ProtocolError { message: "frame exceeds size limit" }
+            }
+            let total = body_start + length
+            while buffer.len() < total {
+                let read = lsp_read_chunk(mut buffer)
+                let .Some(count) = read else {
+                    return LspFrame.ProtocolError { message: "input read failed" }
+                }
+                if count == 0 {
+                    return LspFrame.ProtocolError { message: "truncated frame" }
+                }
+            }
+            let data = buffer.view_of()
+            let decoded = lsp_decode_utf8(data[body_start..total])
+            buffer.consume(total)
+            return match decoded {
+                .Some(text) => LspFrame.Message { text: text },
+                .None => LspFrame.BadUtf8,
+            }
+        }
+        if buffer.len() > LSP_MAX_HEADER_BYTES {
+            return LspFrame.ProtocolError { message: "header exceeds size limit" }
+        }
+        let read = lsp_read_chunk(mut buffer)
+        let .Some(count) = read else {
+            return LspFrame.ProtocolError { message: "input read failed" }
+        }
+        if count == 0 {
+            if buffer.len() == 0 { return LspFrame.Eof }
+            return LspFrame.ProtocolError { message: "unexpected end of input in headers" }
+        }
+    }
+}
+
+priv fn lsp_write_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lsp_frame_encode(body: str) -> str {
+    let frame = "Content-Length: ${body.len()}\r\n\r\n"
+    frame.push(body)
+    frame
+}
+
+priv fn lsp_result_frame(id_raw: str, result_json: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+    lsp_frame_encode(body)
+}
+
+priv fn lsp_error_frame(id_raw: str, code: i64, message: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${lsp_json_quote(message)}}}"
+    lsp_frame_encode(body)
+}
+
+priv fn lsp_notification_frame(method: str, params_json: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":${lsp_json_quote(method)},\"params\":$params_json}"
+    lsp_frame_encode(body)
+}
+
+priv fn lsp_hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 65 + 10) }
+    if b >= 97 && b <= 102 { return .Some(b - 97 + 10) }
+    .None
+}
+
+priv fn lsp_ascii_starts_with_fold(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i = 0
+    while i < prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if al != bl { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lsp_percent_decode(path: str) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    let i = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 37 {
+            if i + 2 >= path.len() { return .None }
+            let hi_opt = lsp_hex_value(path.byte(i + 1))
+            let .Some(hi) = hi_opt else { return .None }
+            let lo_opt = lsp_hex_value(path.byte(i + 2))
+            let .Some(lo) = lo_opt else { return .None }
+            let decoded = hi * 16 + lo
+            if decoded == 0 { return .None }
+            bytes.push_byte(decoded)
+            i += 3
+        } else {
+            if b == 0 { return .None }
+            bytes.push_byte(b)
+            i += 1
+        }
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+// Accept file:///path, file://localhost/path and file:/path. Other authorities
+// and schemes are refused so a buffer URI can never be mistaken for a path.
+priv fn lsp_uri_to_path(uri: str) -> Option<str> {
+    if !lsp_ascii_starts_with_fold(uri, "file:") { return .None }
+    let rest = uri[5..]
+    let path = ""
+    if rest.starts_with("//") {
+        let after = rest[2..]
+        let slash = after.find("/") ?? return .None
+        let authority = after[..slash]
+        if !authority.is_empty() && !std.text.eq_ignore_ascii_case(authority, "localhost") {
+            return .None
+        }
+        path = after[slash..].clone()
+    } else if rest.starts_with("/") {
+        path = rest.clone()
+    } else {
+        return .None
+    }
+    lsp_percent_decode(path)
+}
+
+priv fn lsp_utf16_units(c: std.text.Char) -> u64 {
+    if c.to_u64() > 0xFFFF { 2 } else { 1 }
+}
+
+priv fn lsp_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let i = 0
+    while i < source.len() {
+        if source.byte(i) == '\n' { starts.push(i + 1) }
+        i += 1
+    }
+    starts
+}
+
+priv fn lsp_line_end(source: str, starts: Vec<u64>, line: u64) -> u64 {
+    let end = if line + 1 < starts.len() { starts[line + 1] - 1 } else { source.len() }
+    if end > starts[line] && source.byte(end - 1) == '\r' { end -= 1 }
+    end
+}
+
+priv fn lsp_position_at(source: str, starts: Vec<u64>, offset: u64) -> LspPosition {
+    let at = source.floor_char_boundary(std.num.min(offset, source.len()))
+    let low: u64 = 0
+    let high = starts.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if starts[mid] <= at { low = mid + 1 } else { high = mid }
+    }
+    let line = if low == 0 { 0 } else { low - 1 }
+    let line_start = starts[line]
+    let units: u64 = 0
+    let i = line_start
+    while i < at {
+        let decoded = std.text.decode_char(source, i)
+        units += lsp_utf16_units(decoded.c)
+        i += decoded.len
+    }
+    LspPosition { line: line, character: units }
+}
+
+priv fn lsp_offset_at(source: str, starts: Vec<u64>, pos: LspPosition) -> Option<u64> {
+    if pos.line >= starts.len() { return .None }
+    let line_start = starts[pos.line]
+    let line_end = lsp_line_end(source, starts, pos.line)
+    let i = line_start
+    let units: u64 = 0
+    while i < line_end && units < pos.character {
+        let decoded = std.text.decode_char(source, i)
+        let width = lsp_utf16_units(decoded.c)
+        if units + width > pos.character { break }
+        units += width
+        i += decoded.len
+    }
+    .Some(i)
+}
+
+priv fn lsp_range_for_offsets(source: str, starts: Vec<u64>, start: u64, end: u64) -> LspRange {
+    let length = source.len()
+    let low = source.floor_char_boundary(std.num.min(start, length))
+    let high_raw = std.num.max(end, std.num.min(start, length))
+    let high = source.floor_char_boundary(std.num.min(high_raw, length))
+    let clamped_high = std.num.max(high, low)
+    LspRange {
+        start: lsp_position_at(source, starts, low),
+        end: lsp_position_at(source, starts, clamped_high),
+    }
+}
+
+priv fn lsp_full_range(source: str) -> LspRange {
+    let starts = lsp_line_starts(source)
+    LspRange {
+        start: LspPosition { line: 0, character: 0 },
+        end: lsp_position_at(source, starts, source.len()),
+    }
+}
+
+priv fn lsp_position_json(pos: LspPosition) -> str {
+    "{\"line\":${pos.line},\"character\":${pos.character}}"
+}
+
+priv fn lsp_range_json(range: LspRange) -> str {
+    "{\"start\":${lsp_position_json(range.start)},\"end\":${lsp_position_json(range.end)}}"
+}
+
+priv fn lsp_invalid_request(id_raw: str, has_id: bool, message: str) -> LspParsed {
+    LspParsed.InvalidRequest {
+        id_raw: id_raw.clone(),
+        has_id: has_id,
+        message: message.clone(),
+    }
+}
+
+priv fn lsp_parse_incoming(message: str) -> LspParsed {
+    let valid = try {
+        let _doc = std.json.Doc.parse(message)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid { return LspParsed.ParseError { message: "invalid JSON" } }
+    let text = message.trim()
+    let cursor = std.json.Cursor.new(text)
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => return LspParsed.ParseError { message: "invalid JSON" },
+    }
+    if !(kind is .Object) {
+        return LspParsed.InvalidRequest {
+            id_raw: "null",
+            has_id: false,
+            message: "invalid request: expected a JSON object",
+        }
+    }
+    let has_id = false
+    let id_raw = "null"
+    let id_opt = try {
+        cursor.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => return lsp_invalid_request("null", false, "invalid request: malformed id"),
+    }
+    if id_opt is .Some(id_cursor) {
+        let id_kind = try {
+            id_cursor.kind()?
+        } catch {
+            std.json.Bad { .. } => return lsp_invalid_request("null", false, "invalid request: malformed id"),
+        }
+        if !(id_kind is .Str | .Number | .Null) {
+            return lsp_invalid_request("null", false, "invalid request: id must be a string, number, or null")
+        }
+        let raw = try {
+            id_cursor.raw()?
+        } catch {
+            std.json.Bad { .. } => return lsp_invalid_request("null", false, "invalid request: malformed id"),
+        }
+        let raw_text_opt = lsp_decode_utf8(raw)
+        let .Some(raw_text) = raw_text_opt else {
+            return lsp_invalid_request("null", false, "invalid request: malformed id")
+        }
+        has_id = true
+        id_raw = raw_text
+    }
+    let version_opt = try {
+        cursor.opt_str("jsonrpc")?
+    } catch {
+        std.json.Bad { .. } => return lsp_invalid_request(id_raw, has_id, "invalid request: jsonrpc must be a string"),
+    }
+    let .Some(version) = version_opt else {
+        return lsp_invalid_request(id_raw, has_id, "invalid request: missing jsonrpc")
+    }
+    if version != "2.0" {
+        return lsp_invalid_request(id_raw, has_id, "invalid request: jsonrpc must be 2.0")
+    }
+    let method_opt = try {
+        cursor.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => return lsp_invalid_request(id_raw, has_id, "invalid request: method must be a string"),
+    }
+    let .Some(method) = method_opt else {
+        return lsp_invalid_request(id_raw, has_id, "invalid request: missing method")
+    }
+    let has_params = false
+    let params = ""
+    let params_opt = try {
+        cursor.get_field("params")?
+    } catch {
+        std.json.Bad { .. } => return lsp_invalid_request(id_raw, has_id, "invalid request: malformed params"),
+    }
+    if params_opt is .Some(params_cursor) {
+        let raw = try {
+            params_cursor.raw()?
+        } catch {
+            std.json.Bad { .. } => return lsp_invalid_request(id_raw, has_id, "invalid request: malformed params"),
+        }
+        let text_opt = lsp_decode_utf8(raw)
+        let .Some(raw_text) = text_opt else {
+            return lsp_invalid_request(id_raw, has_id, "invalid request: malformed params")
+        }
+        has_params = true
+        params = raw_text
+    }
+    LspParsed.Ok {
+        incoming: LspIncoming {
+            has_id: has_id,
+            id_raw: id_raw,
+            method: method,
+            has_params: has_params,
+            params: params,
+        },
+    }
+}

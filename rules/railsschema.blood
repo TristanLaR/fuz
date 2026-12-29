@@ -1,0 +1,121 @@
+namespace sweep
+
+priv fn railsschema_options(code: str) -> Vec<str> {
+    match code {
+        "Rails/BulkChangeTable" | "Rails/NotNullColumn" => ["Database"],
+        "Rails/EnvironmentVariableAccess" => ["AllowReads", "AllowWrites"],
+        "Rails/FilePath" => ["EnforcedStyle"],
+        "Rails/UnknownEnv" => ["Environments"],
+        _ => []
+    }
+}
+
+priv fn railsschema_emit(ctx: RuleContext, mut out: Vec<Diagnostic>, code: str, msg: str, span: sweep.mainspring.Span) {
+    if ctx.enabled(code) { out.push(Diagnostic.new(code, msg, span.start, span.end)) }
+}
+
+priv fn railsschema_string(s: str) -> bool {
+    s.len() >= 2 && ((s.starts_with("'") && s.ends_with("'")) || (s.starts_with("\"") && s.ends_with("\""))) && !s.contains("#{")
+}
+
+priv fn railsschema_value(s: str) -> str {
+    if railsschema_string(s) { return s[1..s.len()-1].clone() }
+    if s.starts_with(":") { return s[1..].clone() }
+    ""
+}
+
+priv fn railsschema_pair(ctx: RuleContext, c: sweep.mainspring.CallSite, key: str) -> Option<sweep.mainspring.Span> {
+    for a in c.arguments {
+        let s = ctx.text(a)
+        if s.starts_with("$key:") || s.starts_with(":$key =>") || s.starts_with("'$key' =>") || s.starts_with("\"$key\" =>") { return .Some(a) }
+    }
+    .None
+}
+
+priv fn railsschema_opt(ctx: RuleContext, c: sweep.mainspring.CallSite, key: str) -> str {
+    let .Some(a) = railsschema_pair(ctx,c,key) else { return "" }
+    let s = ctx.text(a)
+    if s.starts_with("$key:") { return s[key.len()+1..].trim() }
+    let parts = s.to_owned().split("=>")
+    parts[1].trim()
+}
+
+priv fn railsschema_version(ctx: RuleContext, major: u64, minor: u64) -> bool {
+    let parts = ctx.option("AllCops","TargetRailsVersion","5.0").split(".")
+    let first = std.num.parse_u64(parts[0]) ?? 0
+    first > major || (first == major && parts.len() > 1 && (std.num.parse_u64(parts[1]) ?? 0) >= minor)
+}
+
+priv fn check_railsschema(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let columns = ctx.enabled("Rails/AddColumnIndex") || ctx.enabled("Rails/CreateTableWithTimestamps") ||
+        ctx.enabled("Rails/DangerousColumnNames") || ctx.enabled("Rails/NotNullColumn") ||
+        ctx.enabled("Rails/SchemaComment") || ctx.enabled("Rails/ThreeStateBooleanColumn") ||
+        ctx.enabled("Rails/ReversibleMigration") || ctx.enabled("Rails/UniqueValidationWithoutIndex")
+    if ctx.enabled("Rails/MigrationClassName") || ctx.enabled("Rails/ReversibleMigrationMethodDefinition") ||
+       ctx.enabled("Rails/BulkChangeTable") { railsschema_classes(ctx,mut out) }
+    for c in ctx.syntax.calls {
+        if c.local is .Some(_) { continue }
+        let name = ctx.selector(c)
+        let recv = ctx.receiver(c)
+        let bare = recv.is_empty()
+        if (name == "exit" || name == "exit!" || name == "abort") && c.arguments.len() <= 1 &&
+           (bare || recv == "Kernel" || recv == "Process" || recv == "::Kernel" || recv == "::Process") {
+            railsschema_emit(ctx,mut out,"Rails/Exit","Do not use `$name` in Rails applications.",c.selector)
+        }
+        if name == "require_dependency" && (bare || recv == "Kernel" || recv == "::Kernel") && c.arguments.len() == 1 {
+            railsschema_emit(ctx,mut out,"Rails/RequireDependency","Do not use `require_dependency` with Zeitwerk mode.",c.span)
+        }
+        if ctx.enabled("Rails/Output") && c.block is .None &&
+            ((bare && (name == "ap" || name == "p" || name == "pp" || name == "pretty_print" || name == "print" || name == "puts")) ||
+             ((recv == "STDOUT" || recv == "STDERR" || recv == "::STDOUT" || recv == "::STDERR" || recv == "$$stdout" || recv == "$$stderr") &&
+              (name == "binwrite" || name == "syswrite" || name == "write" || name == "write_nonblock"))) {
+            let skip = false
+            for a in c.arguments {
+                let arg = ctx.text(a)
+                if arg.starts_with("&") || arg.starts_with("{") || arg.contains(": ") && !railsschema_string(arg) { skip = true }
+            }
+            for parent in ctx.syntax.calls {
+                if parent.span.start <= c.span.start && parent.span.end > c.span.end { skip = true }
+            }
+            if !skip { out.push(Diagnostic.unsafe_fix("Rails/Output","Do not write to stdout. Use Rails's logger if you want to log.",c.span.start,c.selector.end,"Rails.logger.debug")) }
+        }
+        if name == "task" && bare && c.block is .Some(_) && ctx.enabled("Rails/RakeEnvironment") { railsschema_task(ctx,c,mut out) }
+        if recv == "ENV" || recv == "::ENV" {
+            let code = "Rails/EnvironmentVariableAccess"
+            let write = name == "[]=" || (c.kind is .Index && c.assignment is .Some(_))
+            if !ctx.flag(code,if write { "AllowWrites" } else { "AllowReads" },false) {
+                if c.receiver is .Some(span) {
+                    railsschema_emit(ctx,mut out,code,if write { "Do not write to `ENV` directly post initialization." } else { "Do not read from `ENV` directly post initialization." },span)
+                }
+            }
+        }
+        if name == "env" && (recv == "Rails" || recv == "::Rails") { railsschema_env(ctx,c,mut out) }
+        if name == "join" || recv == "Dir" || recv == "File" || recv == "IO" || recv == "FileTest" || recv == "FileUtils" || recv.starts_with("::") { railsschema_path(ctx,c,mut out) }
+        if columns { railsschema_columns(ctx,c,mut out) }
+    }
+    if ctx.enabled("Rails/FilePath") { railsschema_interpolated(ctx,mut out) }
+}
+
+priv fn railsschema_task(ctx: RuleContext,c: sweep.mainspring.CallSite,mut out: Vec<Diagnostic>) {
+    let a = ctx.argument(c,0)
+    if railsschema_value(a) == "default" || a.starts_with("default:") || a.starts_with(":default =>") { return }
+    let code = "Rails/RakeEnvironment"
+    let msg = "Include `:environment` task as a dependency for all Rake tasks."
+    if c.arguments.is_empty() { railsschema_emit(ctx,mut out,code,msg,c.span); return }
+    let last = c.arguments[c.arguments.len()-1]
+    let s = ctx.text(last)
+    let start = c.arguments[0].start
+    let replacement = ""
+    if s.contains("=>") || (!s.starts_with(":") && s.contains(": ")) {
+        if !s.ends_with("[]") { return }
+        start = last.end - 2
+        replacement = "[:environment]"
+    } else if c.arguments.len() > 1 {
+        start = c.arguments[1].start
+        let args = ctx.source[start..last.end]
+        replacement = if args.starts_with("[") { "$args => :environment" } else { "[$args] => :environment" }
+    } else {
+        replacement = if a.starts_with(":") { "${a[1..]}: :environment" } else { "$a => :environment" }
+    }
+    out.push(Diagnostic.edit(code,msg,c.span.start,c.span.end,start,last.end,replacement))
+}

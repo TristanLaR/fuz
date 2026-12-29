@@ -1,0 +1,3 @@
+# rubocop:todo Lint/DuplicateHashKey
+a = { timeout: 5, timeout: 30 }
+# rubocop:enable Lint/DuplicateHashKey

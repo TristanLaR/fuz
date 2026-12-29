@@ -1,0 +1,205 @@
+namespace sweep
+
+// A read in a sibling branch cannot observe this write. Track the next
+// sibling delimiter and the end of its enclosing conditional separately.
+@derive(Copy)
+priv struct LintvarsPath {
+    block: u64
+    branch: u64
+    split: u64
+    close: u64
+    protected_body: bool
+    retries: bool
+    guarded: bool
+}
+
+priv fn lintvars_path(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn) -> LintvarsPath {
+    let sig = scan.sig
+    let tokens = ctx.syntax.tokens
+    let bi = lintvars_enclosing(scan, a.sig, false)
+    let b = scan.blocks[bi]
+    let path = LintvarsPath { block: bi, branch: b.open, split: b.close, close: b.close,
+        protected_body: false, retries: false, guarded: false }
+    let i = a.sig
+    while i > 0 {
+        i -= 1
+        let t = tokens[sig[i]]
+        if t.kind is .Newline || t.text == ";" { break }
+        if t.text == "&&" || t.text == "||" || t.text == "and" || t.text == "or"
+            || t.text == "&&=" || t.text == "||=" || t.text == "+=" || t.text == "?" {
+            path.guarded = true
+            break
+        }
+    }
+    if bi == 0 { return path }
+    // The selector of a case and the predicate of an if run before
+    // branch selection. Their writes are visible to every arm.
+    if b.kind is .If | .Unless | .Case && a.sig < b.body_start { return path }
+    if b.kind is .Begin && b.close + 1 < sig.len() {
+        let next = tokens[sig[b.close + 1]].text
+        if next == "while" || next == "until" { path.guarded = true }
+    }
+    if b.kind is .For && !a.for_assign { path.guarded = true }
+    if !(b.kind is .If | .Unless | .Case | .Begin | .Def | .Defs) { return path }
+    i = b.open + 1
+    while i < b.close && i < sig.len() {
+        let child = scan.open_block[i]
+        if child < scan.blocks.len() && scan.blocks[child].open == i && child != bi {
+            i = scan.blocks[child].close + 1
+            continue
+        }
+        let t = tokens[sig[i]]
+        if t.kind is .Keyword && lintvars_keyword_at(tokens, sig, i) {
+            if t.text == "rescue" && lintvars_is_rescue_modifier(tokens, sig, scan.sig_lines, i) {
+                i += 1
+                continue
+            }
+            if t.text == "retry" { path.retries = true }
+            if (t.text == "rescue" || t.text == "ensure") && i > a.sig && path.branch == b.open {
+                path.protected_body = true
+            }
+            if t.text == "else" || t.text == "elsif" || t.text == "when" || t.text == "in" || t.text == "rescue" {
+                if i < a.sig { path.branch = i }
+                else if !path.protected_body && path.split == b.close { path.split = i }
+            }
+            if t.text == "ensure" && i > a.sig { path.close = i }
+        }
+        i += 1
+    }
+    // An elsif predicate also executes on the path to later arms.
+    if path.branch != b.open && tokens[sig[path.branch]].text == "elsif"
+        && a.sig < lintvars_header_end(tokens, sig, scan.sig_lines, path.branch, false) {
+        path.split = b.close
+    }
+    path
+}
+
+priv fn lintvars_modifier_read(ctx: RuleContext, scan: LintvarsScan, model: LintvarsModel,
+                               a: LintvarsAsgn) -> bool {
+    for cond in ctx.syntax.conditions {
+        if !cond.modifier || cond.predicate.start > a.start || cond.predicate.end < a.end { continue }
+        let i = lintvars_sig_at(ctx, scan, cond.keyword.start)
+        while i > 0 {
+            let prev = ctx.syntax.tokens[scan.sig[i - 1]]
+            if prev.kind is .Newline || prev.text == ";" { break }
+            i -= 1
+        }
+        if lintvars_ref_between(model.refs, a.var_id, i, lintvars_sig_at(ctx, scan, cond.keyword.start)) { return true }
+    }
+    false
+}
+
+priv fn lintvars_wrap_command(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn) -> bool {
+    if a.sig == 0 || a.rhs_start_sig >= scan.sig.len() { return false }
+    let prev = ctx.syntax.tokens[scan.sig[a.sig - 1]]
+    let first = ctx.syntax.tokens[scan.sig[a.rhs_start_sig]].text
+    let keyword = prev.text == "return" || prev.text == "next" || prev.text == "break"
+    let command = prev.kind is .Identifier || prev.text == "yield" || prev.text == "super"
+    let rhs = ctx.source[a.expr_start..a.expr_end]
+    if rhs.contains(" rescue ") && (command || prev.text == "(" || prev.text == "if" || prev.text == "unless") { return true }
+    if !keyword && !command { return false }
+    if first == "if" || first == "unless" || first == "while" || first == "until" { return true }
+    !keyword && (first == "{" || rhs.starts_with("/ ") || rhs.starts_with("/=")
+        || rhs.starts_with("- ") || rhs.starts_with("+ ") || rhs.starts_with(".."))
+}
+
+priv fn lintvars_wrap_operand(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn) -> bool {
+    let lo = a.rhs_start_sig
+    let hi = a.rhs_end_sig
+    if lo >= hi || hi > scan.sig.len() { return false }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let first = tokens[sig[lo]].text
+    if hi == lo + 2 && (first == "-" || first == "+" || first == "!" || first == "~") { return false }
+    if first == "not" || first == "defined?" || first == "if" || first == "unless" { return true }
+    let i = lo + 1
+    if scan.brackets[lo] < hi { i = scan.brackets[lo] + 1 }
+    while i < hi {
+        let t = tokens[sig[i]]
+        if t.text == "=" || t.text == "||=" || t.text == "&&=" { return false }
+        if t.text == "." || t.text == "&." || t.text == "::" { i += 2; continue }
+        if (t.text == "(" || t.text == "[" || t.text == "{") && scan.brackets[i] < hi {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        if !(t.kind is .Newline) { return true }
+        i += 1
+    }
+    false
+}
+
+// Ruby introduces locals only for literal named groups on the left of =~.
+// Stay conservative when group numbering, interpolation or backreferences
+// could make changing a capture observable.
+priv fn lintvars_named_captures(ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef],
+                               mut out: Vec<Diagnostic>) {
+    let tokens = ctx.syntax.tokens
+    for i in 0..scan.sig.len() {
+        let t = tokens[scan.sig[i]]
+        if !(t.kind is .String) || !t.text.starts_with("/") || i + 1 >= scan.sig.len()
+            || tokens[scan.sig[i + 1]].text != "=~" || !t.text.contains("(?<")
+            || t.text.contains("#{") { continue }
+        let scope = lintvars_scope_at(scan, defs, i)
+        let stop = lintvars_scope_body_bounds(scan, defs, scope).1
+        let reads: Set<str> = Set.new()
+        let overwritten: Set<str> = Set.new()
+        let dynamic = false
+        for j in i + 2..std.num.min(stop, scan.sig.len()) {
+            let tok = tokens[scan.sig[j]]
+            if tok.text == "binding" || tok.text.contains("#{") { dynamic = true; break }
+            if tok.kind is .Identifier && !lintvars_member_before(tokens, scan.sig, j) {
+                if j + 1 < scan.sig.len() && tokens[scan.sig[j + 1]].text == "=" {
+                    // Evaluate the replacement before killing the capture. A guarded
+                    // assignment can also leave the original value live.
+                    let end = lintvars_expr_end(tokens, scan, j + 2)
+                    let retained = lintvars_modifier_follows(tokens, scan, end)
+                        || lintvars_enclosing(scan, j, false) != lintvars_enclosing(scan, i, false)
+                    for q in j + 2..end {
+                        if tokens[scan.sig[q]].text == tok.text { retained = true; break }
+                    }
+                    if !retained { let _ = overwritten.insert(tok.text.clone()) }
+                    else { let _ = reads.insert(tok.text.clone()) }
+                } else if !overwritten.contains(tok.text) {
+                    let _ = reads.insert(tok.text.clone())
+                }
+            }
+        }
+        if dynamic { continue }
+        let pos: u64 = 0
+        let in_class = false
+        while pos + 3 < t.text.len() {
+            let ch = t.text.byte(pos)
+            if ch == 92 { pos += 2; continue }
+            if ch == '[' { in_class = true }
+            if ch == ']' { in_class = false }
+            if in_class || ch != '(' || t.text.byte(pos + 1) != '?' || t.text.byte(pos + 2) != '<' {
+                pos += 1
+                continue
+            }
+            let start = pos
+            pos += 3
+            let end = t.text.find_from(">", pos) ?? break
+            let name = t.text[pos..end].clone()
+            pos = end + 1
+            if name.is_empty() || std.text.lower(name) != name || std.text.is_ascii_digit(name.byte(0)) { continue }
+            let reserved = " alias and begin break case class def defined? do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield "
+            if reserved.contains(" $name ") { continue }
+            let valid = true
+            for j in 0..name.len() {
+                let c = name.byte(j)
+                if c < 128 && c != '_' && !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) { valid = false }
+            }
+            if !valid || t.text.contains("\\k<$name>") || t.text.contains("\\g<$name>") { continue }
+            if name.starts_with("_") {
+                if reads.contains(name) && ctx.enabled(LINTVARS_UNDERSCORE_PREFIXED_VARIABLE) {
+                    out.push(Diagnostic.new(LINTVARS_UNDERSCORE_PREFIXED_VARIABLE,
+                        "Do not use prefix `_` for a variable that is used.", t.span.start, t.span.end))
+                }
+            } else if !reads.contains(name) && ctx.enabled(LINTVARS_USELESS_ASSIGNMENT) {
+                out.push(Diagnostic.edit(LINTVARS_USELESS_ASSIGNMENT,
+                    "Useless assignment to variable - `$name`.", t.span.start, t.span.end,
+                    t.span.start + start, t.span.start + pos, "(?:"))
+            }
+        }
+    }
+}

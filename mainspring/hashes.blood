@@ -1,0 +1,555 @@
+namespace sweep.mainspring
+
+priv fn label_at(tokens: [Token], at: u64) -> bool {
+    let key = tokens[at]
+    if !bare_name(key) && !(key.kind is .String | .Keyword) { return false }
+    tokens[at + 1].text == ":" && key.span.end == tokens[at + 1].span.start
+}
+
+priv fn after_constant(tokens: [Token], from: u64) -> u64 {
+    let at = from
+    if tokens[at].text == "::" { at = next_significant(tokens, at + 1) }
+    if !constant_name(tokens[at]) { return from }
+    at = next_significant(tokens, at + 1)
+    while tokens[at].text == "::" {
+        let name = next_significant(tokens, at + 1)
+        if !constant_name(tokens[name]) { break }
+        at = next_significant(tokens, name + 1)
+    }
+    at
+}
+
+// Scan an argument/key item at nesting depth zero up to its first top-level
+// comma or terminator. This lets dynamic keys such as `foo() =>` and
+// `(a + b) =>` start an implicit hash just like a simple identifier key.
+priv fn pair_ahead(tokens: [Token], from: u64, closer: str) -> bool {
+    if label_at(tokens, from) || tokens[from].text == "**" { return true }
+    let at = from
+    let depth: u64 = 0
+    loop {
+        let token = tokens[at]
+        if token.kind is .Eof { return false }
+        if depth == 0 {
+            if closer.is_empty() {
+                if separator(token) || token.text == "}" || token.text == "]" || token.text == ")" {
+                    return false
+                }
+                if token.kind is .Keyword && command_stop_keyword(token.text) { return false }
+            } else if token.text == closer {
+                return false
+            }
+            // A rescue clause can bind its exception with =>. That
+            // binding does not make the preceding argument a hash key.
+            if token.text == "," || token.text == ";" { return false }
+            if token.text == "rescue" && !label_at(tokens, at) {
+                if previous_code(tokens, at) is .Some(i) && !(tokens[i].text is "." | "&." | "::") { return false }
+            }
+            if token.text == "=>" { return true }
+        }
+        if token.text == "(" || token.text == "[" || token.text == "{" { depth += 1 }
+        if token.text == ")" || token.text == "]" || token.text == "}" {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn pair_at(tokens: [Token], from: u64) -> bool {
+    pair_ahead(tokens, from, "")
+}
+
+priv fn control_argument(token: Token) -> bool {
+    token.text == "if" || token.text == "unless" || token.text == "while" || token.text == "until"
+}
+
+priv fn end_of_arguments(tokens: [Token], at: u64, closer: str) -> bool {
+    let token = tokens[at]
+    if token.kind is .Keyword && label_at(tokens, at) { return false }
+    if closer.is_empty() {
+        if token.kind is .Eof || separator(token) { return true }
+        if token.text == "}" || token.text == "]" || token.text == ")" { return true }
+        return token.kind is .Keyword && command_stop_keyword(token.text)
+    }
+    token.text == closer
+}
+
+priv struct StaticKey {
+    next: u64
+    end: u64
+    kind: KeyKind
+    value: str
+}
+
+priv fn signed_value(value: str, negative: bool) -> str {
+    if negative && value != "0" && value != "0.0" && value != "0r" &&
+        value != "0i" && value != "0ri" && value != "0.0i" { return "-$value" }
+    value.clone()
+}
+
+priv fn static_key(tokens: [Token], from: u64) -> Option<StaticKey> {
+    let at = from
+    let current = tokens[at]
+    let sign = current.text == "-" || current.text == "+"
+    if sign {
+        at = next_significant(tokens, at + 1)
+        if !(tokens[at].kind is .Number) || tokens[at].span.start != current.span.end { return .None }
+    }
+    if tokens[at].kind is .Number {
+        let number = tokens[at]
+        let value = signed_value(number.value, current.text == "-")
+        let next = next_significant(tokens, at + 1)
+        let kind = if number.floating { KeyKind.Float } else { KeyKind.Integer }
+        return .Some(StaticKey { next, end: number.span.end, kind, value })
+    }
+    if sign { return .None }
+    if current.kind is .String | .Symbol {
+        if current.dynamic { return .None }
+        let kind = if current.kind is .String { KeyKind.String } else { KeyKind.Symbol }
+        let next = next_significant(tokens, at + 1)
+        return .Some(StaticKey { next, end: current.span.end, kind, value: current.value.clone() })
+    }
+    if current.text == "true" || current.text == "false" || current.text == "nil" {
+        let kind = if current.text == "nil" { KeyKind.Nil } else { KeyKind.Boolean }
+        let next = next_significant(tokens, at + 1)
+        return .Some(StaticKey { next, end: current.span.end, kind, value: current.text.clone() })
+    }
+    let end = after_constant(tokens, at)
+    if end != at {
+        let value = ""
+        let last_end = tokens[at].span.end
+        let cursor = at
+        while cursor < end {
+            if cursor > at { last_end = tokens[cursor].span.end }
+            value.push(tokens[cursor].text)
+            cursor = next_significant(tokens, cursor + 1)
+        }
+        return .Some(StaticKey { next: end, end: last_end, kind: .Constant, value })
+    }
+    .None
+}
+
+// An explicit hash is pairs from the opening brace. In calls and arrays,
+// the first pair starts a single implicit hash for the rest of that list.
+priv fn argument_list(tokens: [Token], mut st: ParseState, closer: str) fails { ParseIssue } {
+    let _ = argument_spans(tokens, mut st, closer)?
+}
+
+priv fn argument_value(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let value = parse_assignment(tokens, mut st, false)?
+    if value is .Void { fail malformed(tokens[st.pos].span, "Void value expression.") }
+}
+
+priv fn argument_spans(tokens: [Token], mut st: ParseState, closer: str) -> Vec<Span> fails { ParseIssue } {
+    parse_arguments(tokens, mut st, closer, closer == ")" || closer.is_empty())?
+}
+
+priv fn parse_arguments(tokens: [Token], mut st: ParseState, closer: str, call_args: bool) -> Vec<Span> fails { ParseIssue } {
+    let spans: Vec<Span> = []
+    let open = tokens[st.pos].span
+    let explicit = closer == "}"
+    let prior_do = st.suppress_do
+    let enclosing = st.enclosure
+    if !closer.is_empty() {
+        st.suppress_do = false
+        st.enclosure = if explicit { .Hash } else if closer == "]" { .Array } else { .Arguments }
+    }
+    defer {
+        st.suppress_do = prior_do
+        st.enclosure = enclosing
+    }
+    if !closer.is_empty() {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+    }
+    let hash: Option<u64> = .None
+    let forwarded = false
+    // The older grammar recovers the argument list as a unit after an
+    // unsupported forwarding position. Keep only its first such fault.
+    let version_start = st.version_issues.len()
+    if explicit {
+        hash = .Some(st.next_hash_id)
+        st.next_hash_id += 1
+    }
+    loop {
+        if end_of_arguments(tokens, st.pos, closer) &&
+                !(closer.is_empty() && !spans.is_empty() && control_argument(tokens[st.pos])) {
+            if !closer.is_empty() { advance(tokens, mut st) }
+            return spans
+        }
+        if tokens[st.pos].kind is .Eof { fail missing_list_end(tokens, mut st, open, closer, call_args) }
+        if closer == ")" && tokens[st.pos].text == "," {
+            fail empty_argument(tokens, mut st, open, spans.is_empty())
+        }
+        let lookahead = tokens[st.pos]
+        if closer == "]" && lookahead.text == "," && call_args {
+            fail empty_index_argument(tokens, mut st, open, spans.is_empty())
+        }
+        if explicit && spans.is_empty() && lookahead.text == "*" {
+            // At the start of a hash the prefix displaces the first key.
+            // Parse its operand as the missing key's value to recover the
+            // remaining pairs, without recording a synthetic key.
+            st.related_issues.push(malformed(lookahead.span, "unexpected *, expecting '}' or a key in the hash literal"))
+            st.related_issues.push(malformed(point_at(lookahead.span.end), "expected a `=>` between the hash key and value"))
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if !operand_boundary(tokens[st.pos]) { argument_value(tokens, mut st)? }
+            if tokens[st.pos].text == "," {
+                spans.push(Span { start: lookahead.span.start, end: st.last_end })
+                advance(tokens, mut st)
+                skip_lines(tokens, mut st)
+            }
+            continue
+        }
+        if explicit && lookahead.text == "*" {
+            stray_splat(tokens, mut st)
+            st.related_issues.push(malformed(lookahead.span, "unexpected *, expecting end-of-input"))
+            if stray_list_closer(tokens, st.pos, closer) is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected '}', expecting end-of-input"))
+            }
+            fail malformed(open, "expected a `}` to close the hash literal")
+        }
+        if explicit && spans.is_empty() && (lookahead.text == "|" || lookahead.text == "||") {
+            let pipe = lookahead.span.start
+            st.related_issues.push(malformed(point_at(open.end), "expected a `=>` between the hash key and value"))
+            st.related_issues.push(malformed(Span { start: pipe, end: pipe + 1 },
+                "unexpected '|'; expected a value in the hash literal"))
+            if lookahead.text == "||" {
+                st.related_issues.push(malformed(Span { start: pipe + 1, end: pipe + 2 },
+                    "unexpected '|'; expected an expression after the operator"))
+            }
+            if stray_list_closer(tokens, st.pos, "}") is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected '}', expecting end-of-input"))
+            }
+            if previous_code(tokens, token_lower_bound(tokens, open.start)) is .Some(prev) &&
+                (tokens[prev].text == "." || tokens[prev].text == "&.") {
+                if stray_list_closer(tokens, st.pos, "}") is .Some(close) {
+                    recover_after_closer(tokens, mut st, token_lower_bound(tokens, close.start), "")
+                }
+                fail malformed(open, "unexpected '{'; expecting a message to send to the receiver")
+            }
+            fail malformed(open, "unexpected '{', expecting '}' or a key in the hash literal")
+        }
+        if explicit && spans.is_empty() && (lookahead.text == ")" || lookahead.text == "]") {
+            st.related_issues.push(malformed(point_at(open.end), "expected a `=>` between the hash key and value"))
+            if !((lookahead.text == ")" && enclosing is .Arguments | .Group) ||
+                 (lookahead.text == "]" && enclosing is .Array)) {
+                st.related_issues.push(malformed(lookahead.span, "${unexpected_token(lookahead)}; expected a value in the hash literal"))
+            }
+            fail malformed(open, "unexpected '{', expecting '}' or a key in the hash literal")
+        }
+        if (closer == ")" || closer == "]") && !label_at(tokens, st.pos) &&
+            (lookahead.text == "]" || lookahead.text == ")" || lookahead.text == "}" ||
+             lookahead.text == ";" || lookahead.text == "end" || lookahead.text == "," ||
+             lookahead.text == ":" || dangling_operator(lookahead.text)) {
+            fail missing_argument(tokens, mut st, open, closer, call_args)
+        }
+        if forwarded { fail malformed(tokens[st.pos].span, "Unexpected argument after '...'.") }
+
+        let first = tokens[st.pos].span.start
+        // `&block` is a call argument, even after keyword/hash arguments.
+        if closer == ")" && tokens[st.pos].text == "..." && bare_forwarding(tokens, st.pos, closer) {
+            if !st.allow_all_forward {
+                st.related_issues.push(malformed(tokens[st.pos].span, "unexpected ... when the parent method is not forwarding"))
+            }
+            advance(tokens, mut st)
+            forwarded = true
+        } else if closer == ")" && tokens[st.pos].text == "..." && st.allow_all_forward &&
+            tokens[next_line_token(tokens, st.pos + 1)].text == "end" {
+            let stop = tokens[next_line_token(tokens, st.pos + 1)].span
+            fail malformed(stop, "unexpected 'end'; expected a `)` to close the arguments")
+        } else if call_args && tokens[st.pos].text == "&" {
+            let amp = tokens[st.pos].span
+            advance(tokens, mut st)
+            if !closer.is_empty() { skip_lines(tokens, mut st) }
+            if end_of_arguments(tokens, st.pos, closer) {
+                let end = tokens[st.pos].span
+                if !st.version.at_least(3, 1) {
+                    if st.version_issues.len() == version_start {
+                        require_version(mut st, end, 3, 1, "Anonymous block forwarding")
+                    }
+                } else if !st.allow_block_forward {
+                    let message = if st.version.at_least(3, 3) { "unexpected `&`; no anonymous block parameter" }
+                                  else { "no anonymous block parameter" }
+                    fail malformed(amp, message)
+                }
+            } else {
+                if closer.is_empty() { skip_lines(tokens, mut st) }
+                argument_value(tokens, mut st)?
+            }
+            if tokens[st.pos].text == "," {
+                fail malformed(amp, "Block argument must be last.")
+            }
+        } else {
+            if hash.is_none() && pair_ahead(tokens, st.pos, closer) {
+                hash = .Some(st.next_hash_id)
+                st.next_hash_id += 1
+            }
+            if hash.is_some() && lookahead.text == "*" {
+                if !call_args { fail missing_argument_separator(tokens, mut st, open, closer, false) }
+                let op = lookahead.span
+                advance(tokens, mut st)
+                skip_lines(tokens, mut st)
+                if tokens[st.pos].text == "," || end_of_arguments(tokens, st.pos, closer) {
+                    if !st.allow_splat { fail malformed(op, "no anonymous rest parameter") }
+                } else { argument_value(tokens, mut st)? }
+                if tokens[st.pos].text == "," {
+                    let tail = next_line_token(tokens, st.pos + 1)
+                    if label_at(tokens, tail) {
+                        let span = Span { start: tokens[tail].span.start, end: tokens[tail + 1].span.end }
+                        st.related_issues.push(malformed(span, "unexpected bare hash argument"))
+                    }
+                }
+                fail malformed(Span { start: op.start, end: st.last_end },
+                    "unexpected `*` splat argument after a `**` keyword splat argument")
+            }
+            if hash is .Some(id) {
+                let report_version = st.version_issues.len() == version_start
+                hash_pair(tokens, mut st, id, open, closer, report_version)?
+            } else if tokens[st.pos].text == "*" {
+                let star = tokens[st.pos].span
+                advance(tokens, mut st)
+                if !closer.is_empty() { skip_lines(tokens, mut st) }
+                if tokens[st.pos].text == "," || end_of_arguments(tokens, st.pos, closer) {
+                    if !st.version.at_least(3, 2) {
+                        if st.version_issues.len() == version_start {
+                            let end = tokens[st.pos].span
+                            require_version(mut st, end, 3, 2, "Anonymous rest forwarding")
+                        }
+                    } else if !st.allow_splat { st.related_issues.push(malformed(star, "no anonymous rest parameter")) }
+                } else {
+                    argument_value(tokens, mut st)?
+                }
+            } else {
+                // Keyword and/or and pattern-match operators bind outside
+                // the argument list. An explicit grouping re-enables them
+                // without changing how nested commands bind.
+                let old_predicate = st.allow_predicate
+                let old_rightward = st.allow_rightward
+                st.allow_predicate = false
+                st.allow_rightward = false
+                // The first positional argument can itself be a command.
+                // After a comma only a delimited call can have arguments.
+                let value = parse_assignment(tokens, mut st, call_args && spans.is_empty())?
+                if value is .Void { fail malformed(tokens[st.pos].span, "Void value expression.") }
+                st.allow_predicate = old_predicate
+                st.allow_rightward = old_rightward
+            }
+        }
+
+        spans.push(Span { start: first, end: st.last_end })
+        if closer.is_empty() && tokens[st.pos].text == "{" && spans.len() == 1 &&
+            tokens[token_lower_bound(tokens, first)].text == "(" { return spans }
+        if !closer.is_empty() { before_closer(tokens, mut st)? }
+        if end_of_arguments(tokens, st.pos, closer) {
+            if !closer.is_empty() { advance(tokens, mut st) }
+            return spans
+        }
+        if tokens[st.pos].kind is .Eof { fail missing_list_end(tokens, mut st, open, closer, call_args) }
+        let comma = tokens[st.pos].span
+        if !consume(tokens, mut st, ",") {
+            if closer == "}" && (tokens[st.pos].text == "]" || tokens[st.pos].text == ")") {
+                if (tokens[st.pos].text == ")" && enclosing is .Arguments | .Group) ||
+                    (tokens[st.pos].text == "]" && enclosing is .Array) {
+                    fail malformed(open, "expected a `}` to close the hash literal")
+                }
+                st.related_issues.push(malformed(open, "expected a `}` to close the hash literal"))
+                fail malformed(comma, "${unexpected_token(tokens[st.pos])}, expecting end-of-input")
+            }
+            fail missing_argument_separator(tokens, mut st, open, closer, call_args)
+        }
+        skip_lines(tokens, mut st)
+        if closer.is_empty() && (end_of_arguments(tokens, st.pos, closer) || tokens[st.pos].text == "." ||
+                tokens[st.pos].text == "&." || tokens[st.pos].text == ":") && !control_argument(tokens[st.pos]) {
+            let next = tokens[st.pos]
+            let message = "${unexpected_token(next)}; expected an argument"
+            if !(next.kind is .Eof) { st.related_issues.push(malformed(next.span, message)) }
+            if next.text == "." || next.text == "&." {
+                recover_labeled_target(tokens, mut st, next_significant(tokens, st.pos + 1))
+            }
+            fail malformed(comma, message)
+        }
+    }
+    spans
+}
+
+priv fn bare_forwarding(tokens: [Token], from: u64, closer: str) -> bool {
+    let after = next_significant(tokens, from + 1)
+    while !closer.is_empty() && tokens[after].kind is .Newline {
+        after = next_significant(tokens, after + 1)
+    }
+    tokens[after].text == "," || end_of_arguments(tokens, after, closer)
+}
+
+// A constant lookup may have a non-constant receiver. Only recognize
+// simple receiver chains ending in ::Name. Empty call parentheses do not
+// change a send, but a bare local and a call with its name are distinct.
+priv fn receiver_constant(tokens: [Token], st: ParseState, first: u64, stop: u64) -> Option<str> {
+    if stop - first < 3 { return .None }
+    let root = tokens[first]
+    if !(root.kind is .Identifier) && root.text != "self" { return .None }
+    let at = next_significant(tokens, first + 1)
+    let value = ""
+    let local = tokens[at].text != "(" && resolve_local(st, root.text).is_some()
+    identity_part(mut value, if local { "local" } else { "root" }, root.text)
+    let constant = constant_name(root)
+    while at < stop {
+        if tokens[at].text == "(" {
+            if constant || tokens[at - 1].kind is .Whitespace | .Comment { return .None }
+            at = next_significant(tokens, at + 1)
+            if tokens[at].text != ")" { return .None }
+            at = next_significant(tokens, at + 1)
+            if at >= stop { return .None }
+        }
+        let op = tokens[at].text
+        if op != "::" && op != "." && op != "&." { return .None }
+        at = next_significant(tokens, at + 1)
+        if at >= stop || !bare_name(tokens[at]) { return .None }
+        constant = op == "::" && constant_name(tokens[at])
+        identity_part(mut value, op, tokens[at].text)
+        at = next_significant(tokens, at + 1)
+    }
+    if constant && at == stop { return .Some(value) }
+    .None
+}
+
+priv fn hash_pair(tokens: [Token], mut st: ParseState, id: u64, open: Span, closer: str, report_version: bool) fails { ParseIssue } {
+    let at = st.pos
+    let span = tokens[at].span
+    if consume(tokens, mut st, "**") {
+        if !closer.is_empty() { skip_lines(tokens, mut st) }
+        if tokens[st.pos].text == "," || end_of_arguments(tokens, st.pos, closer) {
+            if !st.version.at_least(3, 2) {
+                if report_version {
+                    let end = tokens[st.pos].span
+                    require_version(mut st, end, 3, 2, "Anonymous keyword rest forwarding")
+                }
+            } else if !st.allow_kw_splat { fail malformed(span, "no anonymous keyword rest parameter") }
+            return
+        }
+        skip_lines(tokens, mut st)
+        argument_value(tokens, mut st)?
+        return
+    }
+    let label = label_at(tokens, at)
+    if label {
+        let quoted = tokens[at].kind is .String
+        let label_dynamic = tokens[at].dynamic
+        let kind = if label_dynamic { KeyKind.Dynamic } else { KeyKind.Symbol }
+        let name = if label_dynamic {
+            ""
+        } else if quoted {
+            tokens[at].value.clone()
+        } else {
+            tokens[at].text.clone()
+        }
+        st.keys.push(HashKey { hash_id: id, kind, value: name, span })
+        advance(tokens, mut st)
+        advance(tokens, mut st)
+        if !closer.is_empty() {
+            skip_lines(tokens, mut st)
+        } else if tokens[st.pos].kind is .Newline {
+            let next = next_line_token(tokens, st.pos)
+            if can_start_expression(tokens[next]) { st.pos = next }
+        }
+        // An unquoted label can omit its value. At EOF report the
+        // unmatched delimiter of the enclosing list, even after a label.
+        if !quoted && (tokens[st.pos].text == "," || tokens[st.pos].kind is .Eof
+            || (end_of_arguments(tokens, st.pos, closer) && !control_argument(tokens[st.pos]))) {
+            if tokens[at].text.ends_with("?") || tokens[at].text.ends_with("!") {
+                fail malformed(span, "Invalid shorthand hash value.")
+            }
+            let end = tokens[st.pos].span
+            require_version(mut st, end, 3, 1, "Omitted hash values")
+            variable_read(tokens[at], mut st)?
+            read_local(mut st, tokens[at])
+            return
+        }
+    } else {
+        let saved_pos = st.pos
+        let saved_end = st.last_end
+        let static = static_key(tokens, st.pos)
+        let key: Option<HashKey> = .None
+        let key_is_static = false
+        if static is .Some(candidate) {
+            if tokens[candidate.next].text == "=>" {
+                key = .Some(HashKey {
+                    hash_id: id, kind: candidate.kind, value: candidate.value,
+                    span: Span { start: tokens[at].span.start, end: candidate.end },
+                })
+                st.pos = candidate.next
+                st.last_end = candidate.end
+                key_is_static = true
+            }
+        }
+        if key_is_static {
+            if !consume(tokens, mut st, "=>") {
+                fail malformed(tokens[st.pos].span, "expected a `=>` between the hash key and value")
+            }
+            st.keys.push(key ?? fail malformed(span, "Invalid hash key."))
+        } else {
+            st.pos = saved_pos
+            st.last_end = saved_end
+            argument_value(tokens, mut st)?
+            let key_end = st.last_end
+            if key_end <= span.start { fail malformed(span, "Unsupported or malformed hash key.") }
+            if tokens[st.pos].text != "=>" {
+                let next = tokens[st.pos]
+                let message = "expected a `=>` between the hash key and value"
+                if closer != "}" { fail malformed(next.span, message) }
+                // Keep the next pair available for recovery. An unfinished key
+                // never becomes a real key (or a duplicate-key candidate).
+                st.related_issues.push(malformed(point_at(key_end), message))
+                if next.kind is .Eof | .Newline || next.text == "," { return }
+                if next.text == "}" || next.text == "end" {
+                    if next.span.start > key_end {
+                        st.related_issues.push(malformed(next.span, "${unexpected_boundary(next)}; expected a value in the hash literal"))
+                    }
+                    return
+                }
+                if next.text == ";" {
+                    if stray_list_closer(tokens, st.pos + 1, closer) is .Some(close) {
+                        st.related_issues.push(malformed(close, "unexpected '}', expecting end-of-input"))
+                    }
+                    fail malformed(open, "expected a `}` to close the hash literal")
+                }
+                if !operand_boundary(next) { argument_value(tokens, mut st)? }
+                return
+            }
+            let path = receiver_constant(tokens, st, saved_pos, st.pos)
+            advance(tokens, mut st)
+            st.keys.push(HashKey {
+                hash_id: id, kind: if path.is_some() { KeyKind.Constant } else { KeyKind.Dynamic },
+                value: path ?? "",
+                span: Span { start: span.start, end: key_end },
+            })
+        }
+    }
+    skip_lines(tokens, mut st)
+    if tokens[st.pos].kind is .Eof || tokens[st.pos].text == "," ||
+        (end_of_arguments(tokens, st.pos, closer) && !control_argument(tokens[st.pos])) {
+        let next = tokens[st.pos]
+        if next.kind is .Eof { fail malformed(span, "Missing hash value.") }
+        fail malformed(next.span, "${unexpected_token(next)}; expected a value in the hash literal")
+    }
+    let prefix = tokens[st.pos].text
+    if prefix == "*" || prefix == "**" || prefix == "&" {
+        fail broken_hash_prefix(tokens, mut st, open, closer, label)
+    }
+    if tokens[st.pos].text == "." || tokens[st.pos].text == "&." {
+        if !label && closer == "}" {
+            let bad = tokens[st.pos]
+            st.related_issues.push(malformed(bad.span, "${unexpected_token(bad)}; expected a value in the hash literal"))
+            if stray_list_closer(tokens, st.pos, closer) is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected '}', expecting end-of-input"))
+            }
+            fail malformed(open, "expected a `}` to close the hash literal")
+        }
+        fail missing_argument_separator(tokens, mut st, open, closer, true)
+    }
+    let key = st.keys.len() - 1
+    let start = tokens[st.pos].span.start
+    argument_value(tokens, mut st)?
+    st.keys[key].expression = .Some(Span { start, end: st.last_end })
+}

@@ -1,0 +1,1555 @@
+namespace sweep
+
+// Shared token, source and expression helpers for the Style meta group.
+// All offsets are zero-based, end-exclusive byte offsets into the original source.
+
+priv const SM_NONE: u64 = 18446744073709551615
+
+priv struct SmEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+priv struct SmModel {
+    operations: Map<u64, sweep.mainspring.Span>
+    sig: Vec<u64>
+    raw_to_sig: Vec<u64>
+    lines: Vec<u64>
+    line_starts: Vec<u64>
+}
+
+priv fn sm_is_trivia(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Whitespace | .Comment | .Newline | .Data | .Eof
+}
+
+priv fn sm_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    starts
+}
+
+// One-based line number of an offset.
+priv fn sm_line_of(starts: [u64], pos: u64) -> u64 {
+    if starts.len() == 0 { return 1 }
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn sm_line_start(starts: [u64], line: u64) -> u64 {
+    if line == 0 || line > starts.len() { return 0 }
+    starts[line - 1]
+}
+
+// End of line content, excluding the newline bytes.
+priv fn sm_line_content_end(source: str, starts: [u64], line: u64) -> u64 {
+    let start = sm_line_start(starts, line)
+    let raw_end = if line < starts.len() { starts[line] - 1 } else { source.len() }
+    let end = raw_end
+    if end > start && source.byte(end - 1) == '\r' { end -= 1 }
+    end
+}
+
+priv fn sm_line_full_end(source: str, starts: [u64], line: u64) -> u64 {
+    if line < starts.len() { starts[line] } else { source.len() }
+}
+
+priv fn sm_tok_lines(tokens: [sweep.mainspring.Token], line_starts: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for token in tokens {
+        out.push(sm_line_of(line_starts, token.span.start))
+    }
+    out
+}
+
+priv fn sm_build(ctx: RuleContext) -> SmModel {
+    let raw = ctx.syntax.tokens
+    let sig: Vec<u64> = []
+    let raw_to_sig: Vec<u64> = []
+    for i in 0..raw.len() { raw_to_sig.push(SM_NONE) }
+    for i in 0..raw.len() {
+        if !sm_is_trivia(raw[i].kind) {
+            raw_to_sig[i] = sig.len()
+            sig.push(i)
+        }
+    }
+    let line_starts = sm_line_starts(ctx.source)
+    let lines = sm_tok_lines(raw, line_starts)
+    let operations: Map<u64, sweep.mainspring.Span> = Map.new()
+    for op in ctx.syntax.operators {
+        if op.argument.is_some() { operations.insert(op.operator.start, op.span) }
+    }
+    SmModel { sig, raw_to_sig, lines, line_starts, operations }
+}
+
+priv fn sm_len(model: SmModel) -> u64 { model.sig.len() }
+
+priv fn sm_text(ctx: RuleContext, model: SmModel, pos: u64) -> view str {
+    if pos >= model.sig.len() { return "" }
+    ctx.syntax.tokens[model.sig[pos]].text
+}
+
+priv fn sm_start(ctx: RuleContext, model: SmModel, pos: u64) -> u64 {
+    if pos >= model.sig.len() { return ctx.source.len() }
+    ctx.syntax.tokens[model.sig[pos]].span.start
+}
+
+priv fn sm_end(ctx: RuleContext, model: SmModel, pos: u64) -> u64 {
+    if pos >= model.sig.len() { return ctx.source.len() }
+    ctx.syntax.tokens[model.sig[pos]].span.end
+}
+
+priv fn sm_kind(ctx: RuleContext, model: SmModel, pos: u64) -> sweep.mainspring.TokenKind {
+    if pos >= model.sig.len() { return sweep.mainspring.TokenKind.Eof }
+    ctx.syntax.tokens[model.sig[pos]].kind
+}
+
+priv fn sm_slice(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
+    if from >= to || from >= model.sig.len() { return "" }
+    let last = std.num.min(to, model.sig.len()) - 1
+    ctx.source[sm_start(ctx, model, from)..sm_end(ctx, model, last)].clone()
+}
+
+priv fn sm_slice_span(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> sweep.mainspring.Span {
+    if from >= to || from >= model.sig.len() { return sweep.mainspring.Span { start: 0, end: 0 } }
+    let last = std.num.min(to, model.sig.len()) - 1
+    sweep.mainspring.Span { start: sm_start(ctx, model, from), end: sm_end(ctx, model, last) }
+}
+
+priv fn sm_pos_at_or_after(ctx: RuleContext, model: SmModel, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = model.sig.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let tok = ctx.syntax.tokens[model.sig[mid]]
+        if tok.span.start < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn sm_pos_at(ctx: RuleContext, model: SmModel, offset: u64) -> u64 {
+    let pos = sm_pos_at_or_after(ctx, model, offset)
+    if pos < model.sig.len() && sm_start(ctx, model, pos) == offset { return pos }
+    SM_NONE
+}
+
+// Significant position covering the token that contains offset, or preceding it.
+priv fn sm_pos_before_or_at(ctx: RuleContext, model: SmModel, offset: u64) -> u64 {
+    let pos = sm_pos_at_or_after(ctx, model, offset)
+    if pos < model.sig.len() && sm_start(ctx, model, pos) == offset { return pos }
+    if pos == 0 { return SM_NONE }
+    pos - 1
+}
+
+priv fn sm_match_close_pos(ctx: RuleContext, model: SmModel, open_pos: u64) -> u64 {
+    let open = sm_text(ctx, model, open_pos)
+    let close = if open == "(" { ")" } else if open == "[" { "]" } else if open == "{" { "}" } else { "" }
+    if close.is_empty() { return open_pos }
+    let depth: u64 = 0
+    let i = open_pos
+    while i < model.sig.len() {
+        let t = sm_text(ctx, model, i)
+        if t == open { depth += 1 }
+        if t == close {
+            if depth == 1 { return i }
+            depth -= 1
+        }
+        i += 1
+    }
+    model.sig.len()
+}
+
+priv fn sm_match_open_pos(ctx: RuleContext, model: SmModel, close_pos: u64) -> u64 {
+    let close = sm_text(ctx, model, close_pos)
+    let open = if close == ")" { "(" } else if close == "]" { "[" } else if close == "}" { "{" } else { "" }
+    if open.is_empty() { return close_pos }
+    let depth: u64 = 0
+    let mut_i = close_pos
+    loop {
+        let i = mut_i
+        let t = sm_text(ctx, model, i)
+        if t == close { depth += 1 }
+        if t == open {
+            if depth == 1 { return i }
+            depth -= 1
+        }
+        if i == 0 { break }
+        mut_i = i - 1
+    }
+    SM_NONE
+}
+
+priv fn sm_is_space_tab(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn sm_is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11 || b == 12
+}
+
+priv fn sm_is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+priv fn sm_is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn sm_is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn sm_is_word_byte(b: u8) -> bool {
+    sm_is_ascii_lower(b) || sm_is_ascii_upper(b) || sm_is_ascii_digit(b) || b == '_'
+}
+
+priv fn sm_ascii_upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+priv fn sm_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn sm_ascii_capitalize(s: str) -> str {
+    if s.is_empty() { return "" }
+    let low = std.text.ascii_lower_str(s)
+    let first = s[0..1].clone()
+    let upper = std.text.ascii_upper_str(first)
+    let out = upper
+    if s.len() > 1 { out.push(low[1..s.len()]) }
+    out
+}
+
+priv fn sm_trim_span(source: str, start: u64, end: u64) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && sm_is_space_byte(source.byte(a)) { a += 1 }
+    while b > a && sm_is_space_byte(source.byte(b - 1)) { b -= 1 }
+    (a, b)
+}
+
+// Mirrors RuboCop's RangeHelp#range_with_surrounding_space.
+priv fn sm_surrounding_space(source: str, start: u64, end: u64,
+                             side_left: bool, side_right: bool,
+                             newlines: bool, whitespace: bool) -> (u64, u64) {
+    let a = start
+    let b = end
+    if side_left {
+        while a > 0 && sm_is_space_tab(source.byte(a - 1)) { a -= 1 }
+        if newlines {
+            while a > 0 && source.byte(a - 1) == '\n' { a -= 1 }
+        }
+        if whitespace {
+            while a > 0 && sm_is_space_byte(source.byte(a - 1)) { a -= 1 }
+        }
+    }
+    if side_right {
+        while b < source.len() && sm_is_space_tab(source.byte(b)) { b += 1 }
+        if newlines {
+            while b < source.len() && source.byte(b) == '\n' { b += 1 }
+        }
+        if whitespace {
+            while b < source.len() && sm_is_space_byte(source.byte(b)) { b += 1 }
+        }
+    }
+    (a, b)
+}
+
+// Whole lines covered by [start,end); includes the final newline when asked.
+priv fn sm_whole_lines(source: str, starts: [u64], start: u64, end: u64, include_final_newline: bool) -> (u64, u64) {
+    let first_line = sm_line_of(starts, start)
+    let last_line = sm_line_of(starts, if end > start { end - 1 } else { start })
+    let a = sm_line_start(starts, first_line)
+    let mut_b = sm_line_content_end(source, starts, last_line)
+    let b = if include_final_newline { sm_line_full_end(source, starts, last_line) } else { mut_b }
+    (a, b)
+}
+
+priv fn sm_begins_its_line(source: str, starts: [u64], pos: u64) -> bool {
+    let line = sm_line_of(starts, pos)
+    let ls = sm_line_start(starts, line)
+    let i = ls
+    while i < pos {
+        if !sm_is_space_byte(source.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn sm_space_after(source: str, pos: u64) -> bool {
+    pos < source.len() && sm_is_space_byte(source.byte(pos))
+}
+
+priv fn sm_apply_edits(source: str, edits: [SmEdit]) -> (u64, u64, str) {
+    if edits.is_empty() { return (0, 0, "") }
+    let sorted = edits.to_vec()
+    sorted.sort_by(sm_edit_order)
+    let min_start = sorted[0].start
+    let mut_max = sorted[0].end
+    for e in sorted { if e.end > mut_max { mut_max = e.end } }
+    let max_end = mut_max
+    let out = ""
+    let cursor = min_start
+    for e in sorted {
+        let s = std.num.min(std.num.max(e.start, cursor), max_end)
+        if s > cursor { out.push(source[cursor..s]) }
+        out.push(e.replacement)
+        if e.end > cursor { cursor = e.end }
+    }
+    if cursor < max_end { out.push(source[cursor..max_end]) }
+    (min_start, max_end, out)
+}
+
+priv fn sm_edit_order(a: SmEdit, b: SmEdit) -> Ordering {
+    if a.start != b.start { return a.start.cmp(b.start) }
+    a.end.cmp(b.end)
+}
+
+priv fn sm_combined_diag(code: str, message: str, diag_start: u64, diag_end: u64,
+                         source: str, edits: Vec<SmEdit>, safe: bool) -> Diagnostic {
+    let (a, b, text) = sm_apply_edits(source, edits)
+    let d = Diagnostic.edit(code, message, diag_start, diag_end, a, b, text)
+    if !safe {
+        d.edit = .Some(Edit { start: a, end: b, replacement: text, safe: false })
+    }
+    d
+}
+
+priv fn sm_unsafe_edit(code: str, message: str, diag_start: u64, diag_end: u64,
+                       edit_start: u64, edit_end: u64, replacement: str) -> Diagnostic {
+    let d = Diagnostic.new(code, message, diag_start, diag_end)
+    d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false })
+    d
+}
+
+priv fn sm_contains(strs: [str], item: str) -> bool {
+    for s in strs { if s == item { return true } }
+    false
+}
+
+priv fn sm_starts_with_ci(text: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > text.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        let a = text.byte(pos + i)
+        let b = lit.byte(i)
+        let al = if sm_is_ascii_upper(a) { a + 32 } else { a }
+        let bl = if sm_is_ascii_upper(b) { b + 32 } else { b }
+        if al != bl { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn sm_starts_with(text: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > text.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        if text.byte(pos + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn sm_find_byte(text: str, from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if text.byte(i) == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn sm_find_str(text: str, from: u64, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(from) }
+    if from + needle.len() > text.len() { return .None }
+    let i = from
+    while i + needle.len() <= text.len() {
+        if sm_starts_with(text, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// --- Expression helpers ----------------------------------------------------
+
+priv fn sm_binary_prec(text: str) -> u64 {
+    match text {
+        "or" => 0,
+        "and" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==" | "!=" | "===" | "=~" | "!~" | "<=>" => 4,
+        "<" | ">" | "<=" | ">=" => 5,
+        "|" | "^" => 6,
+        "&" => 7,
+        "<<" | ">>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
+        "**" => 11,
+        _ => 0,
+    }
+}
+
+priv fn sm_is_binary_op(text: str) -> bool {
+    sm_binary_prec(text) > 0
+}
+
+priv fn sm_is_assign_op(text: str) -> bool {
+    match text {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "||=" | "&&=" | "|=" | "&=" | "^="
+        | "<<=" | ">>=" => true,
+        _ => false,
+    }
+}
+
+priv fn sm_is_operator_method(text: str) -> bool {
+    match text {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<" | ">>"
+        | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+// Last significant position of an atom/suffix chain starting at `start`.
+priv fn sm_primary_end(ctx: RuleContext, model: SmModel, start: u64) -> u64 {
+    if start >= model.sig.len() { return SM_NONE }
+    let mut_pos = start
+    let t = sm_text(ctx, model, mut_pos)
+    if t == "(" || t == "[" || t == "{" {
+        let close = sm_match_close_pos(ctx, model, mut_pos)
+        if close >= model.sig.len() { return mut_pos }
+        mut_pos = close
+    } else if t == "!" || t == "~" || t == "+" || t == "-" {
+        if mut_pos + 1 < model.sig.len() {
+            let inner = sm_primary_end(ctx, model, mut_pos + 1)
+            if inner != SM_NONE { mut_pos = inner }
+        }
+    }
+    loop {
+        if mut_pos + 1 >= model.sig.len() { break }
+        let n = sm_text(ctx, model, mut_pos + 1)
+        if n == "." || n == "&." || n == "::" {
+            if mut_pos + 2 >= model.sig.len() { break }
+            let member = mut_pos + 2
+            let mt = sm_text(ctx, model, member)
+            if sm_kind(ctx, model, member) is .Identifier | .Keyword || sm_is_operator_method(mt) || mt == "[" && sm_text(ctx, model, member + 1) == "]" {
+                mut_pos = member
+                if mut_pos + 1 < model.sig.len() {
+                    let after = sm_text(ctx, model, mut_pos + 1)
+                    if after == "(" && sm_start(ctx, model, mut_pos + 1) == sm_end(ctx, model, mut_pos) {
+                        let close = sm_match_close_pos(ctx, model, mut_pos + 1)
+                        if close < model.sig.len() { mut_pos = close }
+                    }
+                }
+                continue
+            }
+            break
+        }
+        if n == "(" && sm_start(ctx, model, mut_pos + 1) == sm_end(ctx, model, mut_pos) {
+            let close = sm_match_close_pos(ctx, model, mut_pos + 1)
+            if close < model.sig.len() { mut_pos = close; continue }
+            break
+        }
+        if n == "[" && sm_start(ctx, model, mut_pos + 1) == sm_end(ctx, model, mut_pos) {
+            let close = sm_match_close_pos(ctx, model, mut_pos + 1)
+            if close < model.sig.len() { mut_pos = close; continue }
+            break
+        }
+        break
+    }
+    mut_pos
+}
+
+// First significant position of an atom/suffix chain ending at `end`.
+priv fn sm_primary_start(ctx: RuleContext, model: SmModel, end_pos: u64) -> u64 {
+    if end_pos == SM_NONE || end_pos >= model.sig.len() { return SM_NONE }
+    let mut_s = end_pos
+    loop {
+        let t = sm_text(ctx, model, mut_s)
+        if t == ")" || t == "]" || t == "}" {
+            let open = sm_match_open_pos(ctx, model, mut_s)
+            if open == SM_NONE { return SM_NONE }
+            // A call/index group attached to a preceding name belongs to the same primary.
+            if open > 0 && sm_end(ctx, model, open - 1) == sm_start(ctx, model, open) {
+                let prev = sm_text(ctx, model, open - 1)
+                let pk = sm_kind(ctx, model, open - 1)
+                if (pk is .Identifier | .Keyword || prev == ")" || prev == "]" || prev == "}") && t == ")" {
+                    let before_name = open - 1
+                    mut_s = before_name
+                    continue
+                }
+                if t == "]" && (pk is .Identifier | .Keyword || prev == ")" || prev == "]") {
+                    mut_s = open - 1
+                    continue
+                }
+            }
+            mut_s = open
+        } else if mut_s > 0 && (sm_text(ctx, model, mut_s - 1) == "!" || sm_text(ctx, model, mut_s - 1) == "~") {
+            mut_s -= 1
+        } else if mut_s > 0 && sm_text(ctx, model, mut_s - 1) == "." || mut_s > 0 && sm_text(ctx, model, mut_s - 1) == "&." || mut_s > 0 && sm_text(ctx, model, mut_s - 1) == "::" {
+            if mut_s >= 2 {
+                let prev_prev = sm_primary_start(ctx, model, mut_s - 2)
+                if prev_prev == SM_NONE { return mut_s }
+                mut_s = prev_prev
+            } else { return mut_s }
+        } else {
+            break
+        }
+    }
+    mut_s
+}
+
+// Left operand boundary for a binary operator at `op_pos` with precedence `prec`.
+// Includes operators of higher precedence, and equal precedence when left-associative.
+priv fn sm_binary_left_start(ctx: RuleContext, model: SmModel, op_pos: u64, prec: u64) -> u64 {
+    if op_pos == 0 || op_pos >= model.sig.len() { return SM_NONE }
+    if model.operations.get_cloned(sm_start(ctx, model, op_pos)) is .Some(span) {
+        return sm_pos_at(ctx, model, span.start)
+    }
+    let end = op_pos - 1
+    let mut_s = sm_primary_start(ctx, model, end)
+    if mut_s == SM_NONE { return SM_NONE }
+    loop {
+        if mut_s < 2 { break }
+        let prev = sm_text(ctx, model, mut_s - 1)
+        let pp = sm_binary_prec(prev)
+        if pp == 0 { break }
+        let right_assoc = prev == "**"
+        if pp > prec || (pp == prec && !right_assoc && prev != "and" && prev != "or") {
+            let before = sm_primary_start(ctx, model, mut_s - 2)
+            if before == SM_NONE { break }
+            // Stop at statement/assignment/other non-expression boundary.
+            mut_s = before
+        } else { break }
+    }
+    mut_s
+}
+
+// Right operand boundary for a binary operator at `op_pos` with precedence `prec`.
+priv fn sm_binary_right_end(ctx: RuleContext, model: SmModel, op_pos: u64, prec: u64) -> u64 {
+    if op_pos >= model.sig.len() || op_pos + 1 >= model.sig.len() { return SM_NONE }
+    if model.operations.get_cloned(sm_start(ctx, model, op_pos)) is .Some(span) {
+        let end = sm_pos_at_or_after(ctx, model, span.end)
+        return if end > op_pos { end - 1 } else { SM_NONE }
+    }
+    let mut_e = sm_primary_end(ctx, model, op_pos + 1)
+    if mut_e == SM_NONE { return SM_NONE }
+    loop {
+        if mut_e + 1 >= model.sig.len() { break }
+        let op = sm_text(ctx, model, mut_e + 1)
+        let pp = sm_binary_prec(op)
+        if pp == 0 { break }
+        let right_assoc = op == "**"
+        if pp > prec || (pp == prec && right_assoc) {
+            let after = sm_primary_end(ctx, model, mut_e + 2)
+            if after == SM_NONE { break }
+            mut_e = after
+        } else { break }
+    }
+    mut_e
+}
+
+// Full binary node span [start_pos,end_pos] for the operator at op_pos.
+priv fn sm_binary_span(ctx: RuleContext, model: SmModel, op_pos: u64) -> (u64, u64) {
+    let op = sm_text(ctx, model, op_pos)
+    let prec = sm_binary_prec(op)
+    let left = sm_binary_left_start(ctx, model, op_pos, prec)
+    let right = sm_binary_right_end(ctx, model, op_pos, prec)
+    (left, right)
+}
+
+priv fn sm_top_level_ops(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && sm_is_binary_op(t) && t != "and" && t != "or" {
+            // Exclude unary +,-,! contexts later by callers where relevant.
+            out.push(i)
+        } else if depth == 0 && (t == "and" || t == "or") {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sm_find_top_level(ctx: RuleContext, model: SmModel, from: u64, to: u64, want: str) -> u64 {
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && t == want { return i }
+        i += 1
+    }
+    SM_NONE
+}
+
+priv fn sm_split_top_level(ctx: RuleContext, model: SmModel, from: u64, to: u64, sep: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let start = from
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && t == sep {
+            if i > start { out.push((start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if to > start { out.push((start, to)) }
+    out
+}
+
+priv fn sm_trim_pos(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> (u64, u64) {
+    if from >= to || from >= model.sig.len() { return (from, from) }
+    let stop = std.num.min(to, model.sig.len())
+    let a = from
+    let b = stop
+    (a, b)
+}
+
+// Trim raw byte range and return span.
+priv fn sm_trimmed_span(ctx: RuleContext, start: u64, end: u64) -> sweep.mainspring.Span {
+    let (a, b) = sm_trim_span(ctx.source, start, end)
+    sweep.mainspring.Span { start: a, end: b }
+}
+
+priv fn sm_is_const_text(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    if b == ':' { return s.len() > 2 && s.byte(1) == ':' && s.byte(2) >= 'A' && s.byte(2) <= 'Z' }
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn sm_last_const_segment(s: str) -> str {
+    let last: u64 = 0
+    let at: u64 = 0
+    while at + 1 < s.len() {
+        if s.byte(at) == ':' && s.byte(at + 1) == ':' {
+            last = at + 2
+            at += 2
+        } else { at += 1 }
+    }
+    s[last..s.len()].clone()
+}
+
+priv fn sm_all_upper(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if sm_is_ascii_lower(b) { return false }
+        i += 1
+    }
+    true
+}
+
+// --- Small regex matcher for configurable patterns (Notice, AllowedPatterns) ---
+
+priv fn sm_rx_next_char(text: str, pos: u64) -> u64 {
+    if pos >= text.len() { return text.len() }
+    let at = text.floor_char_boundary(pos)
+    at + std.text.decode_char(text, at).len
+}
+
+priv fn sm_rx_alt_branches(pat: str, p0: u64, p1: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let in_class = false
+    let start = p0
+    let i = p0
+    while i < p1 {
+        let b = pat.byte(i)
+        if b == '\\' && i + 1 < p1 { i += 2; continue }
+        if in_class {
+            if b == ']' { in_class = false }
+            i += 1
+            continue
+        }
+        if b == '[' { in_class = true; i += 1; continue }
+        if b == '(' { depth += 1; i += 1; continue }
+        if b == ')' && depth > 0 { depth -= 1; i += 1; continue }
+        if b == '|' && depth == 0 {
+            out.push((start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push((start, p1))
+    out
+}
+
+priv fn sm_rx_atom_end(pat: str, i: u64, p1: u64) -> u64 {
+    if i >= p1 { return p1 }
+    let b = pat.byte(i)
+    if b == '\\' {
+        if i + 1 < p1 && pat.byte(i + 1) == 'p' && i + 2 < p1 && pat.byte(i + 2) == '{' {
+            let close = sm_find_byte(pat, i + 3, '}') ?? p1
+            if close < p1 { return close + 1 }
+        }
+        return std.num.min(i + 2, p1)
+    }
+    if b == '[' {
+        let j = i + 1
+        if j < p1 && pat.byte(j) == '^' { j += 1 }
+        if j < p1 && pat.byte(j) == ']' { j += 1 }
+        while j < p1 {
+            if pat.byte(j) == '\\' && j + 1 < p1 { j += 2; continue }
+            if pat.byte(j) == ']' { return j + 1 }
+            j += 1
+        }
+        return p1
+    }
+    if b == '(' {
+        let depth: u64 = 0
+        let j = i
+        let in_class = false
+        while j < p1 {
+            let c = pat.byte(j)
+            if c == '\\' && j + 1 < p1 { j += 2; continue }
+            if in_class {
+                if c == ']' { in_class = false }
+                j += 1
+                continue
+            }
+            if c == '[' { in_class = true; j += 1; continue }
+            if c == '(' { depth += 1 }
+            if c == ')' {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return p1
+    }
+    i + 1
+}
+
+priv fn sm_rx_is_quant_start(b: u8) -> bool {
+    b == '*' || b == '+' || b == '?' || b == '{'
+}
+
+priv fn sm_rx_class_byte_match(pat: str, c0: u64, c1: u64, ch: u8) -> bool {
+    let negate = c0 < c1 && pat.byte(c0) == '^'
+    let i = if negate { c0 + 1 } else { c0 }
+    let matched = false
+    while i < c1 {
+        if pat.byte(i) == '\\' && i + 1 < c1 {
+            let e = pat.byte(i + 1)
+            if e == 'd' {
+                if sm_is_ascii_digit(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if e == 'w' {
+                if sm_is_word_byte(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if e == 's' {
+                if sm_is_space_byte(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if e == 'D' {
+                if !sm_is_ascii_digit(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if e == 'W' {
+                if !sm_is_word_byte(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if e == 'S' {
+                if !sm_is_space_byte(ch) { matched = true }
+                i += 2
+                continue
+            }
+            if ch == e { matched = true }
+            i += 2
+            continue
+        }
+        if i + 2 < c1 && pat.byte(i + 1) == '-' {
+            let lo = pat.byte(i)
+            let hi = pat.byte(i + 2)
+            if ch >= lo && ch <= hi { matched = true }
+            i += 3
+            continue
+        }
+        if ch == pat.byte(i) { matched = true }
+        i += 1
+    }
+    if negate { !matched } else { matched }
+}
+
+priv fn sm_rx_atom(pat: str, a0: u64, a1: u64, text: str, t: u64, mut out: Vec<u64>) {
+    if a0 >= a1 || t > text.len() { return }
+    let b = pat.byte(a0)
+    if b == '(' {
+        let mut_c = a0 + 1
+        if mut_c + 1 < a1 && pat.byte(mut_c) == '?' && pat.byte(mut_c + 1) == ':' { mut_c += 2 }
+        let close = a1 - 1
+        if close > mut_c || close == mut_c {
+            sm_rx_match_at(pat, mut_c, close, text, t, mut out)
+        }
+        return
+    }
+    if b == '[' {
+        if t < text.len() {
+            let ch = text.byte(t)
+            if sm_rx_class_byte_match(pat, a0 + 1, a1 - 1, ch) {
+                out.push(sm_rx_next_char(text, t))
+            }
+        }
+        return
+    }
+    if b == '.' {
+        if t < text.len() && text.byte(t) != '\n' {
+            out.push(sm_rx_next_char(text, t))
+        }
+        return
+    }
+    if b == '\\' {
+        if a0 + 1 >= a1 { return }
+        let e = pat.byte(a0 + 1)
+        if t >= text.len() { return }
+        let ch = text.byte(t)
+        if e == 'd' {
+            if sm_is_ascii_digit(ch) { out.push(t + 1) }
+            return
+        }
+        if e == 'w' {
+            if sm_is_word_byte(ch) { out.push(t + 1) }
+            return
+        }
+        if e == 's' {
+            if sm_is_space_byte(ch) { out.push(t + 1) }
+            return
+        }
+        if e == 'D' {
+            if !sm_is_ascii_digit(ch) { out.push(t + 1) }
+            return
+        }
+        if e == 'W' {
+            if !sm_is_word_byte(ch) { out.push(t + 1) }
+            return
+        }
+        if e == 'S' {
+            if !sm_is_space_byte(ch) { out.push(t + 1) }
+            return
+        }
+        if ch == e { out.push(t + 1) }
+        return
+    }
+    if t < text.len() {
+        if text.byte(t) == b { out.push(t + 1) }
+    }
+}
+
+priv fn sm_rx_dedupe(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        if !out.contains(x) { out.push(x) }
+    }
+    out
+}
+
+priv fn sm_rx_apply_atom(pat: str, a0: u64, a1: u64, qmin: u64, qmax: u64,
+                         is_greedy: bool, text: str, t: u64, mut out: Vec<u64>) {
+    let _ = is_greedy
+    if qmin == 1 && qmax == 1 {
+        sm_rx_atom(pat, a0, a1, text, t, mut out)
+        return
+    }
+    let results: Vec<u64> = []
+    if qmin == 0 { results.push(t) }
+    let frontier: Vec<u64> = [t]
+    let seen: Vec<u64> = [t]
+    let steps: u64 = if qmax == SM_NONE { std.num.min(text.len() + 2, 4096) } else { std.num.min(qmax, 4096) }
+    let count: u64 = 0
+    while count < steps && !frontier.is_empty() {
+        let next: Vec<u64> = []
+        for p in frontier {
+            let one: Vec<u64> = []
+            sm_rx_atom(pat, a0, a1, text, p, mut one)
+            for q in one {
+                if !next.contains(q) { next.push(q) }
+            }
+        }
+        let new_frontier: Vec<u64> = []
+        for q in next {
+            if !seen.contains(q) {
+                seen.push(q)
+                new_frontier.push(q)
+                if count + 1 >= qmin { results.push(q) }
+            }
+        }
+        frontier = new_frontier
+        count += 1
+    }
+    for r in results { out.push(r) }
+}
+
+priv fn sm_rx_parse_quant(pat: str, at: u64, p1: u64) -> (u64, u64, u64, bool) {
+    // returns (next_pos, min, max, greedy)
+    if at >= p1 { return (at, 1, 1, true) }
+    let j = at
+    let b = pat.byte(j)
+    let min: u64 = 1
+    let max: u64 = 1
+    let found = false
+    if b == '*' { min = 0; max = SM_NONE; found = true; j += 1 }
+    else if b == '+' { min = 1; max = SM_NONE; found = true; j += 1 }
+    else if b == '?' { min = 0; max = 1; found = true; j += 1 }
+    else if b == '{' {
+        let close = sm_find_byte(pat, j + 1, '}') ?? p1
+        if close < p1 {
+            let body = pat[j + 1..close]
+            let comma = body.find(",") ?? SM_NONE
+            if comma == SM_NONE {
+                let n = std.num.parse_u64(body) ?? SM_NONE
+                if n != SM_NONE { min = n; max = n; found = true }
+            } else {
+                let a = body[0..comma].trim()
+                let b2 = body[comma + 1..].trim()
+                let lo = std.num.parse_u64(a) ?? 0
+                if b2.is_empty() { min = lo; max = SM_NONE; found = true }
+                else {
+                    let hi = std.num.parse_u64(b2) ?? SM_NONE
+                    if hi != SM_NONE { min = lo; max = hi; found = true }
+                }
+            }
+            if found { j = close + 1 }
+        }
+    }
+    let greedy = true
+    if found && j < p1 && pat.byte(j) == '?' { greedy = false; j += 1 }
+    (j, min, max, greedy)
+}
+
+priv fn sm_rx_match_seq(pat: str, p0: u64, p1: u64, text: str, t: u64, mut out: Vec<u64>) {
+    let positions: Vec<u64> = [t]
+    let i = p0
+    while i < p1 {
+        let b = pat.byte(i)
+        // Anchors.
+        if b == '^' {
+            let nx: Vec<u64> = []
+            for p in positions {
+                if p == 0 || text.byte(p - 1) == '\n' { nx.push(p) }
+            }
+            positions = nx
+            i += 1
+            continue
+        }
+        if b == '$' {
+            let nx: Vec<u64> = []
+            for p in positions {
+                if p == text.len() || text.byte(p) == '\n' { nx.push(p) }
+            }
+            positions = nx
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < p1 {
+            let e = pat.byte(i + 1)
+            if e == 'A' {
+                let nx: Vec<u64> = []
+                for p in positions { if p == 0 { nx.push(p) } }
+                positions = nx
+                i += 2
+                continue
+            }
+            if e == 'z' {
+                let nx: Vec<u64> = []
+                for p in positions { if p == text.len() { nx.push(p) } }
+                positions = nx
+                i += 2
+                continue
+            }
+            if e == 'Z' {
+                let nx: Vec<u64> = []
+                for p in positions {
+                    if p == text.len() || (p + 1 == text.len() && text.byte(p) == '\n') { nx.push(p) }
+                }
+                positions = nx
+                i += 2
+                continue
+            }
+        }
+        if positions.is_empty() { return }
+        let atom_end = sm_rx_atom_end(pat, i, p1)
+        let (next_i, qmin, qmax, greedy) = sm_rx_parse_quant(pat, atom_end, p1)
+        let next_positions: Vec<u64> = []
+        for p in positions {
+            sm_rx_apply_atom(pat, i, atom_end, qmin, qmax, greedy, text, p, mut next_positions)
+        }
+        positions = sm_rx_dedupe(next_positions)
+        i = next_i
+    }
+    for p in positions { out.push(p) }
+}
+
+priv fn sm_rx_match_at(pat: str, p0: u64, p1: u64, text: str, t: u64, mut out: Vec<u64>) {
+    if p0 >= p1 {
+        out.push(t)
+        return
+    }
+    for branch in sm_rx_alt_branches(pat, p0, p1) {
+        sm_rx_match_seq(pat, branch.0, branch.1, text, t, mut out)
+    }
+}
+
+priv fn sm_regex_match(pat: str, text: str) -> bool {
+    if pat.is_empty() { return true }
+    let start: u64 = 0
+    while start <= text.len() {
+        let out: Vec<u64> = []
+        sm_rx_match_at(pat, 0, pat.len(), text, start, mut out)
+        if !out.is_empty() { return true }
+        if start >= text.len() { break }
+        start = sm_rx_next_char(text, start)
+    }
+    false
+}
+
+// Mirrors notice_regexp normalization in Style/Copyright.
+priv fn sm_notice_pattern(notice: str) -> str {
+    let pos: u64 = 0
+    if sm_starts_with(notice, 0, "\\A") { pos = 2 }
+    else if notice.len() > 0 && notice.byte(0) == '^' { pos = 1 }
+    if pos < notice.len() && notice.byte(pos) == '#' {
+        pos += 1
+        loop {
+            if pos + 1 < notice.len() && notice.byte(pos) == '\\' && notice.byte(pos + 1) == 's' {
+                pos += 2
+                if pos < notice.len() && (notice.byte(pos) == '*' || notice.byte(pos) == '+' || notice.byte(pos) == '?') { pos += 1 }
+                continue
+            }
+            if pos < notice.len() && sm_is_space_byte(notice.byte(pos)) { pos += 1; continue }
+            break
+        }
+        return notice[pos..notice.len()].clone()
+    }
+    notice.clone()
+}
+
+// --- Magic comments --------------------------------------------------------
+
+priv struct SmMagicComment {
+    kind: str
+    valid: bool
+    encoding_specified: bool
+    encoding: str
+    without_encoding: str
+}
+
+priv fn sm_magic_keyword_len(text: str, pos: u64, kind: u64) -> u64 {
+    // Returns matched length or 0. kind order mirrors MagicComment::KEYWORDS.
+    if kind == 0 {
+        if sm_starts_with_ci(text, pos, "encoding") { return 8 }
+        if sm_starts_with_ci(text, pos, "coding") { return 6 }
+        return 0
+    }
+    if kind == 1 {
+        if !sm_starts_with_ci(text, pos, "frozen") { return 0 }
+        let a = pos + 6
+        if a >= text.len() || !(text.byte(a) == '_' || text.byte(a) == '-') { return 0 }
+        if !sm_starts_with_ci(text, a + 1, "string") { return 0 }
+        let b = a + 1 + 6
+        if b >= text.len() || !(text.byte(b) == '_' || text.byte(b) == '-') { return 0 }
+        if !sm_starts_with_ci(text, b + 1, "literal") { return 0 }
+        return b + 1 + 7 - pos
+    }
+    if kind == 2 {
+        if sm_starts_with_ci(text, pos, "rbs_inline") { return 10 }
+        return 0
+    }
+    if kind == 3 {
+        if !sm_starts_with_ci(text, pos, "warn") { return 0 }
+        let a = pos + 4
+        if a >= text.len() || !(text.byte(a) == '_' || text.byte(a) == '-') { return 0 }
+        if !sm_starts_with_ci(text, a + 1, "indent") { return 0 }
+        return a + 1 + 6 - pos
+    }
+    if kind == 4 {
+        if !sm_starts_with_ci(text, pos, "shareable") { return 0 }
+        let a = pos + 9
+        if a >= text.len() || !(text.byte(a) == '_' || text.byte(a) == '-') { return 0 }
+        if !sm_starts_with_ci(text, a + 1, "constant") { return 0 }
+        let b = a + 1 + 8
+        if b >= text.len() || !(text.byte(b) == '_' || text.byte(b) == '-') { return 0 }
+        if !sm_starts_with_ci(text, b + 1, "value") { return 0 }
+        return b + 1 + 5 - pos
+    }
+    if kind == 5 {
+        if sm_starts_with_ci(text, pos, "typed") { return 5 }
+        return 0
+    }
+    0
+}
+
+priv fn sm_magic_keyword_at(text: str, pos: u64) -> (u64, u64) {
+    // (matched length, kind)
+    let k: u64 = 0
+    while k < 6 {
+        let len = sm_magic_keyword_len(text, pos, k)
+        if len > 0 { return (len, k) }
+        k += 1
+    }
+    (0, 0)
+}
+
+priv fn sm_is_word_after(text: str, pos: u64) -> bool {
+    pos < text.len() && sm_is_word_byte(text.byte(pos))
+}
+
+// Parse a leading comment/text line with RuboCop's MagicComment formats.
+priv fn sm_parse_magic_comment(line: str) -> SmMagicComment {
+    let emacs_start: Option<u64> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        if sm_starts_with(line, i, "-*-") { emacs_start = .Some(i); break }
+        i += 1
+    }
+    let _ = emacs_start
+    // Simple and Emacs/Vim handled below.
+    let is_emacs = sm_emacs_token_span(line) != SM_NONE
+    if is_emacs {
+        let content = sm_emacs_tokens_text(line)
+        let tokens = sm_split_strip(content, ";")
+        let has_encoding = sm_magic_editor_has(tokens, 0)
+        let enc = sm_magic_editor_value(tokens, 0, ":")
+        let has_frozen = sm_magic_editor_has(tokens, 1)
+        let frozen_v = sm_magic_editor_value(tokens, 1, ":")
+        let has_warn = sm_magic_editor_has(tokens, 3)
+        let warn_v = sm_magic_editor_value(tokens, 3, ":")
+        let has_share = sm_magic_editor_has(tokens, 4)
+        let share_v = sm_magic_editor_value(tokens, 4, ":")
+        let any = has_encoding || (has_frozen && !frozen_v.is_empty()) || (has_warn && !warn_v.is_empty())
+            || (has_share && !share_v.is_empty())
+        let valid = line.starts_with("#") && any
+        let remaining: Vec<str> = []
+        for tok in tokens {
+            let (ln, k) = sm_magic_keyword_at(tok, 0)
+            if ln > 0 && k == 0 && tok[ln..tok.len()].trim().starts_with(":") { continue }
+            remaining.push(tok.clone())
+        }
+        let without = if remaining.is_empty() { "" } else { "# -*- ${std.text.join(remaining, ";")} -*-" }
+        return SmMagicComment { kind: "emacs", valid, encoding_specified: enc != "",
+            encoding: enc, without_encoding: without }
+    }
+    let is_vim = sm_vim_token_span(line) != SM_NONE
+    if is_vim {
+        let content = sm_vim_tokens_text(line)
+        let tokens = sm_split_strip(content, ",")
+        let mut_has_enc = false
+        let mut_enc = ""
+        for tok in tokens {
+            let trimmed = tok.trim()
+            let (ln, k) = sm_magic_keyword_at(trimmed, 0)
+            if ln > 0 && (k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5) {
+                // Vim keyword encoding uses fileencoding.
+            }
+            if sm_starts_with_ci(trimmed, 0, "fileencoding") {
+                let rest = trimmed[12..trimmed.len()].trim()
+                if rest.starts_with("=") {
+                    let val = rest[1..rest.len()].trim()
+                    if !val.is_empty() { mut_has_enc = true; mut_enc = std.text.ascii_lower_str(val) }
+                }
+            }
+        }
+        let has_enc = mut_has_enc && tokens.len() > 1
+        let valid = line.starts_with("#") && has_enc
+        let remaining: Vec<str> = []
+        for tok in tokens {
+            let trimmed = tok.trim()
+            if sm_starts_with_ci(trimmed, 0, "fileencoding") { continue }
+            remaining.push(trimmed.clone())
+        }
+        let without = if remaining.is_empty() { "" } else { "# vim: ${std.text.join(remaining, ", ")}" }
+        return SmMagicComment { kind: "vim", valid, encoding_specified: has_enc,
+            encoding: mut_enc, without_encoding: without }
+    }
+    // Simple comment.
+    let enc = sm_simple_magic_encoding(line)
+    let frozen = sm_simple_magic_token(line, 1)
+    let rbs = sm_simple_magic_token(line, 2)
+    let warn = sm_simple_magic_token(line, 3)
+    let share = sm_simple_magic_token(line, 4)
+    let typed = sm_simple_magic_token(line, 5)
+    let any = !enc.is_empty() || !frozen.is_empty()
+        || (rbs == "enabled" || rbs == "disabled" || std.text.ascii_lower_str(rbs) == "enabled" || std.text.ascii_lower_str(rbs) == "disabled")
+        || !warn.is_empty() || !share.is_empty() || !typed.is_empty()
+    let valid = line.starts_with("#") && any
+    let without = if sm_simple_starts_with(line, 0) { "" } else { line.clone() }
+    SmMagicComment { kind: "simple", valid, encoding_specified: !enc.is_empty(),
+        encoding: enc, without_encoding: without }
+}
+
+priv fn sm_emacs_token_span(line: str) -> u64 {
+    // Find -*-(.+)-*- and return the start of the capture, or SM_NONE.
+    let i: u64 = 0
+    while i < line.len() {
+        if sm_starts_with(line, i, "-*-") {
+            let start = i + 3
+            let j = start
+            while j < line.len() {
+                if sm_starts_with(line, j, "-*-") && j > start { return start }
+                j += 1
+            }
+            return SM_NONE
+        }
+        i += 1
+    }
+    SM_NONE
+}
+
+priv fn sm_emacs_tokens_text(line: str) -> str {
+    let start = sm_emacs_token_span(line)
+    if start == SM_NONE { return "" }
+    let j = start
+    while j < line.len() {
+        if sm_starts_with(line, j, "-*-") && j > start { return line[start..j].clone() }
+        j += 1
+    }
+    ""
+}
+
+priv fn sm_vim_token_span(line: str) -> u64 {
+    // Matches /#\s*vim:\s*(?<token>.+)/
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '#' {
+            let j = i + 1
+            while j < line.len() && sm_is_space_byte(line.byte(j)) { j += 1 }
+            if sm_starts_with_ci(line, j, "vim") {
+                let k = j + 3
+                let k2 = k
+                if k2 < line.len() && line.byte(k2) == ':' {
+                    let mut_s = k2 + 1
+                    while mut_s < line.len() && sm_is_space_byte(line.byte(mut_s)) { mut_s += 1 }
+                    if mut_s < line.len() { return mut_s }
+                }
+            }
+        }
+        i += 1
+    }
+    SM_NONE
+}
+
+priv fn sm_vim_tokens_text(line: str) -> str {
+    let start = sm_vim_token_span(line)
+    if start == SM_NONE { return "" }
+    let end = line.len()
+    while end > start && (line.byte(end - 1) == '\n' || line.byte(end - 1) == '\r' || line.byte(end - 1) == ' ') { end -= 1 }
+    line[start..end].clone()
+}
+
+priv fn sm_split_strip(text: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if sm_starts_with(text, i, sep) {
+            out.push(text[start..i].trim().clone())
+            i += sep.len()
+            start = i
+            continue
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()].trim().clone())
+    out
+}
+
+priv fn sm_magic_editor_has(tokens: [str], kind: u64) -> bool {
+    for tok in tokens {
+        let ln = sm_magic_keyword_len(tok, 0, kind)
+        if ln > 0 && ln < tok.len() {
+            let rest = tok[ln..tok.len()]
+            if rest.trim().starts_with(":") { return true }
+        }
+    }
+    false
+}
+
+priv fn sm_magic_editor_value(tokens: [str], kind: u64, op: str) -> str {
+    for tok in tokens {
+        let ln = sm_magic_keyword_len(tok, 0, kind)
+        if ln > 0 && ln < tok.len() {
+            let rest = tok[ln..tok.len()].trim()
+            if rest.starts_with(op) {
+                let val = rest[op.len()..rest.len()].trim()
+                if !val.is_empty() {
+                    return std.text.ascii_lower_str(val)
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sm_simple_starts_with(line: str, kind: u64) -> bool {
+    // /\A#\s*KEYWORD/io
+    let mut_i = 0
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    if mut_i >= line.len() || line.byte(mut_i) != '#' { return false }
+    mut_i += 1
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    return sm_magic_keyword_len(line, mut_i, kind) > 0
+}
+
+priv fn sm_is_token_char(b: u8) -> bool {
+    sm_is_word_byte(b) || b == '-'
+}
+
+priv fn sm_simple_magic_encoding(line: str) -> str {
+    // /\A\s*\#\s*(frozen_string_literal:\s*(true|false))?\s*(?:en)?coding: ([alnum_-]+)/io
+    let mut_i = 0
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    if mut_i >= line.len() || line.byte(mut_i) != '#' { return "" }
+    mut_i += 1
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    if sm_starts_with_ci(line, mut_i, "frozen_string_literal:") {
+        let j = mut_i + 23
+        let k = j
+        while k < line.len() && sm_is_space_byte(line.byte(k)) { k += 1 }
+        if sm_starts_with_ci(line, k, "true") { mut_i = k + 4 } else if sm_starts_with_ci(line, k, "false") { mut_i = k + 5 }
+        while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    }
+    let ln = sm_magic_keyword_len(line, mut_i, 0)
+    if ln == 0 { return "" }
+    let after = mut_i + ln
+    if after >= line.len() || line.byte(after) != ':' { return "" }
+    // Ruby pattern has one literal space after ':' before TOKEN.
+    let s = after + 2
+    if after + 1 >= line.len() || line.byte(after + 1) != ' ' { return "" }
+    let e = s
+    while e < line.len() && sm_is_token_char(line.byte(e)) { e += 1 }
+    if e > s { return line[s..e].clone() }
+    ""
+}
+
+priv fn sm_simple_magic_token(line: str, kind: u64) -> str {
+    // /\A\s*#\s*KEYWORD:\s*TOKEN\s*\z/io
+    let mut_i = 0
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    if mut_i >= line.len() || line.byte(mut_i) != '#' { return "" }
+    mut_i += 1
+    while mut_i < line.len() && sm_is_space_byte(line.byte(mut_i)) { mut_i += 1 }
+    let ln = sm_magic_keyword_len(line, mut_i, kind)
+    if ln == 0 { return "" }
+    let after = mut_i + ln
+    if after >= line.len() || line.byte(after) != ':' { return "" }
+    let mut_s = after + 1
+    while mut_s < line.len() && sm_is_space_byte(line.byte(mut_s)) { mut_s += 1 }
+    let s = mut_s
+    let e = s
+    while e < line.len() && sm_is_token_char(line.byte(e)) { e += 1 }
+    if e == s { return "" }
+    let val = line[s..e]
+    // Rule allows trailing whitespace only.
+    let b = e
+    while b < line.len() && sm_is_space_byte(line.byte(b)) { b += 1 }
+    if b != line.len() { return "" }
+    val.clone()
+}
+
+// --- Directive comments ----------------------------------------------------
+
+priv struct SmDirective {
+    found: bool
+    mode: str
+    cops_raw: str
+    has_cops: bool
+    signed_raw: str
+    has_signed: bool
+    match_start: u64
+    match_end: u64
+    reason: str
+    has_reason: bool
+}
+
+priv fn sm_match_cop_name(text: str, pos: u64, end: u64) -> u64 {
+    // [A-Za-z]\w+(?:/[A-Za-z]\w+)*
+    let p = pos
+    if p >= end { return p }
+    let b = text.byte(p)
+    if !(sm_is_ascii_lower(b) || sm_is_ascii_upper(b)) { return p }
+    p += 1
+    while p < end && sm_is_word_byte(text.byte(p)) { p += 1 }
+    while p < end && text.byte(p) == '/' {
+        let q = p + 1
+        if q >= end { break }
+        let qb = text.byte(q)
+        if !(sm_is_ascii_lower(qb) || sm_is_ascii_upper(qb)) { break }
+        let r = q + 1
+        while r < end && sm_is_word_byte(text.byte(r)) { r += 1 }
+        p = r
+    }
+    p
+}
+
+priv fn sm_parse_cops_list(text: str, pos: u64, end: u64) -> (u64, bool) {
+    // Returns (end_pos, ok). Accepts "all" or COP_NAME (, COP_NAME)* with \s* around comma.
+    if pos >= end { return (pos, false) }
+    if sm_starts_with(text, pos, "all") {
+        let after = pos + 3
+        if after >= end || !sm_is_word_byte(text.byte(after)) {
+            // must not be followed by cop name continuation
+            if after >= end || !(sm_is_word_byte(text.byte(after)) || text.byte(after) == '/' || text.byte(after) == '_' || sm_is_ascii_digit(text.byte(after))) {
+                return (after, true)
+            }
+        }
+    }
+    let p = sm_match_cop_name(text, pos, end)
+    if p == pos { return (pos, false) }
+    loop {
+        let q = p
+        while q < end && sm_is_space_byte(text.byte(q)) { q += 1 }
+        if q >= end || text.byte(q) != ',' { break }
+        q += 1
+        while q < end && sm_is_space_byte(text.byte(q)) { q += 1 }
+        let r = sm_match_cop_name(text, q, end)
+        if r == q { break }
+        p = r
+    }
+    (p, true)
+}
+
+priv fn sm_parse_signed_list(text: str, pos: u64, end: u64) -> (u64, bool) {
+    // ([+-]COP(?:\s+[+-]COP)*)
+    let p = pos
+    if p >= end || (text.byte(p) != '+' && text.byte(p) != '-') { return (pos, false) }
+    p += 1
+    let r = sm_match_cop_name(text, p, end)
+    if r == p { return (pos, false) }
+    p = r
+    loop {
+        let q = p
+        let saw = false
+        while q < end && sm_is_space_byte(text.byte(q)) { q += 1; saw = true }
+        if !saw || q >= end || (text.byte(q) != '+' && text.byte(q) != '-') { break }
+        let s = q + 1
+        let t = sm_match_cop_name(text, s, end)
+        if t == s { break }
+        p = t
+    }
+    (p, true)
+}
+
+priv fn sm_directive_modes() -> Vec<str> {
+    ["disable-next", "todo-next", "enable-next", "disable", "enable", "todo", "push", "pop", "next"]
+}
+
+priv fn sm_parse_directive(text: str) -> SmDirective {
+    let empty = SmDirective { found: false, mode: "", cops_raw: "", has_cops: false,
+        signed_raw: "", has_signed: false, match_start: 0, match_end: 0, reason: "", has_reason: false }
+    if !text.starts_with("#") { return empty }
+    // Find marker: #\s*rubocop\s*:\s*
+    let p: u64 = 0
+    let marker_start = SM_NONE
+    while p < text.len() {
+        if text.byte(p) == '#' {
+            let q = p + 1
+            while q < text.len() && sm_is_space_byte(text.byte(q)) { q += 1 }
+            if sm_starts_with(text, q, "rubocop") {
+                let r = q + 7
+                while r < text.len() && sm_is_space_byte(text.byte(r)) { r += 1 }
+                if r < text.len() && text.byte(r) == ':' {
+                    marker_start = p
+                    break
+                }
+            }
+        }
+        p += 1
+    }
+    if marker_start == SM_NONE { return empty }
+    // Reject when prefix is just '#' + whitespace (matches /\A#\s*\z/).
+    if marker_start > 0 {
+        let a = 0
+        while a < marker_start && sm_is_space_byte(text.byte(a)) { a += 1 }
+        if a < marker_start && text.byte(a) == '#' {
+            let b = a + 1
+            while b < marker_start && sm_is_space_byte(text.byte(b)) { b += 1 }
+            if b == marker_start { return empty }
+        }
+    }
+    // Move to after colon and whitespace.
+    let q = marker_start + 1
+    while q < text.len() && sm_is_space_byte(text.byte(q)) { q += 1 }
+    // expect rubocop
+    if !sm_starts_with(text, q, "rubocop") { return empty }
+    q += 7
+    while q < text.len() && sm_is_space_byte(text.byte(q)) { q += 1 }
+    if q >= text.len() || text.byte(q) != ':' { return empty }
+    q += 1
+    while q < text.len() && sm_is_space_byte(text.byte(q)) { q += 1 }
+    // mode longest first
+    let mode = ""
+    let mut_after = q
+    for m in sm_directive_modes() {
+        if sm_starts_with(text, q, m) {
+            let e = q + m.len()
+            let boundary = e >= text.len() || !sm_is_word_byte(text.byte(e))
+            if boundary && m.len() > mode.len() {
+                mode = m.clone()
+                mut_after = e
+            }
+        }
+    }
+    if mode.is_empty() { return empty }
+    let mut_end = mut_after
+    let cops_raw = ""
+    let has_cops = false
+    let signed_raw = ""
+    let has_signed = false
+    // Optional: \s+ (COPS | SIGNED)
+    let w = mut_after
+    if w < text.len() && sm_is_space_byte(text.byte(w)) {
+        let mut_a = w
+        while mut_a < text.len() && sm_is_space_byte(text.byte(mut_a)) { mut_a += 1 }
+        let (ce, cok) = sm_parse_cops_list(text, mut_a, text.len())
+        if cok {
+            cops_raw = text[mut_a..ce].clone()
+            has_cops = true
+            mut_end = ce
+        } else {
+            let (se, sok) = sm_parse_signed_list(text, mut_a, text.len())
+            if sok {
+                signed_raw = text[mut_a..se].clone()
+                has_signed = true
+                mut_end = se
+            }
+        }
+    }
+    // Reason after match.
+    let tail_start = mut_end
+    let mut_r = tail_start
+    while mut_r < text.len() && sm_is_space_byte(text.byte(mut_r)) { mut_r += 1 }
+    let mut_reason = ""
+    let mut_has_reason = false
+    if sm_starts_with(text, mut_r, "--") {
+        let after = text[mut_r + 2..text.len()].trim()
+        if !after.is_empty() { mut_reason = after.clone(); mut_has_reason = true }
+    }
+    SmDirective { found: true, mode, cops_raw, has_cops, signed_raw, has_signed,
+        match_start: marker_start, match_end: mut_end,
+        reason: mut_reason, has_reason: mut_has_reason }
+}
+
+// SM_APPEND_MARKER
+

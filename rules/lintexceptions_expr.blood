@@ -1,0 +1,391 @@
+namespace sweep
+
+// Lightweight expression boundary scanner over significant tokens. It models
+// Ruby precedence only where the lint rules need operand extents; it never
+// evaluates expressions or guesses dynamic behavior.
+
+@derive(Copy)
+priv struct LintexceptionsOperand {
+    has: bool
+    start: u64
+    end: u64
+}
+
+priv fn lintexceptions_is_ident_like(kind: sweep.mainspring.TokenKind) -> bool {
+    kind is .Identifier | .Number | .String | .Symbol
+}
+
+priv fn lintexceptions_literal_keyword(text: str) -> bool {
+    match text {
+        "true" | "false" | "nil" | "self" | "super" | "yield" | "__FILE__" | "__LINE__"
+        | "__ENCODING__" | "defined?" => true,
+        _ => false,
+    }
+}
+
+priv fn lintexceptions_can_end_expression(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos >= sig.len() { return false }
+    let tok = tokens[sig[pos]]
+    if lintexceptions_is_ident_like(tok.kind) { return true }
+    let t = tok.text
+    if t == ")" || t == "]" || t == "}" || t == "end" { return true }
+    if tok.kind is .Keyword && (lintexceptions_literal_keyword(t) || t == "retry" || t == "redo" || t == "break" || t == "next") {
+        return true
+    }
+    false
+}
+
+priv fn lintexceptions_can_start_expression(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos >= sig.len() { return false }
+    let tok = tokens[sig[pos]]
+    if lintexceptions_is_ident_like(tok.kind) { return true }
+    let t = tok.text
+    if t == "(" || t == "[" || t == "{" || t == "!" || t == "~" || t == "+" || t == "-"
+        || t == ":" || t == "::" || t == "->" || t == "*" || t == "**" || t == "&" || t == "->" {
+        return true
+    }
+    if tok.kind is .Keyword {
+        return lintexceptions_literal_keyword(t) || t == "not" || t == "if" || t == "unless"
+            || t == "case" || t == "begin" || t == "while" || t == "until" || t == "def"
+            || t == "class" || t == "module" || t == "retry" || t == "redo"
+            || t == "break" || t == "next" || t == "return" || t == "raise"
+    }
+    false
+}
+
+// Operator precedence, higher binds tighter. Assignment and ternary are below
+// ranges so boundaries stop at them naturally.
+priv fn lintexceptions_binary_prec(text: str) -> u64 {
+    match text {
+        "and" | "or" => 1,
+        ".." | "..." => 4,
+        "||" => 5,
+        "&&" => 6,
+        "==" | "!=" | "===" | "=~" | "!~" | "<=>" => 7,
+        "<" | ">" | "<=" | ">=" => 8,
+        "|" | "^" => 9,
+        "&" => 10,
+        "<<" | ">>" => 11,
+        "+" | "-" => 12,
+        "*" | "/" | "%" => 13,
+        "**" => 15,
+        _ => 0,
+    }
+}
+
+priv fn lintexceptions_is_binary_token(tokens: [sweep.mainspring.Token], sig: [u64], pos: u64) -> bool {
+    if pos >= sig.len() { return false }
+    let tok = tokens[sig[pos]]
+    let t = tok.text
+    if (tok.kind is .Keyword) && !(t == "and" || t == "or") { return false }
+    lintexceptions_binary_prec(t) != 0
+}
+
+priv fn lintexceptions_is_right_assoc(text: str) -> bool {
+    text == "**"
+}
+
+priv fn lintexceptions_is_unary_text(text: str) -> bool {
+    text == "!" || text == "~" || text == "+" || text == "-" || text == "not"
+}
+
+priv fn lintexceptions_prefix_context(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan, pos: u64) -> bool {
+    let sig = scan.sig
+    if pos == 0 { return true }
+    if scan.lines[pos] != scan.lines[pos - 1] { return true }
+    let prev = tokens[sig[pos - 1]]
+    let p = prev.text
+    if lintexceptions_is_unary_text(p) || lintexceptions_is_binary_token(tokens, sig, pos - 1) { return true }
+    if prev.kind is .Keyword {
+        if p == "return" || p == "yield" || p == "raise" || p == "when"
+            || p == "in" || p == "then" || p == "else" || p == "elsif"
+            || p == "if" || p == "unless" || p == "while" || p == "until"
+            || p == "case" || p == "begin" || p == "do" || p == "rescue"
+            || p == "ensure" || p == "not" || p == "and" || p == "or" {
+            return true
+        }
+    }
+    p == "(" || p == "[" || p == "{" || p == "," || p == ";" || p == "?" || p == ":"
+        || p == "=>" || p == "=" || p == "+=" || p == "-=" || p == "*=" || p == "||="
+        || p == "&&=" || p == "|=" || p == "&=" || p == "^=" || p == ">>=" || p == "**="
+}
+
+// Find the significant token whose start byte is at least `byte`.
+priv fn lintexceptions_find_sig_start(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan, byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = scan.sig.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = tokens[scan.sig[mid]].span.start
+        if start < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn lintexceptions_block_closing_at(scan: LintexceptionsScan, pos: u64) -> u64 {
+    let i: u64 = 0
+    while i < scan.blocks.len() {
+        if scan.blocks[i].close == pos { return i }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+// Start of a syntactically complete atom whose final token is `end_pos`.
+priv fn lintexceptions_atom_start_back(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan, end_pos: u64) -> u64 {
+    let sig = scan.sig
+    let tok = tokens[sig[end_pos]]
+    let t = tok.text
+    let atom_start: u64 = if t == ")" || t == "]" || t == "}" || (tok.kind is .Keyword && t == "end") {
+        let bi = if t == "end" || t == "}" { lintexceptions_block_closing_at(scan, end_pos) } else { std.u64.MAX }
+        if bi != std.u64.MAX {
+            let bs = scan.blocks[bi].span_start
+            let found = lintexceptions_find_sig_start(tokens, scan, bs)
+            if found <= end_pos { found } else { end_pos }
+        } else if t == "end" || t == "}" {
+            end_pos
+        } else {
+            let m = lintexceptions_match_open(tokens, sig, end_pos, t)
+            if m >= end_pos { end_pos } else {
+                let open_tok = tokens[sig[m]]
+                let attaches = false
+                if m > 0 && tokens[sig[m - 1]].span.end == open_tok.span.start {
+                    let callee = tokens[sig[m - 1]]
+                    if lintexceptions_is_ident_like(callee.kind) || callee.text == ")" || callee.text == "]"
+                        || callee.text == "}" || (callee.kind is .Keyword && lintexceptions_literal_keyword(callee.text)) {
+                        attaches = true
+                    }
+                }
+                if attaches && t != "{" {
+                    lintexceptions_atom_start_back(tokens, scan, m - 1)
+                } else {
+                    m
+                }
+            }
+        }
+    } else {
+        end_pos
+    };
+    let start = atom_start
+    // Method/constant chains before the atom.
+    loop {
+        if start >= 2 && (tokens[sig[start - 1]].text == "." || tokens[sig[start - 1]].text == "&."
+            || tokens[sig[start - 1]].text == "::") {
+            let receiver_end = start - 2
+            if lintexceptions_can_end_expression(tokens, sig, receiver_end) {
+                start = lintexceptions_atom_start_back(tokens, scan, receiver_end)
+                continue
+            }
+        }
+        if start >= 1 && tokens[sig[start - 1]].text == "::" {
+            let k = start - 1
+            if k == 0 || !lintexceptions_can_end_expression(tokens, sig, k - 1) {
+                start = k
+                continue
+            }
+        }
+        break
+    }
+    // Prefix unary operators.
+    loop {
+        if start > 0 && lintexceptions_is_unary_text(tokens[sig[start - 1]].text)
+            && lintexceptions_prefix_context(tokens, scan, start - 1) {
+            start -= 1
+        } else { break }
+    }
+    start
+}
+
+// Forward end (exclusive) of an atom starting at `pos`.
+priv fn lintexceptions_atom_end_forward(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                             pos: u64, limit: u64) -> u64 {
+    let sig = scan.sig
+    if pos >= limit { return pos }
+    let tok = tokens[sig[pos]]
+    let t = tok.text
+    let bi = scan.open_block[pos]
+    if bi != std.u64.MAX && !(scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+        let c = scan.blocks[bi].close
+        if c != std.u64.MAX && c < limit { return c + 1 }
+        return limit
+    }
+    let atom_end: u64 = if lintexceptions_is_unary_text(t) && lintexceptions_prefix_context(tokens, scan, pos) {
+        let operand = lintexceptions_atom_end_forward(tokens, scan, pos + 1, limit)
+        let e = operand
+        if e < limit && tokens[sig[e]].text == "**" {
+            let r = lintexceptions_atom_end_forward(tokens, scan, e + 1, limit)
+            if r > e + 1 { r } else { e }
+        } else { e }
+    } else if t == "(" || t == "[" || t == "{" {
+        let c = lintexceptions_match_close(tokens, sig, pos)
+        if c < limit { c + 1 } else { limit }
+    } else if lintexceptions_is_ident_like(tok.kind) || (tok.kind is .Keyword && lintexceptions_literal_keyword(t)) {
+        pos + 1
+    } else if t == "::" {
+        let e = pos + 1
+        if e < limit && lintexceptions_is_ident_like(tokens[sig[e]].kind) { e += 1 }
+        e
+    } else {
+        pos + 1
+    };
+    let end_pos = atom_end
+    // Postfix calls, indexing, member access and attached blocks.
+    loop {
+        if end_pos >= limit { break }
+        let next = tokens[sig[end_pos]]
+        let nt = next.text
+        if (nt == "(" || nt == "[") && next.span.start == tokens[sig[end_pos - 1]].span.end {
+            let c = lintexceptions_match_close(tokens, sig, end_pos)
+            if c < limit {
+                end_pos = c + 1
+                continue
+            }
+        }
+        let block_idx = scan.open_block[end_pos]
+        if (nt == "{" || nt == "do") && block_idx != std.u64.MAX {
+            let kind = scan.blocks[block_idx].kind
+            if kind is .DoBlock || kind is .BraceBlock {
+                let c = scan.blocks[block_idx].close
+                if c != std.u64.MAX && c < limit {
+                    end_pos = c + 1
+                    continue
+                }
+            }
+        }
+        if nt == "." || nt == "&." || nt == "::" {
+            if end_pos + 1 < limit {
+                let member = tokens[sig[end_pos + 1]]
+                if lintexceptions_is_ident_like(member.kind) || member.kind is .Keyword {
+                    end_pos += 2
+                    continue
+                }
+            }
+        }
+        break
+    }
+    end_pos
+}
+
+// Left or right operand of the binary operator at `op_pos`.
+priv fn lintexceptions_left_operand(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                         op_pos: u64, prec: u64, right_assoc: bool) -> LintexceptionsOperand {
+    let sig = scan.sig
+    if op_pos == 0 { return LintexceptionsOperand { has: false, start: 0, end: 0 } }
+    let end_pos = op_pos - 1
+    if !lintexceptions_can_end_expression(tokens, sig, end_pos) {
+        return LintexceptionsOperand { has: false, start: 0, end: 0 }
+    }
+    let start = lintexceptions_atom_start_back(tokens, scan, end_pos)
+    loop {
+        if start == 0 { break }
+        let q = start - 1
+        if !lintexceptions_is_binary_token(tokens, sig, q) { break }
+        let op = tokens[sig[q]].text
+        if (op == "|" || op == "||") && lintexceptions_parameter_pipe(scan, q) { break }
+        let qprec = lintexceptions_binary_prec(op)
+        let include = qprec > prec || (qprec == prec && !right_assoc)
+        if !include { break }
+        if q == 0 || !lintexceptions_can_end_expression(tokens, sig, q - 1) { break }
+        // An operator that starts a new line is not a binary continuation.
+        if scan.lines[q] != scan.lines[q - 1] { break }
+        start = lintexceptions_atom_start_back(tokens, scan, q - 1)
+    }
+    LintexceptionsOperand { has: true, start, end: op_pos }
+}
+
+priv fn lintexceptions_right_operand(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                          op_pos: u64, prec: u64, right_assoc: bool) -> LintexceptionsOperand {
+    let sig = scan.sig
+    let limit = sig.len()
+    let p = op_pos + 1
+    if p >= limit || !lintexceptions_can_start_expression(tokens, sig, p) {
+        return LintexceptionsOperand { has: false, start: p, end: p }
+    }
+    let e0 = lintexceptions_atom_end_forward(tokens, scan, p, limit)
+    if e0 <= p { return LintexceptionsOperand { has: false, start: p, end: p } }
+    let end_pos = e0
+    loop {
+        if end_pos >= limit { break }
+        if !lintexceptions_is_binary_token(tokens, sig, end_pos) { break }
+        let qprec = lintexceptions_binary_prec(tokens[sig[end_pos]].text)
+        let include = qprec > prec || (qprec == prec && right_assoc)
+        if !include { break }
+        if !lintexceptions_can_end_expression(tokens, sig, end_pos - 1) { break }
+        // A binary operator must follow its left operand on the same line.
+        if scan.lines[end_pos] != scan.lines[end_pos - 1] { break }
+        let r = lintexceptions_atom_end_forward(tokens, scan, end_pos + 1, limit)
+        if r <= end_pos + 1 { break }
+        end_pos = r
+    }
+    LintexceptionsOperand { has: true, start: p, end: end_pos }
+}
+
+// Find the root-level binary operator in a significant token span. Returns
+// (found, operator position, precedence).
+priv fn lintexceptions_root_operator(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                          from: u64, to: u64) -> (bool, u64, u64) {
+    if from >= to { return (false, 0, 0) }
+    let sig = scan.sig
+    let i = from
+    let found = false
+    let found_pos: u64 = 0
+    let found_prec: u64 = 0
+    while i < to {
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX {
+            let c = scan.blocks[bi].close
+            if c < to { i = c + 1; continue }
+            break
+        }
+        let t = tokens[sig[i]].text
+        if t == "(" || t == "[" || (t == "{" && bi == std.u64.MAX) {
+            let c = lintexceptions_match_close(tokens, sig, i)
+            if c < to { i = c + 1; continue }
+            break
+        }
+        if lintexceptions_is_binary_token(tokens, sig, i) && i > from && lintexceptions_can_end_expression(tokens, sig, i - 1)
+            && lintexceptions_can_start_expression(tokens, sig, i + 1) {
+            let p = lintexceptions_binary_prec(t)
+            let replace_tie = p == found_prec && !lintexceptions_is_right_assoc(t)
+                && !lintexceptions_is_right_assoc(tokens[sig[found_pos]].text)
+            if !found || p < found_prec || replace_tie {
+                found = true
+                found_pos = i
+                found_prec = p
+            }
+        }
+        i += 1
+    }
+    (found, found_pos, found_prec)
+}
+
+// Top-level operator token in a span restricted to a set of operator texts.
+priv fn lintexceptions_span_has_operator(tokens: [sweep.mainspring.Token], scan: LintexceptionsScan,
+                              from: u64, to: u64, allowed: Vec<str>) -> bool {
+    let sig = scan.sig
+    let i = from
+    while i < to {
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX {
+            let c = scan.blocks[bi].close
+            if c < to { i = c + 1; continue }
+            break
+        }
+        let t = tokens[sig[i]].text
+        if t == "(" || t == "[" || (t == "{" && bi == std.u64.MAX) {
+            let c = lintexceptions_match_close(tokens, sig, i)
+            if c < to { i = c + 1; continue }
+            break
+        }
+        for name in allowed {
+            if t == name { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lintexceptions_source_of(source: str, tokens: [sweep.mainspring.Token], sig: [u64],
+                      from: u64, to: u64) -> str {
+    lintexceptions_slice(source, tokens, sig, from, to)
+}

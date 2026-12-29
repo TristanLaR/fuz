@@ -1,0 +1,117 @@
+namespace sweep
+
+priv fn file_status(result: CheckedFile, opts: CheckOptions, fail_level: str) -> u8 {
+    if is_incomplete(result) { return 2 }
+    if opts.exit_zero { return 0 }
+    if result.updated.is_some() && (opts.diff || opts.dry_run || opts.exit_on_fix) { return 1 }
+    if opts.command is .Format || (opts.diff && !opts.rubocop) || opts.fix_only { return 0 }
+    if opts.fail_level == "autocorrect" && !result.corrected.is_empty() { return 1 }
+    for d in result.diagnostics {
+        if fails_threshold(d, opts, fail_level) && reportable(d, opts, fail_level) { return 1 }
+    }
+    0
+}
+
+priv fn terminal_summary(opts: CheckOptions, files: Vec<CheckedFile>, mut outcome: Outcome) {
+    let total: u64 = 0
+    for result in files {
+        if is_incomplete(result) {
+            outcome.stderr.push(render_human(result.file, result.source, result.diagnostics))
+            continue
+        }
+        if opts.diff {
+            if result.executable_from is .Some(mode) {
+                outcome.stdout.push("diff --git a/${result.file} b/${result.file}\n")
+                outcome.stdout.push("old mode 100${permission_digits(mode)}\nnew mode 100${permission_digits(mode | 0o111)}\n")
+            }
+            if result.updated is .Some(text) { outcome.stdout.push(unified_diff(result.file, result.source, text)) }
+            continue
+        }
+        if opts.command is .Format && !(opts.stdin && !opts.dry_run) {
+            if result.updated.is_some() {
+                let verb = if opts.dry_run { "Would reformat" } else { "Reformatted" }
+                outcome.stdout.push("$verb: ${result.file}\n")
+            }
+            continue
+        }
+        if opts.stdin && !(opts.fixes is .None) && !opts.dry_run {
+            outcome.stdout.push(final_source(result))
+            if !opts.fix_only { outcome.stderr.push(render_human(result.file, final_source(result), result.diagnostics)) }
+            continue
+        }
+        if !opts.fix_only {
+            outcome.stdout.push(render_human(result.file, final_source(result), result.diagnostics))
+        }
+        total += result.corrected.len()
+        if opts.show_fixes {
+            for fixed in result.corrected { outcome.stdout.push("${result.file}: fixed ${fixed.code}\n") }
+        }
+    }
+    if total > 0 {
+        let label = if opts.dry_run { "Would fix" } else { "Fixed" }
+        let plural = if total == 1 { "finding" } else { "findings" }
+        outcome.stdout.push("$label $total $plural.\n")
+    }
+}
+
+priv fn rubocop_patch(files: Vec<CheckedFile>) -> str {
+    let out = ""
+    for file in files {
+        let .Some(text) = file.updated else { continue }
+        if is_incomplete(file) || file.source == text { continue }
+        if out.is_empty() { out.push("\n") }
+        let path = file.file
+        out.push("--- a/$path\n+++ b/$path\n")
+        // Keep the native hunk generation, replacing only the path headers.
+        let patch = unified_diff("", file.source, text)
+        out.push(patch["--- \n+++ \n".len()..])
+    }
+    out
+}
+
+priv fn machine_report(format: Format) -> bool {
+    format is .Json | .Rubocop | .JsonLines | .Html | .Junit | .Sarif
+}
+
+priv fn render_results(opts: CheckOptions, files: Vec<CheckedFile>, document: bool, total: u64,
+                       status: u8, target: str) -> Outcome {
+    let outcome = Outcome { exit_code: status }
+    if opts.diff && !opts.rubocop && !machine_report(opts.format) {
+        terminal_summary(opts, files, mut outcome)
+        return outcome
+    }
+    // In compatibility mode all formatters consume the same annotated
+    // offense message. Native JSON requires an explicit opt-in to prefixes.
+    let with_names = opts.debug || ((opts.rubocop || opts.names_explicit) && opts.display_names)
+    match opts.format {
+        .Human => terminal_summary(opts, files, mut outcome),
+        .Json => {
+            if document && files.len() == 1 { outcome.stdout = document_json(files[0]) }
+            else { outcome.stdout = json_report(files, total, target, opts.rubocop, with_names) }
+        },
+        .Rubocop => outcome.stdout = json_report(files, total, target, true, with_names),
+        .JsonLines => outcome.stdout = json_lines(files),
+        _ => outcome.stdout = format_report(opts, files),
+    }
+    outcome
+}
+
+priv fn error_outcome(format: Format, file: str, code: str, message: str) -> Outcome {
+    if format is .Json | .JsonLines | .Rubocop {
+        let result = failed_file(file, code, message)
+        if format is .Rubocop {
+            return Outcome { exit_code: 2, stdout: rubocop_json([result], 1, "") }
+        }
+        return Outcome { exit_code: 2, stdout: document_json(result) }
+    }
+    Outcome { exit_code: 2, stderr: "sweep: $message\n" }
+}
+
+// The single-file entry point shares error classification and exit codes
+// with multi-file and stdin runs.
+priv fn evaluate(opts: CheckOptions, source: str, move diagnostics: Vec<Diagnostic>) -> Outcome {
+    let result = CheckedFile { file: opts.file.clone(), source: source.clone(), diagnostics }
+    let level = if opts.fail_level.is_empty() || opts.fail_level == "autocorrect" { "refactor" } else { opts.fail_level.clone() }
+    let status = file_status(result, opts, level)
+    render_results(opts, [result], true, 1, status, opts.target_ruby)
+}

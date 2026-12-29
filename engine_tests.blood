@@ -1,0 +1,157 @@
+namespace sweep
+
+priv fn directive_probe(source: str) -> Vec<Diagnostic> {
+    let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY, DIRECTIVE_SYNTAX, MISSING_ENABLE,
+                                         UNUSED_DISABLE, UNUSED_ENABLE])
+    let groups: Set<str> = Set.new()
+    analyze_context(move ctx, build_registry(), move groups, false)
+}
+
+test "the engine distinguishes a used disable from an unclosed region" {
+    let used = directive_probe("# rubocop:disable Lint/DuplicateHashKey\n{ a: 1, a: 2 }\n")
+    assert used.len() == 1
+    assert used[0].code == MISSING_ENABLE
+    assert used[0].start == 0 && used[0].end == 39
+    assert used[0].message == "Re-enable Lint/DuplicateHashKey cop with `# rubocop:enable` after disabling it."
+    assert directive_probe("# rubocop:disable Lint\n{ a: 1, a: 2 }\n").is_empty()
+    assert directive_probe("# rubocop:push -Lint/DuplicateHashKey\n{ a: 1, a: 2 }\n# rubocop:pop\n").is_empty()
+}
+
+test "directive removals preserve code and expose only the redundant range" {
+    let ds = directive_probe("{ a: 1 } # rubocop:disable Lint/DuplicateHashKey -- test\n")
+    assert ds.len() == 1 && ds[0].code == UNUSED_DISABLE
+    assert ds[0].start == 9 && ds[0].end == 48
+    assert ds[0].message == "Unnecessary disabling of `Lint/DuplicateHashKey`."
+    let .Some(edit) = ds[0].edit else { assert false; return }
+    assert edit.start == 8 && edit.end == 56 && edit.replacement == ""
+    let on = directive_probe("# rubocop:enable Lint/DuplicateHashKey\n{ a: 1 }\n")
+    assert on.len() == 1 && on[0].code == UNUSED_ENABLE
+    assert on[0].start == 17 && on[0].end == 38
+}
+
+test "directive suggestions match the pinned RuboCop wording and spans" {
+    let ds = directive_probe("{ a: 1 } # rubocop:disable Lint/DuplicateHashKe\n")
+    assert ds.len() == 2
+    assert ds[0].code == DIRECTIVE_SYNTAX
+    assert ds[0].start == 9 && ds[0].end == 47
+    assert ds[0].message == "Unknown cop name `Lint/DuplicateHashKe` (did you mean `Lint/DuplicateHashKey`?)."
+    assert ds[1].code == UNUSED_DISABLE && ds[1].edit.is_none()
+}
+
+test "configured severity and ignore-disable-comments apply across groups" {
+    let ctx = rule_test_context("{ x: 1, x: 2 } # rubocop:disable Lint\n", [DUPLICATE_HASH_KEY])
+    ctx.options.insert("Lint/DuplicateHashKey.Severity", ["fatal"])
+    let groups: Set<str> = Set.new()
+    let rows = analyze_context(move ctx, build_registry(), move groups, true)
+    assert rows.len() == 1 && effective_level(rows[0]) == "fatal"
+    assert !is_error_diagnostic(rows[0])
+    assert !valid_offsets("é", 1, 2) && !valid_offsets("ok", 0, 3)
+}
+
+test "directive opt-ins activate a configured-off cop only in scope" {
+    let registry = build_registry()
+    for directive in ["enable-next Lint/DuplicateHashKey", "next +Lint/DuplicateHashKey"] {
+        let src = "{a: 0, a: 1}\n# rubocop:$directive\n{b: 1, b: 2}\n{c: 1, c: 2}\n"
+        let ctx = rule_test_context(src, [UNUSED_ENABLE, UNUSED_DISABLE])
+        ctx.options.insert("Lint/DuplicateHashKey.Enabled", ["false"])
+        let rows = analyze_context(move ctx, registry, Set.new(), false)
+        assert rows.len() == 1 && rows[0].code == DUPLICATE_HASH_KEY
+        assert rows[0].start == (src.find("b: 2") ?? 0)
+    }
+    let src = "{a: 0, a: 1}\n# rubocop:enable Lint/DuplicateHashKey\n{b: 1, b: 2}\n"
+    let ctx = rule_test_context(src, [UNUSED_ENABLE])
+    ctx.options.insert("AllCops.DisabledByDefault", ["true"])
+    let rows = analyze_context(move ctx, registry, Set.new(), false)
+    assert rows.len() == 1 && rows[0].code == DUPLICATE_HASH_KEY
+    let restricted = rule_test_context(src, [])
+    restricted.options.insert("Sweep.Except", ["Lint/DuplicateHashKey"])
+    assert analyze_context(move restricted, registry, Set.new(), false).is_empty()
+}
+
+test "directive checks preserve unknown names and ignore prose and pending cops" {
+    let src = "{a: 1, a: 2} # rubocop:disable Lint/DuplicateHashKey, InternalAffairs/ItblockHandler\n"
+    let rows = directive_probe(src)
+    assert rows.len() == 2
+    assert rows[1].message == "Unnecessary disabling of `InternalAffairs/ItblockHandler` (unknown cop)."
+    assert src[rows[1].start..rows[1].end] == "InternalAffairs/ItblockHandler" && rows[1].edit.is_none()
+    let ds = directive_probe("x # rubocop:disable Lint/UnexpectedBlockArity, Lint/DuplicateHashKey\n")
+    assert ds.len() == 1 && ds[0].message == "Unnecessary disabling of `Lint/DuplicateHashKey`."
+    let .Some(e) = ds[0].edit else { assert false; return }
+    assert e.end - e.start == ", Lint/DuplicateHashKey".len()
+    assert directive_probe("# Documentation `# rubocop:disable ...`\nfoo\n").is_empty()
+    assert directive_probe("# rubocop:disable-next Lint/RedundantCopDisableDirective\nfoo\n").is_empty()
+    let hidden = directive_probe("x # rubocop:disable Performance/RedundantEqualityComparisonBlock\n")
+    assert hidden.len() == 2 && hidden[0].code == DIRECTIVE_SYNTAX && hidden[1].edit.is_none()
+    let both = directive_probe("x # rubocop:disable Lint/RedundantCopEnableDirective, Lint/DuplicateHashKey\n")
+    assert both.len() == 1
+    assert both[0].message == "Unnecessary disabling of `Lint/DuplicateHashKey`, `Lint/RedundantCopEnableDirective`."
+}
+
+test "per-offense severity is preserved and can be overridden by configuration" {
+    let registry = build_registry()
+    let .Some(info) = registry.cops.get_view("Rails/ActiveRecordAliases") else { assert false; return }
+    let ctx = rule_test_context("", [])
+    let d = Diagnostic.new("Rails/ActiveRecordAliases", "deprecated", 0, 0)
+    d.severity = "warning"
+    apply_metadata(ctx, info, mut d)
+    assert d.severity == "warning"
+    ctx.options.insert("Rails/ActiveRecordAliases.Severity", ["error"])
+    apply_metadata(ctx, info, mut d)
+    assert d.severity == "error"
+}
+
+test "redundant enables pair repeated disables and splice partial lists under --only" {
+    let registry = build_registry()
+    let opts = CheckOptions { rules: [UNUSED_ENABLE], fixes: .Safe }
+    let project = test_project()
+    configured_value(mut project, registry, "AllCops", "DisabledByDefault", "true")
+    configure_project(mut project, registry, opts)
+    let policy = policy_for(project, "/app/file.rb", registry, opts)
+    let start = "# rubocop:disable Layout/LineLength\n# rubocop:disable Layout/LineLength\nfoo\n"
+    let on = "# rubocop:enable Layout/LineLength\n"
+    let src = "${start}# rubocop:enable Metrics/AbcSize, Layout/LineLength\n${on}${on}"
+    let result = inspect_source("file.rb", src, registry, policy, .Safe)
+    assert result.updated == .Some("$start$on$on")
+    assert result.corrected.len() == 2 && result.diagnostics.is_empty()
+    let other = "x\n# rubocop:pop (old)\n# rubocop:enable Layout/LineLength # keep this\n"
+    let edited = inspect_source("file.rb", other, registry, policy, .Safe)
+    assert edited.updated == .Some("x\n# (old)\n# keep this\n")
+    assert edited.corrected.len() == 2
+}
+
+test "directive syntax accepts empty push but requires a name for next" {
+    assert directive_probe("# rubocop:push\n# rubocop:pop\n").is_empty()
+    let ds = directive_probe("# rubocop:next\nx\n")
+    assert ds.len() == 1 && ds[0].code == DIRECTIVE_SYNTAX
+    assert ds[0].message == "Malformed directive comment detected. The cop name is missing."
+}
+
+test "correction safety resolves independent settings and respects rule refusals" {
+    let registry = build_registry()
+    let code = "Performance/Sum"
+    let .Some(info) = registry.cops.get_view(code) else { assert false; return }
+    let ctx = rule_test_context("a", [])
+    let draft = Diagnostic.fix(code, "Use sum", 0, 1, "b")
+    let first = draft.clone()
+    apply_metadata(ctx, info, mut first)
+    assert first.edit is .Some(e) && !e.safe
+    ctx.options.insert("$code.SafeAutoCorrect", ["true"])
+    let second = draft.clone()
+    apply_metadata(ctx, info, mut second)
+    assert second.edit is .Some(e) && e.safe
+    let refused = Diagnostic.unsafe_fix(code, "Use sum", 0, 1, "b")
+    apply_metadata(ctx, info, mut refused)
+    assert refused.edit is .Some(e) && !e.safe
+    ctx.options.insert("$code.Safe", ["false"])
+    apply_metadata(ctx, info, mut draft)
+    assert draft.edit is .Some(e) && !e.safe
+}
+
+test "enable-next splits an otherwise unused disable into separate ranges" {
+    let source = "# rubocop:disable Lint/DuplicateHashKey\n# rubocop:enable-next Lint/DuplicateHashKey\n"
+    source.push("{ k: 1, k: 2 }\n{ k: 1, k: 2 }\n# rubocop:enable Lint/DuplicateHashKey\n")
+    let ds = directive_probe(source)
+    assert ds.len() == 2
+    assert ds[0].code == UNUSED_DISABLE && ds[0].start == 0
+    assert ds[1].code == DUPLICATE_HASH_KEY && ds[1].start == (source.find("k: 2") ?? 0)
+}

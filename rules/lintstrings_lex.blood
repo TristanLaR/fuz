@@ -1,0 +1,632 @@
+namespace sweep
+
+// Token model for the Lint string/regexp group. Every token boundary comes
+// from Mainspring's lossless token stream (`ctx.syntax.tokens`), and every
+// embedded interpolation boundary comes from `ctx.syntax.interpolations`.
+// This file only recovers literal delimiters and bodies from inside a
+// Mainspring literal token's exact span.
+
+@derive(Copy, Eq, std.Show)
+priv enum LintLexKind {
+    Whitespace,
+    Newline,
+    Comment,
+    Identifier,
+    Keyword,
+    Symbol,
+    String,
+    Regexp,
+    Number,
+    Punct,
+    Data,
+    Eof,
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum LintLexForm {
+    None,
+    Single,
+    Double,
+    Backtick,
+    Percent,
+    RegexSlash,
+    RegexPercent,
+    Heredoc,
+    HeredocBody,
+}
+
+priv struct LintToken {
+    kind: LintLexKind
+    form: LintLexForm = .None
+    text: str
+    value: str = ""
+    floating: bool = false
+    start: u64
+    end: u64
+    content_start: u64 = 0
+    content_end: u64 = 0
+    pct: str = ""
+    open_delim: str = ""
+    open_byte: u8 = 0
+    close_byte: u8 = 0
+    paired: bool = false
+    interp: bool = false
+    heredoc_end: u64 = 0
+    heredoc_body_start: u64 = 0
+    heredoc_body_end: u64 = 0
+    heredoc_indent: bool = false
+    heredoc_squiggly: bool = false
+}
+
+priv fn lintstrings_lex_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lintstrings_lex_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn lintstrings_lex_alnum(b: u8) -> bool {
+    lintstrings_lex_alpha(b) || lintstrings_lex_digit(b)
+}
+
+priv fn lintstrings_lex_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+priv fn lintstrings_lex_ident_start(b: u8) -> bool {
+    b == '_' || b >= 128 || lintstrings_lex_alpha(b)
+}
+
+priv fn lintstrings_lex_ident_continue(b: u8) -> bool {
+    lintstrings_lex_ident_start(b) || lintstrings_lex_digit(b)
+}
+
+priv fn lintstrings_lex_inline_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 12 || b == 11
+}
+
+priv fn lintstrings_lex_space(b: u8) -> bool {
+    lintstrings_lex_inline_space(b) || b == '\n' || b == '\r'
+}
+
+priv fn lintstrings_lex_pair_close(open: u8) -> u8 {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        _ => open,
+    }
+}
+
+priv fn lintstrings_lex_percent_prefix(b: u8) -> bool {
+    b == 'q' || b == 'Q' || b == 'w' || b == 'W' || b == 'i' || b == 'I'
+        || b == 'r' || b == 'x' || b == 's'
+}
+
+priv fn lintstrings_lex_regex_flag(b: u8) -> bool {
+    b == 'i' || b == 'm' || b == 'x' || b == 'o' || b == 'u' || b == 'e' || b == 's' || b == 'n'
+}
+
+priv fn lintstrings_lex_line_starts(source: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < source.len() {
+        if source.byte(at) == '\n' { starts.push(at + 1) }
+        at += 1
+    }
+    starts
+}
+
+priv fn lintstrings_lex_line_count(starts: [u64], source: str) -> u64 {
+    if starts.len() == 0 { return 0 }
+    if starts[starts.len() - 1] == source.len() && starts.len() > 1 {
+        starts.len() - 1
+    } else {
+        starts.len()
+    }
+}
+
+priv fn lintstrings_lex_line_start(starts: [u64], line: u64) -> u64 {
+    if line == 0 || line > starts.len() { return 0 }
+    starts[line - 1]
+}
+
+// End of line text excluding the newline and an optional CR.
+priv fn lintstrings_lex_line_end(starts: [u64], source: str, line: u64) -> u64 {
+    let n = lintstrings_lex_line_count(starts, source)
+    if line == 0 || line > n { return source.len() }
+    let end = if line < starts.len() { starts[line] - 1 } else { source.len() }
+    if end > starts[line - 1] && source.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn lintstrings_lex_line_of(starts: [u64], offset: u64) -> u64 {
+    // Binary search for the last line start <= offset.
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn lintstrings_lex_line_text(source: str, starts: [u64], line: u64) -> str {
+    let s = lintstrings_lex_line_start(starts, line)
+    let e = lintstrings_lex_line_end(starts, source, line)
+    source[s..e].clone()
+}
+
+priv fn lintstrings_lex_next_significant(tokens: [LintToken], from: u64) -> u64 {
+    let i = from
+    while i < tokens.len() {
+        if !(tokens[i].kind is .Whitespace | .Comment | .Newline | .Data) { return i }
+        i += 1
+    }
+    tokens.len()
+}
+
+priv fn lintstrings_lex_prev_significant(tokens: [LintToken], from: u64) -> u64 {
+    let i = std.num.min(from, tokens.len())
+    while i > 0 {
+        i -= 1
+        if !(tokens[i].kind is .Whitespace | .Comment | .Newline | .Data) { return i }
+    }
+    tokens.len()
+}
+
+// Build signature token indices for quick lookups.
+priv fn lintstrings_lex_sig(tokens: [LintToken]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        if !(tokens[i].kind is .Whitespace | .Comment | .Newline | .Data | .Eof) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn lintstrings_lex_hex(b: u8) -> u8 { std.num.digit_value(b) }
+
+priv fn lintstrings_lex_decode(source: str, cs: u64, ce: u64, single: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let at = cs
+    while at < ce {
+        let b = source.byte(at)
+        if single {
+            if b == '\\' && at + 1 < ce && (source.byte(at + 1) == '\\' || source.byte(at + 1) == '\'') {
+                bytes.push_byte(source.byte(at + 1))
+                at += 2
+                continue
+            }
+            bytes.push_byte(b)
+            at += 1
+            continue
+        }
+        if b == '\\' && at + 1 < ce {
+            let c = source.byte(at + 1)
+            if c == '\n' { at += 2; continue }
+            if c == '\r' && at + 2 < ce && source.byte(at + 2) == '\n' { at += 3; continue }
+            if c == 'x' {
+                let v: u64 = 0
+                let n: u64 = 0
+                let p = at + 2
+                while p < ce && n < 2 {
+                    let d = lintstrings_lex_hex(source.byte(p))
+                    if d >= 16 { break }
+                    v = v * 16 + d.to_u64()
+                    p += 1
+                    n += 1
+                }
+                if n > 0 {
+                    bytes.push_byte((v & 255).to_u8())
+                    at = p
+                    continue
+                }
+            }
+            if c >= '0' && c <= '7' {
+                let v: u64 = 0
+                let p = at + 1
+                let n: u64 = 0
+                while p < ce && n < 3 && source.byte(p) >= '0' && source.byte(p) <= '7' {
+                    v = v * 8 + (source.byte(p) - '0').to_u64()
+                    p += 1
+                    n += 1
+                }
+                bytes.push_byte((v & 255).to_u8())
+                at = p
+                continue
+            }
+            if c == 'u' {
+                let p = at + 2
+                let scalar: u64 = 0
+                let n: u64 = 0
+                if p < ce && source.byte(p) == '{' {
+                    p += 1
+                    let digits: u64 = 0
+                    while p < ce && source.byte(p) != '}' {
+                        let d = lintstrings_lex_hex(source.byte(p))
+                        if d < 16 {
+                            scalar = scalar * 16 + d.to_u64()
+                            digits += 1
+                        } else if lintstrings_lex_inline_space(source.byte(p)) {
+                            let _ = bytes.push_scalar(scalar.to_u32())
+                            scalar = 0
+                            digits = 0
+                        } else {
+                            break
+                        }
+                        p += 1
+                    }
+                    if digits > 0 { let _ = bytes.push_scalar(scalar.to_u32()) }
+                    if p < ce && source.byte(p) == '}' { p += 1 }
+                    at = p
+                    continue
+                }
+                while p < ce && n < 4 {
+                    let d = lintstrings_lex_hex(source.byte(p))
+                    if d >= 16 { break }
+                    scalar = scalar * 16 + d.to_u64()
+                    p += 1
+                    n += 1
+                }
+                if n == 4 {
+                    let _ = bytes.push_scalar(scalar.to_u32())
+                    at = p
+                    continue
+                }
+            }
+            let mapped: u8 = match c {
+                'a' => 7, 'b' => 8, 't' => '\t', 'n' => '\n', 'v' => 11,
+                'f' => 12, 'r' => '\r', 'e' => 27, 's' => ' ',
+                _ => c,
+            }
+            bytes.push_byte(mapped)
+            at += 2
+            continue
+        }
+        bytes.push_byte(b)
+        at += 1
+    }
+    bytes.into_str() ?? ""
+}
+
+// Offset after the matching closing brace of an interpolation starting at
+// brace_at (which points at '{'). Used only while inspecting the interior of
+// a literal or a format string.
+priv fn lintstrings_lex_skip_interp(source: str, brace_at: u64) -> u64 {
+    let at = brace_at + 1
+    let depth: u64 = 1
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '\\' { at += std.num.min(2, source.len() - at); continue }
+        if b == '{' { depth += 1; at += 1; continue }
+        if b == '}' {
+            depth -= 1
+            at += 1
+            if depth == 0 { return at }
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            at = lintstrings_lex_skip_quoted(source, at, b)
+            continue
+        }
+        if b == '#' && at + 1 < source.len() && source.byte(at + 1) == '{' {
+            at = lintstrings_lex_skip_interp(source, at + 1)
+            continue
+        }
+        at += 1
+    }
+    source.len()
+}
+
+priv fn lintstrings_lex_skip_quoted(source: str, start: u64, quote: u8) -> u64 {
+    let at = start + 1
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == '\\' && at + 1 < source.len() { at += 2; continue }
+        if b == quote { return at + 1 }
+        if quote != '\'' && b == '#' && at + 1 < source.len() && source.byte(at + 1) == '{' {
+            at = lintstrings_lex_skip_interp(source, at + 1)
+            continue
+        }
+        at += 1
+    }
+    source.len()
+}
+
+priv struct LintPercentItem {
+    start: u64
+    end: u64
+    text: str
+    value: str
+}
+
+priv fn lintstrings_lex_percent_items(source: str, token: LintToken) -> Vec<LintPercentItem> {
+    let out: Vec<LintPercentItem> = []
+    let at = token.content_start
+    let limit = token.content_end
+    let interp_ok = token.pct == "W" || token.pct == "I"
+    let simple = token.pct == "w" || token.pct == "W" || token.pct == "i" || token.pct == "I"
+    if !simple { return out }
+    while at < limit {
+        while at < limit && lintstrings_lex_space(source.byte(at)) { at += 1 }
+        if at >= limit { return out }
+        let start = at
+        let bytes = std.bytes.Bytes.new()
+        let next = at
+        while next < limit {
+            let b = source.byte(next)
+            if lintstrings_lex_space(b) { break }
+            if b == '\\' && next + 1 < limit {
+                let c = source.byte(next + 1)
+                // A backslash escapes whitespace, backslash and delimiters;
+                // keep the following byte in the item value either way.
+                bytes.push_byte(c)
+                next += 2
+                continue
+            }
+            if interp_ok && b == '#' && next + 1 < limit && source.byte(next + 1) == '{' {
+                let after = lintstrings_lex_skip_interp(source, next + 1)
+                let copy = next
+                while copy < after && copy < limit { bytes.push_byte(source.byte(copy)); copy += 1 }
+                next = after
+                continue
+            }
+            bytes.push_byte(b)
+            next += 1
+        }
+        let end = next
+        let value = bytes.into_str() ?? ""
+        out.push(LintPercentItem { start, end, text: source[start..end].clone(), value })
+        at = end
+    }
+    out
+}
+
+priv fn lintstrings_lex_has_interp(interps: [sweep.mainspring.Span], from: u64, to: u64) -> bool {
+    for sp in interps {
+        if sp.start >= from && sp.end <= to { return true }
+    }
+    false
+}
+
+priv fn lintstrings_lex_heredoc_delim(source: str, start: u64, end: u64) -> str {
+    let at = start + 2
+    if at < end && (source.byte(at) == '-' || source.byte(at) == '~') { at += 1 }
+    if at >= end { return "" }
+    let first = source.byte(at)
+    if first == '\'' || first == '"' || first == '`' {
+        at += 1
+        let from = at
+        while at < end && source.byte(at) != first {
+            if source.byte(at) == '\\' && at + 1 < end { at += 2 } else { at += 1 }
+        }
+        return source[from..std.num.min(at, end)].clone()
+    }
+    let from = at
+    while at < end && (lintstrings_lex_alnum(source.byte(at)) || source.byte(at) == '_') { at += 1 }
+    source[from..at].clone()
+}
+
+priv fn lintstrings_lex_heredoc_interpolates(source: str, start: u64, end: u64) -> bool {
+    let at = start + 2
+    if at < end && (source.byte(at) == '-' || source.byte(at) == '~') { at += 1 }
+    if at >= end { return true }
+    let first = source.byte(at)
+    if first == '\'' { return false }
+    true
+}
+
+priv fn lintstrings_lex_literal(source: str, tok: sweep.mainspring.Token,
+                                interps: [sweep.mainspring.Span]) -> LintToken {
+    let start = tok.span.start
+    let end = tok.span.end
+    let text = source[start..end].clone()
+    let out = LintToken {
+        kind: .String, text: text.clone(), value: tok.value.clone(),
+        floating: tok.floating, start, end,
+    }
+    if tok.kind is .Symbol {
+        out.kind = .Symbol
+        if text.starts_with("%s") && text.len() >= 4 {
+            out.form = .Percent
+            out.pct = "s"
+            out.content_start = start + 3
+            out.content_end = end - 1
+            out.open_byte = source.byte(start + 2)
+            out.close_byte = lintstrings_lex_pair_close(out.open_byte)
+            out.paired = out.open_byte != out.close_byte
+            out.open_delim = source[start..start + 3].clone()
+            out.interp = lintstrings_lex_has_interp(interps, out.content_start, out.content_end)
+        } else if text.len() >= 2 && text.byte(0) == ':' && (text.byte(1) == '"' || text.byte(1) == '\'') {
+            let quote = text.byte(1)
+            out.form = if quote == '\'' { .Single } else { .Double }
+            out.content_start = start + 2
+            out.content_end = if end > start + 2 { end - 1 } else { start + 2 }
+            out.open_byte = quote
+            out.close_byte = quote
+            out.open_delim = if quote == '\'' { "'" } else { "\"" }
+            out.interp = lintstrings_lex_has_interp(interps, out.content_start, out.content_end)
+        } else {
+            out.form = .None
+        }
+        return out
+    }
+    if !(tok.kind is .String) || text.is_empty() { return out }
+    let b0 = text.byte(0)
+    if b0 == '\'' || b0 == '"' || b0 == '`' {
+        out.form = if b0 == '\'' { .Single } else if b0 == '"' { .Double } else { .Backtick }
+        out.content_start = start + 1
+        out.content_end = if end > start + 1 { end - 1 } else { start + 1 }
+        out.open_byte = b0
+        out.close_byte = b0
+        out.open_delim = if b0 == '\'' { "'" } else if b0 == '"' { "\"" } else { "`" }
+        out.interp = b0 != '\'' && lintstrings_lex_has_interp(interps, out.content_start, out.content_end)
+        return out
+    }
+    if b0 == '/' {
+        out.kind = .Regexp
+        out.form = .RegexSlash
+        let flags: u64 = 0
+        while end - flags > start + 1 && lintstrings_lex_regex_flag(source.byte(end - flags - 1)) {
+            flags += 1
+        }
+        out.content_start = start + 1
+        out.content_end = if end > flags + start + 1 { end - flags - 1 } else { start + 1 }
+        out.open_byte = '/'
+        out.close_byte = '/'
+        out.open_delim = "/"
+        out.interp = lintstrings_lex_has_interp(interps, out.content_start, out.content_end)
+        out.value = ""
+        return out
+    }
+    if b0 == '%' && text.len() >= 2 {
+        let typed = lintstrings_lex_percent_prefix(text.byte(1))
+        let pct = if typed { text[1..2].clone() } else { "" }
+        out.pct = pct.clone()
+        let delim_at = if typed { start + 2 } else { start + 1 }
+        if delim_at >= end { return out }
+        let open = source.byte(delim_at)
+        let close = lintstrings_lex_pair_close(open)
+        out.open_byte = open
+        out.close_byte = close
+        out.paired = open != close
+        out.open_delim = source[start..delim_at + 1].clone()
+        out.content_start = delim_at + 1
+        let stop = end
+        if pct == "r" {
+            let flags: u64 = 0
+            while stop - flags > out.content_start + 1
+                && lintstrings_lex_regex_flag(source.byte(stop - flags - 1)) {
+                flags += 1
+            }
+            out.form = .RegexPercent
+            out.kind = .Regexp
+            out.content_end = if stop > flags + 1 { stop - flags - 1 } else { out.content_start }
+            out.value = ""
+        } else {
+            out.form = .Percent
+            if pct == "s" { out.kind = .Symbol } else { out.kind = .String }
+            out.content_end = if stop > out.content_start { stop - 1 } else { out.content_start }
+        }
+        out.interp = lintstrings_lex_has_interp(interps, out.content_start, out.content_end)
+        return out
+    }
+    if text.starts_with("<<") {
+        out.form = .Heredoc
+        out.value = lintstrings_lex_heredoc_delim(source, start, end)
+        let at = start + 2
+        if at < end && source.byte(at) == '~' {
+            out.heredoc_indent = true
+            out.heredoc_squiggly = true
+        } else if at < end && source.byte(at) == '-' {
+            out.heredoc_indent = true
+        }
+        return out
+    }
+    // Character literal or another string-like token without a quote form.
+    out.form = .None
+    out
+}
+
+priv fn lintstrings_lex_build(source: str, tokens: [sweep.mainspring.Token],
+                              interps: [sweep.mainspring.Span]) -> Vec<LintToken> {
+    let out: Vec<LintToken> = []
+    let pending: Vec<u64> = []
+    let pending_head: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let start = tok.span.start
+        let end = tok.span.end
+        if tok.kind is .Whitespace {
+            out.push(LintToken { kind: .Whitespace, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Newline {
+            out.push(LintToken { kind: .Newline, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Comment {
+            out.push(LintToken { kind: .Comment, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Data {
+            if pending_head < pending.len() {
+                let opener_idx = pending[pending_head]
+                pending_head += 1
+                let mut_end = end
+                if mut_end > start && source.byte(mut_end - 1) == '\n' { mut_end -= 1 }
+                if mut_end > start && source.byte(mut_end - 1) == '\r' { mut_end -= 1 }
+                let term_end = mut_end
+                let body_end = term_end
+                let line_scan = body_end
+                while line_scan > start && source.byte(line_scan - 1) != '\n' { line_scan -= 1 }
+                let line_start = line_scan
+                out[opener_idx].content_start = start
+                out[opener_idx].content_end = line_start
+                out[opener_idx].heredoc_end = term_end
+                out[opener_idx].heredoc_body_start = start
+                out[opener_idx].heredoc_body_end = line_start
+                let opener = out[opener_idx]
+                let interpolates = lintstrings_lex_heredoc_interpolates(source,
+                    opener.start, opener.end)
+                out[opener_idx].interp = interpolates
+                    && source[start..line_start].contains("#{")
+                out.push(LintToken {
+                    kind: .String, form: .HeredocBody, text: source[start..term_end].clone(),
+                    start, end: term_end, content_start: start, content_end: line_start,
+                })
+            } else {
+                out.push(LintToken { kind: .Data, text: source[start..end].clone(), start, end })
+            }
+            i += 1
+            continue
+        }
+        if tok.kind is .Identifier {
+            out.push(LintToken { kind: .Identifier, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Keyword {
+            out.push(LintToken { kind: .Keyword, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Punct {
+            out.push(LintToken { kind: .Punct, text: source[start..end].clone(), start, end })
+            i += 1
+            continue
+        }
+        if tok.kind is .Number {
+            out.push(LintToken {
+                kind: .Number, text: source[start..end].clone(), value: tok.value.clone(),
+                floating: tok.floating, start, end,
+            })
+            i += 1
+            continue
+        }
+        if tok.kind is .String || tok.kind is .Symbol {
+            let lit = lintstrings_lex_literal(source, tok, interps)
+            let is_heredoc = lit.form is .Heredoc
+            out.push(lit)
+            if is_heredoc { pending.push(out.len() - 1) }
+            i += 1
+            continue
+        }
+        out.push(LintToken { kind: .Punct, text: source[start..end].clone(), start, end })
+        i += 1
+    }
+    out.push(LintToken {
+        kind: .Eof, text: "", start: source.len(), end: source.len(),
+    })
+    out
+}
+
+priv fn lintstrings_lex_scan(source: str) -> Vec<LintToken> {
+    let syn = sweep.mainspring.parse_ruby(source)
+    lintstrings_lex_build(source, syn.tokens, syn.interpolations)
+}

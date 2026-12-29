@@ -1,0 +1,108 @@
+namespace sweep.vcs
+
+priv struct Worktree {
+    repo: Repo
+    file_mode: bool = true
+    autocrlf: bool = false
+    problem: str = ""
+}
+
+priv fn repo_resolve(base: str, path: str) -> str {
+    if path.is_empty() || path.contains("\0") || path.contains("\n") { return "" }
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(base, path))
+}
+
+priv fn repo_text(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? return .None
+    .Some(data.to_str() ?? return .None)
+}
+
+priv fn repo_settings(mut tree: Worktree, path: str) needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { tree.problem = "cannot inspect Git configuration at $path" }
+            return
+        },
+    }
+    if !(stat.kind is .File) { tree.problem = "not a regular Git configuration: $path"; return }
+    let text = repo_text(path, 4194304) ?? { tree.problem = "cannot read Git configuration at $path"; return }
+    let section = ""
+    for row in text.lines() {
+        let line = row.trim()
+        if line.starts_with("[") {
+            let end = line.find("]") ?? { tree.problem = "invalid configuration section in $path"; return }
+            section = std.text.lower(line[1..end].trim())
+            continue
+        }
+        if section != "core" && section != "extensions" { continue }
+        let sep = line.find("=") ?? continue
+        let key = std.text.lower(line[..sep].trim())
+        let raw = line[sep + 1..].trim()
+        let stop = std.num.min(raw.find("#") ?? raw.len(), raw.find(";") ?? raw.len())
+        let value = std.text.lower(raw[..stop].trim()).replace("\"", "")
+        if section == "extensions" {
+            if key == "objectformat" {
+                if value == "sha256" { tree.repo.width = 32 }
+                else if value != "sha1" { tree.problem = "unsupported Git object format"; return }
+            }
+            if key == "refstorage" && value != "files" { tree.problem = "unsupported Git reference storage"; return }
+        } else if key == "filemode" {
+            tree.file_mode = !(value == "false" || value == "0" || value == "off" || value == "no")
+        } else if key == "autocrlf" {
+            tree.autocrlf = value == "true" || value == "input" || value == "1" || value == "on" || value == "yes"
+        }
+    }
+}
+
+// A linked worktree and an initialized submodule have a .git pointer file.
+// HEAD and the index follow that pointer; objects normally live in commondir.
+priv fn find_repo(cwd: str) -> Worktree needs { std.sys.Fs } {
+    let tree = Worktree { repo: Repo { root: cwd.clone(), git_dir: "", common_dir: "" } }
+    loop {
+        let marker = std.path.join(tree.repo.root, ".git")
+        let stat = try { Option.Some(std.sys.Fs.lstat(marker)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { tree.problem = "cannot inspect $marker"; return tree }
+                .None
+            },
+        }
+        if stat is .Some(info) {
+            if info.kind is .Dir { tree.repo.git_dir = marker.clone() }
+            else if info.kind is .File {
+                let pointer = repo_text(marker, 65536) ?? { tree.problem = "cannot read $marker"; return tree }
+                if pointer.starts_with("gitdir: ") {
+                    tree.repo.git_dir = repo_resolve(tree.repo.root, pointer[8..].trim())
+                }
+            }
+            if tree.repo.git_dir.is_empty() { tree.problem = "invalid Git directory: $marker"; return tree }
+            break
+        }
+        let parent = std.path.parent(tree.repo.root) ?? ""
+        if parent.is_empty() || parent == tree.repo.root {
+            tree.problem = "--changed requires a Git working tree"
+            return tree
+        }
+        tree.repo.root = parent
+    }
+    let common = std.path.join(tree.repo.git_dir, "commondir")
+    let present = try { let _ = std.sys.Fs.lstat(common)?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { tree.problem = "cannot inspect $common"; return tree }
+            false
+        },
+    }
+    tree.repo.common_dir = tree.repo.git_dir.clone()
+    if present {
+        let link = repo_text(common, 65536) ?? { tree.problem = "cannot read $common"; return tree }
+        tree.repo.common_dir = repo_resolve(tree.repo.git_dir, link.trim())
+        if tree.repo.common_dir.is_empty() { tree.problem = "invalid Git commondir"; return tree }
+    }
+    for directory in [tree.repo.git_dir.clone(), tree.repo.common_dir.clone(), std.path.join(tree.repo.common_dir, "objects")] {
+        let info = std.sys.Fs.lstat(directory) ?? { tree.problem = "missing Git directory: $directory"; return tree }
+        if !(info.kind is .Dir) { tree.problem = "invalid Git directory: $directory"; return tree }
+    }
+    let config = std.path.join(tree.repo.common_dir, "config")
+    repo_settings(mut tree, config)
+    tree
+}

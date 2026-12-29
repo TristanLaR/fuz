@@ -1,0 +1,124 @@
+namespace sweep
+
+priv fn flow_encloses(outer: sweep.mainspring.Span, inner: sweep.mainspring.Span) -> bool {
+    outer.start <= inner.start && outer.end >= inner.end
+}
+
+// A write used as an ordinary argument, or inside the block of a call,
+// doesn't itself supply the condition. A setter is an assignment in Ruby,
+// so its receiver and arguments still need to be visited.
+priv fn flow_conditional_write(ctx: RuleContext, predicate: sweep.mainspring.Span,
+                               site: sweep.mainspring.AssignmentSite, allow_safe: bool) -> bool {
+    let span = site.span()
+    if ctx.text(site.operator) != "=" || !flow_encloses(predicate, span) { return false }
+    // In a rescue or ensure, a multi-statement branch is a begin node.
+    // A plain explicit begin is a kwbegin and keeps its assignments visible.
+    for body in ctx.syntax.bodies {
+        if body.next_branch.is_none() || ctx.text(body.opener) != "begin" { continue }
+        if body.statements.len() < 2 || !flow_encloses(predicate, body.opener) { continue }
+        for stmt in body.statements {
+            if stmt.span == span { return false }
+        }
+    }
+    for defined in ctx.syntax.defined_expressions {
+        if flow_encloses(predicate, defined) && flow_encloses(defined, span) { return false }
+    }
+    for op in ctx.syntax.operators {
+        if flow_encloses(predicate, op.span) && flow_encloses(op.span, span) { return false }
+    }
+    // Calls are ordered by their selector. A chained receiver can start
+    // before its selector, including when a block precedes the final send.
+    let lo: u64 = 0
+    let hi = ctx.syntax.calls.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ctx.syntax.calls[mid].selector.start < predicate.start { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[lo]
+        if call.selector.start >= predicate.end { break }
+        let outer = call.expression()
+        if call.assignment.is_none() && flow_encloses(predicate, outer) && flow_encloses(outer, span) {
+            return false
+        }
+        lo += 1
+    }
+    for group in ctx.syntax.groupings {
+        if !flow_encloses(predicate, group.span) || !flow_encloses(group.span, span) { continue }
+        if group.statements.len() > 1 {
+            if group.statements.contains(span) { return false }
+        } else if allow_safe && !group.statements.is_empty() {
+            let only = group.statements[0]
+            if only == span { return false }
+            // A deliberate parenthesized assignment protects its children too.
+            for enclosing in ctx.syntax.assignments {
+                if enclosing.span() == only && ctx.text(enclosing.operator) == "=" { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn flow_wrap_order(a: (u64, bool), b: (u64, bool)) -> Ordering {
+    if a.0 != b.0 { return a.0.cmp(b.0) }
+    b.1.cmp(a.1)
+}
+
+priv fn flow_condition_replacement(source: str, full: sweep.mainspring.Span,
+                                   writes: [sweep.mainspring.AssignmentSite]) -> str {
+    let insertions: Vec<(u64, bool)> = []
+    for next in writes {
+        let span = next.span()
+        if flow_encloses(full, span) {
+            insertions.push((span.start, false))
+            insertions.push((span.end, true))
+        }
+    }
+    insertions.sort_by(flow_wrap_order)
+    let result = ""
+    let cursor = full.start
+    for point in insertions {
+        result.push(source[cursor..point.0])
+        result.push(if point.1 { ")" } else { "(" })
+        cursor = point.0
+    }
+    result
+}
+
+priv fn flow_check_assignment_in_condition(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Lint/AssignmentInCondition"
+    let allow_safe = ctx.flag(code, "AllowSafeAssignment", true)
+    let msg = if allow_safe {
+        "Use `==` if you meant to do a comparison or wrap the expression in parentheses to indicate you meant to assign in a condition."
+    } else {
+        "Use `==` if you meant to do a comparison or move the assignment up out of the condition."
+    }
+    let reported: Set<u64> = Set.new()
+    for condition in ctx.syntax.conditions {
+        if condition.first_assignment == condition.after_assignment { continue }
+        let writes: Vec<sweep.mainspring.AssignmentSite> = []
+        for i in condition.first_assignment..condition.after_assignment {
+            let site = ctx.syntax.assignments[i]
+            if flow_conditional_write(ctx, condition.predicate, site, allow_safe) { writes.push(site) }
+        }
+        for site in writes {
+            let op = site.operator
+            if !reported.insert(op.start) { continue }
+            if allow_safe {
+                let span = site.span()
+                let replacement = flow_condition_replacement(ctx.source, span, writes)
+                let finding = flow_unsafe_edit(code, msg, op.start, op.end, span.start, span.end, replacement)
+                // A single pair of parentheses wraps the expression without
+                // replacing its contents. Leave nested writes grouped.
+                if replacement.len() == span.end - span.start + 2 {
+                    finding.append_anchor_length = span.end - span.start
+                    finding.parts = [Edit { start: span.start, end: span.start, replacement: "(", safe: false },
+                                     Edit { start: span.end, end: span.end, replacement: ")", safe: false }]
+                }
+                out.push(move finding)
+            } else {
+                out.push(Diagnostic.new(code, msg, op.start, op.end))
+            }
+        }
+    }
+}

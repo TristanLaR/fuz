@@ -1,0 +1,166 @@
+namespace sweep.mainspring
+
+// Only re-lex the already scanned prefix on failure. It excludes the
+// unterminated nested token, so its contents cannot become punctuation.
+priv fn recover_literal_error(
+    source: str, at: u64, tokens: [Token], failed: Option<Span>,
+    version: RubyVersion, move issue: ParseIssue, mut issues: Vec<ParseIssue>
+) {
+    let missing_brace = issue.message == "Unterminated string interpolation."
+    if issue.message == "invalid symbol" && issue.span.start < source.len() &&
+        source.byte(issue.span.start) == ',' {
+        let next = source.skip_bytes(issue.span.end, is_inline_space)
+        issues.push(issue)
+        if next < source.len() && source.byte(next) == ':' {
+            issues.push(malformed(at_byte(next), "unexpected ':'; expected an argument"))
+        }
+        return
+    }
+    if issue.message.starts_with("unknown regexp options: ") && version.at_least(3, 3) &&
+        issue.span.end < source.len() && source.byte(issue.span.end) == '(' {
+        let open = issue.span.end
+        issues.push(issue)
+        issues.push(malformed(at_byte(open), "unexpected '(', expecting end-of-input"))
+        let close = source.skip_bytes(open + 1, is_ident_continue)
+        if close < source.len() && source.byte(close) == ')' {
+            issues.push(malformed(at_byte(close), "unexpected ')', expecting end-of-input"))
+        }
+        return
+    }
+    if failed is .Some(expr) && interpolation_container(source, at) is .Some(container) {
+        let prefix = lex_source(source[expr.start..expr.end], true, version)
+        let closed = issue.message == "unexpected token \\"
+        if !closed { issues.push(container) }
+        if !prefix.issues.is_empty() && prefix.issues[0].message == "unexpected token \\" {
+            embedded_escape_errors(prefix.tokens, expr.start, mut issues)
+            if missing_brace {
+                let last = previous_code(prefix.tokens, prefix.tokens.len()) ?? return
+                if binary_op(prefix.tokens[last].text) {
+                    issues.push(malformed(point_at(source.len()), "unexpected end-of-input; expected an expression after the operator"))
+                } else { issues.push(unexpected_eof(point_at(source.len()))) }
+            } else if !closed { issues.push(issue) }
+            return
+        }
+        if closed { issues.push(issue); return }
+        if embedded_punctuation(prefix.tokens, expr.start, missing_brace, mut issues) { return }
+        if missing_brace { issues.push(unexpected_eof(point_at(source.len()))) }
+        else { issues.push(issue) }
+        return
+    }
+    if missing_brace && interpolation_container(source, at) is .Some(container) {
+        issues.push(container)
+        issues.push(unexpected_eof(point_at(source.len())))
+        return
+    }
+    if issue.message == "unterminated string meets end of file" {
+        unfinished_string_context(tokens, at, mut issues)
+    }
+    let span = issue.span
+    issues.push(issue)
+    if missing_list_element(source, span) is .Some(extra) { issues.push(extra) }
+}
+
+// A dangling label ends the expression at the colon. Other delimiter
+// errors leave the scanner's EOF or nested string error in place.
+priv fn embedded_punctuation(tokens: [Token], base: u64, eof: bool, mut issues: Vec<ParseIssue>) -> bool {
+    let parens: u64 = 0
+    let last = previous_code(tokens, tokens.len()) ?? return false
+    for i in 0..=last {
+        let t = tokens[i]
+        let mark = at_byte(base + t.span.start)
+        if t.text == "(" { parens += 1 }
+        if t.text == ")" {
+            if parens == 0 {
+                issues.push(malformed(mark, "unexpected ')', expecting end-of-input"))
+                return false
+            }
+            parens -= 1
+        }
+        if t.text == "," && previous_code(tokens, i) is .Some(prev) && tokens[prev].text == "(" {
+            issues.push(malformed(mark, "unexpected ','; expected an argument"))
+        }
+        if eof && i == last && t.text == ":" && previous_code(tokens, i) is .Some(name) &&
+            tokens[name].kind is .Identifier && tokens[name].span.end == t.span.start {
+            issues.push(malformed(mark, "unexpected ':', expecting end-of-input"))
+            issues.push(malformed(point_at(mark.end), "expected a `}` to close the embedded expression"))
+            return true
+        }
+    }
+    if eof && tokens[last].text == "(" && last > 0 && tokens[last - 1].kind is .Whitespace {
+        issues.push(malformed(point_at(base + tokens[last].span.end), "expected a matching `)`"))
+    }
+    false
+}
+
+// Walk back over complete groups to the innermost unclosed delimiter.
+// Only a hash in expression position or a lambda header is unambiguous.
+priv fn unfinished_string_context(tokens: [Token], at: u64, mut issues: Vec<ParseIssue>) {
+    let pos = tokens.len()
+    let depth: u64 = 0
+    let in_value = false
+    let found_separator = false
+    let last = previous_code(tokens, pos) ?? return
+    while previous_code(tokens, pos) is .Some(i) {
+        pos = i
+        let t = tokens[i]
+        if t.text == ")" || t.text == "]" || t.text == "}" { depth += 1; continue }
+        if depth == 0 && !found_separator {
+            if t.text == "," { found_separator = true }
+            if t.text == ":" || t.text == "=>" { in_value = true }
+        }
+        if t.text != "(" && t.text != "[" && t.text != "{" { continue }
+        if depth > 0 { depth -= 1; continue }
+        let before = previous_code(tokens, i)
+        if tokens[last].kind is .Identifier {
+            if t.text == "[" && (before is .None || before is .Some(prev) &&
+                (tokens[prev].text is "=" | "," | "(" | "[")) {
+                let mark = if tokens[last].span.end == at { at_byte(at) } else { point_at(tokens[last].span.end) }
+                issues.push(malformed(mark, "unexpected string literal; expected a `,` separator for the array elements"))
+            }
+            if t.text == "(" && found_separator && tokens[last].span.end == at {
+                issues.push(malformed(at_byte(at), "unexpected string literal; expected a `)` to close the arguments"))
+            }
+        }
+        if t.text == "(" && before is .Some(arrow) && tokens[arrow].text == "->" {
+            issues.push(malformed(tokens[arrow].span, "expected a lambda block beginning with `do` to end with `end`"))
+        }
+        if t.text == "{" && (before is .None || before is .Some(prev) && tokens[prev].text == "=") {
+            issues.push(malformed(t.span, "expected a `}` to close the hash literal"))
+            if tokens[last].span.end == at && tokens[last].kind is .Identifier {
+                if in_value {
+                    issues.push(malformed(at_byte(at), "unexpected string literal, expecting end-of-input"))
+                } else {
+                    issues.push(malformed(point_at(at), "expected a `=>` between the hash key and value"))
+                }
+            }
+        }
+        return
+    }
+}
+
+// Broken interpolation may expose regexp escapes as Ruby punctuation.
+// Use the ordinary lexer for strings, comments and character literals. A
+// bare escape is a diagnostic, never a continuation or a quoted value.
+priv fn embedded_escape_errors(tokens: [Token], base: u64, mut issues: Vec<ParseIssue>) {
+    let prior: Option<u64> = .None
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let span = Span { start: base + t.span.start, end: base + t.span.end }
+        if t.kind is .Whitespace | .Comment { continue }
+        if t.kind is .Newline { prior = .None; continue }
+        if t.kind is .Other {
+            if t.text.starts_with("\\") { issues.push(malformed(span, "unexpected token \\")) }
+            continue
+        }
+        if prior is .Some(j) {
+            let prev = tokens[j]
+            if t.text == ")" && binary_op(prev.text) {
+                issues.push(malformed(span, "unexpected ')'; expected an expression after the operator"))
+            } else if t.kind is .Identifier && (prev.text == ")" ||
+                (prev.kind is .String && prev.text.starts_with("?"))) {
+                issues.push(malformed(span, "${unexpected_token(t)}, expecting end-of-input"))
+            }
+        }
+        prior = .Some(i)
+    }
+}

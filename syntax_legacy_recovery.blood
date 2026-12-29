@@ -1,0 +1,147 @@
+namespace sweep
+
+// After rejecting a token the older parser can resume at an expression
+// boundary. It reports an unmatched closer only after enough new tokens
+// have shifted. Ignore comments, line continuations and nested delimiters.
+priv fn legacy_unmatched(ctx: RuleContext, start: u64, close: str, minimum: u64) -> Option<sweep.mainspring.Span> {
+    let tokens = ctx.syntax.tokens
+    let depth: u64 = 0
+    let count: u64 = 0
+    let i = ctx.after(start)
+    while i < tokens.len() {
+        let t = tokens[i]
+        if depth == 0 && t.text == close {
+            if count >= minimum { return .Some(t.span) }
+            return .None
+        }
+        if t.text == "(" || t.text == "{" || t.text == "[" ||
+            (close == "end" && (t.text == "do" || t.text == "begin" || t.text == "def" || t.text == "case")) {
+            depth += 1
+        } else if t.text == ")" || t.text == "}" || t.text == "]" || t.text == "end" {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        let next = ctx.after(i)
+        // The old lexer emits an identifier and its adjacent label
+        // separator together, including in recovery.
+        if next < tokens.len() && t.kind is .Identifier && tokens[next].text == ":" &&
+            t.span.end == tokens[next].span.start { i = ctx.after(next) }
+        else { i = next }
+        count += 1
+    }
+    .None
+}
+
+priv fn legacy_recover(ctx: RuleContext, at: sweep.mainspring.Span, mut rows: Vec<Diagnostic>) {
+    let msg = ctx.syntax.issues[0].message
+    let tokens = ctx.syntax.tokens
+    let i = ctx.syntax.token_at(at.start)
+    if i >= tokens.len() { return }
+    let raw = tokens[i].text
+    if msg == "expected a default value for the parameter" && raw == ")" {
+        let eq = ctx.before(i)
+        let param = ctx.before(eq)
+        if eq < tokens.len() && param < tokens.len() && tokens[eq].text == "=" && tokens[param].kind is .Identifier {
+            let name = tokens[param].text
+            let j = ctx.after(i)
+            while j < tokens.len() {
+                let t = tokens[j]
+                if t.text == "end" || t.text == "}" { break }
+                if t.text == name && tokens[ctx.before(j)].text != "." {
+                    rows.push(syntax_finding(ctx, "circular argument reference $name", t.span.start, t.span.end))
+                    return
+                }
+                j = ctx.after(j)
+            }
+        }
+    }
+    let anchor = i
+    let minimum: u64 = 2
+    let closer = "end"
+    if msg == "unexpected token in" || msg == "unexpected token when" {
+        // Mixing pattern and value branches leaves the case's end unmatched.
+        let earlier = if raw == "in" { "when" } else { "in" }
+        let p = ctx.before(i)
+        while p < tokens.len() && !(tokens[p].text is "case" | "end" | "def") {
+            if tokens[p].text == earlier {
+                if legacy_unmatched(ctx, i, "end", 2) is .Some(stop) { rows.push(legacy_token(ctx, stop)) }
+                break
+            }
+            p = ctx.before(p)
+        }
+        return
+    }
+    if raw == "then" {
+        let p = ctx.before(i)
+        if p < tokens.len() && tokens[p].text == ";" {
+            while p < tokens.len() {
+                if tokens[p].text is "if" | "unless" | "elsif" { return }
+                if tokens[p].text is "when" | "case" | "end" | "def" { break }
+                p = ctx.before(p)
+            }
+        }
+    }
+    if raw == ";" && (msg == "expected a matching `)`" || msg == "unexpected token ;") {
+        if legacy_unmatched(ctx, i, ")", 3) is .Some(stop) { rows.push(legacy_token(ctx, stop)) }
+        return
+    }
+    if msg == "dynamic constant assignment" {
+        let prior = ctx.before(i)
+        if prior < tokens.len() && tokens[prior].text == "," { return }
+        let next = ctx.syntax.token_at(at.end)
+        if next >= tokens.len() { return }
+        anchor = ctx.before(next)
+        anchor = ctx.after(anchor)
+    } else if msg == "expected the block parameters to end with `|`" {
+        closer = "}"
+    } else if msg.contains("expected a value in the hash literal") && raw == "," {
+        closer = "}"
+        minimum = if ctx.syntax.version.at_least(3, 0) { 3 } else { 4 }
+    } else if raw != "then" && raw != "do" && !(raw == ";" && msg.contains("after the operator")) &&
+        msg != "expected a default value for the parameter" {
+        return
+    }
+    if legacy_unmatched(ctx, anchor, closer, minimum) is .Some(span) {
+        rows.push(legacy_token(ctx, span))
+    }
+}
+
+priv fn legacy_pin_boundary(ctx: RuleContext, start: u64) -> Option<sweep.mainspring.Span> {
+    let tokens = ctx.syntax.tokens
+    let open = ctx.syntax.token_at(start)
+    if ctx.syntax.stopped_at is .Some(stop) && stop.start > start && ctx.text(stop) == ")" {
+        return .Some(stop)
+    }
+    let close = legacy_unmatched(ctx, open, ")", 0) ?? return .None
+    let next = ctx.after(ctx.syntax.token_at(close.start))
+    if next >= tokens.len() { return .None }
+    let t = tokens[next]
+    if t.text == "," || t.text == "]" || t.text == "}" { return .Some(t.span) }
+    .None
+}
+
+priv fn legacy_endless_eof(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let i = ctx.syntax.token_at(span.start)
+    let tokens = ctx.syntax.tokens
+    let prior = ctx.before(i)
+    if prior == tokens.len() || tokens[prior].text != ")" { return false }
+    let first = ctx.after(i)
+    first < tokens.len() && ctx.after(first) < tokens.len()
+}
+
+// The legacy grammar shifts a grouped assignment target before asking
+// for '='. Inside another group it rejects the inner closing parenthesis.
+priv fn legacy_group_target(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<Diagnostic> {
+    let tokens = ctx.syntax.tokens
+    let raw = ctx.text(span)
+    if !raw.starts_with("(") || !raw.ends_with(")") || !raw.contains(",") { return .None }
+    if legacy_prior(ctx, span.start) is .Some(p) && tokens[p].text == "(" {
+        return .Some(legacy_token(ctx, tokens[ctx.syntax.token_at(span.end - 1)].span))
+    }
+    let j = ctx.syntax.token_at(span.end)
+    while j < tokens.len() && tokens[j].kind is .Whitespace | .Comment { j += 1 }
+    if j < tokens.len() && tokens[j].kind is .Newline {
+        return .Some(syntax_finding(ctx, "unexpected token tNL", tokens[j].span.start, tokens[j].span.end))
+    }
+    .None
+}

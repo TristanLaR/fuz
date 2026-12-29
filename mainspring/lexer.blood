@@ -1,0 +1,651 @@
+namespace sweep.mainspring
+
+priv fn is_ident_start(b: u8) -> bool {
+    b == '_' || b >= 128 || std.text.is_ascii_alpha(b)
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || std.text.is_ascii_digit(b)
+}
+
+priv fn is_inline_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 12 || b == 11
+}
+
+priv fn is_ruby_keyword(word: str) -> bool {
+    match word {
+        "BEGIN" | "END" | "__ENCODING__" | "__FILE__" | "__LINE__" | "alias" | "and"
+        | "begin" | "break" | "case" | "class" | "def" | "defined?" | "do" | "else"
+        | "elsif" | "end" | "ensure" | "false" | "for" | "if" | "in" | "module"
+        | "next" | "nil" | "not" | "or" | "redo" | "rescue" | "retry" | "return"
+        | "self" | "super" | "then" | "true" | "undef" | "unless" | "until" | "when"
+        | "while" | "yield" => true,
+        _ => false,
+    }
+}
+
+priv fn ident_end(source: str, start: u64) -> u64 {
+    let end = source.skip_bytes(start, is_ident_continue)
+    if end < source.len() {
+        let b = source.byte(end)
+        if b == '?' { return end + 1 }
+        if b == '!' && (end + 1 == source.len() ||
+            (source.byte(end + 1) != '=' && source.byte(end + 1) != '~')) {
+            return end + 1
+        }
+    }
+    end
+}
+
+priv fn token(source: str, start: u64, end: u64, kind: TokenKind) -> Token {
+    Token { kind, text: source[start..end].clone(), span: Span { start, end } }
+}
+
+priv fn at_byte(at: u64) -> Span { Span { start: at, end: at + 1 } }
+
+priv fn block_marker(line: str, marker: str) -> bool {
+    line.starts_with(marker) && (line.len() == marker.len() || std.text.is_ascii_space(line.byte(marker.len())))
+}
+
+priv fn block_comment_end(source: str, start: u64) -> u64 fails { ParseIssue } {
+    let at = start
+    while at < source.len() {
+        let end = source.find_from("\n", at) ?? source.len()
+        if block_marker(source[at..end], "=end") { return end }
+        at = end + 1
+    }
+    let limit = if start + 6 <= source.len() { start + 6 } else { source.len() }
+    fail malformed(Span { start, end: limit }, "Unterminated block comment.")
+}
+
+// Instance and class variable name starting at `@` or `@@`.
+priv fn at_var_end(source: str, start: u64) -> Option<u64> {
+    let at = if source[start..].starts_with("@@") { start + 2 } else { start + 1 }
+    if at >= source.len() || !is_ident_start(source.byte(at)) { return .None }
+    .Some(source.skip_bytes(at, is_ident_continue))
+}
+
+priv fn is_special_gvar(b: u8) -> bool {
+    b == '!' || b == '@' || b == '&' || b == '`' || b == '\'' || b == '+' ||
+    b == '~' || b == '=' || b == '/' || b == '\\' || b == ',' || b == ';' ||
+    b == '.' || b == '<' || b == '>' || b == '*' || b == '$' || b == '?' ||
+    b == ':' || b == '"'
+}
+
+// Global variable name starting at `$`, including `$1`, `$-w` and the special
+// punctuation globals such as `$?` and `$!`.
+priv fn global_var_end(source: str, start: u64) -> Option<u64> {
+    if start + 1 >= source.len() { return .None }
+    let c = source.byte(start + 1)
+    if is_ident_start(c) {
+        return .Some(source.skip_bytes(start + 1, is_ident_continue))
+    }
+    if std.text.is_ascii_digit(c) {
+        return .Some(source.skip_bytes(start + 1, std.text.is_ascii_digit))
+    }
+    if c == '-' {
+        if start + 2 < source.len() && is_ident_continue(source.byte(start + 2)) {
+            // A dash global has one character after the hyphen, not one byte.
+            return .Some(start + 2 + std.text.decode_char(source, start + 2).len)
+        }
+        return .None
+    }
+    if is_special_gvar(c) { return .Some(start + 2) }
+    .None
+}
+
+// A malformed sigil is a syntax error even in a symbol literal. Keep the
+// complete sigil and any illegal digit in the diagnostic range.
+priv fn invalid_variable(source: str, start: u64) -> ParseIssue {
+    let global = source.byte(start) == '$'
+    let class_var = source[start..].starts_with("@@")
+    let kind = if global { "a global" } else if class_var { "a class" } else { "an instance" }
+    let mark = if global { "$" } else if class_var { "@@" } else { "@" }
+    let end = start + mark.len()
+    let digit = end < source.len() && std.text.is_ascii_digit(source.byte(end))
+    let illegal = global && end < source.len() && !std.text.is_ascii_space(source.byte(end)) && source.byte(end) != '-'
+    if digit || illegal {
+        end += std.text.decode_char(source, end).len
+        return malformed(Span { start, end }, "`${source[start..end]}' is not allowed as $kind variable name")
+    }
+    if global && end < source.len() && source.byte(end) == '-' {
+        end += 1
+        if end == source.len() || !std.text.is_ascii_space(source.byte(end)) {
+            if end < source.len() { end += std.text.decode_char(source, end).len }
+            return malformed(Span { start, end }, "`${source[start..end]}' is not allowed as $kind variable name")
+        }
+    }
+    malformed(Span { start, end }, "'$mark' without identifiers is not allowed as $kind variable name")
+}
+
+// `#@ivar`, `#@@cvar` and `#$gvar` interpolation shorthand. Returns the end
+// of the bare variable expression, or .None when `#` is literal text.
+priv fn shorthand_var_end(source: str, at: u64) -> Option<u64> {
+    if at >= source.len() { return .None }
+    let b = source.byte(at)
+    if b == '@' { return at_var_end(source, at) }
+    if b == '$' { return global_var_end(source, at) }
+    .None
+}
+
+// Operator tokens used after a symbol colon, for example `:[]=` or `:<=>`.
+priv fn symbol_operator_width(tail: str) -> u64 {
+    if tail.len() >= 3 && tail.is_char_boundary(3) {
+        let part: view str = tail[..3]
+        if part.eq("[]=") || part.eq("<=>") || part.eq("===") { return 3 }
+    }
+    if tail.len() >= 2 && tail.is_char_boundary(2) {
+        let pair: view str = tail[..2]
+        match pair {
+            "[]" | "+@" | "-@" | "~@" | "!@" | "**" | "==" | "!=" | "=~" | "!~"
+            | "<=" | ">=" | "<<" | ">>" => return 2,
+            _ => (),
+        }
+    }
+    match tail.byte(0) {
+        '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '&' | '|' | '^' | '~' => 1,
+        _ => 0,
+    }
+}
+
+// Maximal-munch operator and punctuation width outside symbol names.
+priv fn code_operator_width(tail: str) -> u64 {
+    if tail.len() >= 3 && tail.is_char_boundary(3) {
+        let part: view str = tail[..3]
+        if part.eq("...") || part.eq("&&=") || part.eq("||=") || part.eq("**=") ||
+            part.eq("<<=") || part.eq(">>=") || part.eq("<=>") || part.eq("===") {
+            return 3
+        }
+    }
+    if tail.len() >= 2 && tail.is_char_boundary(2) {
+        let pair: view str = tail[..2]
+        match pair {
+            "==" | "!=" | "=~" | "!~" | "<=" | ">=" | "<<" | ">>" | "**" => return 2,
+            "=>" | "&&" | "||" | "::" | ".." | "&." | "+=" | "-=" | "*=" | "/="
+            | "%=" | "|=" | "&=" | "^=" | "->" => return 2,
+            _ => (),
+        }
+    }
+    match tail.byte(0) {
+        '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '&' | '|' | '^' | '~' => 1,
+        '{' | '}' | '(' | ')' | '[' | ']' | ',' | ';' | '.' | '=' | ':' | '?' => 1,
+        _ => 0,
+    }
+}
+
+priv fn keyword_state(word: str) -> LexState {
+    match word {
+        "self" | "true" | "false" | "nil" | "__FILE__" | "__LINE__" | "__ENCODING__"
+        | "end" | "redo" | "retry" | "BEGIN" | "END" | "class" => .End,
+        "return" | "break" | "next" | "yield" | "super" | "defined?" => .Arg,
+        "def" | "alias" | "undef" => .Dot,
+        _ => .Beg,
+    }
+}
+
+priv fn punct_next_state(text: str) -> LexState {
+    match text {
+        ")" | "]" | "}" => .End,
+        "." | "&." | "::" => .Dot,
+        _ => .Beg,
+    }
+}
+
+// In command position the colon belongs to a following symbol argument
+// (send:arg), while in a list a colon terminates a label (send(arg:value)).
+priv fn command_symbol(source: str, at: u64) -> bool {
+    if at + 1 >= source.len() || !is_ident_start(source.byte(at + 1)) { return false }
+    let from = source.rskip_bytes(at, is_ident_continue)
+    if from == at { return false }
+    let prev = source.rskip_bytes(from, is_inline_space)
+    if prev == 0 { return true }
+    let prefix = source.byte(prev - 1)
+    if prefix == '.' || prefix == '=' || prefix == ';' { return true }
+    if prefix != '\n' { return false }
+    let before = source.rskip_bytes(prev) { b => b == '\n' || b == '\r' || is_inline_space(b) }
+    if before == 0 { return true }
+    let mark = source.byte(before - 1)
+    mark != ',' && mark != '(' && mark != '{' && mark != '[' && mark != '|'
+}
+
+priv fn regex_can_start(source: str, start: u64, state: LexState, had_space: bool) -> bool {
+    if state is .Beg { return true }
+    if !(state is .Arg) || !had_space { return false }
+    if start + 1 >= source.len() { return true }
+    let next = source.byte(start + 1)
+    if is_inline_space(next) || next == '\n' || next == '\r' || next == '=' { return false }
+    true
+}
+
+priv fn percent_can_start(source: str, start: u64, state: LexState, had_space: bool) -> bool {
+    if state is .Beg { return true }
+    if !(state is .Arg) || !had_space { return false }
+    if start + 1 >= source.len() { return true }
+    let next = source.byte(start + 1)
+    if is_inline_space(next) || next == '\n' || next == '\r' || next == '=' { return false }
+    true
+}
+
+priv fn heredoc_can_start(source: str, state: LexState, had_space: bool) -> bool {
+    if state is .Beg { return true }
+    state is .Arg && had_space
+}
+
+@derive(Copy)
+priv enum NameContext { None, AliasFirst, AliasLast, UndefName, UndefComma }
+
+priv fn scan_token(
+    source: str, start: u64, prev_kind: TokenKind,
+    state: LexState, had_space: bool, mut names: NameContext,
+    mut literals: LiteralScan, depth: u64, collect: bool,
+    mut pending: Vec<HeredocOpen>
+) -> LexRawToken fails { ParseIssue } {
+    let expecting = names is .AliasFirst | .AliasLast | .UndefName
+    let tail: view str = source[start..]
+    let b = source.byte(start)
+    // In a method slot these delimiters and unary suffixes belong to operators.
+    let raw = if expecting && tail.starts_with("%s") {
+        scan_code_token(source, start, prev_kind, .Beg, had_space,
+            mut literals, depth, collect, mut pending)?
+    } else if expecting && (b == '/' || b == '%' || b == '`' ||
+        tail.starts_with("+@") || tail.starts_with("-@") ||
+        tail.starts_with("!@") || tail.starts_with("~@")) {
+        let width = if b == '/' || b == '%' || b == '`' { 1 } else { 2 }
+        LexRawToken { kind: .Punct, end: start + width, next_state: .End }
+    } else {
+        scan_code_token(source, start, prev_kind, state, had_space,
+            mut literals, depth, collect, mut pending)?
+    }
+    if raw.kind is .Whitespace | .Comment { return raw }
+    if names is .UndefComma {
+        names = if b == ',' { NameContext.UndefName } else { NameContext.None }
+        return raw
+    }
+    if expecting {
+        // Keyword labels such as {alias: /pattern/} introduce expressions.
+        if b == ':' && raw.kind is .Punct {
+            names = .None
+            return raw
+        }
+        // The parser consumes [] and setter suffixes as separate punctuation.
+        if raw.kind is .Newline || tail.starts_with("[]") { return raw }
+        if (raw.kind is .Identifier | .Keyword || b == ']') &&
+            raw.end < source.len() && source.byte(raw.end) == '=' { return raw }
+        names = match names {
+            .AliasFirst => .AliasLast,
+            .UndefName => .UndefComma,
+            _ => .None,
+        }
+    } else if raw.kind is .Keyword && !(state is .Dot) {
+        names = match source[start..raw.end] {
+            "alias" => .AliasFirst,
+            "undef" => .UndefName,
+            _ => .None,
+        }
+    }
+    raw
+}
+
+priv fn scan_code_token(
+    source: str, start: u64, prev_kind: TokenKind,
+    state: LexState, had_space: bool,
+    mut literals: LiteralScan, depth: u64, collect: bool,
+    mut pending: Vec<HeredocOpen>
+) -> LexRawToken fails { ParseIssue } {
+    let rest: view str = source[start..]
+    let b = source.byte(start)
+    if b == '\n' {
+        return LexRawToken { kind: .Newline, end: start + 1, next_state: .Beg }
+    }
+    if rest.starts_with("\r\n") {
+        return LexRawToken { kind: .Newline, end: start + 2, next_state: .Beg }
+    }
+    // Ruby treats an isolated carriage return as horizontal whitespace.
+    // Keep CRLF as one newline token and preserve each source byte.
+    if b == '\r' { return LexRawToken { kind: .Whitespace, end: start + 1, next_state: state } }
+    if rest.starts_with("\\\n") {
+        return LexRawToken { kind: .Whitespace, end: start + 2, next_state: state }
+    }
+    if rest.starts_with("\\\r\n") {
+        return LexRawToken { kind: .Whitespace, end: start + 3, next_state: state }
+    }
+    if is_inline_space(b) {
+        let end = source.skip_bytes(start, is_inline_space)
+        return LexRawToken { kind: .Whitespace, end, next_state: state }
+    }
+    if start == 0 || source.byte(start - 1) == '\n' || (start == 3 && source.starts_with("\u{feff}")) {
+        if block_marker(rest, "=begin") {
+            let end = block_comment_end(source, start)?
+            return LexRawToken { kind: .Comment, end, next_state: state }
+        }
+        if rest == "__END__" || rest.starts_with("__END__\n") || rest.starts_with("__END__\r\n") {
+            return LexRawToken { kind: .Data, end: source.len(), next_state: .Beg }
+        }
+    }
+    if b == '#' {
+        let end = source.find_from("\n", start) ?? source.len()
+        return LexRawToken { kind: .Comment, end, next_state: state }
+    }
+    if b == '"' || b == '\'' {
+        let lit = scan_quoted_literal(source, start, start, false, mut literals, depth, collect, mut pending)?
+        return LexRawToken {
+            kind: lit.kind, end: lit.end, value: lit.value,
+            binary: lit.binary, dynamic: lit.dynamic, next_state: .End,
+        }
+    }
+    if state is .Dot {
+        // A '-' selector immediately followed by '>' is an operator call
+        // and comparison. '->' starts a lambda in expression position.
+        if rest.starts_with("->") { return LexRawToken { kind: .Punct, end: start + 1, next_state: .Arg } }
+        if b == '`' { return LexRawToken { kind: .Punct, end: start + 1, next_state: .Arg } }
+        if rest.starts_with("+@") || rest.starts_with("-@") ||
+            rest.starts_with("~@") || rest.starts_with("!@") {
+            return LexRawToken { kind: .Punct, end: start + 2, next_state: .Arg }
+        }
+    }
+    if b == '`' {
+        let lit = scan_command_literal(source, start, start, mut literals, depth, collect, mut pending)?
+        return LexRawToken {
+            kind: .String, end: lit.end, value: lit.value,
+            binary: lit.binary, dynamic: lit.dynamic, next_state: .End,
+        }
+    }
+    if b == ':' {
+        if rest.starts_with("::") {
+            return LexRawToken { kind: .Punct, end: start + 2, next_state: .Dot }
+        }
+        if (prev_kind is .Identifier && !command_symbol(source, start)) ||
+            prev_kind is .Keyword | .String ||
+            (state is .End && !had_space) {
+            return LexRawToken { kind: .Punct, end: start + 1, next_state: .Beg }
+        }
+        let lit = scan_symbol_token(source, start, mut literals, depth, collect, mut pending)?
+        let next_state = if lit.kind is .Symbol { LexState.End } else { LexState.Beg }
+        return LexRawToken {
+            kind: lit.kind, end: lit.end, value: lit.value,
+            binary: lit.binary, dynamic: lit.dynamic, next_state,
+        }
+    }
+    if is_ident_start(b) {
+        let end = ident_end(source, start)
+        let word: view str = source[start..end]
+        if is_ruby_keyword(word) {
+            let next_state = if state is .Dot { LexState.Arg } else { keyword_state(word) }
+            return LexRawToken { kind: .Keyword, end, next_state }
+        }
+        return LexRawToken { kind: .Identifier, end, next_state: .Arg }
+    }
+    if std.text.is_ascii_digit(b) {
+        let number = scan_number(source, start)?
+        return LexRawToken {
+            kind: .Number, end: number.end, value: number.value,
+            floating: number.floating, next_state: .End,
+        }
+    }
+    if b == '@' {
+        let .Some(end) = at_var_end(source, start) else {
+            fail invalid_variable(source, start)
+        }
+        return LexRawToken { kind: .Identifier, end, next_state: .End }
+    }
+    if b == '$' {
+        let .Some(end) = global_var_end(source, start) else {
+            fail invalid_variable(source, start)
+        }
+        if source.byte(start + 1) == '0' {
+            let tail = if literals.version.at_least(3, 3) { source.skip_bytes(end, is_ident_continue) } else { end }
+            if tail > start + 2 {
+                fail malformed(Span { start, end: tail },
+                    "`${source[start..tail]}' is not allowed as a global variable name")
+            }
+        }
+        return LexRawToken { kind: .Identifier, end, next_state: .End }
+    }
+    if rest.starts_with("<<") {
+        if heredoc_can_start(source, state, had_space) && heredoc_start_like(source, start + 2) {
+            let (opener_end, open) = parse_heredoc_opener(source, start, literals.version)?
+            pending.push(open)
+            return LexRawToken {
+                kind: .String, end: opener_end, dynamic: true, next_state: .End,
+            }
+        }
+        let width = if rest.starts_with("<<=") { 3 } else { 2 }
+        return LexRawToken { kind: .Punct, end: start + width, next_state: .Beg }
+    }
+    if b == '/' {
+        if regex_can_start(source, start, state, had_space) {
+            let lit = scan_regex_literal(source, start, start, mut literals, depth, collect, mut pending)?
+            return LexRawToken {
+                kind: .String, end: lit.end, value: lit.value,
+                dynamic: true, next_state: .End,
+            }
+        }
+        let width = if rest.starts_with("/=") { 2 } else { 1 }
+        return LexRawToken { kind: .Punct, end: start + width, next_state: .Beg }
+    }
+    if b == '%' {
+        if percent_can_start(source, start, state, had_space) {
+            let lit = scan_percent_literal(source, start, start, mut literals, depth, collect, mut pending)?
+            return LexRawToken {
+                kind: lit.kind, end: lit.end, value: lit.value,
+                binary: lit.binary, dynamic: lit.dynamic, next_state: .End,
+            }
+        }
+        let width = if rest.starts_with("%=") { 2 } else { 1 }
+        return LexRawToken { kind: .Punct, end: start + width, next_state: .Beg }
+    }
+    if b == '?' {
+        if (state is .Beg | .Arg) && start + 1 < source.len() {
+            let next = source.byte(start + 1)
+            if !is_inline_space(next) && next != '\n' && next != '\r' {
+                let single = start + 1 + std.text.decode_char(source, start + 1).len
+                if !is_ident_continue(next) || single == source.len() || !is_ident_continue(source.byte(single)) {
+                    return character_token(source, start, single, literals.version)?
+                }
+            }
+        }
+        return LexRawToken { kind: .Punct, end: start + 1, next_state: .Beg }
+    }
+    let width = code_operator_width(rest)
+    if width == 0 {
+        // A stray escape consumes no following code. Keep it as a distinct
+        // error token so interpolation scanning can still find its delimiter.
+        if b == '\\' {
+            let end = if start + 1 < source.len() && is_inline_space(source.byte(start + 1)) { start + 2 } else { start + 1 }
+            return LexRawToken { kind: .Other, end, next_state: state }
+        }
+        fail malformed(at_byte(start), "Unexpected character.")
+    }
+    let text: view str = source[start..start + width]
+    let next_state = punct_next_state(text)
+    LexRawToken { kind: .Punct, end: start + width, next_state }
+}
+
+// Nested literals share their grammar version even when a fragment
+// only records the outermost interpolation for the next parse.
+priv struct LiteralScan {
+    failed_expression: Option<Span> = .None
+    version: RubyVersion
+    interpolations: Vec<Span>
+}
+
+priv fn lex(source: str) -> RubySyntax { lex_source(source, false, RubyVersion {}) }
+
+// A spaced :name usually introduces a symbol argument. After the true
+// branch of a conditional it can instead be a delimiter and an identifier.
+// Search only an ambiguous colon's own expression and skip nested groups.
+priv fn ternary_value_before(tokens: [Token]) -> bool {
+    let pos = tokens.len()
+    let depth: u64 = 0
+    let nested: u64 = 0
+    while pos > 0 {
+        pos -= 1
+        let t = tokens[pos]
+        if t.text == ")" || t.text == "]" || t.text == "}" { depth += 1; continue }
+        if t.text == "(" || t.text == "[" || t.text == "{" {
+            if depth == 0 { return false }
+            depth -= 1
+            continue
+        }
+        if depth > 0 { continue }
+        if t.kind is .Newline || t.text == "," || t.text == ";" { return false }
+        if t.text == ":" { nested += 1 }
+        if t.text == "?" {
+            if nested == 0 { return true }
+            nested -= 1
+        }
+    }
+    false
+}
+
+// An interpolation may end before the newline that starts a heredoc.
+// Only the enclosing lexer sees those bodies and validates their terminators.
+priv fn lex_source(source: str, fragment: bool, version: RubyVersion) -> RubySyntax {
+    let syntax = RubySyntax { tokens: [], keys: [], comments: [], issues: [], statements: [], version }
+    let literals = LiteralScan { version, interpolations: [] }
+    let pending: Vec<HeredocOpen> = []
+    let at: u64 = 0
+    let state = LexState.Beg
+    let names = NameContext.None
+    let prev_kind = TokenKind.Newline
+    let had_space = true
+    // The UTF-8 signature isn't part of an identifier. Keep its bytes in
+    // the token stream so ranges still refer to the original source.
+    if source.starts_with("\u{feff}") {
+        syntax.tokens.push(token(source, 0, 3, .Whitespace))
+        at = 3
+    }
+    if !fragment && encoding_issue(source) is .Some(issue) {
+        syntax.issues.push(issue)
+        syntax.tokens.push(token(source, at, source.len(), .Other))
+        return syntax
+    }
+    while at < source.len() {
+        let raw = try {
+            if had_space && source.byte(at) == ':' && state is .End | .Arg &&
+                at + 1 < source.len() && source.byte(at + 1) != ':' &&
+                !std.text.is_ascii_space(source.byte(at + 1)) && ternary_value_before(syntax.tokens) {
+                LexRawToken { kind: .Punct, end: at + 1, next_state: .Beg }
+            } else {
+                scan_token(
+                    source, at, prev_kind, state, had_space, mut names,
+                    mut literals, 0, true, mut pending
+                )?
+            }
+        } catch {
+            ParseIssue { span, message, unsupported } => {
+                recover_literal_error(source, at, syntax.tokens, literals.failed_expression,
+                    version, ParseIssue { span, message, unsupported }, mut syntax.issues)
+                syntax.interpolations = literals.interpolations
+                if at < source.len() {
+                    syntax.tokens.push(token(source, at, source.len(), .Other))
+                }
+                return syntax
+            },
+        }
+        let end = raw.end
+        let kind = raw.kind
+        if kind is .Data { syntax.data_section = .Some(Span { start: at, end }) }
+        if kind is .Other { syntax.issues.push(malformed(Span { start: at, end }, "unexpected token \\")) }
+        let next_state = raw.next_state
+        let current = Token {
+            kind, text: source[at..end].clone(), value: raw.value,
+            floating: raw.floating, binary: raw.binary, dynamic: raw.dynamic,
+            span: Span { start: at, end },
+        }
+        if kind is .Whitespace {
+            had_space = true
+            state = next_state
+        } else if kind is .Newline {
+            had_space = true
+            state = .Beg
+        } else if kind is .Comment {
+            state = next_state
+        } else {
+            had_space = false
+            state = next_state
+        }
+        prev_kind = kind
+        if kind is .Comment { syntax.comments.push(current.span) }
+        syntax.tokens.push(current)
+        at = end
+        if !pending.is_empty() && (kind is .Newline ||
+            (kind is .Whitespace && at > 0 && source.byte(at - 1) == '\n')) {
+            let queue = std.mem.take(mut pending)
+            let q: u64 = 0
+            while q < queue.len() {
+                let ident = queue[q].ident.clone()
+                let indent = queue[q].indent
+                let interpolate = queue[q].interpolate
+                let opener_start = queue[q].start
+                let before = literals.interpolations.len()
+                let body_end = try {
+                    scan_heredoc_body(
+                        source, at, ident, indent, interpolate, queue[q].name,
+                        mut literals, 0, true
+                    )?
+                } catch {
+                    ParseIssue { span, message, unsupported } => {
+                        if message == "Unterminated string interpolation." {
+                            // The interpolation consumed the terminator as Ruby code.
+                            syntax.issues.push(unterminated_heredoc(queue[q].name, ident))
+                            syntax.issues.push(malformed(point_at(source.len()),
+                                "expected a `}` to close the embedded expression"))
+                        } else {
+                            syntax.issues.push(ParseIssue { span, message, unsupported })
+                        }
+                        syntax.interpolations = literals.interpolations
+                        if at < source.len() {
+                            syntax.tokens.push(token(source, at, source.len(), .Other))
+                        }
+                        return syntax
+                    },
+                }
+                syntax.heredocs.push(HeredocSite {
+                    opener: Span { start: opener_start, end: queue[q].end },
+                    body: Span { start: at, end: body_end },
+                    interpolated: literals.interpolations.len() > before,
+                })
+                syntax.tokens.push(token(source, at, body_end, .Data))
+                at = body_end
+                q += 1
+            }
+            prev_kind = .Data
+            had_space = true
+            state = .Beg
+        }
+    }
+    if !fragment && !pending.is_empty() {
+        syntax.issues.push(unterminated_heredoc(pending[0].name, pending[0].ident))
+    }
+    syntax.interpolations = literals.interpolations
+    syntax
+}
+
+priv fn character_token(source: str, start: u64, single: u64, version: RubyVersion) -> LexRawToken fails { ParseIssue } {
+    if source.byte(start + 1) != '\\' {
+        return LexRawToken { kind: .String, end: single,
+            value: source[start + 1..single].clone(), next_state: .End }
+    }
+    let bytes = std.bytes.Bytes.new()
+    if single >= source.len() { fail malformed(Span { start, end: single }, "Invalid character escape.") }
+    let end = literal_escape(source, single - 1, mut bytes, version)?
+    if bytes.len() == 1 && bytes.byte(0) >= 128 {
+        return LexRawToken { kind: .String, end, binary: true, value: std.text.to_hex(bytes.into_vec()), next_state: .End }
+    }
+    let value = bytes.to_str() ?? fail malformed(Span { start, end }, "Invalid character literal.")
+    if source[single..].starts_with("u{") {
+        let first = source.skip_bytes(single + 2, std.text.is_ascii_space)
+        if first + 1 < end {
+            let after = source.skip_bytes(first) { byte => std.num.digit_value(byte) < 16 }
+            let extra = source.skip_bytes(after, std.text.is_ascii_space)
+            if extra + 1 < end {
+                fail malformed(Span { start: extra, end: end - 1 },
+                    "invalid Unicode escape sequence; Multiple codepoints at single character literal are disallowed")
+            }
+        }
+    } else if std.text.char_count(value) != 1 {
+        fail malformed(Span { start, end }, "Expected one character in the literal.")
+    }
+    LexRawToken { kind: .String, end, value, next_state: .End }
+}

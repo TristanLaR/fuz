@@ -1,0 +1,457 @@
+namespace sweep
+
+// ---------------------------------------------------------------------------
+// Style/RedundantCondition
+
+priv fn sr_cond_allowed_method(ctx: RuleContext, code: str, sel: str) -> bool {
+    if ctx.options.contains("$code.AllowedMethods") {
+        for m in ctx.values(code, "AllowedMethods") {
+            if m == sel { return true }
+        }
+        return false
+    }
+    sel == "infinite?" || sel == "nonzero?"
+}
+
+priv fn sr_cond_call_exact(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<u64> {
+    let calls = ctx.syntax.calls
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if c.kind is .Index { continue }
+        if c.span.start == span.start && sr_call_full_end(c) == span.end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sr_cond_single_keyword(ctx: RuleContext, span: sweep.mainspring.Span, word: str) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.len() != 1 { return false }
+    let t = ctx.syntax.tokens[sig[0]]
+    t.span.start == trimmed.start && t.span.end == trimmed.end && t.text == word
+}
+
+priv fn sr_cond_index_assignment(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.is_empty() { return false }
+    let tokens = ctx.syntax.tokens
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < sig.len() {
+        let text = tokens[sig[i]].text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+            if text == "]" && depth == 0 && i + 1 < sig.len() && tokens[sig[i + 1]].text == "=" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sr_cond_ternary_at(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    for t in ctx.syntax.ternaries {
+        if t.span.start == span.start && t.span.end == span.end { return true }
+    }
+    false
+}
+
+priv fn sr_simple_assignment_rhs(ctx: RuleContext, span: sweep.mainspring.Span)
+    -> Option<(str, sweep.mainspring.Span)> {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.len() < 3 { return .None }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]]
+    let lhs = first.text.clone()
+    // Allow simple variable names including @/$ and constants.
+    if !(first.kind is .Identifier) { return .None }
+    if first.text.ends_with("?") || first.text.ends_with("!") { return .None }
+    if tokens[sig[1]].text != "=" { return .None }
+    let rhs = sr_trim_span(ctx, sweep.mainspring.Span {
+        start: tokens[sig[2]].span.start, end: tokens[sig[sig.len() - 1]].span.end,
+    })
+    .Some((lhs, rhs))
+}
+
+priv fn sr_cond_requires_parens(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.is_empty() { return false }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]]
+    if first.text == "not" && sig.len() > 1 { return true }
+    if first.text == "return" || first.text == "yield" || first.text == "super"
+        || first.text == "next" || first.text == "break" {
+        if sig.len() > 1 && tokens[sig[1]].text != "(" { return true }
+    }
+    if first.text == "rescue" || first.text == "if" || first.text == "unless"
+        || first.text == "while" || first.text == "until" || first.text == "case" { return true }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < sig.len() {
+        let t = tokens[sig[i]]
+        let text = t.text
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        else if text == ")" || text == "]" || text == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            if text == ".." || text == "..." || text == "and" || text == "or" || text == "rescue" { return true }
+            if i > 0 && (text == "if" || text == "unless" || text == "while" || text == "until") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sr_cond_command_method_source(ctx: RuleContext, span: sweep.mainspring.Span) -> Option<str> {
+    let trimmed = sr_trim_span(ctx, span)
+    let sig = sr_sig_tokens_in(ctx, trimmed)
+    if sig.len() < 2 { return .None }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]]
+    if !(first.kind is .Identifier) { return .None }
+    let sel = first.text.clone()
+    if sr_operator_method_name(sel) { return .None }
+    let second = tokens[sig[1]]
+    if second.text == "(" {
+        if second.span.start == first.span.end { return .None }
+    }
+    let .Some(ci) = sr_cond_call_exact(ctx, trimmed) else { return .None }
+    let call = ctx.syntax.calls[ci]
+    if call.arguments.is_empty() || call.receiver is .Some(_) || call.block is .Some(_) { return .None }
+    // Join argument sources while preserving whitespace inside each expression.
+    let out = sel.clone()
+    out.push("(")
+    for i in 0..call.arguments.len() {
+        if i > 0 { out.push(", ") }
+        let arg = sr_trim_span(ctx, call.arguments[i])
+        out.push(ctx.source[arg.start..arg.end])
+    }
+    out.push(")")
+    .Some(out)
+}
+
+priv fn sr_cond_true_branch_if_source(ctx: RuleContext, cond_span: sweep.mainspring.Span,
+                                      if_span: sweep.mainspring.Span) -> str {
+    if sr_cond_single_keyword(ctx, if_span, "true") {
+        let mut_source = ctx.source[sr_trim_span(ctx, cond_span).start..sr_trim_span(ctx, cond_span).end].clone()
+        if sr_cond_call_exact(ctx, sr_trim_span(ctx, cond_span)) is .Some(ci) {
+            let c = ctx.syntax.calls[ci]
+            if c.arguments.is_empty() || c.parenthesized {
+                return mut_source
+            }
+            // Wrap command arguments in parentheses.
+            let method_part = ctx.source[c.span.start..c.selector.end].clone()
+            let arg_start = c.arguments[0].start
+            let arg_end = c.arguments[c.arguments.len() - 1].end
+            let wrapped = method_part
+            wrapped.push("(")
+            wrapped.push(ctx.source[arg_start..arg_end].clone())
+            wrapped.push(")")
+            return wrapped
+        }
+        return mut_source
+    }
+    ctx.source[sr_trim_span(ctx, if_span).start..sr_trim_span(ctx, if_span).end].clone()
+}
+
+priv fn sr_cond_else_source(ctx: RuleContext, else_span: sweep.mainspring.Span,
+                            else_stmt: sweep.mainspring.StatementSite,
+                            assignment_expr: Option<sweep.mainspring.Span>) -> str {
+    let trimmed = sr_trim_span(ctx, else_span)
+    let raw = ctx.source[trimmed.start..trimmed.end].clone()
+    if assignment_expr is .Some(expr) {
+        let etrim = sr_trim_span(ctx, expr)
+        let eraw = ctx.source[etrim.start..etrim.end].clone()
+        if eraw.starts_with("if ") && eraw.ends_with("end") { return eraw }
+        if sr_cond_requires_parens(ctx, etrim) {
+            let p = "("
+            p.push(eraw)
+            p.push(")")
+            return p
+        }
+        // Implicit hash arguments would need braces; a plain expression is
+        // returned as-is.
+        return eraw
+    }
+    if else_stmt.repeated || else_stmt.span.end > else_stmt.expression.end {
+        let p = "("
+        p.push(raw)
+        p.push(")")
+        return p
+    }
+    if sr_cond_requires_parens(ctx, trimmed) {
+        let p = "("
+        p.push(raw)
+        p.push(")")
+        return p
+    }
+    if sr_cond_command_method_source(ctx, trimmed) is .Some(src) {
+        return src
+    }
+    raw
+}
+
+priv fn sr_cond_is_send_child(ctx: RuleContext, span: sweep.mainspring.Span) -> bool {
+    for c in ctx.syntax.calls {
+        if c.receiver is .Some(r) {
+            if r.start <= span.start && span.end <= r.end && c.span.start < span.start { return true }
+        }
+        for a in c.arguments {
+            if a.start <= span.start && span.end <= a.end { return true }
+        }
+    }
+    false
+}
+
+priv fn sr_cond_make_or_form(ctx: RuleContext, cond: sweep.mainspring.Span,
+                             if_span: sweep.mainspring.Span,
+                             else_span: sweep.mainspring.Span, else_stmt: sweep.mainspring.StatementSite) -> str {
+    let left = sr_cond_true_branch_if_source(ctx, cond, if_span)
+    let right = sr_cond_else_source(ctx, else_span, else_stmt, .None)
+    let out = left.clone()
+    out.push(" || ")
+    out.push(right)
+    out
+}
+
+priv fn sr_cond_emit_or(ctx: RuleContext, code: str, node_span: sweep.mainspring.Span,
+                        cond: sweep.mainspring.Span, if_span: sweep.mainspring.Span,
+                        else_span: sweep.mainspring.Span, else_stmt: sweep.mainspring.StatementSite,
+                        use_assignment: bool, if_rhs: Option<sweep.mainspring.Span>,
+                        lines: SrLines, mut out: Vec<Diagnostic>) {
+    let msg = "Use double pipes `||` instead."
+    let has_comment = false
+    for t in ctx.syntax.tokens {
+        if t.kind is .Comment && t.span.start < node_span.end && t.span.end > node_span.start {
+            has_comment = true
+        }
+    }
+    if use_assignment {
+        // if foo; @v = foo; else; @v = bar; end -> @v = foo || bar
+        let if_raw = ctx.source[if_span.start..if_span.end].clone()
+        let mut_else_raw = ctx.source[else_span.start..else_span.end].clone()
+        if if_rhs is .Some(r) {
+            let t = sr_trim_span(ctx, r)
+            mut_else_raw = sr_cond_else_source(ctx, t, else_stmt, .Some(t))
+        }
+        let else_raw = mut_else_raw
+        let mut_form = if_raw
+        mut_form.push(" || ")
+        mut_form.push(else_raw)
+        if !has_comment {
+            out.push(sr_diag_fix(code, msg, node_span.start, node_span.end,
+                                 node_span.start, node_span.end, mut_form, true))
+        } else {
+            out.push(Diagnostic.new(code, msg, node_span.start, node_span.end))
+        }
+        return
+    }
+    let mut_form = sr_cond_make_or_form(ctx, cond, if_span, else_span, else_stmt)
+    let operator_parent = if sr_prev_sig_offset(ctx, node_span.start) is .Some(idx) {
+        let op = ctx.syntax.tokens[idx].text
+        // Ruby represents an indexed write as a send to []=.
+        let indexed = if op == "=" {
+            let before = sr_prev_sig(ctx.syntax.tokens, idx)
+            before != SR_NONE && ctx.syntax.tokens[before].text == "]"
+        } else { false }
+        indexed || (op != "||" && sr_operator_method_name(op))
+    } else { false }
+    if operator_parent || sr_cond_is_send_child(ctx, node_span) {
+        let p = "("
+        p.push(mut_form)
+        p.push(")")
+        mut_form = p
+    }
+    let _ = lines
+    if !has_comment {
+        out.push(sr_diag_fix(code, msg, node_span.start, node_span.end,
+                             node_span.start, node_span.end, mut_form, true))
+    } else {
+        out.push(Diagnostic.new(code, msg, node_span.start, node_span.end))
+    }
+}
+
+priv fn check_styleredundant_condition(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantCondition"
+    if !ctx.enabled(code) { return }
+    let lines = sr_lines(ctx.source)
+    let msg_or = "Use double pipes `||` instead."
+    let msg_needed = "This condition is not needed."
+    // Ternaries.
+    for t in ctx.syntax.ternaries {
+        let cond = sr_trim_span(ctx, t.predicate)
+        let pos = sr_trim_span(ctx, t.positive)
+        let neg = sr_trim_span(ctx, t.negative)
+        if sr_cond_ternary_at(ctx, neg) { continue }
+        if sr_cond_index_assignment(ctx, neg) { continue }
+        let cond_equal = sr_span_equal(ctx, cond, pos)
+        let mut_matches = cond_equal
+        if !mut_matches && sr_cond_single_keyword(ctx, pos, "true") && !sr_cond_single_keyword(ctx, neg, "true") {
+            if sr_cond_call_exact(ctx, cond) is .Some(ci) {
+                let c = ctx.syntax.calls[ci]
+                let sel = ctx.selector(c).to_owned()
+                if c.block is .None && !sel.is_empty() && sel.ends_with("?") && !sr_cond_allowed_method(ctx, code, sel) {
+                    mut_matches = true
+                }
+            }
+        }
+        if !mut_matches {
+            if sr_cond_shared_call(ctx, cond, pos, neg) is .Some(form) {
+                if sr_is_comment_or_heredoc_in(ctx, t.span.start, t.span.end) {
+                    out.push(Diagnostic.new(code, msg_or, t.span.start, t.span.end))
+                } else {
+                    out.push(sr_diag_fix(code, msg_or, t.span.start, t.span.end, t.span.start, t.span.end, form, true))
+                }
+            }
+            continue
+        }
+        let off_start = t.question.start
+        let off_end = t.colon.end
+        let has_comment = false
+        for tok in ctx.syntax.tokens {
+            if tok.kind is .Comment && tok.span.start < t.span.end && tok.span.end > t.span.start {
+                has_comment = true
+            }
+        }
+        if has_comment {
+            out.push(Diagnostic.new(code, msg_or, off_start, off_end))
+        } else if sr_paren_top_level_has(ctx, sr_sig_tokens_in(ctx, neg), ["..", "..."]) {
+            let right = ctx.text(neg)
+            out.push(sr_diag_fix(code, msg_or, off_start, off_end, off_start, neg.end, "|| ($right)", true))
+        } else {
+            out.push(sr_diag_fix(code, msg_or, off_start, off_end,
+                                 off_start, off_end, "||", true))
+        }
+    }
+    // Block if/unless.
+    let bodies = ctx.syntax.bodies
+    for bi in 0..bodies.len() {
+        let b = bodies[bi]
+        if b.primary != bi { continue }
+        let opener = ctx.source[b.opener.start..b.opener.end].clone()
+        if opener != "if" && opener != "unless" { continue }
+        let .Some(kw_idx) = sr_token_at_offset(ctx, b.opener.start) else { continue }
+        let chain = sr_branch_chain(ctx, bi)
+        let mut_has_elsif = false
+        let mut_else_id: u64 = SR_NONE
+        for bid in chain {
+            let br = bodies[bid]
+            let htext = ctx.source[br.header.start..br.header.end].clone()
+            if htext == "elsif" { mut_has_elsif = true }
+            if htext == "else" { mut_else_id = bid }
+        }
+        if mut_has_elsif { continue }
+        let .Some(cond_raw) = sr_branch_condition_span(ctx, kw_idx) else { continue }
+        let cond = sr_trim_span(ctx, cond_raw)
+        if mut_else_id == SR_NONE {
+            if opener == "if" && b.statements.len() == 1 && sr_span_equal(ctx, cond, b.statements[0].span) {
+                let node = sr_conditional_node_span(ctx, bi)
+                if sr_is_comment_or_heredoc_in(ctx, node.start, node.end) {
+                    out.push(Diagnostic.new(code, msg_needed, node.start, node.end))
+                } else {
+                    out.push(sr_diag_fix(code, msg_needed, node.start, node.end, node.start, node.end, ctx.text(cond).to_owned(), true))
+                }
+            }
+            continue
+        }
+        let pb = if opener == "unless" { bodies[mut_else_id] } else { bodies[bi] }
+        let eb = if opener == "unless" { bodies[bi] } else { bodies[mut_else_id] }
+        if pb.statements.len() != 1 || eb.statements.len() != 1 { continue }
+        let if_stmt = pb.statements[0]
+        let else_stmt = eb.statements[0]
+        if if_stmt.repeated { continue }
+        if if_stmt.span.start != if_stmt.expression.start || if_stmt.span.end != if_stmt.expression.end { continue }
+        let if_span = sr_trim_span(ctx, if_stmt.span)
+        let else_span = sr_trim_span(ctx, else_stmt.span)
+        // use_if_branch? and use_hash_key_assignment?
+        if sr_cond_ternary_at(ctx, else_span) { continue }
+        if sr_cond_index_assignment(ctx, else_span) { continue }
+        if ctx.source[else_span.start..else_span.end].starts_with("if ") { continue }
+        let cond_equal = sr_span_equal(ctx, cond, if_span)
+        let mut_matches = cond_equal
+        let mut_assign = false
+        let mut_if_rhs: Option<sweep.mainspring.Span> = .None
+        if !mut_matches && sr_cond_single_keyword(ctx, if_span, "true") && !sr_cond_single_keyword(ctx, else_span, "true") {
+            if sr_cond_call_exact(ctx, cond) is .Some(ci) {
+                let c = ctx.syntax.calls[ci]
+                let sel = ctx.selector(c).to_owned()
+                if c.block is .None && !sel.is_empty() && sel.ends_with("?") && !sr_cond_allowed_method(ctx, code, sel) {
+                    mut_matches = true
+                }
+            }
+        }
+        if !mut_matches {
+            if sr_simple_assignment_rhs(ctx, if_span) is .Some(ifa) {
+                if sr_simple_assignment_rhs(ctx, else_span) is .Some(elsea) {
+                    if ifa.0 == elsea.0 && sr_span_equal(ctx, cond, ifa.1) {
+                        mut_matches = true
+                        mut_assign = true
+                        mut_if_rhs = .Some(elsea.1)
+                    }
+                }
+            }
+        }
+        let node_span = sr_conditional_node_span(ctx, bi)
+        let covered = for diagnostic in out {
+            if diagnostic.code == code && diagnostic.start < node_span.start && node_span.end <= diagnostic.end { break true }
+        } else { false }
+        if covered { continue }
+        if !mut_matches {
+            if sr_cond_shared_call(ctx, cond, if_span, else_span) is .Some(form) {
+                if sr_is_comment_or_heredoc_in(ctx, node_span.start, node_span.end) {
+                    out.push(Diagnostic.new(code, msg_or, node_span.start, node_span.end))
+                } else {
+                    out.push(sr_diag_fix(code, msg_or, node_span.start, node_span.end, node_span.start, node_span.end, form, true))
+                }
+            }
+            continue
+        }
+        sr_cond_emit_or(ctx, code, node_span, cond, if_span, else_span, else_stmt,
+                        mut_assign, mut_if_rhs, lines, mut out)
+    }
+}
+
+priv fn sr_cond_shared_call(ctx: RuleContext, cond: sweep.mainspring.Span,
+                           yes: sweep.mainspring.Span, no: sweep.mainspring.Span) -> Option<str> {
+    let a = sr_sig_tokens_in(ctx, yes)
+    let b = sr_sig_tokens_in(ctx, no)
+    let tokens = ctx.syntax.tokens
+    if a.len() >= 3 && b.len() >= 3 {
+        let op = tokens[a[1]].text
+        let setter = a.len() >= 5 && b.len() >= 5 && op == "." && tokens[a[3]].text == "=" && tokens[b[3]].text == "="
+        if setter || (sr_operator_method_name(op) && op != "!" && op != "~") {
+            let index: u64 = if setter { 4 } else { 2 }
+            let lhs = ctx.source[yes.start..tokens[a[index]].span.start]
+            if lhs != ctx.source[no.start..tokens[b[index]].span.start] { return .None }
+            let x = sweep.mainspring.Span { start: tokens[a[index]].span.start, end: yes.end }
+            let y = sweep.mainspring.Span { start: tokens[b[index]].span.start, end: no.end }
+            if !sr_span_equal(ctx, x, cond) || sr_cond_requires_parens(ctx, y) { return .None }
+            let pair = "${ctx.text(x)} || ${ctx.text(y)}"
+            return if setter { .Some("$lhs$pair") } else { .Some("$lhs($pair)") }
+        }
+    }
+    let .Some(i) = sr_cond_call_exact(ctx, yes) else { return .None }
+    let .Some(j) = sr_cond_call_exact(ctx, no) else { return .None }
+    let left = ctx.syntax.calls[i]
+    let right = ctx.syntax.calls[j]
+    if left.arguments.len() != 1 || right.arguments.len() != 1 || left.block is .Some(_) || right.block is .Some(_)
+        || left.kind is .Index || right.kind is .Index || ctx.text(left.selector) == "[]"
+        || ctx.source[yes.start..left.selector.end] != ctx.source[no.start..right.selector.end] { return .None }
+    let x = left.arguments[0]
+    let y = right.arguments[0]
+    if !sr_span_equal(ctx, x, cond) { return .None }
+    let value = ctx.text(y).to_owned()
+    if value.starts_with("*") || value.starts_with("&") || value == "..." { return .None }
+    if sr_cond_requires_parens(ctx, y) { value = "($value)" }
+    else if sr_paren_top_level_has(ctx, sr_sig_tokens_in(ctx, y), ["=>", ":"]) { value = "{ $value }" }
+    .Some("${ctx.source[yes.start..x.end]} || $value${ctx.source[x.end..yes.end]}")
+}

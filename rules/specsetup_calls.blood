@@ -1,0 +1,148 @@
+namespace sweep
+
+priv fn specsetup_variable(ctx: RuleContext, c: sweep.mainspring.CallSite, lang: Map<str, str>, helper: bool, inside: bool, mut out: Vec<Diagnostic>) {
+    if c.arguments.is_empty() { return }
+    let a = c.arguments[0]
+    let .Some(t) = ctx.syntax.single_token(a) else { return }
+    let token = ctx.syntax.tokens[t]
+    if !(token.kind is .Symbol | .String) { return }
+    let name = token.value
+    let declaration = "RSpec/SubjectDeclaration"
+    if !token.dynamic && ctx.enabled(declaration) && lang.get_cloned(name) == .Some("subject") {
+        let message = if helper { "Use subject explicitly rather than using let" } else { "Ambiguous declaration of subject" }
+        let replacement = ctx.selector(c).to_owned().replace("let", "subject")
+        let start = if c.arguments.len() == 1 { c.selector.end } else { a.start }
+        let end = if c.arguments.len() == 1 { c.span.end } else { c.arguments[1].start }
+        let d = Diagnostic.edit(declaration, message, c.span.start, c.span.end, c.selector.start, end, "$replacement${ctx.source[c.selector.end..start]}")
+        if helper { d.parts.push(Edit { start: c.selector.start, end: c.selector.end, replacement }) }
+        d.parts.push(Edit { start, end, replacement: "" })
+        out.push(d)
+    }
+    if !inside { return }
+    let code = "RSpec/VariableDefinition"
+    if ctx.enabled(code) {
+        let style = ctx.option(code, "EnforcedStyle", "symbols")
+        let symbol = token.kind is .Symbol
+        if (symbol && style == "strings") || (!symbol && !token.dynamic && style == "symbols") {
+            let escaped = name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+            let replacement = if token.dynamic && token.text.starts_with(":") { token.text[1..].clone() }
+                else if symbol { "\"$escaped\"" }
+                else if flow_regex_match("^[A-Za-z_][A-Za-z_0-9]*[!?=]?$", name, false) { ":$name" }
+                else { ":\"$escaped\"" }
+            out.push(Diagnostic.fix(code, "Use $style for variable names.", a.start, a.end, replacement))
+        }
+    }
+    let naming = "RSpec/VariableName"
+    if !token.dynamic && ctx.enabled(naming) && !specsetup_allowed(ctx, naming, name) {
+        let style = ctx.option(naming, "EnforcedStyle", "snake_case")
+        let pattern = if style == "snake_case" { "^[a-z0-9_]+[!?=]?$" } else { "^(_|_?[a-z][a-zA-Z0-9]*)[!?=]?$" }
+        if !flow_regex_match(pattern, name, false) { out.push(Diagnostic.new(naming, "Use $style for variable names.", a.start, a.end)) }
+    }
+}
+
+priv fn specsetup_implicit(ctx: RuleContext, c: sweep.mainspring.CallSite, nodes: Vec<SpecsetupNode>, example: u64, mut out: Vec<Diagnostic>) {
+    let code = "RSpec/ImplicitSubject"
+    if !ctx.enabled(code) { return }
+    let method = ctx.selector(c)
+    let style = ctx.option(code, "EnforcedStyle", "single_line_only")
+    if style == "require_implicit" {
+        if method == "expect" && c.arguments.len() == 1 && ctx.argument(c, 0) == "subject" {
+            out.push(Diagnostic.fix(code, "Don't use explicit subject.", c.span.start, c.span.end, "is_expected"))
+        }
+        return
+    }
+    let fix = match method {
+        "is_expected" => "expect(subject)",
+        "should" => "expect(subject).to",
+        "should_not" => "expect(subject).not_to",
+        _ => return,
+    }
+    if example > 0 {
+        let ex = nodes[example - 1]
+        if ex.method == "its" || (style == "single_line_only" && ex.line == ex.last) { return }
+    }
+    if style == "single_statement_only" {
+        let count: u64 = 0
+        for item in nodes { if item.parent == example { count += 1 } }
+        if example == 0 || count < 2 { return }
+    }
+    out.push(Diagnostic.edit(code, "Don't use implicit subject.", c.span.start, c.span.end, c.selector.start, c.selector.end, fix))
+}
+
+priv fn specsetup_calls(ctx: RuleContext, nodes: Vec<SpecsetupNode>, lang: Map<str, str>, mut out: Vec<Diagnostic>) {
+    let named = "RSpec/NamedSubject"
+    let repeated = "RSpec/RepeatedSubjectCall"
+    for c in ctx.syntax.calls {
+        if c.receiver.is_some() || c.local.is_some() { continue }
+        let method = ctx.selector(c)
+        let kind = lang.get_cloned(method.to_owned()) ?? ""
+        if kind != "expect" && kind != "let" && kind != "subject" && !ctx.enabled(repeated) { continue }
+        let example: u64 = 0
+        let hook = false
+        let shared = false
+        let inside = false
+        let in_let = false
+        let group: u64 = 0
+        for i in 0..nodes.len() {
+            let n = nodes[i]
+            if n.start >= c.span.start { break }
+            if n.end < c.span.end || n.call >= ctx.syntax.calls.len() { continue }
+            let .Some(block) = ctx.syntax.calls[n.call].block else { continue }
+            if c.span.start <= block.start { continue }
+            if n.kind == "example" { example = i + 1 }
+            if n.kind == "hook" { hook = true }
+            if n.kind == "let" { in_let = true }
+            if n.kind == "shared" { shared = true }
+            if specsetup_group(n.kind) {
+                group = i + 1
+                if n.parent == 0 { inside = true }
+            }
+        }
+        if kind == "subject" || kind == "let" { specsetup_variable(ctx, c, lang, kind == "let", inside, mut out) }
+        if kind == "expect" && in_let && ctx.enabled("RSpec/ExpectInLet") {
+            out.push(Diagnostic.new("RSpec/ExpectInLet", "Do not use `$method` in let", c.selector.start, c.selector.end))
+        }
+        specsetup_implicit(ctx, c, nodes, example, mut out)
+        if !c.arguments.is_empty() || c.block.is_some() || (example == 0 && !hook) { continue }
+        if method == "subject" && ctx.enabled(named) && !(shared && ctx.flag(named, "IgnoreSharedExamples", true)) {
+            let report = ctx.option(named, "EnforcedStyle", "always") == "always"
+            if !report {
+                let parent = group
+                while parent > 0 {
+                    let found = for item in nodes {
+                        if item.kind == "subject" && item.parent == parent {
+                            report = !item.args.is_empty()
+                            break true
+                        }
+                    } else { false }
+                    if found { break }
+                    parent = nodes[parent - 1].parent
+                }
+            }
+            if report { out.push(Diagnostic.new(named, "Name your test subject if you need to reference it explicitly.", c.selector.start, c.selector.end)) }
+        }
+        if example > 0 && group > 0 && ctx.enabled(repeated) {
+            let subject = method == "subject"
+            for item in nodes {
+                if item.kind == "subject" && item.name == method && specsetup_ancestor(nodes, item.parent, example - 1) { subject = true }
+            }
+            if !subject { continue }
+            let seen = false
+            for prev in ctx.syntax.calls {
+                if prev.span.start <= nodes[example - 1].start || prev.span.start >= c.span.start || prev.receiver.is_some() { continue }
+                if prev.arguments.is_empty() && ctx.selector(prev) == method { seen = true }
+            }
+            if !seen { continue }
+            for call in ctx.syntax.calls {
+                if ctx.selector(call) != "expect" { continue }
+                let .Some(b) = call.block else { continue }
+                if b.start < c.span.start && b.end > c.span.end && call.span.start > nodes[example - 1].start {
+                    if ctx.syntax.statement_containing(c.selector) is .Some(stmt) && stmt == c.selector {
+                        out.push(Diagnostic.new(repeated, "Calls to subject are memoized, this block is misleading", call.span.start, b.end))
+                        break
+                    }
+                }
+            }
+        }
+    }
+}

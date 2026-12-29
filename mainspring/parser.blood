@@ -1,0 +1,404 @@
+namespace sweep.mainspring
+
+// Parsing stops at the first uncertain construct. A caller can inspect the
+// lossless token stream even when no complete syntax tree is available.
+pub fn parse_ruby(source: str) -> RubySyntax {
+    parse_versioned(source, RubyVersion {})
+}
+
+pub fn parse_versioned(source: str, version: RubyVersion) -> RubySyntax {
+    parse_source(source, version, false)
+}
+
+priv fn parse_source(source: str, version: RubyVersion, fragment: bool) -> RubySyntax {
+    let syntax = lex_source(source, fragment, version)
+    let unfinished = !syntax.issues.is_empty() && syntax.issues[0].message == "unterminated string meets end of file"
+    if !syntax.issues.is_empty() && !unfinished { return syntax }
+    let eof = Span { start: source.len(), end: source.len() }
+    syntax.tokens.push(Token { kind: .Eof, text: "", span: eof })
+    let state = ParseState { keys: [], statements: [], version }
+    open_scope(mut state, .File, Span { start: 0, end: source.len() })
+    try {
+        parse_body(syntax.tokens, mut state, "", eof, .TopLevel)?
+    } catch {
+        ParseIssue { span, message, unsupported } => {
+            if !unfinished {
+                syntax.stopped_at = .Some(syntax.tokens[state.pos].span)
+                syntax.issues.push(ParseIssue { span, message, unsupported })
+            }
+        },
+    }
+    let _ = syntax.tokens.try_pop()
+    if unfinished {
+        unfinished_blocks(mut syntax, state, eof)
+        return syntax
+    }
+    for issue in move state.related_issues { syntax.issues.push(issue) }
+    if syntax.issues.is_empty() && !state.parameter_issues.is_empty() {
+        syntax.issues = state.parameter_issues
+    }
+    // An unsupported operator is the primary fault even if parsing its
+    // operand with a newer grammar uncovered a second, later problem.
+    // A missing closer points back to its opener, but the parser only
+    // discovers it at the stopping token. Compare the actual lookahead.
+    if !state.version_issues.is_empty() && (syntax.issues.is_empty() ||
+        state.version_issues[0].span.start < (syntax.stopped_at ?? syntax.issues[0].span).start) {
+        syntax.issues = state.version_issues
+        syntax.version_error = true
+    }
+    syntax.scopes = state.scopes
+    syntax.locals = state.locals
+    syntax.pattern_bindings = state.pattern_bindings
+    syntax.bodies = state.bodies
+    syntax.returns = state.returns
+    syntax.ternaries = state.ternaries
+    syntax.assignments = state.assignments
+    syntax.conditions = state.conditions
+    syntax.groupings = state.groupings
+    syntax.collections = state.collections
+    syntax.defined_expressions = state.defined_expressions
+    syntax.operators = state.operators
+    syntax.logical = state.logical
+    syntax.calls = state.calls
+    syntax.definitions = state.definitions
+    syntax.keys = state.keys
+    syntax.statements = state.statements
+    if syntax.issues.is_empty() {
+        // Reserved words in alias/undef slots are method names. In
+        // particular, "alias catch rescue" contains no rescue clause.
+        for index in state.keyword_names { syntax.tokens[index].kind = .Identifier }
+        resolve_keyword_names(mut syntax)
+    }
+    syntax
+}
+
+@derive(Copy)
+priv enum Definition { Top, ClassBody, Singleton, Method }
+
+@derive(Copy)
+priv enum Parameters { Outside, Explicit, Implicit, Numbered, It }
+
+@derive(Copy)
+priv enum BodyKind { TopLevel, BraceBlock, EndBlock, IfBody, CaseBody, EndOnly, ClauseBody }
+
+// Closing delimiters carry different recovery meaning in a sequence of
+// statements and in a comma-separated list. Keep the innermost context.
+@derive(Copy)
+priv enum Enclosure { Body, Group, Arguments, Array, Hash }
+
+// A retry targets the rescue handler in the current lexical scope.
+// Entering another block, lambda or definition severs that association.
+@derive(Copy)
+priv enum RetryClause { Outside, Rescue, Else, Ensure }
+
+@derive(Copy)
+priv struct RetryContext {
+    clause: RetryClause = .Outside
+    scope: u64 = 0
+}
+
+priv struct ParseState {
+    retry_context: RetryContext = RetryContext {}
+    version: RubyVersion
+    version_issues: Vec<ParseIssue> = []
+    parameter_issues: Vec<ParseIssue> = []
+    keyword_names: Vec<u64> = []
+    // Additional errors at the same recovery point. Never resume by
+    // discarding arbitrary tokens after a failed production.
+    related_issues: Vec<ParseIssue> = []
+    pos: u64 = 0
+    last_end: u64 = 0
+    depth: u64 = 0
+    enclosure: Enclosure = .Body
+    next_hash_id: u64 = 0
+    definition: Definition = .Top
+    parameters: Parameters = .Outside
+    suppress_do: bool = false
+    // A lambda without parameter parentheses takes the block after its
+    // final default expression. Nested argument expressions can own blocks.
+    lambda_default_depth: u64 = 0
+    allow_jump_expr: bool = false
+    // A retry inside defined? is not executed. Only a jump at the
+    // operand itself is exempt from the void-value check.
+    defined_operand: Option<u64> = .None
+    bare_defined: bool = false
+    allow_splat: bool = false
+    allow_kw_splat: bool = false
+    allow_block_forward: bool = false
+    allow_all_forward: bool = false
+    allow_predicate: bool = true
+    allow_rightward: bool = true
+    stop_pipe: bool = false
+    scope: u64 = 0
+    locals: Vec<LocalBinding> = []
+    pattern_bindings: Vec<Span> = []
+    scopes: Vec<LocalScope> = []
+    bodies: Vec<BodySite> = []
+    body: Option<u64> = .None
+    last_body: u64 = 0
+    returns: Vec<ReturnSite> = []
+    ternaries: Vec<TernarySite> = []
+    assignments: Vec<AssignmentSite> = []
+    conditions: Vec<ConditionSite> = []
+    groupings: Vec<GroupSite> = []
+    collections: Vec<CollectionSite> = []
+    defined_expressions: Vec<Span> = []
+    operators: Vec<OperatorCall> = []
+    logical: Vec<LogicalSite> = []
+    calls: Vec<CallSite> = []
+    definitions: Vec<DefinitionSite> = []
+    keys: Vec<HashKey>
+    statements: Vec<Span>
+}
+
+priv fn enter(mut st: ParseState, span: Span) fails { ParseIssue } {
+    if st.depth >= 96 {
+        fail unsupported(span, "Ruby nesting exceeds the supported depth.")
+    }
+    st.depth += 1
+}
+
+priv fn next_significant(tokens: [Token], from: u64) -> u64 {
+    let pos = from
+    while tokens[pos].kind is .Whitespace | .Comment | .Data { pos += 1 }
+    pos
+}
+
+// The parser has a private EOF sentinel. Newlines remain significant until
+// the surrounding grammar explicitly allows a line break.
+priv fn advance(tokens: [Token], mut st: ParseState) {
+    if tokens[st.pos].kind is .Eof { return }
+    st.last_end = tokens[st.pos].span.end
+    st.pos = next_significant(tokens, st.pos + 1)
+}
+
+priv fn skip_lines(tokens: [Token], mut st: ParseState) {
+    while tokens[st.pos].kind is .Newline {
+        st.pos = next_significant(tokens, st.pos + 1)
+    }
+}
+
+priv fn before_closer(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    if !(tokens[st.pos].kind is .Newline) { return }
+    skip_lines(tokens, mut st)
+    if tokens[st.pos].text == "," {
+        fail malformed(tokens[st.pos].span, "Unexpected comma after line break.")
+    }
+}
+
+priv fn separator(token: Token) -> bool { token.kind is .Newline || token.text == ";" }
+
+priv fn consume(tokens: [Token], mut st: ParseState, text: str) -> bool {
+    if tokens[st.pos].text != text { return false }
+    advance(tokens, mut st)
+    true
+}
+
+priv fn constant_name(token: Token) -> bool {
+    token.kind is .Identifier && !token.text.is_empty() && std.text.is_ascii_upper(token.text.byte(0))
+        && !token.text.ends_with("?") && !token.text.ends_with("!")
+}
+
+priv fn bare_name(token: Token) -> bool {
+    token.kind is .Identifier && !token.text.is_empty() && is_ident_start(token.text.byte(0))
+}
+
+priv fn numbered(word: str) -> bool {
+    word.len() == 2 && word.byte(0) == '_' && word.byte(1) >= '1' && word.byte(1) <= '9'
+}
+
+// Numbered parameters cannot be used in both an inner and an outer block.
+// Siblings, methods and class bodies are independent. Keep parsing after a
+// conflict so a client can underline every conflicting occurrence at once.
+priv fn numbered_read(mut st: ParseState, span: Span) {
+    if st.scopes[st.scope].numbered_parameters { return }
+    // Legacy parser targets accept nested uses. Their implicit parameters
+    // still establish independent bindings in each block.
+    if !st.version.at_least(3, 3) {
+        st.scopes[st.scope].numbered_parameters = true
+        return
+    }
+    if st.scopes[st.scope].nested_numbered_parameters {
+        st.parameter_issues.push(malformed(span, "numbered parameter is already used in inner block"))
+        return
+    }
+    let scope = st.scope
+    while st.scopes[scope].parent is .Some(parent) {
+        if !(st.scopes[parent].kind is .Block | .Lambda) { break }
+        if st.scopes[parent].numbered_parameters {
+            st.parameter_issues.push(malformed(span, "numbered parameter is already used in outer block"))
+            return
+        }
+        st.scopes[parent].nested_numbered_parameters = true
+        scope = parent
+    }
+    st.scopes[st.scope].numbered_parameters = true
+}
+
+// Ruby 3.4 permits either numbered parameters or implicit 'it' in a block.
+// Explicit parameter lists and definitions establish fresh scopes.
+priv fn variable_read(token: Token, mut st: ParseState) fails { ParseIssue } {
+    if st.parameters is .Outside { return }
+    if token.text == "it" && resolve_local(st, token.text).is_some() { return }
+    if st.version.at_least(2, 7) && numbered(token.text) {
+        if st.parameters is .Explicit {
+            fail malformed(token.span, "ordinary parameter is defined")
+        }
+        if st.parameters is .It {
+            fail malformed(token.span, "numbered parameters are not allowed when 'it' is already used")
+        }
+        numbered_read(mut st, token.span)
+        if !st.scopes[st.scope].names.contains(token.text) { bind_local(mut st, token.text, token.span, .Implicit) }
+        st.parameters = .Numbered
+    } else if token.text == "it" && st.version.at_least(3, 4) {
+        if st.parameters is .Explicit {
+            fail malformed(token.span, "'it' is not allowed when an ordinary parameter is defined")
+        }
+        if st.parameters is .Numbered {
+            fail malformed(token.span, "'it' is not allowed when a numbered parameter is already used")
+        }
+        bind_local(mut st, token.text, token.span, .Implicit)
+        st.parameters = .It
+    }
+}
+
+priv fn body_stops(token: Token, kind: BodyKind) -> bool {
+    match kind {
+        .IfBody => token.text == "else" || token.text == "elsif",
+        .CaseBody => token.text == "when" || token.text == "else" || token.text == "in",
+        .EndBlock | .ClauseBody => token.text == "rescue" || token.text == "ensure" || token.text == "else",
+        _ => false,
+    }
+}
+
+priv fn parse_body(
+    tokens: [Token], mut st: ParseState, closer: str, open: Span, kind: BodyKind
+) fails { ParseIssue } {
+    enter(mut st, open)?
+    let outer = st.body
+    let enclosure = st.enclosure
+    st.enclosure = if closer == ")" { .Group } else { .Body }
+    let suppress_do = st.suppress_do
+    st.suppress_do = false
+    let body = st.bodies.len()
+    st.bodies.push(BodySite { scope: st.scope, opener: open, header: open, closing: open, parent: outer, primary: body })
+    st.body = .Some(body)
+    defer {
+        st.bodies[body].closing = tokens[st.pos].span
+        st.last_body = body
+        st.body = outer
+        st.enclosure = enclosure
+        st.suppress_do = suppress_do
+        st.depth -= 1
+    }
+    st.pos = next_significant(tokens, st.pos)
+    loop {
+        while separator(tokens[st.pos]) { advance(tokens, mut st) }
+        if !closer.is_empty() && tokens[st.pos].text == closer { return }
+        if closer.is_empty() && tokens[st.pos].kind is .Eof { return }
+        if body_stops(tokens[st.pos], kind) { return }
+        if tokens[st.pos].kind is .Eof { fail missing_body_end(tokens, mut st, open, closer, kind) }
+
+        // A grouped statement cannot own an 'end'. Diagnose the missing
+        // parenthesis at the boundary and identify which body this closes.
+        if closer == ")" && tokens[st.pos].text == "end" && !label_at(tokens, st.pos) {
+            let token = tokens[st.pos]
+            let before = st.related_issues.len()
+            st.body = outer
+            st.enclosure = enclosure
+            closing_context(tokens, mut st, "")
+            if st.related_issues.len() == before {
+                st.related_issues.push(malformed(token.span, "unexpected token end"))
+            }
+            fail malformed(point_at(token.span.start), "expected a matching `)`")
+        }
+
+        // At the root there is no enclosing clause to consume a branch
+        // keyword. Resume at its body so a stray closing end is visible too.
+        if closer.is_empty() && tokens[st.pos].kind is .Keyword && !label_at(tokens, st.pos) {
+            let token = tokens[st.pos]
+            match token.text {
+                "elsif" | "else" | "rescue" | "ensure" | "when" | "in" | "end" => {
+                    st.related_issues.push(malformed(token.span, "unexpected token ${token.text}"))
+                    advance(tokens, mut st)
+                    continue
+                },
+                _ => (),
+            }
+        }
+        if tokens[st.pos].text == "**" && st.version.at_least(3, 3) {
+            recover_labeled_target(tokens, mut st, next_significant(tokens, st.pos + 1))
+            if closer.is_empty() { recover_statement_tail(tokens, mut st, st.pos) }
+            fail malformed(tokens[st.pos].span, "unexpected token **")
+        }
+        if dangling_operator(tokens[st.pos].text) || tokens[st.pos].text == "," ||
+            (tokens[st.pos].text == "=>" && st.version.at_least(3, 3)) {
+            let stray = tokens[st.pos]
+            st.related_issues.push(malformed(stray.span, "unexpected token ${stray.text}"))
+            advance(tokens, mut st)
+            continue
+        }
+        let first = st.pos
+        let index = st.statements.len()
+        st.statements.push(tokens[st.pos].span)
+        let start = tokens[st.pos].span
+        let statement = parse_statement(tokens, mut st)?
+        st.bodies[body].statements.push(statement)
+        st.statements[index].end = st.last_end
+        if st.last_end <= start.start { fail malformed(start, "Expected a statement.") }
+
+        if !closer.is_empty() && tokens[st.pos].text == closer { return }
+        if closer.is_empty() && tokens[st.pos].kind is .Eof { return }
+        if body_stops(tokens[st.pos], kind) { return }
+        if tokens[st.pos].kind is .Eof { fail missing_body_end(tokens, mut st, open, closer, kind) }
+        if !separator(tokens[st.pos]) {
+            if tokens[st.pos].text == "," && orphan_targets(tokens, mut st, first, closer) is .Some(issue) {
+                // A top-level target list can be followed by an unrelated
+                // statement. Resume only at a definite statement boundary.
+                if kind is .TopLevel && st.version.at_least(3, 3) &&
+                    orphan_statement_end(tokens, st.pos) is .Some(boundary) {
+                    st.related_issues.push(issue)
+                    st.pos = boundary
+                    continue
+                }
+                fail issue
+            }
+            if kind is .BraceBlock && (tokens[st.pos].text == ")" || tokens[st.pos].text == "]") {
+                let stray_close = malformed(tokens[st.pos].span, "${unexpected_token(tokens[st.pos])}, expecting end-of-input")
+                if remaining_block_close(tokens, st.pos + 1) { fail stray_close }
+                st.related_issues.push(stray_close)
+                let next = next_line_token(tokens, st.pos + 1)
+                if tokens[next].kind is .Eof { st.related_issues.push(unexpected_eof(tokens[next].span)) }
+                fail unfinished_block(st, open, closer)
+            }
+            let stray = tokens[st.pos].text
+            if closer.is_empty() && stray == "then" && !st.related_issues.is_empty() {
+                st.related_issues.push(malformed(tokens[st.pos].span, "unexpected 'then', expecting end-of-input"))
+                advance(tokens, mut st)
+                continue
+            }
+            if stray == ")" || stray == "]" || stray == "}" {
+                recover_after_closer(tokens, mut st, st.pos, closer)
+            } else if stray == "(" && stray_list_closer(tokens, st.pos + 1, ")") is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+                recover_after_closer(tokens, mut st, token_lower_bound(tokens, close.start), closer)
+            } else if closer.is_empty() && tokens[st.pos].kind is .Identifier {
+                recover_labeled_target(tokens, mut st, st.pos)
+                recover_statement_tail(tokens, mut st, st.pos)
+            } else if kind is .BraceBlock && stray == ":" && label_at(tokens, first) {
+                recover_block_label(tokens, mut st, next_significant(tokens, st.pos + 1))
+            } else if closer.is_empty() && stray == ":" && stray_list_closer(tokens, st.pos + 1, ")") is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+            }
+            let (span, unexpected) = argument_lookahead(tokens, st.pos)
+            fail malformed(span, "$unexpected, expecting end-of-input")
+        }
+    }
+}
+
+// Older callers use this name for the top-level body.
+priv fn parse_program(
+    tokens: [Token], mut st: ParseState, closer: str, open: Span
+) fails { ParseIssue } {
+    parse_body(tokens, mut st, closer, open, .TopLevel)?
+}

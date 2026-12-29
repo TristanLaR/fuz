@@ -1,0 +1,215 @@
+namespace sweep
+
+priv fn specsetup_brace(ctx: RuleContext, n: SpecsetupNode, left: bool) -> sweep.mainspring.Span {
+    let c = ctx.syntax.calls[n.call]
+    let block = c.block ?? c.span
+    let index = if left { ctx.syntax.token_at(block.start) } else { ctx.before(ctx.syntax.token_at(block.end)) }
+    if index < ctx.syntax.tokens.len() { ctx.syntax.tokens[index].span } else { block }
+}
+
+priv fn specsetup_column(source: str, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    for _ in source[start..end].chars() { count += 1 }
+    count
+}
+
+priv fn specsetup_align(ctx: RuleContext, nodes: Vec<SpecsetupNode>, i: u64, lines: Vec<u64>, left: bool, mut out: Vec<Diagnostic>) {
+    let side = if left { "left" } else { "right" }
+    let code = if left { "RSpec/AlignLeftLetBrace" } else { "RSpec/AlignRightLetBrace" }
+    if !ctx.enabled(code) { return }
+    let n = nodes[i]
+    let brace = specsetup_brace(ctx, n, left)
+    let column = specsetup_column(ctx.source, lines[n.line], brace.start)
+    let target = column
+    for forward in [false, true] {
+        let line = n.line
+        let j = i
+        while (forward && j + 1 < nodes.len()) || (!forward && j > 0) {
+            if forward { j += 1 } else { j -= 1 }
+            let other = nodes[j]
+            if other.kind != "let" || other.line != other.last || ctx.syntax.calls[other.call].block.is_none() { continue }
+            if other.line + 1 != line && other.line != line + 1 { break }
+            line = other.line
+            target = std.num.max(target, specsetup_column(ctx.source, lines[line], specsetup_brace(ctx, other, left).start))
+        }
+    }
+    if target > column {
+        let padding = ""
+        for _ in column..target { padding.push(" ") }
+        out.push(Diagnostic.edit(code, "Align $side let brace", brace.start, brace.end, brace.start, brace.start, padding))
+    }
+}
+
+priv fn specsetup_eol(ctx: RuleContext, lines: Vec<u64>, line: u64) -> u64 {
+    let end = if line + 1 < lines.len() { lines[line + 1] - 1 } else { ctx.source.len() }
+    if end > lines[line] && ctx.source.byte(end - 1) == '\r' { end -= 1 }
+    end
+}
+
+priv fn specsetup_spacing(ctx: RuleContext, nodes: Vec<SpecsetupNode>, i: u64, lines: Vec<u64>, mut out: Vec<Diagnostic>) {
+    let n = nodes[i]
+    if n.kind == "let" && n.line == n.last && ctx.syntax.calls[n.call].block.is_some() {
+        specsetup_align(ctx, nodes, i, lines, true, mut out)
+        specsetup_align(ctx, nodes, i, lines, false, mut out)
+    }
+    let code = match n.kind {
+        "example" => "RSpec/EmptyLineAfterExample",
+        "hook" => "RSpec/EmptyLineAfterHook",
+        "let" => "RSpec/EmptyLineAfterFinalLet",
+        "subject" => "RSpec/EmptyLineAfterSubject",
+        "group" | "shared" | "context" => "RSpec/EmptyLineAfterExampleGroup",
+        "include" | "inclusion" => "RSpec/EmptyLineAfterSharedInclusion",
+        _ => "",
+    }
+    if !ctx.enabled(code) { return }
+    let group = if n.parent == 0 { "" } else { nodes[n.parent - 1].kind.clone() }
+    if !specsetup_group(group) && (n.kind == "subject" || specsetup_include(n.kind) || (n.kind == "let" && !specsetup_include(group))) { return }
+    let j = i + 1
+    while j < nodes.len() && nodes[j].start < n.end { j += 1 }
+    if j >= nodes.len() || nodes[j].parent != n.parent { return }
+    let next = nodes[j]
+    if (n.kind == "hook" || n.kind == "example") && next.kind == n.kind && next.line == next.last && n.line == n.last && ctx.flag(code, "AllowConsecutiveOneLiners", true) { return }
+    if specsetup_include(n.kind) && specsetup_include(next.kind) { return }
+    let message = "Add an empty line after `${n.method}`."
+    if specsetup_include(n.kind) { message = "Add an empty line after shared example inclusion." }
+    if n.kind == "let" {
+        for k in j..nodes.len() {
+            if nodes[k].start >= nodes[n.parent - 1].end { break }
+            if nodes[k].parent == n.parent && nodes[k].kind == "let" { return }
+        }
+        message = "Add an empty line after the last `${n.method}`."
+    }
+    let line = n.last
+    for k in n.last + 1..lines.len() {
+        let content = ctx.source[lines[k]..specsetup_eol(ctx, lines, k)].trim()
+        if content.is_empty() { return }
+        if !content.starts_with("#") {
+            let token = ctx.syntax.token_at(lines[k])
+            while token < ctx.syntax.tokens.len() && ctx.syntax.tokens[token].kind is .Whitespace { token += 1 }
+            let branches: Vec<str> = ["else", "elsif", "when", "rescue", "ensure"]
+            if token < ctx.syntax.tokens.len() && branches.contains(ctx.syntax.tokens[token].text) { return }
+            break
+        }
+        if content.contains("rubocop:enable") { line = k }
+    }
+    let start = lines[line]
+    let end = specsetup_eol(ctx, lines, line)
+    while start < end && (ctx.source.byte(start) == ' ' || ctx.source.byte(start) == '\t') { start += 1 }
+    out.push(Diagnostic.edit(code, message, start, end, end, end, "\n"))
+}
+
+// RSpec treats constants and recursively literal pairs, ranges and collections
+// as repeatable arguments. A send, splat or block pass changes that even when
+// its operands are all literals (for example, &:name or [*CONSTANT]).
+priv fn specsetup_literal_tokens(tokens: [sweep.mainspring.Token]) -> bool {
+    let value = false
+    let label = false
+    let sign = false
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind is .Whitespace | .Comment | .Newline | .Eof { continue }
+        if sign && !(t.kind is .Number) { return false }
+        sign = false
+        if label && (t.text is "," | "}" | ")") { return false }
+        label = false
+        if (t.kind is .Identifier | .Keyword | .String) && i + 1 < tokens.len() && tokens[i + 1].text == ":" {
+            value = true
+        } else if t.kind is .Identifier {
+            if !specsetup_constant(t.text) { return false }
+            value = true
+        } else if t.kind is .String | .Symbol | .Number || (t.text is "true" | "false" | "nil") {
+            value = true
+        } else if t.text is "(" | "[" | "{" {
+            if value { return false }
+            value = false
+        } else if t.text is ")" | "]" | "}" {
+            value = true
+        } else if t.text is "+" | "-" {
+            if value { return false }
+            sign = true
+        } else if t.text is "," | ":" | "=>" | "::" | ".." | "..." | ";" {
+            label = t.text == ":"
+            value = false
+        } else { return false }
+    }
+    !label && !sign
+}
+
+priv fn specsetup_literal_include(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
+    if c.block.is_some() || c.arguments.is_empty() { return false }
+    for arg in c.arguments {
+        if !specsetup_literal_tokens(ctx.tokens_in(arg)) { return false }
+        for doc in ctx.syntax.heredocs {
+            if doc.interpolated && arg.start <= doc.opener.start && doc.opener.end <= arg.end { return false }
+        }
+        for child in ctx.fragments {
+            if arg.start <= child.span.start && child.span.end <= arg.end &&
+                !specsetup_literal_tokens(child.syntax.tokens[0..child.syntax.tokens.len()]) { return false }
+        }
+    }
+    true
+}
+
+priv fn specsetup_pending(nodes: Vec<SpecsetupNode>, i: u64) -> bool {
+    let count: u64 = 0
+    for j in i + 1..nodes.len() {
+        let child = nodes[j]
+        if child.start >= nodes[i].end { break }
+        if child.parent != i + 1 { continue }
+        if child.kind == "example" || (child.method != "skip" && child.method != "pending") { return false }
+        count += 1
+    }
+    count == 1
+}
+
+priv fn specsetup_repeated(ctx: RuleContext, nodes: Vec<SpecsetupNode>, i: u64, mut out: Vec<Diagnostic>) {
+    let n = nodes[i]
+    let group = n.kind == "group"
+    let inclusion = n.kind == "include"
+    if !group && !inclusion && !(n.kind == "example" && n.scope > 0 && nodes[n.scope - 1].kind == "group") { return }
+    let c = ctx.syntax.calls[n.call]
+    if inclusion && !specsetup_literal_include(ctx, c) { return }
+    if group && specsetup_pending(nodes, i) { return }
+    for description in [true, false] {
+        let code = if inclusion { "RSpec/RepeatedIncludeExample" } else if group {
+            if description { "RSpec/RepeatedExampleGroupDescription" } else { "RSpec/RepeatedExampleGroupBody" }
+        } else if description { "RSpec/RepeatedDescription" } else { "RSpec/RepeatedExample" }
+        if !ctx.enabled(code) || (description && n.args.is_empty()) || (!description && (inclusion || (group && n.body.is_empty()))) { continue }
+        let lines: Vec<str> = []
+        for j in 0..nodes.len() {
+            let other = nodes[j]
+            let same_group = if n.kind == "example" { n.scope == other.scope } else { n.parent == other.parent }
+            if i == j || !same_group || n.kind != other.kind || n.metadata != other.metadata { continue }
+            if group && specsetup_pending(nodes, j) { continue }
+            if (n.method == "its") != (other.method == "its") { continue }
+            if (description || n.method == "its" || other.method == "its") && n.args != other.args { continue }
+            if (!description || n.method == "its") && n.body != other.body { continue }
+            let d = ctx.syntax.calls[other.call]
+            if inclusion && !specsetup_literal_include(ctx, d) { continue }
+            if group && !description && n.args != other.args {
+                let a = ctx.argument(c, 0)
+                let b = ctx.argument(d, 0)
+                if specsetup_constant(a) || specsetup_constant(b) { continue }
+            }
+            let line = "${other.line + 1}"
+            if !lines.contains(line) { lines.push(line) }
+        }
+        if lines.is_empty() { continue }
+        let loc = std.text.join(lines, ", ")
+        let end = n.end
+        let message = if inclusion {
+            "Repeated include of shared_examples ${ctx.argument(c, 0)} on line(s) [$loc]"
+        } else if group {
+            let part = if description { "description" } else { "body" }
+            "Repeated ${n.method} block $part on line(s) [$loc]"
+        } else if description {
+            if n.method != "its" { end = c.span.end }
+            "Don't repeat descriptions within an example group."
+        } else { "Don't repeat examples within an example group. Repeated on line(s) $loc." }
+        out.push(Diagnostic.new(code, message, n.start, end))
+    }
+}
+
+priv fn specsetup_constant(a: str) -> bool {
+    !a.is_empty() && ((a.byte(0) >= 'A' && a.byte(0) <= 'Z') || a.starts_with("::"))
+}
