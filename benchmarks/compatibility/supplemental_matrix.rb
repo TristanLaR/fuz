@@ -6,6 +6,7 @@ require "json"
 require "open3"
 require "rubocop"
 require "tmpdir"
+require_relative "interpolation_cases"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: supplemental_matrix.rb" unless ARGV.empty?
@@ -69,6 +70,13 @@ groups = [
   ["default-max", "Metrics/CollectionLiteralLength", BOUNDARY, nil],
   ["small-max", "Metrics/CollectionLiteralLength", COLLECTIONS, "Max: 3"]
 ]
+{ "Array" => "align_brackets", "Hash" => "align_braces" }.each do |kind, alignment|
+  sources = interpolated_collections(kind)
+  ["special_inside_parentheses", "consistent", alignment].each do |style|
+    groups << ["#{kind}-#{style}", "Layout/First#{kind}ElementIndentation", sources, "EnforcedStyle: #{style}"]
+  end
+end
+
 groups.each do |name, cop, sources, setting, version|
   Dir.mktmpdir("sweep-supplemental-") do |tmp|
     dir = File.realpath(tmp)
@@ -76,7 +84,11 @@ groups.each do |name, cop, sources, setting, version|
     config = "AllCops:\n  NewCops: enable\n  TargetRubyVersion: #{version || '3.4'}\n"
     config << "#{cop}:\n  #{setting}\n" if setting
     File.write(File.join(dir, ".rubocop.yml"), config)
-    modes = cop == "Layout/BeginEndAlignment" ? [nil, "-a", "-A"] : [nil]
+    modes = case cop
+            when "Layout/BeginEndAlignment" then [nil, "-a", "-A"]
+            when "Layout/FirstArrayElementIndentation", "Layout/FirstHashElementIndentation" then [nil, "-a"]
+            else [nil]
+            end
     modes.each do |mode|
       key = "#{name}#{mode}"
       args = ["--only", cop, mode].compact
@@ -85,6 +97,10 @@ groups.each do |name, cop, sources, setting, version|
       cases[key] = [reference[:exit], sweep[:exit], reference.dig(:summary, "offense_count")]
       diff = (reference.keys | sweep.keys).reject { |field| reference[field] == sweep[field] }
       valid = [0, 1].include?(reference[:exit]) && reference[:files]&.size == sources.size
+      if valid && cop != "Lint/Syntax"
+        findings = reference.fetch(:files).flat_map { |file| file.fetch("offenses") }
+        valid = findings.all? { |offense| offense.fetch("cop_name") == cop }
+      end
       diff << :invalid_reference unless valid
       failures[key] = { diff:, reference:, sweep: } unless diff.empty?
     end

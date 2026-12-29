@@ -34,6 +34,8 @@ Equal counts on the nested files initially hid 28 wrong results. One valid spec 
 
 On the recheck, all 94,998 findings matched by file, rule, severity, message, exact range, length and correctability, including duplicate reports. No scan was incomplete. A [separate test](benchmarks/results/2026-12-29-metrics.json) set seven metrics limits to zero and matched 39,097 reports on the 662 review files. This checks scores in messages and does not add unique files. See [reproduction instructions](benchmarks/README.md#independent-project-checks).
 
+The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
+
 ## Project comparisons
 
 The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. All counts below matched on the indicated projects.
@@ -106,6 +108,7 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 (
   export HERE="$PWD/benchmarks/duplicate_hash_key"
   . "$HERE/_env.sh"
+  bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb
   bundle exec ruby benchmarks/compatibility/multibyte_matrix.rb
   bundle exec ruby benchmarks/compatibility/mutation_matrix.rb
   bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended
