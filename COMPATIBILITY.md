@@ -23,7 +23,7 @@ The spec probes still report a failing overall status. RuboCop rejected 10 core 
 
 ## New project checks
 
-The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `d15282f`. The samples now serve as regression tests.
+The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `65888d6`. The samples now serve as regression tests.
 
 | Ruby 3.4 default policy | Files | RuboCop findings | First missing / extra | First differing files | Final missing / extra |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -36,9 +36,11 @@ On the recheck, all 94,998 findings matched by file, rule, severity, message, ex
 
 The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
 
+The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. All 34 groups in that suite matched, including the individual edits in RuboCop JSON. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
+
 ## Project comparisons
 
-The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. All counts below matched on the indicated projects.
+The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. Changes to safe corrections since those runs can affect which findings Sweep fixes.
 
 | Project | Ruby files | Findings before edits | Corrected with `-a` | Corrected with `-A` |
 | --- | ---: | ---: | ---: | ---: |
@@ -49,16 +51,19 @@ The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target w
 | Extension sources | 551 | 410 | 171 | 217 |
 | Ruby 3.4.3 standard library | 975 | 82,458 | 84,260 | 108,467 |
 
-A fix can expose more findings on a subsequent pass. On the standard library the rechecks matched all 20,608 remaining findings after `-a` and all 15,510 after `-A`. No corrected file differed in bytes or permissions.
+A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `65888d6`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
+
+A focused standard-library run with `--only Lint/UselessAssignment,Lint/UselessTimes` reported the same 14 findings in both tools. In safe mode Sweep kept three assignments in `lib/rdoc/markdown.rb` that RuboCop removed. A `break` may skip a later assignment and leave the first value in use. The [behavior test](REVIEW.md#a-valid-edit-can-still-break-a-program) demonstrates why the distinction matters. Under `-A` both tools corrected all 14 findings and produced identical files.
 
 The 3,153 files in the first three projects and the standard library also matched with `--enable-pending-cops` (115,589 findings) and `--preview` (83,306 findings). The separate [project index matrix](benchmarks/compatibility/index_matrix.rb) matched 61 of 61 cases using the optional Rubydex reference gem.
 
 ## Syntax, configuration and integrations
 
-The [parser results](benchmarks/results/2026-12-29-syntax.json) collect the `summary` objects from the four syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
+The [parser results](benchmarks/results/2026-12-29-syntax.json) collect the `summary` objects from the five syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
 
 - The [mutation matrix](benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
 - [Syntax checks](benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
+- The [assignment matrix](benchmarks/compatibility/assignment_matrix.rb) matched all 560 comparisons of 80 inputs on seven targets. It includes writes through call results, block receivers, signed literals, nested rest targets, low-precedence operators and interrupted edits. The native check also verifies that malformed inputs are marked incomplete.
 - The [version matrix](benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Sweep reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
 - The CLI comparison matched 71 scenarios. Separate checks matched 61 commands, 64 file discovery cases, 108 configuration cases, 58 directive cases, 40 preview cases and 31 TODO scenarios.
 - The [multibyte comparison](benchmarks/compatibility/multibyte_matrix.rb) matched 24 valid and 99 malformed files across 20 encodings and aliases. Both correction modes preserved the original encoding on 48 valid files, including 24 with data after `__END__`. Each withheld all writes when the batch also contained invalid files. The [round-trip check](benchmarks/compatibility/multibyte_roundtrip.rb) compared the decoded diff and corrected bytes for 1,335,511 reversible non-ASCII mappings against Ruby 3.4.3.
@@ -67,7 +72,7 @@ The [parser results](benchmarks/results/2026-12-29-syntax.json) collect the `sum
 
 ## Boundaries
 
-- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. For example, `Lint/UselessAssignment` does not run independently inside every interpolation. See the [review](REVIEW.md) for examples and suggested checks.
+- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. For example, `Lint/UselessAssignment` tracks writes in interpolations in their enclosing scope, but an interpolated literal used in a pattern or alias can force a fallback that misses those writes. See the [review](REVIEW.md) for examples and suggested checks.
 
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Sweep and uses RuboCop's location fields.
 - The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Sweep includes an explicit incomplete result for the file in all three modes. In four correction runs Sweep preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
@@ -90,6 +95,8 @@ Run the standalone, encoding and project checks from the same directory.
 ```sh
 export SWEEP_BIN="$PWD/sweep"
 ruby tests/cli.rb
+ruby tests/cache.rb
+ruby tests/safe_fixes.rb
 ruby tests/multibyte.rb
 ruby benchmarks/compatibility/encoding_tables.rb --check
 ruby benchmarks/compatibility/multibyte_tables.rb --check
@@ -110,6 +117,9 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   . "$HERE/_env.sh"
   bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb
   bundle exec ruby benchmarks/compatibility/multibyte_matrix.rb
+  bundle exec ruby benchmarks/compatibility/syntax_matrix.rb
+  bundle exec ruby benchmarks/compatibility/edit_matrix.rb
+  bundle exec ruby benchmarks/compatibility/assignment_matrix.rb
   bundle exec ruby benchmarks/compatibility/mutation_matrix.rb
   bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended
 )
