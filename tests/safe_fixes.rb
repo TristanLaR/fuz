@@ -1,0 +1,389 @@
+# frozen_string_literal: true
+
+# Behavior tests of the variable corrections. Every snippet is authored here,
+# deterministic, and executed before and after `check --fix`.
+require "fileutils"
+require "json"
+require "minitest/autorun"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+class SweepSafeFixesTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+  ASSIGNMENT = "Lint/UselessAssignment"
+  METHOD_ARGUMENT = "Lint/UnusedMethodArgument"
+  BLOCK_ARGUMENT = "Lint/UnusedBlockArgument"
+  CONFIG = "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n  SuggestExtensions: false\n"
+
+  # Both operands take a truthy and a falsy value, so each snippet runs every
+  # outcome of its branches.
+  CALLS = "[1, nil].product([2, nil]).each { |a, b| p sample(a, b) }\n"
+  MUST = "module T\n  def self.must(value) = value\nend\n"
+
+  def setup
+    @dir = File.realpath(Dir.mktmpdir("sweep-safe-fixes-"))
+    @path = File.join(@dir, "sample.rb")
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG)
+  end
+
+  def teardown
+    FileUtils.remove_entry(@dir)
+  end
+
+  def check(cop, *flags)
+    out, err, status = Open3.capture3(BINARY, "check", *flags, "--no-cache", "--format", "json",
+                                      "--only", cop, "sample.rb", chdir: @dir)
+    assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
+    JSON.parse(out).fetch("diagnostics")
+  end
+
+  def execute(source)
+    out, err, status = Open3.capture3(RbConfig.ruby, "--disable=gems", "-W0", "-", chdir: @dir, stdin_data: source)
+    status.success? ? out : "#{out}#{err.lines.first}"
+  end
+
+  # Behavior is compared before text, so a failure shows the damage first.
+  def assert_correction(cop, source, expected, output: nil)
+    original = execute(source)
+    refute_match(/Error/, original, "The snippet itself must run")
+    assert_equal output, original if output
+
+    File.binwrite(@path, source)
+    findings = check(cop)
+    check(cop, "--fix")
+    fixed = File.binread(@path).force_encoding(Encoding::UTF_8)
+    assert_equal original, execute(fixed), "The correction changed behavior:\n#{fixed}"
+    assert_equal expected, fixed
+    assert_equal source != expected, findings.any?, findings.inspect
+
+    check(cop, "--fix")
+    assert_equal expected.b, File.binread(@path), "A second correction must change nothing"
+    assert_empty check(cop)
+  end
+
+  def assert_untouched(cop, source, output: nil)
+    assert_correction(cop, source, source, output: output)
+  end
+
+  def sample(body)
+    "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
+  end
+
+  def assert_live(body, output: nil)
+    assert_untouched(ASSIGNMENT, sample(body), output: output)
+  end
+
+  def assert_dead(body, fixed)
+    assert_correction(ASSIGNMENT, sample(body), sample(fixed))
+  end
+
+  # Defines one test per snippet, so one unsafe form cannot hide another.
+  def self.live_assignments(group, bodies)
+    bodies.each { |name, body| define_method(:"test_#{group}_#{name}") { assert_live(body) } }
+  end
+
+  def test_multiline_or_keeps_the_first_assignment
+    assert_live("(v = a) ||\n  (v = b)\nv\n", output: "1\n1\n2\nnil\n")
+  end
+
+  def test_fallback_lookup_in_a_multiline_condition
+    assert_untouched(ASSIGNMENT, <<~'RUBY', output: "\"found 1\"\n\"found 2\"\n\"missing\"\n")
+      def pick(json, tag)
+        if (value = json[tag.to_s]) ||
+           (value = json[tag.to_sym])
+          return "found #{value}"
+        end
+        "missing"
+      end
+      p pick({ "x" => 1 }, :x), pick({ x: 2 }, :x), pick({}, :x)
+    RUBY
+  end
+
+  live_assignments :short_circuit, {
+    and: "(v = a) &&\n  (v = b)\nv\n",
+    word_or: "(v = a) or\n  (v = b)\nv\n",
+    same_line: "(v = a) || (v = b)\nv\n",
+    comments: "(v = a) || # first (v = 0)\n  # v = 0\n  (v = b)\nv\n",
+    line_continuation: "(v = a) \\\n  || (v = b)\nv\n",
+    nested: "((v = a) || (a.nil? &&\n  (v = b)))\nv\n",
+    negated: "!(v = a) ||\n  (v = b)\nv\n",
+    modifier: "p :found if (v = a) ||\n            (v = b)\nv\n",
+    ternary: "v = a\nb ?\n  (v = 3) :\n  nil\nv\n",
+    operator_assignment: "w = a\nv = 1\nw ||=\n  (v = b)\n[v, w]\n",
+    attribute_assignment: "h = Struct.new(:k).new(a)\nv = 1\nh.k ||=\n  (v = b)\n[v, h.k]\n",
+    index_assignment: "h = { k: a }\nv = 1\nh[:k] ||=\n  (v = b)\n[v, h]\n"
+  }
+
+  # The later write may be skipped without any logical operator.
+  live_assignments :skipped_write, {
+    rescue_modifier: "v = a\n(Integer(b); v = 3) rescue nil\nv\n",
+    grouped_while: "v = a\n(v = 2) while b && v != 2\nv\n",
+    grouped_until: "v = a\n(v = 2) until b.nil? || v == 2\nv\n",
+    pattern_test: "v = a\nb in Integer => v\nv\n",
+    nested_pattern_test: "v = a\n{ k: b } in { k: Integer => v }\nv\n",
+    lambda_default: "v = a\ng = ->(x = (v = 9)) { x }\nb ? g.call(1) : g.call\nv\n",
+    one_branch: "v = a\nif b\n  v = 1\nend\nv\n",
+    raised_error: "v = a\nbegin\n  Integer(b)\n  v = 3\nrescue TypeError\n  nil\nend\nv\n",
+    loop_break: "v = nil\nloop do\n  v = a\n  break if b\n\n  v = 5\n  break\nend\nv\n",
+    early_return: "v = a\nreturn v if b\n\nv = 2\nv\n"
+  }
+
+  def test_assigned_value_of_a_pattern_test
+    assert_live("x = b in Integer => v\n[a, x, v]\n")
+  end
+
+  def test_overwritten_operands_are_still_corrected
+    assert_dead("(v = a) ||\n  (v = b)\nv = 3\nv\n", "(a) ||\n  (b)\nv = 3\nv\n")
+  end
+
+  def test_unread_operands_are_still_corrected
+    assert_dead("(v = a) || # keep\n  (v = b)\nnil\n", "(a) || # keep\n  (b)\nnil\n")
+  end
+
+  def test_unconditional_overwrite_is_still_corrected
+    assert_dead("v = a\nv = b\nv\n", "a\nv = b\nv\n")
+  end
+
+  def test_only_the_dead_assignment_around_a_guarded_write_is_corrected
+    assert_dead("v = a\nw = b\nb && (v = 2)\nv\n", "v = a\nb\nb && (v = 2)\nv\n")
+  end
+
+  def test_overwrite_within_one_guarded_operand_is_still_corrected
+    assert_dead("b && begin\n  v = 1\n  v = a\nend\nv\n", "b && begin\n  1\n  v = a\nend\nv\n")
+  end
+
+  def test_correction_keeps_side_effects_in_order
+    assert_dead("v = [a, b].each { |i| p i }\np(:next)\n", "[a, b].each { |i| p i }\np(:next)\n")
+  end
+
+  def endless(definition, call)
+    body = definition.gsub(/^(?=.)/, "  ")
+    "#{MUST}class A\n  def self.name = \"Xa\"\n  def name = \"Xb\"\n\n#{body}end\np #{call}\n"
+  end
+
+  # An argument of the body call is not a parameter of the definition.
+  {
+    instance: ["def dev? = T.must(name).start_with?('X')\n", "A.new.dev?"],
+    singleton: ["def self.dev? = T.must(name).start_with?('X')\n", "A.dev?"],
+    singleton_class: ["class << self\n  def dev? = T.must(name).start_with?('X')\nend\n", "A.dev?"],
+    constant_receiver: ["def A.dev? = T.must(name).start_with?('X')\n", "A.dev?"],
+    multiline: ["def dev? =\n  T.must(name).start_with?('X')\n", "A.new.dev?"],
+    comment: ["def dev? = # why (name)\n  T.must(name).start_with?('X')\n", "A.new.dev?"],
+    empty_parentheses: ["def dev?() = T.must(name).start_with?('X')\n", "A.new.dev?"],
+    conditional: ["def dev = if T.must(name) then 1 else 2 end\n", "A.new.dev"],
+    grouped_receiver: ["def dev? = (name).start_with?('X')\n", "A.new.dev?"],
+    nested_calls: ["def dev = T.must(T.must(name))\n", "A.new.dev"],
+    interpolation: ["def dev = \"\#{T.must(name)}\"\n", "A.new.dev"],
+    used_parameter: ["def dev(tag) = T.must(name) + \"\#{[1].map { |i| \"\#{tag}\#{i}\" }.join}\"\n", "A.new.dev('t')"]
+  }.each do |name, (definition, call)|
+    define_method(:"test_endless_method_#{name}") do
+      assert_untouched(METHOD_ARGUMENT, endless(definition, call))
+    end
+  end
+
+  def test_endless_method_with_an_unused_parameter
+    before = "def ok?(status) = T.must(name).start_with?('X')\n"
+    after = "def ok?(_status) = T.must(name).start_with?('X')\n"
+    assert_correction(METHOD_ARGUMENT, endless(before, "A.new.ok?(1)"), endless(after, "A.new.ok?(1)"))
+  end
+
+  def test_singleton_endless_method_with_an_unused_parameter
+    before = "def self.ok?(status) =\n  T.must(name).start_with?('X')\n"
+    after = "def self.ok?(_status) =\n  T.must(name).start_with?('X')\n"
+    assert_correction(METHOD_ARGUMENT, endless(before, "A.ok?(1)"), endless(after, "A.ok?(1)"))
+  end
+
+  def test_unused_block_argument_in_interpolation
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: "total: 1, 3\n")
+      list = [[1, 2], [3, 4]]
+      puts "total: #{list.map { |a, b| a }.join(', ')}"
+    RUBY
+      list = [[1, 2], [3, 4]]
+      puts "total: #{list.map { |a, _b| a }.join(', ')}"
+    RUBY
+  end
+
+  def test_unused_block_argument_after_multibyte_text_and_escapes
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: "a\"é 1\n  é 2\n")
+      list = [[1, 2]]
+      puts "a\"é #{list.map { |a, b| a }.join("\"")}"
+      puts <<~TEXT.prepend("  ")
+        é #{list.map { |a, b| b }.join}
+      TEXT
+    RUBY
+      list = [[1, 2]]
+      puts "a\"é #{list.map { |a, _b| a }.join("\"")}"
+      puts <<~TEXT.prepend("  ")
+        é #{list.map { |_a, b| b }.join}
+      TEXT
+    RUBY
+  end
+
+  def test_unused_block_argument_in_symbol_regexp_and_word_list
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: ":q1\n/2/\n[\"1\"]\n")
+      list = [[1, 2]]
+      p :"q#{list.map { |a, b| a }.join}", /#{list.map { |a, b| b }.join}/, %W[#{list.map { |a, b| a }.join}]
+    RUBY
+      list = [[1, 2]]
+      p :"q#{list.map { |a, _b| a }.join}", /#{list.map { |_a, b| b }.join}/, %W[#{list.map { |a, _b| a }.join}]
+    RUBY
+  end
+
+  def test_block_argument_read_from_a_nested_interpolation
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "t: 12\n")
+      list = [[1, 2]]
+      puts "t: #{list.map { |a, b| "#{a}#{b}" }.join}"
+    RUBY
+  end
+
+  def test_block_argument_read_from_a_heredoc_opened_in_interpolation
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: "2\n")
+      list = [[1, 2]]
+      puts "#{list.map { |a, b| <<~TEXT }.join}"
+        #{b}
+      TEXT
+    RUBY
+      list = [[1, 2]]
+      puts "#{list.map { |_a, b| <<~TEXT }.join}"
+        #{b}
+      TEXT
+    RUBY
+  end
+
+  def test_nested_interpolations_correct_only_the_unused_arguments
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: "t: 12\n")
+      list = [[1, 2]]
+      puts "t: #{list.map { |a, b| "#{list.map { |c, d| "#{a}#{d}" }.join}" }.join}"
+    RUBY
+      list = [[1, 2]]
+      puts "t: #{list.map { |a, _b| "#{list.map { |_c, d| "#{a}#{d}" }.join}" }.join}"
+    RUBY
+  end
+
+  def test_outer_block_argument_read_inside_an_interpolated_block
+    assert_correction(BLOCK_ARGUMENT, <<~'RUBY', <<~'RUBY', output: "1\n")
+      [1].each { |o| puts "#{[2].map { |i| o }.join}" }
+    RUBY
+      [1].each { |o| puts "#{[2].map { |_i| o }.join}" }
+    RUBY
+  end
+
+  def test_interpolated_shorthand_uses_live_values
+    assert_untouched(ASSIGNMENT, <<~'RUBY', output: "1\n")
+      def fetch(value:) = value
+      value = 1
+      puts "#{fetch(value:)}"
+    RUBY
+    assert_untouched(METHOD_ARGUMENT, <<~'RUBY', output: "2\n")
+      def fetch(value:) = value
+      def sample(value)
+        "#{fetch(value:)}"
+      end
+      puts sample(2)
+    RUBY
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "3\n")
+      def fetch(value:) = value
+      puts "#{[3].map { |value| "#{fetch(value:)}" }.join}"
+    RUBY
+  end
+
+  def test_block_reads_previous_value_if_reassignment_raises
+    assert_untouched(ASSIGNMENT, <<~'RUBY', output: "fallback\n")
+      [1].each do
+        v = 'fallback'
+        v = raise('expected')
+      rescue RuntimeError
+        puts v
+      end
+    RUBY
+  end
+
+  def test_nested_interpolation_sees_binding_and_compound_reads
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "2\n")
+      puts "#{[2].map { |x| "#{binding.local_variable_get(:x)}" }.join}"
+    RUBY
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "4\n")
+      puts "#{[3].map { |x| "#{x += 1}" }.join}"
+    RUBY
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "4\n")
+      puts "#{[4].map { |x| <<~TEXT }.join}"
+        #{binding.local_variable_get(:x)}
+      TEXT
+    RUBY
+  end
+
+  def test_block_argument_read_through_a_binding_in_interpolation
+    assert_untouched(BLOCK_ARGUMENT, <<~'RUBY', output: "1\n")
+      [1].each { |o| puts "#{binding.local_variable_get(:o)}" }
+    RUBY
+  end
+
+  # RuboCop 1.93.0 applies these edits even in safe mode. Preserve the
+  # diagnostic and require an explicit request for unsafe correction.
+  def assert_unsafe_only(cop, source, expected)
+    assert_equal expected, execute(source)
+    File.write(@path, source)
+    findings = check(cop)
+    refute_empty findings
+    assert_equal [cop], findings.map { |d| d.fetch("code") }.uniq
+    2.times do
+      assert_equal findings, check(cop, "--fix")
+      assert_equal source, File.read(@path)
+      assert_equal expected, execute(File.read(@path))
+    end
+  end
+
+  def test_rename_would_capture_a_different_name
+    assert_unsafe_only(METHOD_ARGUMENT, "def _x = 2\ndef sample(x) = _x\np sample(1)\n", "2\n")
+    assert_unsafe_only(METHOD_ARGUMENT, "def sample(x, _x) = _x\np sample(1, 2)\n", "2\n")
+    assert_unsafe_only(METHOD_ARGUMENT, "def _x = 2\ndef sample(x, y = _x) = y\np sample(1)\n", "2\n")
+    assert_unsafe_only(BLOCK_ARGUMENT, "_x = 2\n[1].each { |x| p _x }\n", "2\n")
+    assert_unsafe_only(BLOCK_ARGUMENT, <<~'RUBY', "2\n")
+      _x = 2
+      puts "#{[1].map { |x| "#{"#{_x}"}" }.join}"
+    RUBY
+  end
+
+  def test_overwrite_can_be_skipped
+    ["a&.foo((v = 2))", "a&.k = (v = 2)", "defined?(v = 2)"].each do |guard|
+      assert_unsafe_only(ASSIGNMENT, "def f(a)\n  v = 1\n  #{guard}\n  v\nend\np f(nil)\n", "1\n")
+    end
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "[1, 2]\n")
+      def f(a)
+        case a
+        when (v = 1), (v = 2)
+          v
+        end
+      end
+      p [f(1), f(2)]
+    RUBY
+  end
+
+  def test_loop_control_can_skip_the_later_write
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "[1, 2]\n")
+      def f(b)
+        while true
+          v = 1
+          break if b
+          v = 2
+          break
+        end
+        v
+      end
+      p [f(true), f(false)]
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "1\n")
+      def f
+        i = 0
+        while (i += 1) < 2
+          v = 1
+          next if i.odd?
+          v = 2
+        end
+        v
+      end
+      p f
+    RUBY
+  end
+end
