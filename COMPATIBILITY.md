@@ -53,6 +53,8 @@ The 3,153 files in the first three projects and the standard library also matche
 
 ## Syntax, configuration and integrations
 
+The [parser results](benchmarks/results/2026-12-29-syntax.json) collect the `summary` objects from the four syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
+
 - The [mutation matrix](benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
 - [Syntax checks](benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
 - The [version matrix](benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Sweep reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
@@ -109,6 +111,10 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended
 )
 ```
+
+## Comparing the shared rule names
+
+In the [unfiltered comparison](benchmarks/results/2026-12-29-shared.json), Sweep and RuboCop produced the same 20,924 findings on 1,010 files with all 592 shared rule names enabled. NitroCop reported 20,237. Against RuboCop, 2,434 were missing and 1,747 were extra across 74 rules. This run exited 1 and recorded no timings. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) explains the separate three-way timing policy.
 
 ## Release timings
 
