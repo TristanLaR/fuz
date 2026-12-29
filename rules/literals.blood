@@ -1941,11 +1941,7 @@ priv fn literals_escape_delims(content: str, delims: LiteralsDelims) -> str {
 
 priv fn literals_fix_percent_content(value: str, escape: bool, delims: LiteralsDelims, symbol: bool) -> str {
     let content = if escape && symbol {
-        // Ruby inspects ASCII-only symbol names as US-ASCII.
-        let ascii = for i in 0..value.len() {
-            if value.byte(i) >= 128 { break false }
-        } else { true }
-        let quoted = literals_inspect_quoted(value, ascii)
+        let quoted = literals_inspect_quoted(value, literals_is_ascii(value))
         quoted[1..quoted.len() - 1].clone().replace("\\\"", "\"")
     } else if escape { literals_escape_string_interior(value) } else { value.clone() }
     literals_escape_delims(content, delims)
@@ -2286,6 +2282,7 @@ priv fn literals_symbol_plain_unquoted(value: str) -> bool {
             while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
             return i == value.len()
         }
+        if c == '-' { return value.len() == 3 && literals_is_ident_continue(value.byte(2)) }
         if i + 1 == value.len() {
             match c {
                 '!' | '"' | '$' | '&' | '\'' | '*' | '+' | ',' | '/' | ';' | ':' | '.'
@@ -2317,147 +2314,153 @@ priv fn literals_symbol_plain_unquoted(value: str) -> bool {
     false
 }
 
-priv fn literals_symbol_inspect(value: str) -> str {
-    if literals_symbol_plain_unquoted(value) { return ":$value" }
-    ":${literals_inspect_str(value)}"
-}
-
-priv fn literals_paren_is_call(source: str, toks: [LiteralsTok], paren_i: u64) -> Option<u64> {
-    let prev = literals_prev_significant(toks, paren_i)
-    if prev is .None { return .None }
-    let p = toks[prev ?? 0]
-    if p.kind != .Ident { return .None }
-    .Some(prev ?? 0)
-}
-
-priv fn literals_receiver_top_level(source: str, toks: [LiteralsTok], recv_i: u64) -> bool {
-    let prev = literals_prev_significant(toks, recv_i)
-    if prev is .None { return true }
-    let p = toks[prev ?? 0]
-    if p.kind != .Punct { return false }
-    let t = literals_tok_text(source, p)
-    if t == "::" {
-        let before = literals_prev_significant(toks, prev ?? 0)
-        if before is .None { return true }
-        let b = toks[before ?? 0]
-        if b.kind == .Ident || b.kind == .String || b.kind == .Number || b.kind == .Symbol
-            || b.kind == .Var {
-            return false
-        }
-        return true
+// Ruby inspects ASCII-only symbol names as US-ASCII.
+priv fn literals_is_ascii(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) >= 128 { return false }
     }
-    if t == "." || t == "&." { return false }
     true
 }
 
-priv fn literals_call_receiver(source: str, toks: [LiteralsTok], method_i: u64) -> Option<str> {
-    let prev = literals_prev_significant(toks, method_i)
-    if prev is .None { return .None }
-    let p = toks[prev ?? 0]
-    if p.kind != .Punct { return .None }
-    let t = literals_tok_text(source, p)
-    if t != "." && t != "&." && t != "::" { return .None }
-    let recv = literals_prev_significant(toks, prev ?? 0)
-    if recv is .None { return .None }
-    let r = toks[recv ?? 0]
-    if r.kind != .Ident && r.kind != .Keyword { return .None }
-    if !literals_receiver_top_level(source, toks, recv ?? 0) { return .None }
-    .Some(literals_tok_text(source, r))
+priv fn literals_symbol_inspect(value: str) -> str {
+    if literals_symbol_plain_unquoted(value) { return ":$value" }
+    ":${literals_inspect_quoted(value, literals_is_ascii(value))}"
 }
 
-priv fn literals_hash_receive_env(source: str, toks: [LiteralsTok], hash_i: u64,
-                                  depth_ancestors: u64) -> bool {
-    // Find the call whose argument list directly (depth 1) or through an array
-    // (depth 2) contains this hash literal.
-    let parent: Option<u64> = if literals_tok_is(source, toks[hash_i], "(") { .Some(hash_i) } else { literals_enclosing_open(source, toks, hash_i) }
-    if parent is .None { return false }
-    let pi = parent ?? 0
-    if literals_tok_is(source, toks[pi], "[") && depth_ancestors == 3 {
-        let up = literals_enclosing_open(source, toks, pi)
-        if up is .None { return false }
-        pi = up ?? 0
+// Hash parameters of these methods hold environment variables or replacement
+// text, so their string keys must stay strings. A pipeline takes them one
+// level deeper, inside each command.
+@derive(Copy, Eq)
+priv enum LiteralsStringKeyCall { None, Argument, NestedArgument }
+
+priv fn literals_string_key_call(ctx: RuleContext, call: sweep.mainspring.CallSite) -> LiteralsStringKeyCall {
+    if call.kind is .SafeSend || call.assignment.is_some() { return .None }
+    let method = ctx.selector(call)
+    if method == "gsub" || method == "gsub!" { return .Argument }
+    let receiver = ctx.receiver(call)
+    if receiver.starts_with("::") { receiver = receiver[2..receiver.len()] }
+    match method {
+        "spawn" | "system" => if receiver.is_empty() || receiver == "Kernel" { return .Argument },
+        "popen" => if receiver == "IO" { return .Argument },
+        "capture2" | "capture2e" | "capture3" | "popen2" | "popen2e" | "popen3" =>
+            if receiver == "Open3" { return .Argument },
+        "pipeline" | "pipeline_r" | "pipeline_rw" | "pipeline_start" | "pipeline_w" =>
+            if receiver == "Open3" { return .NestedArgument },
+        _ => {},
     }
-    if !literals_tok_is(source, toks[pi], "(") { return false }
-    let method_i = literals_paren_is_call(source, toks, pi)
-    if method_i is .None { return false }
-    let mi = method_i ?? 0
-    let method = literals_tok_text(source, toks[mi])
-    let recv = literals_call_receiver(source, toks, mi)
-    let receiver = recv ?? ""
-    let has_receiver = recv.is_some()
-    let direct = depth_ancestors == 2
-    if direct {
-        if has_receiver && receiver == "IO" && method == "popen" { return true }
-        if has_receiver && receiver == "Open3" && (method == "capture2" || method == "capture2e"
-            || method == "capture3" || method == "popen2" || method == "popen2e" || method == "popen3") {
-            return true
-        }
-        if (!has_receiver || receiver == "Kernel") && (method == "spawn" || method == "system") {
-            return true
-        }
-        if method == "gsub" || method == "gsub!" { return true }
+    .None
+}
+
+priv fn literals_add_operands(call: sweep.mainspring.CallSite, mut nodes: Set<sweep.mainspring.Span>) {
+    if call.receiver is .Some(receiver) { let _ = nodes.insert(receiver) }
+    for argument in call.arguments { let _ = nodes.insert(argument) }
+}
+
+// Add the direct operands of every expression in parents. Each pair of an
+// implicit hash has its own span, so it stands for the hash it belongs to.
+priv fn literals_add_children(ctx: RuleContext, parents: Set<sweep.mainspring.Span>,
+                              mut nodes: Set<sweep.mainspring.Span>) {
+    let syntax = ctx.syntax
+    for call in syntax.calls {
+        if parents.contains(call.expression()) && call.block.is_none() { literals_add_operands(call, mut nodes) }
     }
-    if has_receiver && receiver == "Open3" && (method == "pipeline" || method == "pipeline_r"
-        || method == "pipeline_rw" || method == "pipeline_start" || method == "pipeline_w") {
-        if depth_ancestors == 3 { return true }
+    for site in syntax.collections {
+        if site.hash || !parents.contains(site.span) { continue }
+        for element in site.elements { let _ = nodes.insert(element) }
+    }
+    for site in syntax.operators {
+        if !parents.contains(site.span) { continue }
+        let _ = nodes.insert(site.receiver)
+        if site.argument is .Some(argument) { let _ = nodes.insert(argument) }
+    }
+    for site in syntax.logical {
+        if !parents.contains(site.span) { continue }
+        let _ = nodes.insert(site.left)
+        let _ = nodes.insert(site.right)
+    }
+    for site in syntax.ternaries {
+        if !parents.contains(site.span) { continue }
+        let _ = nodes.insert(site.positive)
+        let _ = nodes.insert(site.negative)
+    }
+    for site in syntax.groupings {
+        if !parents.contains(site.span) { continue }
+        for statement in site.statements { let _ = nodes.insert(statement) }
+    }
+    for site in syntax.assignments {
+        if parents.contains(sweep.mainspring.Span { start: site.target.start, end: site.value.end }) {
+            let _ = nodes.insert(site.value)
+        }
+    }
+    for parent in parents.items_view() {
+        let first = syntax.token_at(parent.start)
+        if first >= syntax.tokens.len() || syntax.tokens[first].text != "*" { continue }
+        let operand = ctx.after(first)
+        if operand < syntax.tokens.len() {
+            let _ = nodes.insert(sweep.mainspring.Span { start: syntax.tokens[operand].span.start, end: parent.end })
+        }
+    }
+}
+
+// Pairs whose string keys are required by the call receiving their hash.
+priv fn literals_required_string_pairs(ctx: RuleContext) -> Set<sweep.mainspring.Span> {
+    let pairs: Set<sweep.mainspring.Span> = Set.new()
+    let commands: Set<sweep.mainspring.Span> = Set.new()
+    for call in ctx.syntax.calls {
+        match literals_string_key_call(ctx, call) {
+            .Argument => literals_add_operands(call, mut pairs),
+            .NestedArgument => literals_add_operands(call, mut commands),
+            .None => {},
+        }
+    }
+    if commands.len() > 0 { literals_add_children(ctx, commands, mut pairs) }
+    if pairs.len() == 0 { return pairs }
+    for site in ctx.syntax.collections {
+        if !site.hash || !pairs.contains(site.span) { continue }
+        for element in site.elements { let _ = pairs.insert(element) }
+    }
+    pairs
+}
+
+// A raw line break splits a literal into several string segments, so it is
+// not a plain string. An escaped break joins the lines, and a break right
+// before the closing delimiter still belongs to the first segment.
+priv fn literals_spans_segments(text: str) -> bool {
+    let joins = !text.starts_with("'") && !text.starts_with("%q")
+    let i: u64 = 0
+    while i + 2 < text.len() {
+        if text.byte(i) == '\\' && (joins || text.byte(i + 1) != '\n') {
+            i += 2
+            continue
+        }
+        if text.byte(i) == '\n' { return true }
+        i += 1
     }
     false
 }
 
-priv fn literals_symbol_key_content(source: str, lit: LiteralsLit) -> str {
-    if lit.kind == .Char {
-        return literals_decode_double_content(source, lit.body_start, lit.body_end)
-    }
-    literals_decode_literal(source, lit)
-}
-
-priv fn literals_check_string_hash_keys(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
-    let toks = scan.tokens
-    let hi: u64 = 0
-    while hi < toks.len() {
-        // A call can end in an implicit hash after positional arguments.
-        let implicit = literals_tok_is(ctx.source, toks[hi], "(")
-            && literals_paren_is_call(ctx.source, toks, hi).is_some()
-        if !implicit && !literals_tok_is(ctx.source, toks[hi], "{") {
-            hi += 1
-            continue
+priv fn literals_check_string_hash_keys(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let message = "Prefer symbols instead of strings as hash keys."
+    let required: Option<Set<sweep.mainspring.Span>> = .None
+    for key in ctx.syntax.keys {
+        let .Some(value) = key.expression else { continue }
+        let file = ctx.text(key.span) == "__FILE__"
+        if !file {
+            if !(key.kind is .String) { continue }
+            let .Some(index) = ctx.syntax.single_token(key.span) else { continue }
+            let token = ctx.syntax.tokens[index]
+            if token.binary || literals_spans_segments(token.text) { continue }
         }
-        let close_i = literals_matching_close(ctx.source, toks, hi)
-        if close_i >= toks.len() {
-            hi += 1
-            continue
+        if required.is_none() { required = .Some(literals_required_string_pairs(ctx)) }
+        if required is .Some(pairs) && pairs.contains(sweep.mainspring.Span { start: key.span.start, end: value.end }) { continue }
+        if file {
+            // The parser substitutes the file's path, which must not be
+            // written into the source as a symbol.
+            out.push(Diagnostic.new(LIT_STRING_HASH_KEYS, message, key.span.start, key.span.end))
+        } else {
+            out.push(Diagnostic.unsafe_fix(LIT_STRING_HASH_KEYS, message,
+                key.span.start, key.span.end, literals_symbol_inspect(key.value)))
         }
-        let elems = literals_array_elements(ctx.source, toks, hi, close_i)
-        for elem in elems {
-            let key_tok_i = elem.first
-            let arrow = literals_next_significant(toks, key_tok_i)
-            if arrow is .None { continue }
-            let a = toks[arrow ?? 0]
-            if !literals_tok_is(ctx.source, a, "=>") { continue }
-            let key_tok = toks[key_tok_i]
-            let lit_idx = key_tok.lit
-            if lit_idx == LITERALS_NONE { continue }
-            let lit = scan.literals[lit_idx]
-            if lit.kind == .Heredoc { continue }
-            if lit.kind != .String && lit.kind != .Char { continue }
-            if lit.kind == .String && lit.flags & LITERALS_F_INTERP != 0 { continue }
-            if lit.form == '"' && literals_decode_double_checked(ctx.source, lit.body_start, lit.body_end) is .None { continue }
-            // Skip receive-environments calls. A hash nested in an array adds
-            // one ancestor to the send.
-            let depth: u64 = 2
-            let parent = literals_enclosing_open(ctx.source, toks, hi)
-            if !implicit && parent is .Some(p) && literals_tok_is(ctx.source, toks[p], "[") {
-                depth = 3
-            }
-            if literals_hash_receive_env(ctx.source, toks, hi, depth) { continue }
-            let content = literals_symbol_key_content(ctx.source, lit)
-            if content.len() == 0 && lit.kind != .Char && key_tok.end - key_tok.start == 0 { continue }
-            let replacement = literals_symbol_inspect(content)
-            out.push(Diagnostic.unsafe_fix(LIT_STRING_HASH_KEYS,
-                "Prefer symbols instead of strings as hash keys.",
-                key_tok.start, key_tok.end, replacement))
-        }
-        hi += 1
     }
 }
 
@@ -3648,7 +3651,7 @@ priv fn check_literals(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         literals_check_symbol_array(ctx, scan, mut out)
     }
     if ctx.enabled(LIT_STRING_HASH_KEYS) {
-        literals_check_string_hash_keys(ctx, scan, mut out)
+        literals_check_string_hash_keys(ctx, mut out)
     }
     if ctx.enabled(LIT_NUMERIC_LITERALS) {
         literals_check_numeric_literals(ctx, scan, mut out)
