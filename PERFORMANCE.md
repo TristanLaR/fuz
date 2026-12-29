@@ -74,7 +74,22 @@ The [measurements](benchmarks/results/2026-12-29-mixed-positions.json) cover 1,0
 | One file edited | 162.67 / 168.46 | 474.13 / 479.45 | 3,223.86 / 3,786.21 |
 | Cache disabled | 2,876.25 / 3,205.12 | 2,609.86 / 3,648.33 | 41,496.01 / 42,084.85 |
 
-On the warm project Sweep reused all 1,046 results. On an edit it reused 1,045 and recomputed one. With caching disabled, the new build’s median was 10.2% slower even though it beat the earlier build in 16 of 24 rounds. The two distributions were uneven. The median of per-round differences favored the newer build by 294 ms. These statistics answer different questions, so the uncached result warrants a repeat.
+On the warm project Sweep reused all 1,046 results. On an edit it reused 1,045 and recomputed one. With caching disabled, the new build’s median was 10.2% slower even though it beat the earlier build in 16 of 24 rounds. The two distributions were uneven. The median of per-round differences favored the newer build by 294 ms. These statistics answer different questions, so we repeated the comparison.
+
+## Repeat on the mixed project
+
+A repeat checks the noisy cache-disabled comparison with the same two executables, source files and rule configuration. Each tool order occurs five times.
+
+The [measurements](benchmarks/results/2026-12-29-mixed-repeat.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
+
+| 30 rounds | Sweep | Earlier Sweep | RuboCop |
+| --- | ---: | ---: | ---: |
+| Empty cache | 3,033.28 / 3,512.46 | 3,508.73 / 5,073.10 | 20,463.65 / 22,589.05 |
+| Unchanged | 161.65 / 172.03 | 471.61 / 488.50 | 3,328.17 / 4,949.78 |
+| One file edited | 166.10 / 177.47 | 474.75 / 508.70 | 3,537.01 / 4,456.87 |
+| Cache disabled | 2,855.44 / 3,171.78 | 2,852.28 / 3,531.25 | 40,703.52 / 41,137.90 |
+
+The repeat put the two uncached medians within 3.2 ms of each other. Sweep finished first among the two builds in 23 of 30 paired rounds, with a median paired saving of 325 ms. The change in each build’s median varied between runs, so the data does not establish a stable uncached speedup for the position changes. The warm improvement held across both experiments.
 
 ## All core rules and nine extensions on the library project
 
