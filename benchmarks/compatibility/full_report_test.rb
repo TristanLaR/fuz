@@ -15,6 +15,15 @@ class FullReportTest < Minitest::Test
     assert_includes table, "| Empty cache | 2,043.58 / 2,658.74 | 17,777.04 / 23,705.81 |"
   end
 
+  def test_checks_revision_hashes_even_without_a_second_release
+    data = report("core-full")
+    data["sweep_outputs"] = (0..data["runs"] + 1).to_h { |i| [i.to_s, { "sha256" => i.to_s }] }
+    assert_includes FullReport.new(data).table, "20 rounds"
+    data["sweep_outputs"]["1"] = data["sweep_outputs"]["0"]
+    error = assert_raises(RuntimeError) { FullReport.new(data).table }
+    assert_match(/Repeated/, error.message)
+  end
+
   def reject_change(expected)
     data = report
     yield data

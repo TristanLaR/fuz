@@ -60,7 +60,7 @@ class FullReport
 
     digests = revisions.map { |r| r.fetch("diagnostic_sha256") }
     raise "Stale reference after edit" if digests.each_cons(2).any? { |a, b| a == b }
-    return unless @tools.include?("sweep_before")
+    return unless @tools.include?("sweep_before") || @data.key?("sweep_outputs")
 
     outputs = @data.fetch("sweep_outputs")
     hashes = [0, *expected].map { |revision| outputs.fetch(revision.to_s).fetch("sha256") }

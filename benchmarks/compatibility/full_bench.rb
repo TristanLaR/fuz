@@ -12,7 +12,7 @@ require "rubocop"
 
 class FullBench
   CASES = %w[empty_cache unchanged edit_one disabled_cache].freeze
-  MODES = %w[all plugins mixed default shared matched].freeze
+  MODES = %w[all plugins mixed default stdlib shared matched].freeze
 
   def initialize(root, mode, single: false, compare_sweep: false)
     @root = root
@@ -22,10 +22,23 @@ class FullBench
     @mode = mode
     @dir = File.join(root, "project")
     Dir.mkdir(@dir)
-    install_corpus(@dir, single: single)
+    if mode == "stdlib"
+      raise "The standard library requires multiple files" if single
+
+      require_relative "corpus"
+      RealCorpus.install_stdlib(@dir)
+    else
+      install_corpus(@dir, single: single)
+    end
     edit_probe(@dir, 0)
     @paths = Dir.glob("**/*.rb", base: @dir).sort
-    raise "Unexpected manifest" unless @paths.size == (single ? 1 : 1010)
+    if mode == "stdlib"
+      # Ruby distributions ship different sets of files. Record the exact
+      # manifest and its contents and never time a probe by itself.
+      raise "Empty standard library" unless @paths.size > 1
+    elsif @paths.size != (single ? 1 : 1010)
+      raise "Unexpected manifest"
+    end
     @commands = { rubocop: %w[bundle exec rubocop --no-server], sweep: [SWEEP, "check"] }
     @env = { "BUNDLE_GEMFILE" => GEMFILE, "RUBOCOP_OPTS" => nil, "RUBOCOP_CACHE_ROOT" => nil,
              "RUBOCOP_TARGET_RUBY_VERSION" => nil, "XDG_CACHE_HOME" => root }
@@ -50,12 +63,12 @@ class FullBench
     @core = RuboCop::Cop::Registry.global.names.uniq.sort
     raise "Expected 613 core cops" unless @core.size == 613
     @three_way = %w[shared matched].include?(mode)
+    @outputs = {} unless @three_way
     if compare_sweep
       raise "Select a RuboCop workload for --compare-sweep" if @three_way
 
       @base = File.realpath(ENV.fetch("BASE_SWEEP_BIN"))
       @commands[:sweep_before] = [@base, "check"]
-      @outputs = {}
     end
     return unless @three_way
 
@@ -129,9 +142,7 @@ class FullBench
     GC.start
     ms, raw, status = measure(env, @dir, args)
     rows = FullDiagnostics.validate(tool, raw, status, files)
-    if @base && tool != :rubocop
-      Measurement.check_output!(@outputs, revision, raw)
-    end
+    Measurement.check_output!(@outputs, revision, raw) if @outputs && tool != :rubocop
     [ms, rows]
   end
 
@@ -159,9 +170,16 @@ class FullBench
       raise "Cannot form a matching set" if remaining.empty? || remaining == @selected
       @selected = remaining
     end
+    bytes = lines = 0
+    sources = @paths.map do |path|
+      source = File.binread(File.join(@dir, path))
+      bytes += source.bytesize
+      lines += source.count("\n") + (source.empty? || source.end_with?("\n") ? 0 : 1)
+      [path, Digest::SHA256.hexdigest(source)]
+    end
     { match: @match, passes: passes, rules: rule_coverage, files: @paths.size,
-      findings: @gold.size, diagnostic_sha256: digest(@gold), manifest_sha256: digest(@paths),
-      source_sha256: digest(@paths.map { |path| [path, Digest::SHA256.file(File.join(@dir, path)).hexdigest] }),
+      bytes: bytes, lines: lines, findings: @gold.size, diagnostic_sha256: digest(@gold),
+      manifest_sha256: digest(@paths), source_sha256: digest(sources),
       absent_from_nitrocop: @three_way ? @core - @shared : nil,
       excluded_shared_rules: @three_way ? @shared - @selected : nil }.compact
   end
@@ -356,6 +374,9 @@ class FullBench
                validation_sha256: Digest::SHA256.file(File.join(__dir__, "full_diagnostics.rb")).hexdigest,
                scope: preflight, runs: 0 }
     report[:nitrocop_sha256] = Digest::SHA256.file(@native).hexdigest if @three_way
+    if @mode == "stdlib"
+      report[:stdlib_runner_sha256] = Digest::SHA256.file(File.join(__dir__, "corpus.rb")).hexdigest
+    end
     if @extra_paths
       report[:additional_files] = @extra_paths
       report[:target_rails] = "8.0"
@@ -388,11 +409,10 @@ class FullBench
       report[:result_cache_writes] = @writes.reject { |_, writes| writes.empty? }
       report[:load_averages] = @loads
     end
-    if @base
-      raise "Base Sweep binary changed" unless report[:base_sweep_sha256] == Digest::SHA256.file(@base).hexdigest
-
-      report[:sweep_outputs] = @outputs
+    if @base && report[:base_sweep_sha256] != Digest::SHA256.file(@base).hexdigest
+      raise "Base Sweep binary changed"
     end
+    report[:sweep_outputs] = @outputs if @outputs
     raise "Sweep binary changed" unless report[:sweep_sha256] == Digest::SHA256.file(SWEEP).hexdigest
     report.merge(finished_utc: Time.now.utc.iso8601)
   end

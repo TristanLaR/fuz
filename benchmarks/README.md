@@ -26,6 +26,7 @@ RUNS=20 ./benchmarks/compatibility/full_bench all > /tmp/sweep-all.json
 RUNS=20 ./benchmarks/compatibility/full_bench plugins > /tmp/sweep-plugins.json
 RUNS=20 ./benchmarks/compatibility/full_bench mixed > /tmp/sweep-mixed.json
 RUNS=20 ./benchmarks/compatibility/full_bench default > /tmp/sweep-default.json
+RUNS=20 ./benchmarks/compatibility/full_bench stdlib > /tmp/sweep-stdlib.json
 RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
 ```
 
@@ -35,9 +36,12 @@ RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
 | `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Sweep. |
 | `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
 | `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Sweep. |
+| `stdlib` | Apply the same default policy to a copy of the installed Ruby standard library and the edit probe. |
 | `cache` | Compare two Sweep releases on the original eight rules. Set `BASE_SWEEP_BIN` to the earlier executable. |
 
-The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
+The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed` or `stdlib`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
+
+The `stdlib` corpus uses the regular `.rb` files under the development Ruby’s `rubylibdir`. Distributions and patch releases can differ. For comparisons across machines, check the Ruby description, manifest, source and configuration hashes. The source count includes comments, blank lines, the probe and any final line without a newline. Bytes and physical lines are measured before the edit trials.
 
 The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability.
 
@@ -45,7 +49,7 @@ Each scenario has a conditioning round followed by rotating tool order. The wall
 
 ### Check an archived result
 
-Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed` or `default` run with at least 20 rounds. It works with or without `--compare-sweep`. It needs Ruby and the saved JSON only.
+Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed`, `stdlib` or `default` run with at least 20 rounds. It works with or without `--compare-sweep`. It needs Ruby and the saved JSON only.
 
 ```sh
 ruby benchmarks/compatibility/full_report.rb benchmarks/results/2026-12-29-core-single-positions.json
@@ -55,7 +59,7 @@ It prints the Markdown table with **median / p95 in milliseconds**. It recalcula
 
 ### Measuring a change to reporting
 
-Use `--compare-sweep` with `all`, `plugins`, `mixed` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Sweep JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.
+Use `--compare-sweep` with `all`, `plugins`, `mixed`, `stdlib` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Sweep JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.
 
 For the release before the position lookup changes, run the following in the repository root.
 
