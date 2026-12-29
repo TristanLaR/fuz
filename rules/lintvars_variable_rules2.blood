@@ -119,6 +119,15 @@ priv fn lintvars_similar_name(
     .None
 }
 
+// Keep the expression untouched in the multipart edit, even when it
+// contains nested source ranges that another cop will also correct.
+priv fn lintvars_wrap_value(msg: str, a: LintvarsAsgn, rhs: str, open: str, close: str) -> Diagnostic {
+    let d = Diagnostic.edit(LINTVARS_USELESS_ASSIGNMENT, msg, a.start, a.end, a.start, a.expr_end, "$open$rhs$close")
+    d.parts.push(Edit { start: a.start, end: a.expr_start, replacement: open.clone() })
+    d.parts.push(Edit { start: a.expr_end, end: a.expr_end, replacement: close.clone() })
+    d
+}
+
 priv fn lintvars_useless_assignment_diag(
     ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef],
     model: LintvarsModel, var_id: u64, ai: u64
@@ -170,20 +179,40 @@ priv fn lintvars_useless_assignment_diag(
     }
     // Simple assignment: remove `name = ` before the RHS.
     let rhs = lintvars_value_text(ctx, model, a)
-    if lintvars_wrap_command(ctx, scan, a, rhs) {
-        return Diagnostic.edit(code, msg, a.start, a.end, a.start, a.expr_end, "($rhs)")
-    }
-    if (lintvars_range_has_top_comma(tokens, scan, a.rhs_start_sig, a.rhs_end_sig)
-        || (a.rhs_start_sig < scan.sig.len() && tokens[scan.sig[a.rhs_start_sig]].text == "*"))
-        && a.rhs_start_sig < scan.sig.len()
-        && tokens[scan.sig[a.rhs_start_sig]].text != "[" {
-        let repl = "[$rhs]"
-        return Diagnostic.edit(code, msg, a.start, a.end, a.start, a.expr_end, repl)
-    }
+    if a.value_list { return lintvars_wrap_value(msg, a, rhs, "[", "]") }
+    if lintvars_wrap_command(ctx, scan, a, rhs) { return lintvars_wrap_value(msg, a, rhs, "(", ")") }
     if a.expr_start >= a.start {
         return Diagnostic.edit(code, msg, a.start, a.end, a.start, a.expr_start, "")
     }
     Diagnostic.new(code, msg, a.start, a.end)
+}
+
+// Once the outer unused assignment to a send or another local assignment
+// is reported, RuboCop ignores its descendants in that scope on this pass.
+// Keep nested argument, block and method scopes independent.
+priv fn lintvars_ignore_chain(ctx: RuleContext, model: LintvarsModel, ai: u64, mut ignored: Set<u64>) {
+    let a = model.assigns[ai]
+    if a.compound || a.masgn || a.exception_assign || a.for_assign || a.value_list { return }
+    if ai + 1 >= model.assigns.len() { return }
+    let child = model.assigns[ai + 1]
+    if child.start >= a.expr_end { return }
+    let value = sweep.mainspring.Span { start: a.expr_start, end: a.expr_end }
+    let chain = child.start == value.start && child.expr_end == value.end && !child.compound
+    if !chain && ctx.syntax.call_for(value) is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        chain = !(call.kind is .SafeSend) && call.block.is_none()
+    }
+    if !chain {
+        for op in ctx.syntax.operators {
+            if op.span == value { chain = true; break }
+        }
+    }
+    if !chain { return }
+    for i in ai + 1..model.assigns.len() {
+        let item = model.assigns[i]
+        if item.start >= value.end { break }
+        if item.scope == a.scope && item.start >= value.start { let _ = ignored.insert(item.sig) }
+    }
 }
 
 priv fn check_lintvars_useless_assignment(
@@ -344,14 +373,12 @@ priv fn check_lintvars_useless_assignment(
                 tokens, scan, model.refs, vi, a.sig,
             )
             if !used && !in_loop_cond {
-                if !a.compound && !a.masgn && !a.exception_assign && !a.for_assign {
-                    let child = a.rhs_start_sig
-                    if child < scan.sig.len() && tokens[scan.sig[child]].text == "-" { child += 1 }
-                    if child + 1 < scan.sig.len() && tokens[scan.sig[child + 1]].text == "=" {
-                        let _ = ignored.insert(child)
-                    }
-                }
+                lintvars_ignore_chain(ctx, model, ai, mut ignored)
                 let finding = lintvars_useless_assignment_diag(ctx, scan, defs, model, vi, ai)
+                if a.sequential {
+                    finding.edit = .None
+                    finding.parts = []
+                }
                 if bound != std.u64.MAX && last_read >= bound && finding.edit is .Some(edit)
                     && lintvars_can_skip_write(ctx, scan, a, model.assigns[indices[m - 1]]) {
                     let guarded = edit.clone()
