@@ -1,0 +1,176 @@
+namespace sweep.mainspring
+
+// After a bare name, a spaced '/', '%' or '<<' is an operator if the name
+// is a local and starts a literal argument if it is a method. Only the
+// parser knows, but it needs the tokens that the lexer is still producing.
+//
+// Each question parses up to the ambiguous token and stops there. The
+// bodies left open at that point are places to resume from, so the next
+// question replays only the unfinished statement of the innermost body
+// that is still open. The file itself is always the outermost candidate.
+priv struct LocalResolver {
+    version: RubyVersion
+    scopes: Vec<LocalScope>
+    locals: Vec<LocalBinding> = []
+    resume: Vec<ResumePoint>
+    known: KnownReads
+    // Malformed code can stop every parse at the same token. Retry only
+    // after the unread tail has doubled, so its total cost stays bounded.
+    stalled: Option<u64> = .None
+    retry_at: u64 = 0
+}
+
+// The start of the last statement in an open body.
+@derive(Copy)
+priv struct ResumePoint { scope: u64, start: u64 }
+
+priv fn local_resolver(length: u64, version: RubyVersion) -> LocalResolver {
+    let file = Span { start: 0, end: length }
+    LocalResolver {
+        version,
+        scopes: [LocalScope { kind: .File, span: file, parent: .None, names: Map.new() }],
+        resume: [ResumePoint { scope: 0, start: 0 }],
+        known: KnownReads { names: Set.new() },
+    }
+}
+
+// Ask the parser about the exact read, so a shadowed name or an explicit
+// receiver cannot turn an unterminated command literal into a valid
+// binary expression.
+priv fn local_before_literal(mut r: LocalResolver, mut tokens: Vec<Token>, at: u64) -> bool {
+    let index = previous_code(tokens, tokens.len()) ?? return false
+    if !(tokens[index].kind is .Identifier) { return false }
+    if known_read(mut r.known, tokens, index) { return true }
+    if tokens.len() < r.retry_at { return false }
+    tokens.push(Token { kind: .Eof, text: "", span: Span { start: at, end: at } })
+    let found = false
+    loop {
+        if replay(mut r, tokens, index) is .Some(answer) {
+            found = answer
+            r.stalled = .None
+            break
+        }
+        if r.resume.len() == 1 { break }
+        let _ = r.resume.pop() ?? break
+    }
+    let _ = tokens.try_pop()
+    if found { remember_read(mut r.known, tokens, index) }
+    found
+}
+
+// Parse from the innermost resume point to the temporary EOF. None means
+// the parser stopped before the name: the body has closed since the last
+// question, or its code is malformed.
+priv fn replay(mut r: LocalResolver, tokens: [Token], index: u64) -> Option<bool> {
+    let depth = r.resume.len() - 1
+    let point = r.resume[depth]
+    rewind(mut r, point.start)
+    let kept = r.locals.len()
+    let pos = token_lower_bound(tokens, point.start)
+    // Forwarding is checked again by the final parse. Here an anonymous
+    // argument must not hide the names after it.
+    let st = ParseState {
+        keys: [], statements: [], version: r.version, pos, last_end: point.start,
+        scope: point.scope, parameters: body_parameters(r, tokens, point.scope),
+        allow_splat: true, allow_kw_splat: true, allow_block_forward: true, allow_all_forward: true,
+        scopes: std.mem.take(mut r.scopes), locals: std.mem.take(mut r.locals),
+    }
+    let eof = tokens[tokens.len() - 1].span
+    // Any stray delimiter stops the replay, so 'end' also serves for
+    // bodies closed by '}' or ')'.
+    let closer = if depth == 0 { "" } else { "end" }
+    let kind = if depth == 0 { BodyKind.TopLevel } else { BodyKind.EndOnly }
+    // An open method or block normally fails at this temporary EOF.
+    // Reads before that point still belong to their original scopes.
+    let stop = try {
+        parse_body(tokens, mut st, closer, eof, kind)?
+        st.pos
+    } catch {
+        ParseIssue { .. } => st.pos,
+    }
+    r.scopes = std.mem.take(mut st.scopes)
+    r.locals = std.mem.take(mut st.locals)
+    let found = name_was_read(r, tokens[index], point, kept)
+    if !found && stop < index {
+        if depth == 0 { stall(mut r, tokens, stop) }
+        return .None
+    }
+    for i in 0..st.bodies.len() {
+        let body = st.bodies[i]
+        if i > 0 && body.closing != eof { continue }
+        let start = unfinished_statement(tokens, body) ?? continue
+        if i == 0 { r.resume[depth].start = start }
+        else { r.resume.push(ResumePoint { scope: body.scope, start }) }
+    }
+    .Some(found)
+}
+
+// Declarations are recorded in source order. Everything from this offset
+// on is about to be parsed again.
+priv fn rewind(mut r: LocalResolver, start: u64) {
+    while r.scopes.len() > 1 && r.scopes[r.scopes.len() - 1].span.start >= start {
+        let _ = r.scopes.pop() ?? break
+    }
+    while !r.locals.is_empty() && r.locals[r.locals.len() - 1].declaration.start >= start {
+        let local = r.locals.pop() ?? break
+        if local.scope < r.scopes.len() { let _ = r.scopes[local.scope].names.remove(local.name) }
+    }
+}
+
+// The name is the last code token, so its read can only follow the reads
+// recorded before this replay.
+priv fn name_was_read(r: LocalResolver, name: Token, point: ResumePoint, kept: u64) -> bool {
+    for id in kept..r.locals.len() {
+        if r.locals[id].name == name.text && read_since(r.locals[id], name.span, point.start) { return true }
+    }
+    let scope = point.scope
+    loop {
+        if r.scopes[scope].names.get_cloned(name.text) is .Some(id) {
+            return read_since(r.locals[id], name.span, point.start)
+        }
+        if !(r.scopes[scope].kind is .Block | .Lambda) { return false }
+        scope = r.scopes[scope].parent ?? return false
+    }
+    false
+}
+
+priv fn read_since(local: LocalBinding, span: Span, start: u64) -> bool {
+    let i = local.reads.len()
+    while i > 0 {
+        i -= 1
+        if local.reads[i] == span { return true }
+        if local.reads[i].start < start { return false }
+    }
+    false
+}
+
+// A statement that ends at the temporary EOF is not complete: the
+// ambiguous token still belongs to it.
+priv fn unfinished_statement(tokens: [Token], body: BodySite) -> Option<u64> {
+    if body.statements.is_empty() { return .None }
+    let last = body.statements[body.statements.len() - 1].span
+    let next = next_significant(tokens, token_lower_bound(tokens, last.end))
+    .Some(if tokens[next].kind is .Eof { last.start } else { last.end })
+}
+
+// A parameter list settles the question even if one of its defaults reads
+// 'it'. Otherwise the block's earlier statements choose the implicit form.
+priv fn body_parameters(r: LocalResolver, tokens: [Token], id: u64) -> Parameters {
+    let scope = r.scopes[id]
+    if !(scope.kind is .Block | .Lambda) { return .Outside }
+    let next = tokens[next_line_token(tokens, token_lower_bound(tokens, scope.span.start) + 1)].text
+    let explicit = if scope.kind is .Lambda { next != "{" && next != "do" } else { next == "|" || next == "||" }
+    if explicit { return .Explicit }
+    if scope.names.get_cloned("it") is .Some(local) && r.locals[local].kind is .Implicit { return .It }
+    if scope.numbered_parameters {
+        for name in ["_1", "_2", "_3", "_4", "_5", "_6", "_7", "_8", "_9"] {
+            if scope.names.contains(name) { return .Numbered }
+        }
+    }
+    .Implicit
+}
+
+priv fn stall(mut r: LocalResolver, tokens: [Token], pos: u64) {
+    if r.stalled == .Some(pos) { r.retry_at = tokens.len() + (tokens.len() - pos) }
+    r.stalled = .Some(pos)
+}
