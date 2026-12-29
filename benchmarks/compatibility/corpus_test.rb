@@ -18,6 +18,15 @@ Dir.mktmpdir do |root|
   raise unless Dir.children(File.join(mirror, "lib", "nested")) == ["one.rb"]
   raise unless RealCorpus.source(mirror, "lib/nested/one.rb") == ["puts 1  \n", 0o751]
 
+  File.chmod(0o451, file)
+  copy = File.join(root, "read-only-copy")
+  RealCorpus.install_stdlib(copy, library)
+  raise unless RealCorpus.prepare_corrections(copy, ["lib/nested/one.rb"]) == 1
+  raise unless RealCorpus.prepare_corrections(copy, ["lib/nested/one.rb"]).zero?
+  raise unless RealCorpus.source(copy, "lib/nested/one.rb").last == 0o651
+  raise unless File.stat(file).mode & 0o7777 == 0o451
+  File.chmod(0o751, file)
+
   # Stand in for Sweep with a second RuboCop invocation on the fixture only.
   driver = File.join(root, "driver")
   File.write(driver, "#!/bin/sh\nshift\necho \"$@\" >> \"$0.log\"\nexec bundle exec rubocop --no-server --no-parallel \"$@\"\n")

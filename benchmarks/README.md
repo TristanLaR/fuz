@@ -148,6 +148,18 @@ The corpus is built from the locked RuboCop and Rack gems’ Ruby library files 
 
 This is a narrow smoke benchmark. It does not establish full compatibility, end-range or message parity, correction quality, or Rails plugin support. The corpus is dominated by string-literal style findings.
 
+## Comparing edits on real Ruby sources
+
+The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy and compares reports, corrected bytes, permissions, and an independent recheck. Some Ruby installations distribute read-only files. The driver adds owner write access only to regular files in its temporary baseline before making the two copies. The report records how many permissions were adjusted in `prepared_writable`. No files under the Ruby installation are edited.
+
+```sh
+./benchmarks/compatibility/corpus --stdlib --autocorrect
+./benchmarks/compatibility/corpus --stdlib --autocorrect-all
+./benchmarks/compatibility/corpus --stdlib --only Lint/UselessAssignment,Lint/UselessTimes --autocorrect
+```
+
+A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../REVIEW.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../COMPATIBILITY.md#project-comparisons).
+
 ## As Sweep grows
 
 - On each performance-sensitive change, compare base and head on the same runner. Track median and p95 latency, peak process-tree memory, throughput and diagnostic deltas. This starter records timing and diagnostic checks only.

@@ -43,6 +43,21 @@ module RealCorpus
     raise "No Ruby standard library sources in #{source}" unless File.directory?(File.join(path, "lib"))
   end
 
+  # Homebrew can install Ruby sources as 0444. Give the owner write
+  # access on the temporary baseline before cloning it for both tools.
+  # Keep all other bits intact so changes to modes remain observable.
+  def prepare_corrections(dir, paths)
+    paths.count do |relative|
+      path = File.join(dir, relative)
+      stat = File.lstat(path)
+      raise "Expected a regular corpus file: #{relative}" unless stat.file?
+      next false if (stat.mode & 0o200).positive?
+
+      File.chmod((stat.mode & 0o7777) | 0o200, path)
+      true
+    end
+  end
+
   CONFIG = <<~YAML
     AllCops:
       TargetRubyVersion: 3.4
@@ -63,7 +78,17 @@ module RealCorpus
     raise RuntimeError, "Incomplete scan" if incomplete && !failures
     files = doc.fetch("files")
     paths = files.map { |f| f.fetch("path").delete_prefix("./") }.sort
-    raise RuntimeError, "Corpus paths differ" unless expected == paths
+    unless expected == paths
+      missing = expected - paths
+      extra = paths - expected
+      repeated = paths.tally.select { |_, count| count > 1 }.keys
+      details = { missing:, extra:, repeated: }.filter_map do |label, items|
+        "#{items.size} #{label} #{items.first(5).inspect}" if items.any?
+      end
+      tool = File.basename(argv.first)
+      raise RuntimeError, "Corpus paths differ for #{tool} in #{File.basename(dir)} (#{status.exitstatus}). " \
+                          "Expected #{expected.size}, received #{paths.size}. #{details.join(', ')} #{err[0, 240]}".strip
+    end
     summary = doc.fetch("summary")
     raise RuntimeError, "Incorrect file count" unless summary.fetch("inspected_file_count") == expected.length
     rows = files.flat_map do |file|
@@ -230,7 +255,8 @@ module RealCorpus
       result = if flags.empty?
                  compare(*commands.map { |cmd| run!(path, [*cmd, "."], paths) }, samples)
                else
-                 autocorrect(path, paths, commands, flags.first, samples, save)
+                 prepared = prepare_corrections(path, paths)
+                 autocorrect(path, paths, commands, flags.first, samples, save).merge(prepared_writable: prepared)
                end
       corpus, gems = if stdlib
                        ["stdlib", %w[rubocop]]
