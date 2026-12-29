@@ -57,3 +57,18 @@ The [raw samples](benchmarks/results/2026-12-29-core-full.json) cover 1,010 file
 | Cache disabled | 1,665.53 / 2,170.04 | 33,564.37 / 34,964.64 |
 
 RuboCop took 8.7 times as long from an empty cache and 7.5 times as long after a single edit. An independent Sweep trace found 1,010 hits unchanged and 1,009 after one edit. Every measured unchanged run replaced zero cache files and every one-edit run replaced one. RuboCop 1.93.0 uses its default parallel mode on cached projects and switches to serial execution with `--cache false`. That switch contributes to the difference between the last row and the first.
+
+## All nine extensions on a mixed project
+
+The same library files and probe are joined by [36 application files](benchmarks/compatibility/mixed_project.rb) under Rails, RSpec, Minitest and other conventional paths. The target Rails version is 8.0. This covers rules that only activate on particular paths, including Gemfiles and gemspecs.
+
+The [raw samples](benchmarks/results/2026-12-29-mixed.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 reported findings.
+
+| 20 rounds | Sweep | RuboCop |
+| --- | ---: | ---: |
+| Empty cache | 3,384.70 / 3,534.81 | 19,532.43 / 20,949.02 |
+| Unchanged | 466.02 / 473.70 | 3,689.92 / 3,866.52 |
+| One file edited | 471.26 / 599.78 | 3,730.65 / 4,095.97 |
+| Cache disabled | 2,260.68 / 3,273.61 | 40,635.70 / 40,930.05 |
+
+All 23,064 diagnostics matched. Sweep hit all 1,046 cached results on an unchanged scan. After editing the probe, it reused 1,045 and recomputed one. These numbers measure normal policy and path filtering. They do not imply that every enabled rule saw a violation.
