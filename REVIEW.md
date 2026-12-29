@@ -42,6 +42,30 @@ They exercise the successful first lookup, fallback and miss, side effects,
 explicit and implicit arguments, and endless definitions. Ruby is used
 only by the development tests. Sweep never executes the inspected program.
 
+A second example shows why Sweep sometimes keeps a RuboCop finding but
+withholds its fix under `-a`.
+
+```ruby
+def sample(stop)
+  while true
+    value = 1
+    break if stop
+    value = 2
+    break
+  end
+  value
+end
+
+p [sample(true), sample(false)]
+```
+
+RuboCop 1.93.0 removed the first assignment under `-a`. The output changed
+from `[1, 2]` to `[nil, 2]`. Sweep preserved the original program under
+`-a`, and its JSON marked the proposed edit unsafe. With `-A`, both tools
+applied the edit and changed the output. The [guard](rules/lintvars_edit_safety.blood)
+is conservative. It can also withhold an edit when a `break` skips the
+only subsequent read. A control-flow analysis could distinguish those cases.
+
 **Next safety test.** Each time a fix moves or removes an expression, test
 each branch with a side effect and a local that shadows a method. Assert
 both the observable result and the final source. Reparse, convergence

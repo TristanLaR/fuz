@@ -362,6 +362,20 @@ class SweepSafeFixesTest < Minitest::Test
       assert_equal source, File.read(@path)
       assert_equal expected, execute(File.read(@path))
     end
+
+    # The RuboCop-compatible entry point must keep the same safety decision.
+    out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
+                                      "--only", cop, "sample.rb", chdir: @dir)
+    assert_equal 1, status.exitstatus, "#{out}\n#{err}"
+    offenses = JSON.parse(out).fetch("files").first.fetch("offenses")
+    assert_equal findings.size, offenses.size
+    offenses.each do |offense|
+      assert_equal cop, offense.fetch("cop_name")
+      refute offense.fetch("corrected")
+      refute offense.dig("correction", "safe") if offense.key?("correction")
+    end
+    assert_equal source, File.read(@path)
+    assert_equal expected, execute(File.read(@path))
   end
 
   def test_rename_would_capture_a_different_name
