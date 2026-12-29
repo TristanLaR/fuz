@@ -135,49 +135,34 @@ priv struct alignment_IndentBase {
     kind: u64 // 0 start_of_line, 1 left_brace, 2 after_left_paren, 3 parent_hash_key
 }
 
-priv fn alignment_parent_pair_key_col(ctx: RuleContext, model: alignment_Model,
-                                       child_open_sig: u64, child_close_sig: u64) -> u64 {
-    let child_open_line = model.sig[child_open_sig].line
+// Record the key column of each value that opens on its key's line, when the
+// next pair starts on a later line. The first hash to claim a value keeps it.
+priv fn alignment_add_parent_keys(model: alignment_Model, pairs: [alignment_Pair], mut keys: Map<u64, u64>) {
+    for k in 0..pairs.len() {
+        if k + 1 == pairs.len() { break }
+        let p = pairs[k]
+        if p.kwsplat || p.val_start >= model.sig.len() || keys.contains(p.val_start) { continue }
+        if model.sig[p.key_end - 1].end_line != model.sig[p.val_start].line { continue }
+        if alignment_pair_last_line(model, p) < model.sig[pairs[k + 1].start_sig].line {
+            let _ = keys.insert(p.val_start, model.sig[p.start_sig].col)
+        }
+    }
+}
+
+priv fn alignment_parent_pair_keys(ctx: RuleContext, model: alignment_Model,
+                                   calls: [alignment_Call]) -> Map<u64, u64> {
+    let keys: Map<u64, u64> = Map.new()
     for b in 1..model.blocks.len() {
         if !(model.blocks[b].kind is .HashBrace) { continue }
         let h = alignment_hash_from_block(ctx, model, b)
-        for k in 0..h.pairs.len() {
-            let p = h.pairs[k]
-            if p.kwsplat || p.val_start != child_open_sig { continue }
-            let key_last_line = model.sig[p.key_end - 1].end_line
-            if key_last_line != child_open_line { continue }
-            if k + 1 < h.pairs.len() {
-                let next = h.pairs[k + 1]
-                let pair_last = alignment_pair_last_line(model, p)
-                let next_first = model.sig[next.start_sig].line
-                let _ = child_close_sig
-                if pair_last < next_first {
-                    return model.sig[p.start_sig].col
-                }
-            }
-        }
+        alignment_add_parent_keys(model, h.pairs, mut keys)
     }
     // Implicit hash arguments of method calls also have named pairs.
-    let calls = alignment_all_calls(ctx, model)
     for call in calls {
         if call.implicit_start == alignment_none() { continue }
-        let pairs = alignment_call_implicit_pairs(ctx, model, call)
-        for k in 0..pairs.len() {
-            let p = pairs[k]
-            if p.kwsplat || p.val_start != child_open_sig { continue }
-            let key_last_line = model.sig[p.key_end - 1].end_line
-            if key_last_line != child_open_line { continue }
-            if k + 1 < pairs.len() {
-                let next = pairs[k + 1]
-                let pair_last = alignment_pair_last_line(model, p)
-                let next_first = model.sig[next.start_sig].line
-                if pair_last < next_first {
-                    return model.sig[p.start_sig].col
-                }
-            }
-        }
+        alignment_add_parent_keys(model, alignment_call_implicit_pairs(ctx, model, call), mut keys)
     }
-    alignment_none()
+    keys
 }
 
 // A send between the parenthesis and the literal ends RuboCop's search for
@@ -205,7 +190,7 @@ priv fn alignment_inside_send(ctx: RuleContext, model: alignment_Model, left_par
     false
 }
 
-priv fn alignment_element_indent_base(ctx: RuleContext, model: alignment_Model,
+priv fn alignment_element_indent_base(ctx: RuleContext, model: alignment_Model, parent_keys: Map<u64, u64>,
                                        style: str, brace_alignment_style: str,
                                        brace_open_sig: u64, child_block: u64,
                                        left_paren_sig: u64) -> alignment_IndentBase {
@@ -218,7 +203,7 @@ priv fn alignment_element_indent_base(ctx: RuleContext, model: alignment_Model,
     let close = if child_block == alignment_none() { brace_open_sig }
         else { model.blocks[child_block].close_sig }
     let next = alignment_next_code(model, close + 1)
-    let suffix = if next < model.sig.len() { alignment_text(ctx, model, next) } else { "" }
+    let suffix: view str = if next < model.sig.len() { alignment_text(ctx, model, next) } else { "" }
     let receiver = match suffix {
         "." | "::" => true,
         "[" | "+" | "-" | "*" | "/" | "%" | "**" | "==" | "!=" | "===" | "=~" | "!~"
@@ -226,8 +211,7 @@ priv fn alignment_element_indent_base(ctx: RuleContext, model: alignment_Model,
         _ => false,
     }
     if child_block != alignment_none() && !receiver && suffix != "&." {
-        let col = alignment_parent_pair_key_col(ctx, model, brace_open_sig, close)
-        if col != alignment_none() {
+        if parent_keys.get_cloned(brace_open_sig) is .Some(col) {
             return alignment_IndentBase { col: col, kind: 3 }
         }
     }
@@ -251,22 +235,15 @@ priv fn alignment_element_indent_base(ctx: RuleContext, model: alignment_Model,
 
 priv fn alignment_enclosing_call_paren_same_line(ctx: RuleContext, model: alignment_Model,
                                                   open_sig: u64) -> u64 {
-    let tok = model.sig[open_sig]
-    let best = alignment_none()
-    let best_open: u64 = 0
-    for b in 1..model.blocks.len() {
-        if !(model.blocks[b].kind is .Paren) { continue }
-        if !alignment_paren_is_call(ctx, model, b) { continue }
-        let bo = model.blocks[b].open_sig
-        let bc = model.blocks[b].close_sig
-        if bo < open_sig && open_sig < bc {
-            if model.sig[bo].line == tok.line && (best == alignment_none() || bo > best_open) {
-                best = bo
-                best_open = bo
-            }
-        }
+    // The innermost match opens last, so walk back over this line only.
+    let line = model.sig[open_sig].line
+    let b = alignment_block_before(model, open_sig)
+    while b > 0 && model.sig[model.blocks[b].open_sig].line == line {
+        if model.blocks[b].kind is .Paren && open_sig < model.blocks[b].close_sig
+            && alignment_paren_is_call(ctx, model, b) { return model.blocks[b].open_sig }
+        b -= 1
     }
-    best
+    alignment_none()
 }
 
 // ---------- FirstArrayElementIndentation ----------
@@ -290,7 +267,7 @@ priv fn alignment_array_right_msg(kind: u64) -> str {
 }
 
 priv fn check_alignment_first_array_element(ctx: RuleContext, model: alignment_Model,
-                                             mut out: Vec<Diagnostic>) {
+                                             calls: alignment_Calls, mut out: Vec<Diagnostic>) {
     if !ctx.enabled("Layout/FirstArrayElementIndentation") { return }
     let style = ctx.option("Layout/FirstArrayElementIndentation", "EnforcedStyle",
         "special_inside_parentheses")
@@ -306,7 +283,7 @@ priv fn check_alignment_first_array_element(ctx: RuleContext, model: alignment_M
         let words = alignment_percent_words(ctx, tok.span, dynamic)
         if !words.is_empty() && alignment_line_of(model.starts, words[0].start) == token.line { continue }
         let lp = alignment_enclosing_call_paren_same_line(ctx, model, i)
-        let base = alignment_element_indent_base(ctx, model, style, "align_brackets", i, alignment_none(), lp)
+        let base = alignment_element_indent_base(ctx, model, calls.parent_keys, style, "align_brackets", i, alignment_none(), lp)
         for closing in [false, true] {
             if !closing && words.is_empty() { continue }
             let span = if closing { sweep.mainspring.Span { start: token.end - 1, end: token.end } } else { words[0] }
@@ -339,7 +316,7 @@ priv fn check_alignment_first_array_element(ctx: RuleContext, model: alignment_M
             let first = items[0]
             let ft = model.sig[first.start_sig]
             if ft.line == left.line { continue }
-            let base = alignment_element_indent_base(ctx, model, style, "align_brackets",
+            let base = alignment_element_indent_base(ctx, model, calls.parent_keys, style, "align_brackets",
                 open_sig, b, lp)
             let expected = base.col + width
             let actual = ft.col
@@ -357,7 +334,7 @@ priv fn check_alignment_first_array_element(ctx: RuleContext, model: alignment_M
         // Right bracket, only when first on its line.
         let right = model.sig[close]
         if alignment_begins_line(ctx.source, model.starts, right.start) {
-            let base = alignment_element_indent_base(ctx, model, style, "align_brackets",
+            let base = alignment_element_indent_base(ctx, model, calls.parent_keys, style, "align_brackets",
                 open_sig, b, lp)
             if base.col != right.col {
                 let msg = alignment_array_right_msg(base.kind)
@@ -398,7 +375,7 @@ priv fn alignment_hash_style_has_separator(ctx: RuleContext, hash_rocket: bool) 
 }
 
 priv fn check_alignment_first_hash_element(ctx: RuleContext, model: alignment_Model,
-                                            mut out: Vec<Diagnostic>) {
+                                            calls: alignment_Calls, mut out: Vec<Diagnostic>) {
     if !ctx.enabled("Layout/FirstHashElementIndentation") { return }
     let style = ctx.option("Layout/FirstHashElementIndentation", "EnforcedStyle",
         "special_inside_parentheses")
@@ -437,7 +414,7 @@ priv fn check_alignment_first_hash_element(ctx: RuleContext, model: alignment_Mo
                         offset = max_len - first_key_len
                     }
                 }
-                let base = alignment_element_indent_base(ctx, model, style, "align_braces",
+                let base = alignment_element_indent_base(ctx, model, calls.parent_keys, style, "align_braces",
                     open_sig, b, lp)
                 let expected = base.col + width + offset
                 let actual = fp_tok.col
@@ -461,7 +438,7 @@ priv fn check_alignment_first_hash_element(ctx: RuleContext, model: alignment_Mo
         }
         let right = model.sig[close]
         if alignment_begins_line(ctx.source, model.starts, right.start) {
-            let base = alignment_element_indent_base(ctx, model, style, "align_braces",
+            let base = alignment_element_indent_base(ctx, model, calls.parent_keys, style, "align_braces",
                 open_sig, b, lp)
             if base.col != right.col {
                 let msg = alignment_hash_right_msg(base.kind)
@@ -541,7 +518,7 @@ priv fn alignment_collapse_right_paren_offense(ctx: RuleContext, model: alignmen
 }
 
 priv fn check_alignment_closing_parenthesis(ctx: RuleContext, model: alignment_Model,
-                                             mut out: Vec<Diagnostic>) {
+                                             calls: alignment_Calls, mut out: Vec<Diagnostic>) {
     if !ctx.enabled("Layout/ClosingParenthesisIndentation") { return }
     let width = alignment_width_option(ctx, "Layout/ClosingParenthesisIndentation")
     // RuboCop visits interpolation bodies as grouping nodes. Their closing
@@ -575,7 +552,8 @@ priv fn check_alignment_closing_parenthesis(ctx: RuleContext, model: alignment_M
         out.push(alignment_shift(ctx, model, move d, close, close + 1, alignment_i64_delta(expected, right)))
     }
     // Method calls with arguments.
-    for call in alignment_all_paren_calls(ctx, model) {
+    for ci in 0..calls.paren_count {
+        let call = calls.all[ci]
         if call.close_sig >= model.sig.len() { continue }
         let args = alignment_call_args(ctx, model, call)
         // Elements as RuboCop sees node.arguments (implicit hash is one arg

@@ -1,0 +1,155 @@
+namespace sweep
+
+priv fn alignment_shared_rows(source: str, codes: Vec<str>) -> Vec<str> {
+    let ctx = rule_test_context(source, codes)
+    let out: Vec<Diagnostic> = []
+    check_alignment(ctx, mut out)
+    let rows: Vec<str> = []
+    for d in out {
+        let row = "${d.code}|${d.message}|${d.start}|${d.end}"
+        if d.edit is .Some(e) { row.push("|${e.start}|${e.end}|${e.replacement}") }
+        for part in d.parts { row.push("|${part.start}|${part.end}|${part.replacement}") }
+        rows.push(row)
+    }
+    rows.sort()
+    rows
+}
+
+priv fn alignment_shared_sources() -> Vec<str> {
+    [
+        // Parenthesized, command and nested command calls.
+        "foo(1,\n  2)\nbar 1,\n  2\nouter(inner 1,\n  2)\nvalue = make 1,\n  2\n",
+        "wrap(\n      build(\n  1,\n    2\n  )\n)\nrun first(\n1\n), 2\n",
+        // Parent keys from braces, call arguments and a trailing block pass.
+        "foo(a: {\n  b: 1\n},\n    c: [\n  2\n],\n    d: 3, &blk)\nx = { k: {\n  v: 1\n  },\n      z: 2 }\n",
+        // Statements in every kind of segment, with a bare access modifier.
+        "class Foo\n  private\n   def bar(a,\n    b)\n      if a\n     go 1,\n   2\n    else\n        stop\n      end\n   end\nend\n",
+        // Endless definitions share their last token with an inner block.
+        "def one = foo(1,\n  2)\ndef two = [\n    1,\n  2\n]\nitems.map do |x|\n    x\n   y\nend\n",
+        // Interpolated calls use their own model.
+        "text = \"é #{foo(1,\n  bar(2,\n 3))} #{[1,\n 2]}\"\n",
+        "foo(<<~ONE, <<~TWO\n  a\nONE\n  b\nTWO\n)\nbaz(1,\n  2)\n",
+        "a = b &&\n c ||\n   d\nfoo\n .bar(1,\n   2)\n     .baz { |x| x }\n",
+    ]
+}
+
+test "alignment rules report the same together as alone" {
+    for source in alignment_shared_sources() {
+        let alone: Vec<str> = []
+        for code in alignment_rules() {
+            for row in alignment_shared_rows(source, [code.clone()]) { alone.push(row.clone()) }
+        }
+        alone.sort()
+        let together = alignment_shared_rows(source, alignment_rules())
+        assert !together.is_empty()
+        assert std.text.join(together, "\n") == std.text.join(alone, "\n")
+    }
+}
+
+test "alignment token positions match a direct search" {
+    for source in [
+        "a = 1\nfoo(b)\n", "é = 'ü'; ok\n  日本 = \"x\ny é\" + z\n", "a\r\n  b\r\n\r\nc", "\n\n  a",
+        "﻿é = 1\n  b\n", "x = <<~A\n  é\nA\ny\n", "",
+    ] {
+        let columns: Vec<u64> = [0, 7]
+        for column in columns {
+            let ctx = rule_test_context(source, [])
+            ctx.fragment_column = column
+            let starts = alignment_line_starts(source)
+            for t in alignment_build_sig(ctx, starts) {
+                let line = alignment_line_of(starts, t.start)
+                let end_line = alignment_line_of(starts, if t.end > t.start { t.end - 1 } else { t.start })
+                assert t.line == line
+                assert t.end_line == end_line
+                let prefix = if line == 1 { column } else { 0 }
+                let end_prefix = if end_line == 1 { column } else { 0 }
+                assert t.col == alignment_col(source, starts, t.start) + prefix
+                assert t.end_col == alignment_col(source, starts, t.end) + end_prefix
+            }
+        }
+    }
+}
+
+test "alignment block lookups match a scan of every block" {
+    let sources = alignment_shared_sources()
+    sources.push("def a = b(c { d })\ndef e = [f]\ng")
+    sources.push("foo(\n  [1, { a: 2\n")
+    sources.push("a\nb\n")
+    for source in sources {
+        let model = alignment_build_model(rule_test_context(source, []))
+        for i in 0..(model.sig.len() + 1) {
+            let opening = alignment_none()
+            let closing = alignment_none()
+            let containing: u64 = 0
+            for b in 1..model.blocks.len() {
+                let open = model.blocks[b].open_sig
+                let close = model.blocks[b].close_sig
+                if open == i { opening = b }
+                if close == i && closing == alignment_none() { closing = b }
+                if open < i && i < close { containing = b }
+            }
+            assert alignment_block_opening_at(model, i) == opening
+            assert alignment_block_closing_at(model, i) == closing
+            assert alignment_block_containing(model, i) == containing
+        }
+        assert alignment_block_opening_at(model, alignment_none()) == alignment_none()
+        assert alignment_block_closing_at(model, alignment_none()) == alignment_none()
+    }
+}
+
+test "alignment statement index matches splitting each segment" {
+    for source in alignment_shared_sources() {
+        let ctx = rule_test_context(source, [])
+        let direct = alignment_build_model(ctx)
+        let indexed = alignment_build_model(ctx)
+        alignment_index_statements(ctx, mut indexed)
+        for b in 0..direct.blocks.len() {
+            for s in 0..direct.blocks[b].segments.len() {
+                let expected = alignment_segment_statements(ctx, direct, b, s)
+                let found = alignment_segment_statements(ctx, indexed, b, s)
+                assert found.len() == expected.len()
+                for i in 0..found.len() {
+                    assert found[i].start_sig == expected[i].start_sig
+                    assert found[i].end_sig == expected[i].end_sig
+                }
+            }
+        }
+    }
+}
+
+test "alignment derives only the calls that the selected rules read" {
+    let source = "foo(1, { a: [2] })\nbar 3\n"
+    for code in ["Layout/InitialIndentation", "Layout/FirstHashElementIndentation", "Layout/FirstArrayElementIndentation"] {
+        let ctx = rule_test_context(source, [code.clone()])
+        let calls = alignment_document_calls(ctx, alignment_build_model(ctx))
+        assert calls.all.is_empty()
+    }
+    let parens = rule_test_context(source, ["Layout/ClosingParenthesisIndentation"])
+    let closing = alignment_document_calls(parens, alignment_build_model(parens))
+    assert closing.all.len() == 1 && closing.paren_count == 1
+    let args = rule_test_context(source, ["Layout/ArgumentAlignment"])
+    let found = alignment_document_calls(args, alignment_build_model(args))
+    assert found.all.len() == 2 && found.paren_count == 1
+    assert found.parent_keys.len() == 0
+}
+
+test "alignment parent keys need a later pair on another line" {
+    let ctx = rule_test_context("foo(a: {\n  b: 1\n},\n  c: {\n  d: 2\n}, e: 3)\n", ["Layout/FirstHashElementIndentation"])
+    let model = alignment_build_model(ctx)
+    let calls = alignment_document_calls(ctx, model)
+    let found: Vec<u64> = []
+    for b in 1..model.blocks.len() {
+        let open = model.blocks[b].open_sig
+        if model.blocks[b].kind is .HashBrace && calls.parent_keys.contains(open) { found.push(model.sig[open].line) }
+    }
+    assert found.len() == 1
+    assert found[0] == 1
+}
+
+test "alignment indexes statements only for several rules" {
+    for code in ["Layout/IndentationWidth", "Layout/IndentationConsistency", "Layout/ArgumentAlignment"] {
+        assert !alignment_shares_statements(rule_test_context("a", [code.clone()]))
+    }
+    assert !alignment_shares_statements(rule_test_context("a", ["Layout/ArgumentAlignment", "Layout/FirstArgumentIndentation"]))
+    assert alignment_shares_statements(rule_test_context("a", ["Layout/IndentationWidth", "Layout/IndentationConsistency"]))
+}

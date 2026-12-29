@@ -60,6 +60,14 @@ priv struct alignment_Model {
     // Start of the call that owns each block, keyed by the block's opener.
     // A do block belongs to the whole command, including earlier arguments.
     block_calls: Map<u64, u64>
+    // Block opened and closed by each signature token.
+    opening: Vec<u64>
+    closing: Vec<u64>
+    // Statements of every segment, in block order, when several rules read
+    // them. Entry k of statement_starts begins the k-th segment's statements.
+    statements: Vec<alignment_Stmt> = []
+    segment_starts: Vec<u64> = []
+    statement_starts: Vec<u64> = []
 }
 
 priv fn alignment_none() -> u64 { std.u64.MAX }
@@ -234,19 +242,54 @@ priv fn alignment_assignment_op(text: str) -> bool {
 
 // ---------- signature token list ----------
 
+// Line and character column of an offset, carried from token to token.
+priv struct alignment_Cursor {
+    pos: u64 = 0
+    line: u64 = 1
+    col: u64 = 0
+}
+
+priv fn alignment_advance(source: str, starts: [u64], mut cursor: alignment_Cursor, target: u64) {
+    if target < cursor.pos {
+        cursor.line = alignment_line_of(starts, target)
+        cursor.col = alignment_col(source, starts, target)
+        cursor.pos = target
+        return
+    }
+    if cursor.line < starts.len() && starts[cursor.line] <= target {
+        while cursor.line < starts.len() && starts[cursor.line] <= target { cursor.line += 1 }
+        cursor.pos = starts[cursor.line - 1]
+        cursor.col = 0
+    }
+    if cursor.line == 1 && cursor.pos < 3 {
+        // A leading byte order mark has no column.
+        cursor.col = alignment_col(source, starts, target)
+    } else {
+        let i = cursor.pos
+        while i < target && i < source.len() {
+            if (source.byte(i) & 0xC0) != 0x80 { cursor.col += 1 }
+            i += 1
+        }
+    }
+    cursor.pos = target
+}
+
 priv fn alignment_build_sig(ctx: RuleContext, starts: [u64]) -> Vec<alignment_Tok> {
     let out: Vec<alignment_Tok> = []
     let tokens = ctx.syntax.tokens
+    let cursor = alignment_Cursor {}
     for i in 0..tokens.len() {
         let kind = tokens[i].kind
         if kind is .Whitespace | .Comment | .Data | .Other | .Eof { continue }
         let s = tokens[i].span.start
         let e = tokens[i].span.end
-        let line = alignment_line_of(starts, s)
-        let col = alignment_col(ctx.source, starts, s) + if line == 1 { ctx.fragment_column } else { 0 }
-        let last = if e > s { e - 1 } else { s }
-        let end_line = alignment_line_of(starts, last)
-        let end_col = alignment_col(ctx.source, starts, e) + if end_line == 1 { ctx.fragment_column } else { 0 }
+        alignment_advance(ctx.source, starts, mut cursor, s)
+        let line = cursor.line
+        let col = cursor.col + if line == 1 { ctx.fragment_column } else { 0 }
+        alignment_advance(ctx.source, starts, mut cursor, e)
+        // A token that ends with a newline still ends on the line before it.
+        let end_line = if e > s && starts[cursor.line - 1] == e { cursor.line - 1 } else { cursor.line }
+        let end_col = cursor.col + if end_line == 1 { ctx.fragment_column } else { 0 }
         out.push(alignment_Tok {
             tok: i, kind: kind, start: s, end: e, line: line, col: col,
             end_line: end_line, end_col: end_col,
@@ -256,10 +299,10 @@ priv fn alignment_build_sig(ctx: RuleContext, starts: [u64]) -> Vec<alignment_To
 }
 
 // Low-level helpers over a raw signature slice.
-priv fn alignment_text_at(ctx: RuleContext, sig: [alignment_Tok], i: u64) -> str {
+priv fn alignment_text_at(ctx: RuleContext, sig: [alignment_Tok], i: u64) -> view str {
     if i >= sig.len() { return "" }
     let t = sig[i]
-    ctx.source[t.start..t.end].clone()
+    ctx.source[t.start..t.end]
 }
 
 priv fn alignment_is_at(ctx: RuleContext, sig: [alignment_Tok], i: u64, text: str) -> bool {
@@ -412,7 +455,7 @@ priv fn alignment_after_block_params_at(ctx: RuleContext, sig: [alignment_Tok], 
 }
 
 // Model-level wrappers.
-priv fn alignment_text(ctx: RuleContext, model: alignment_Model, si: u64) -> str {
+priv fn alignment_text(ctx: RuleContext, model: alignment_Model, si: u64) -> view str {
     alignment_text_at(ctx, model.sig, si)
 }
 
@@ -841,20 +884,54 @@ priv fn alignment_build_model(ctx: RuleContext) -> alignment_Model {
     for call in ctx.syntax.calls {
         if call.block is .Some(block) { block_calls.insert(block.start, call.span.start) }
     }
-    alignment_Model { starts, sig, blocks, protected_lines, block_calls }
+    let opening: Vec<u64> = []
+    let closing: Vec<u64> = []
+    // Unclosed blocks end one past the last token.
+    for _ in 0..sig.len() + 1 {
+        opening.push(alignment_none())
+        closing.push(alignment_none())
+    }
+    for b in 1..blocks.len() {
+        opening[blocks[b].open_sig] = b
+        // The outermost block wins when several end at the same token.
+        let close = blocks[b].close_sig
+        if closing[close] == alignment_none() { closing[close] = b }
+    }
+    alignment_Model { starts, sig, blocks, protected_lines, block_calls, opening, closing }
+}
+
+// One statement-based rule splits only the segments it needs. Index all
+// segments once when several rules would split them again.
+priv fn alignment_shares_statements(ctx: RuleContext) -> bool {
+    let readers: u64 = 0
+    if ctx.enabled("Layout/IndentationConsistency") { readers += 1 }
+    if ctx.enabled("Layout/IndentationWidth") { readers += 1 }
+    if ctx.enabled("Layout/ArgumentAlignment") || ctx.enabled("Layout/FirstArgumentIndentation") { readers += 1 }
+    readers > 1
+}
+
+priv fn alignment_index_statements(ctx: RuleContext, mut model: alignment_Model) {
+    let statements: Vec<alignment_Stmt> = []
+    let segment_starts: Vec<u64> = []
+    let statement_starts: Vec<u64> = []
+    for b in 0..model.blocks.len() {
+        segment_starts.push(statement_starts.len())
+        for s in 0..model.blocks[b].segments.len() {
+            statement_starts.push(statements.len())
+            let seg = model.blocks[b].segments[s]
+            for st in alignment_statements(ctx, model, seg.body_start, seg.body_end, b) { statements.push(st) }
+        }
+    }
+    statement_starts.push(statements.len())
+    model.statements = move statements
+    model.segment_starts = move segment_starts
+    model.statement_starts = move statement_starts
 }
 
 // ---------- block lookup and statement splitting ----------
 
 priv fn alignment_block_opening_at(model: alignment_Model, i: u64) -> u64 {
-    let lo: u64 = 1
-    let hi: u64 = model.blocks.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let open = model.blocks[mid].open_sig
-        if open < i { lo = mid + 1 } else if open > i { hi = mid } else { return mid }
-    }
-    alignment_none()
+    if i < model.opening.len() { model.opening[i] } else { alignment_none() }
 }
 
 // First signature token at or after a source offset.
@@ -931,6 +1008,10 @@ priv fn alignment_statements(ctx: RuleContext, model: alignment_Model,
 
 priv fn alignment_block_statements(ctx: RuleContext, model: alignment_Model,
                                    block: u64, seg: u64) -> Vec<alignment_Stmt> {
+    if !model.segment_starts.is_empty() {
+        let k = model.segment_starts[block] + seg
+        return model.statements[model.statement_starts[k]..model.statement_starts[k + 1]].to_vec()
+    }
     let s = model.blocks[block].segments[seg]
     alignment_statements(ctx, model, s.body_start, s.body_end, block)
 }
@@ -1410,20 +1491,26 @@ priv fn alignment_first_word(span_text: str) -> str {
 }
 
 priv fn alignment_block_closing_at(model: alignment_Model, i: u64) -> u64 {
-    for b in 1..model.blocks.len() {
-        if model.blocks[b].close_sig == i { return b }
-    }
-    alignment_none()
+    if i < model.closing.len() { model.closing[i] } else { alignment_none() }
 }
 
-priv fn alignment_block_containing(model: alignment_Model, i: u64) -> u64 {
-    let best: u64 = 0
-    for b in 1..model.blocks.len() {
-        if model.blocks[b].open_sig < i && i < model.blocks[b].close_sig {
-            if best == 0 || model.blocks[b].open_sig > model.blocks[best].open_sig { best = b }
-        }
+// Last block opened before a token, or the root. Blocks are in source order.
+priv fn alignment_block_before(model: alignment_Model, i: u64) -> u64 {
+    let lo: u64 = 1
+    let hi: u64 = model.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if model.blocks[mid].open_sig < i { lo = mid + 1 } else { hi = mid }
     }
-    best
+    lo - 1
+}
+
+// Any block around the token was still open when the last one before it
+// opened, so the innermost match is that block or one of its ancestors.
+priv fn alignment_block_containing(model: alignment_Model, i: u64) -> u64 {
+    let b = alignment_block_before(model, i)
+    while b != 0 && model.blocks[b].close_sig <= i { b = model.blocks[b].parent }
+    b
 }
 
 // Atom start: for a closing delimiter belonging to `container`, return the

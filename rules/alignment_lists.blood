@@ -13,6 +13,15 @@ priv struct alignment_Call {
     implicit_end: u64
 }
 
+// Call lists derived once per source and read by several rules.
+priv struct alignment_Calls {
+    // Parenthesized calls, followed by commands.
+    all: Vec<alignment_Call> = []
+    paren_count: u64 = 0
+    // Column of the key that owns a literal, by the literal's opener.
+    parent_keys: Map<u64, u64>
+}
+
 // Ruby groups consecutive keyword arguments into one implicit hash.
 // A final block pass (&blk or &) is an argument in its own right.
 priv fn alignment_keyword_range(ctx: RuleContext, model: alignment_Model,
@@ -430,21 +439,70 @@ priv fn alignment_is_send(ctx: RuleContext, model: alignment_Model, call: alignm
     prev != alignment_none() && (alignment_is(ctx, model, prev, ".") || alignment_is(ctx, model, prev, "&."))
 }
 
+priv fn alignment_check_call_arguments(ctx: RuleContext, model: alignment_Model, call: alignment_Call,
+                                       fixed: bool, width: u64, mut out: Vec<Diagnostic>) {
+    // Only sends have an argument alignment callback. A nested command
+    // owns the comma-separated arguments following its selector.
+    if !alignment_is_send(ctx, model, call) { return }
+    let args = alignment_call_args(ctx, model, call)
+    // Keyword splats are aligned by Layout/HashAlignment.
+    let implicit_pairs = alignment_call_implicit_pairs(ctx, model, call).filter { p => !p.kwsplat }
+    let first_is_hash = if call.implicit_start == 0 && call.items.len() > 0 { true }
+        else if alignment_call_first_is_braced_hash(ctx, model, call) { true }
+        else { false }
+    let pairs_count = if call.implicit_start == 0 { implicit_pairs.len() }
+        else if alignment_call_first_is_braced_hash(ctx, model, call) {
+            alignment_braced_hash_pair_count(ctx, model, call.items[0])
+        } else { 0 }
+    let multiple = args.len() >= 2 || (first_is_hash && pairs_count >= 2)
+    if !multiple { return }
+    let items: Vec<alignment_Item> = []
+    let hash_last = call.implicit_start != alignment_none() && call.implicit_end == call.items.len()
+    if fixed && hash_last {
+        for k in 0..call.implicit_start { items.push(call.items[k]) }
+        if !alignment_hash_styles_include_separator(ctx) {
+            for pair in implicit_pairs {
+                items.push(alignment_Item { start_sig: pair.start_sig, end_sig: pair.end_sig })
+            }
+        }
+    } else if !fixed && call.implicit_start == 0 {
+        for pair in implicit_pairs {
+            items.push(alignment_Item { start_sig: pair.start_sig, end_sig: pair.end_sig })
+        }
+    } else { items = move args }
+    if items.is_empty() || (items.len() < 2 && !fixed) { return }
+    let base_col: u64 = if fixed {
+        let lineno = if call.selector_sig != alignment_none() {
+            model.sig[call.selector_sig].line
+        } else { model.sig[call.open_sig].line }
+        alignment_line_indent_at(ctx, model, lineno) + width
+    } else {
+        alignment_item_column(ctx, model, model.sig[items[0].start_sig].start)
+    }
+    let msg = if fixed {
+        "Use one level of indentation for arguments following the first line of a multi-line method call."
+    } else {
+        "Align the arguments of a method call if they span more than one line."
+    }
+    alignment_check_item_alignment(ctx, model, items, base_col,
+        "Layout/ArgumentAlignment", msg, mut out)
+}
+
 priv fn check_alignment_argument_alignment(ctx: RuleContext, model: alignment_Model,
-                                            mut out: Vec<Diagnostic>) {
+                                            calls: alignment_Calls, mut out: Vec<Diagnostic>) {
     if !ctx.enabled("Layout/ArgumentAlignment") { return }
     let style = ctx.option("Layout/ArgumentAlignment", "EnforcedStyle", "with_first_argument")
     let fixed = style == "with_fixed_indentation"
     let width = alignment_width_option(ctx, "Layout/ArgumentAlignment")
     let incompatible = !fixed && alignment_hash_styles_include_separator(ctx)
     if incompatible { return }
-    let calls = alignment_all_calls(ctx, model)
     // A command can also start on the right of an assignment, a logical
     // operator or a postfix condition.
+    let nested: Vec<alignment_Call> = []
     let modifiers = ctx.syntax.modifier_offsets()
     for i in 0..model.sig.len() {
-        if !(alignment_is(ctx, model, i, "and") || alignment_is(ctx, model, i, "or")
-            || alignment_assignment_op(alignment_text(ctx, model, i))
+        let text = alignment_text(ctx, model, i)
+        if !(text == "and" || text == "or" || alignment_assignment_op(text)
             || modifiers.contains(model.sig[i].start)) { continue }
         let start = alignment_next_code(model, i + 1)
         if start >= model.sig.len() { continue }
@@ -463,61 +521,16 @@ priv fn check_alignment_argument_alignment(ctx: RuleContext, model: alignment_Mo
         }
         if start >= end { continue }
         let stmt = alignment_Stmt { start_sig: start, end_sig: end }
-        if alignment_command_call_from_stmt(ctx, model, container, stmt) is .Some(c) { calls.push(c) }
+        if alignment_command_call_from_stmt(ctx, model, container, stmt) is .Some(c) { nested.push(c) }
     }
     for b in 1..model.blocks.len() {
         if model.blocks[b].kind is .Bracket && !alignment_bracket_is_array(ctx, model, b) {
-            if alignment_call_from_paren(ctx, model, b) is .Some(call) { calls.push(call) }
+            if alignment_call_from_paren(ctx, model, b) is .Some(call) { nested.push(call) }
         }
     }
     let first_finding = out.len()
-    for call in calls {
-        // Only sends have an argument alignment callback. A nested command
-        // owns the comma-separated arguments following its selector.
-        if !alignment_is_send(ctx, model, call) { continue }
-        let args = alignment_call_args(ctx, model, call)
-        // Keyword splats are aligned by Layout/HashAlignment.
-        let implicit_pairs = alignment_call_implicit_pairs(ctx, model, call).filter { p => !p.kwsplat }
-        let first_is_hash = if call.implicit_start == 0 && call.items.len() > 0 { true }
-            else if alignment_call_first_is_braced_hash(ctx, model, call) { true }
-            else { false }
-        let pairs_count = if call.implicit_start == 0 { implicit_pairs.len() }
-            else if alignment_call_first_is_braced_hash(ctx, model, call) {
-                alignment_braced_hash_pair_count(ctx, model, call.items[0])
-            } else { 0 }
-        let multiple = args.len() >= 2 || (first_is_hash && pairs_count >= 2)
-        if !multiple { continue }
-        let items: Vec<alignment_Item> = []
-        let hash_last = call.implicit_start != alignment_none() && call.implicit_end == call.items.len()
-        if fixed && hash_last {
-            for k in 0..call.implicit_start { items.push(call.items[k]) }
-            if !alignment_hash_styles_include_separator(ctx) {
-                for pair in implicit_pairs {
-                    items.push(alignment_Item { start_sig: pair.start_sig, end_sig: pair.end_sig })
-                }
-            }
-        } else if !fixed && call.implicit_start == 0 {
-            for pair in implicit_pairs {
-                items.push(alignment_Item { start_sig: pair.start_sig, end_sig: pair.end_sig })
-            }
-        } else { items = move args }
-        if items.is_empty() || (items.len() < 2 && !fixed) { continue }
-        let base_col: u64 = if fixed {
-            let lineno = if call.selector_sig != alignment_none() {
-                model.sig[call.selector_sig].line
-            } else { model.sig[call.open_sig].line }
-            alignment_line_indent_at(ctx, model, lineno) + width
-        } else {
-            alignment_item_column(ctx, model, model.sig[items[0].start_sig].start)
-        }
-        let msg = if fixed {
-            "Use one level of indentation for arguments following the first line of a multi-line method call."
-        } else {
-            "Align the arguments of a method call if they span more than one line."
-        }
-        alignment_check_item_alignment(ctx, model, items, base_col,
-            "Layout/ArgumentAlignment", msg, mut out)
-    }
+    for call in calls.all { alignment_check_call_arguments(ctx, model, call, fixed, width, mut out) }
+    for call in nested { alignment_check_call_arguments(ctx, model, call, fixed, width, mut out) }
     // A containing argument moves its entire subtree. Defer nested edits
     // until the next pass, regardless of command/parenthesis traversal order.
     for i in first_finding..out.len() {
@@ -536,12 +549,10 @@ priv fn check_alignment_argument_alignment(ctx: RuleContext, model: alignment_Mo
 priv fn alignment_def_param_paren(ctx: RuleContext, model: alignment_Model,
                                    def_block: u64) -> u64 {
     let seg0 = model.blocks[def_block].segments[0]
-    for b in 1..model.blocks.len() {
-        if model.blocks[b].parent != def_block { continue }
-        if !(model.blocks[b].kind is .Paren) { continue }
-        if model.blocks[b].open_sig < seg0.body_start {
-            return b
-        }
+    // Blocks in the header follow the definition directly.
+    for b in def_block..model.blocks.len() {
+        if model.blocks[b].open_sig >= seg0.body_start { break }
+        if model.blocks[b].parent == def_block && model.blocks[b].kind is .Paren { return b }
     }
     alignment_none()
 }
@@ -673,13 +684,12 @@ priv fn alignment_call_span_end(model: alignment_Model, call: alignment_Call) ->
 }
 
 priv fn alignment_call_enclosing_index(ctx: RuleContext, model: alignment_Model,
-                                        calls: Vec<alignment_Call>, ci: u64) -> u64 {
-    let call = calls[ci]
+                                        calls: [alignment_Call], call: alignment_Call) -> u64 {
     let start = model.sig[call.expr_start_sig].start
     let inner_end = alignment_call_span_end(model, call)
     for oi in 0..calls.len() {
-        if oi == ci { continue }
         let outer = calls[oi]
+        // This also skips the call itself.
         if outer.expr_start_sig == call.expr_start_sig
             && outer.open_sig == call.open_sig && outer.paren == call.paren {
             continue
@@ -701,17 +711,17 @@ priv fn alignment_call_enclosing_index(ctx: RuleContext, model: alignment_Model,
 }
 
 priv fn alignment_call_special_inner(ctx: RuleContext, model: alignment_Model,
-                                      calls: Vec<alignment_Call>, ci: u64) -> bool {
+                                      calls: [alignment_Call], nested: [alignment_Call],
+                                      call: alignment_Call) -> bool {
     let style = ctx.option("Layout/FirstArgumentIndentation", "EnforcedStyle",
         "special_for_inner_method_call_in_parentheses")
     if style == "consistent" { return false }
     if style == "consistent_relative_to_receiver" { return true }
-    let oi = alignment_call_enclosing_index(ctx, model, calls, ci)
-    if oi == alignment_none() { return false }
-    if style == "special_for_inner_method_call_in_parentheses" && !calls[oi].paren {
-        return false
-    }
-    true
+    let parens_only = style == "special_for_inner_method_call_in_parentheses"
+    let oi = alignment_call_enclosing_index(ctx, model, calls, call)
+    if oi != alignment_none() { return !parens_only || calls[oi].paren }
+    // Calls nested in an argument list are always commands.
+    !parens_only && alignment_call_enclosing_index(ctx, model, nested, call) != alignment_none()
 }
 
 // A splat wraps the call, so its operator starts the receiver range.
@@ -734,24 +744,28 @@ priv fn alignment_call_base_range_text(ctx: RuleContext, model: alignment_Model,
 }
 
 priv fn check_alignment_first_argument_indentation(ctx: RuleContext, model: alignment_Model,
-                                                    first_indent: Option<u64>,
+                                                    calls: alignment_Calls, first_indent: Option<u64>,
                                                     mut out: Vec<Diagnostic>) {
     if !ctx.enabled("Layout/FirstArgumentIndentation") { return }
     let width = alignment_width_option(ctx, "Layout/FirstArgumentIndentation")
     let arg_style = ctx.option("Layout/ArgumentAlignment", "EnforcedStyle", "with_first_argument")
-    let fixed_align = arg_style == "with_fixed_indentation"
-    let all_calls = alignment_all_calls(ctx, model)
-    for outer in alignment_all_paren_calls(ctx, model) {
+    // Layout/FirstMethodArgumentLineBreak defaults to disabled, so
+    // FirstArgumentIndentation yields to fixed ArgumentAlignment.
+    if arg_style == "with_fixed_indentation" { return }
+    let nested: Vec<alignment_Call> = []
+    for oi in 0..calls.paren_count {
+        let outer = calls.all[oi]
         for item in outer.items {
             let stmt = alignment_Stmt { start_sig: item.start_sig, end_sig: item.end_sig }
             if alignment_command_call_from_stmt(ctx, model, outer.container, stmt) is .Some(inner) {
-                all_calls.push(inner)
+                nested.push(inner)
             }
         }
     }
     let prior_spans: Vec<sweep.mainspring.Span> = []
-    for ci in 0..all_calls.len() {
-        let call = all_calls[ci]
+    let shared = calls.all.len()
+    for ci in 0..shared + nested.len() {
+        let call: view alignment_Call = if ci < shared { calls.all[ci] } else { nested[ci - shared] }
         let first_arg = alignment_call_first_argument(ctx, model, call)
         if first_arg is .None { continue }
         let arg = first_arg ?? alignment_Item { start_sig: 0, end_sig: 0 }
@@ -759,13 +773,7 @@ priv fn check_alignment_first_argument_indentation(ctx: RuleContext, model: alig
         let arg_tok = model.sig[arg.start_sig]
         if call_tok.line == arg_tok.line { continue }
         if !alignment_begins_line(ctx.source, model.starts, arg_tok.start) { continue }
-        // Fixed-indentation compatibility.
-        if fixed_align {
-            // Layout/FirstMethodArgumentLineBreak defaults to disabled, so
-            // FirstArgumentIndentation yields to fixed ArgumentAlignment.
-            continue
-        }
-        let special = alignment_call_special_inner(ctx, model, all_calls, ci)
+        let special = alignment_call_special_inner(ctx, model, calls.all, nested, call)
         let base_indent: u64 = if special {
             // column_of(base_range)
             let a = alignment_call_base_start(ctx, model, call)
@@ -784,11 +792,11 @@ priv fn check_alignment_first_argument_indentation(ctx: RuleContext, model: alig
         let actual = alignment_display_col(ctx.source, model.starts, arg_tok.start)
         if actual == indent { continue }
         let span = alignment_item_source_span(model, arg)
-        let nested = false
+        let covered = false
         for prior in prior_spans {
-            if prior.start <= span.start && span.end <= prior.end { nested = true }
+            if prior.start <= span.start && span.end <= prior.end { covered = true }
         }
-        if nested {
+        if covered {
             out.push(Diagnostic.new("Layout/FirstArgumentIndentation",
                 "Bad indentation of the first argument.", span.start, span.end))
             prior_spans.push(span)
@@ -975,31 +983,50 @@ priv fn alignment_command_call_from_stmt(ctx: RuleContext, model: alignment_Mode
     })
 }
 
-priv fn alignment_all_command_calls(ctx: RuleContext, model: alignment_Model) -> Vec<alignment_Call> {
-    let out: Vec<alignment_Call> = []
-    // Root.
-    let root_stmts = alignment_statements(ctx, model, 0, model.sig.len(), 0)
-    for st in root_stmts {
-        if alignment_command_call_from_stmt(ctx, model, 0, st) is .Some(c) { out.push(c) }
-    }
-    for b in 1..model.blocks.len() {
+priv fn alignment_add_command_calls(ctx: RuleContext, model: alignment_Model,
+                                    mut out: Vec<alignment_Call>) {
+    for b in 0..model.blocks.len() {
         if model.blocks[b].kind is .Paren { continue }
-        let segs = model.blocks[b].segments.len()
-        for s in 0..segs {
-            let stmts = alignment_segment_statements(ctx, model, b, s)
-            for st in stmts {
+        for s in 0..model.blocks[b].segments.len() {
+            for st in alignment_segment_statements(ctx, model, b, s) {
                 if alignment_command_call_from_stmt(ctx, model, b, st) is .Some(c) { out.push(c) }
             }
         }
     }
-    out
 }
 
-priv fn alignment_all_calls(ctx: RuleContext, model: alignment_Model) -> Vec<alignment_Call> {
-    let out = alignment_all_paren_calls(ctx, model)
-    let cmds = alignment_all_command_calls(ctx, model)
-    for i in 0..cmds.len() { out.push(cmds[i].clone()) }
-    out
+priv fn alignment_reads_arguments(ctx: RuleContext) -> bool {
+    ctx.enabled("Layout/ArgumentAlignment") || ctx.enabled("Layout/FirstArgumentIndentation")
+}
+
+// Only a literal that spans lines can be indented from its parent key.
+priv fn alignment_reads_parent_keys(ctx: RuleContext, model: alignment_Model) -> bool {
+    let arrays = ctx.enabled("Layout/FirstArrayElementIndentation")
+    let hashes = ctx.enabled("Layout/FirstHashElementIndentation")
+    if !arrays && !hashes { return false }
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        if !((arrays && kind is .Bracket) || (hashes && kind is .HashBrace)) { continue }
+        let close = model.blocks[b].close_sig
+        if close < model.sig.len() && model.sig[close].line != model.sig[model.blocks[b].open_sig].line { return true }
+    }
+    false
+}
+
+priv fn alignment_find_calls(ctx: RuleContext, model: alignment_Model, parens: bool,
+                             commands: bool) -> alignment_Calls {
+    let all: Vec<alignment_Call> = if parens || commands { alignment_all_paren_calls(ctx, model) } else { [] }
+    let paren_count = all.len()
+    if commands { alignment_add_command_calls(ctx, model, mut all) }
+    alignment_Calls { all, paren_count, parent_keys: Map.new() }
+}
+
+priv fn alignment_document_calls(ctx: RuleContext, model: alignment_Model) -> alignment_Calls {
+    let keys = alignment_reads_parent_keys(ctx, model)
+    let calls = alignment_find_calls(ctx, model, ctx.enabled("Layout/ClosingParenthesisIndentation"),
+        keys || alignment_reads_arguments(ctx))
+    if keys { calls.parent_keys = alignment_parent_pair_keys(ctx, model, calls.all) }
+    calls
 }
 
 priv fn alignment_items_of(model: alignment_Model, spans: [sweep.mainspring.Span]) -> Vec<alignment_Item> {
@@ -1064,11 +1091,13 @@ priv fn alignment_fragment_checks(ctx: RuleContext, model: alignment_Model, mut 
         inner.fragment_column = alignment_col(ctx.source, model.starts, span.start)
         inner.fragment_indent = indent
         let nested = alignment_build_model(inner)
+        if alignment_shares_statements(inner) { alignment_index_statements(inner, mut nested) }
+        let calls = alignment_find_calls(inner, nested, false, alignment_reads_arguments(inner))
         check_alignment_block_alignment(inner, nested, ctx.source, model.starts, line - 1, mut rows)
-        check_alignment_argument_alignment(inner, nested, mut rows)
+        check_alignment_argument_alignment(inner, nested, calls, mut rows)
         check_alignment_array_alignment(inner, nested, mut rows)
         check_alignment_hash_alignment(inner, nested, mut rows)
-        check_alignment_first_argument_indentation(inner, nested, .Some(indent), mut rows)
+        check_alignment_first_argument_indentation(inner, nested, calls, .Some(indent), mut rows)
         check_alignment_end_alignment(inner, nested, line - 1, mut rows)
         // The corrector protects literal contents in both CLI modes.
         fragment_position(ctx, span.start, mut inner)
