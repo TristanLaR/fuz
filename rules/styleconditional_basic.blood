@@ -217,52 +217,67 @@ priv fn sic_module_name(name: str) -> bool {
 }
 
 priv fn styleconditional_check_case_equality(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
-    let code = "Style/CaseEquality"
-    if !ctx.enabled(code) { return }
-    let allow_constant = ctx.flag(code, "AllowOnConstant", false)
-    let allow_self_class = ctx.flag(code, "AllowOnSelfClass", false)
-    // The parser has already accounted for precedence. In Hash === a && b
-    // the right operand is just a, even when the comparison is a modifier.
+    if !ctx.enabled("Style/CaseEquality") { return }
+    // Keep both spellings on the same path. In `Hash === a && b` only
+    // `a` is the argument, while `Hash.===(a && b)` owns the whole test.
     for site in ctx.syntax.operators {
-        if ctx.text(site.operator) != "===" { continue }
-        let .Some(value) = site.argument else { continue }
-        let ls = sic_sig_index_at(ctx, model, site.receiver.start)
-        let i = sic_sig_index_at(ctx, model, site.operator.start)
-        let after = ctx.syntax.token_at(value.end)
-        if after == 0 || after > model.raw_to_sig.len() { continue }
-        let re = model.raw_to_sig[after - 1]
-        if ls == SIC_NONE || i == SIC_NONE || re == SIC_NONE || ls >= i || re <= i { continue }
-        if sic_span_is_regexp(ctx, model, ls, i) { continue }
-        let lhs = ctx.text(site.receiver).to_owned()
-        let rhs = ctx.text(value).to_owned()
-        let lhs_const = sic_span_is_constant(ctx, model, ls, i)
-        let lhs_self_class = lhs == "self.class"
-        if lhs_const && (!sic_module_name(sic_mtext(ctx, model, i - 1)) || allow_constant) { continue }
-        if allow_self_class && lhs_self_class { continue }
-        let edits: Vec<SicEdit> = []
-        let comment = ctx.source[site.receiver.end..value.start].contains("#")
-        if !comment && (lhs_const || lhs_self_class) {
-            let arg = if sic_needs_rhs_parens(ctx, model, i + 1, re + 1, value) ||
-                         sic_is_operator_expr(ctx, model, i + 1, re + 1) {
-                "($rhs)"
-            } else { rhs.clone() }
-            edits.push(sic_edit(site.span.start, site.span.end, "$arg.is_a?($lhs)"))
-        } else if !comment && sic_mtext(ctx, model, ls) == "(" && sic_match_close(ctx, model.sig, ls) == i - 1 {
-            let range = sic_expr_has_top_token(ctx, model, ls + 1, i - 1, "..") ||
-                        sic_expr_has_top_token(ctx, model, ls + 1, i - 1, "...")
-            if range {
-                let numeric = true
-                for k in ls + 1..i - 1 {
-                    let t = ctx.syntax.tokens[model.sig[k]]
-                    if t.text != ".." && t.text != "..." && !(t.kind is .Number) { numeric = false }
-                }
-                let method = if numeric { "include?" } else { "cover?" }
-                edits.push(sic_edit(site.span.start, site.span.end, "$lhs.$method($rhs)"))
-            }
-        }
-        out.push(sic_diag(code, "Avoid the use of the case equality operator `===`.",
-            site.operator.start, site.operator.end, ctx.source, edits))
+        if ctx.text(site.operator) == "===" { sic_case_equality(ctx, model, site, false, mut out) }
     }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || call.arguments.len() != 1 || ctx.selector(call) != "===" { continue }
+        let .Some(receiver) = call.receiver else { continue }
+        let site = sweep.mainspring.OperatorCall {
+            span: call.span, operator: call.selector, receiver, argument: .Some(call.arguments[0])
+        }
+        sic_case_equality(ctx, model, site, call.block.is_some(), mut out)
+    }
+}
+
+priv fn sic_case_equality(ctx: RuleContext, model: SicModel, site: sweep.mainspring.OperatorCall,
+                          block: bool, mut out: Vec<Diagnostic>) {
+    let code = "Style/CaseEquality"
+    let .Some(value) = site.argument else { return }
+    let ls = sic_sig_index_at(ctx, model, site.receiver.start)
+    let le = sic_sig_ending_at(ctx, model, site.receiver.end)
+    let rs = sic_sig_index_at(ctx, model, value.start)
+    let re = sic_sig_ending_at(ctx, model, value.end)
+    if ls == SIC_NONE || le == SIC_NONE || rs == SIC_NONE || re == SIC_NONE || ls > le || le >= rs || rs > re { return }
+    if sic_span_is_regexp(ctx, model, ls, le + 1) { return }
+    let lhs = ctx.text(site.receiver).to_owned()
+    let rhs = ctx.text(value).to_owned()
+    let lhs_const = sic_span_is_constant(ctx, model, ls, le + 1)
+    let lhs_self_class = lhs == "self.class"
+    if lhs_const && (!sic_module_name(sic_mtext(ctx, model, le)) || ctx.flag(code, "AllowOnConstant", false)) { return }
+    if lhs_self_class && ctx.flag(code, "AllowOnSelfClass", false) { return }
+
+    // Do not discard trivia, transfer an attached block, or turn an
+    // argument-list fragment such as `*xs` into a method receiver.
+    let first = sic_mtext(ctx, model, rs)
+    let can_edit = !block && first != "*" && first != "**" && first != "&" &&
+        !sic_label_before_colon(ctx, model.sig, rs) && !sic_expr_has_top_token(ctx, model, rs, re + 1, "=>") &&
+        !sic_comments_in(ctx, site.receiver.end, value.start) && !sic_comments_in(ctx, value.end, site.span.end)
+    let edits: Vec<SicEdit> = []
+    if can_edit && (lhs_const || lhs_self_class) {
+        let arg = if sic_needs_rhs_parens(ctx, model, rs, re + 1, value) ||
+                     sic_is_operator_expr(ctx, model, rs, re + 1) {
+            "($rhs)"
+        } else { rhs.clone() }
+        edits.push(sic_edit(site.span.start, site.span.end, "$arg.is_a?($lhs)"))
+    } else if can_edit && sic_mtext(ctx, model, ls) == "(" && sic_match_close(ctx, model.sig, ls) == le {
+        let range = sic_expr_has_top_token(ctx, model, ls + 1, le, "..") ||
+                    sic_expr_has_top_token(ctx, model, ls + 1, le, "...")
+        if range {
+            let numeric = true
+            for k in ls + 1..le {
+                let t = ctx.syntax.tokens[model.sig[k]]
+                if t.text != ".." && t.text != "..." && !(t.kind is .Number) { numeric = false }
+            }
+            let method = if numeric { "include?" } else { "cover?" }
+            edits.push(sic_edit(site.span.start, site.span.end, "$lhs.$method($rhs)"))
+        }
+    }
+    out.push(sic_diag(code, "Avoid the use of the case equality operator `===`.",
+        site.operator.start, site.operator.end, ctx.source, edits))
 }
 
 // ---------------------------------------------------------------------------
