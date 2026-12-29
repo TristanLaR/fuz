@@ -24,6 +24,16 @@ class SweepCliTest
     12.times { |i| write("clean_#{i}.rb", "a = #{i}  \n") }
     write("error.rb", "def broken(\n")
     flags = %w[--only Layout/TrailingWhitespace -aP .]
+    _, err = invoke(2, "check", *flags)
+    assert_match(/\Aerror\.rb:\d+:\d+: .*SyntaxError/, err)
+    assert_includes err, "Changes withheld in 12 files"
+    refute_includes err, "clean_"
+    out, err = invoke(2, "check", "--format=json", *flags)
+    assert_empty err
+    doc = JSON.parse(out)
+    refute doc.fetch("complete")
+    errors = doc.fetch("files").flat_map { |f| f.fetch("offenses") }
+    assert_equal 12, errors.count { |d| d.fetch("cop_name") == "CorrectionError" }
     invoke(2, *flags)
     12.times { |i| assert_equal "a = #{i}  \n", read_output("clean_#{i}.rb") }
     write("error.rb", "# fixed\n")
