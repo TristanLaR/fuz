@@ -6,7 +6,6 @@ require "bundler/setup"
 require "digest"
 require "fileutils"
 require "json"
-require "nitrocop"
 require "open3"
 require "optparse"
 require "time"
@@ -19,7 +18,12 @@ module DuplicateHashKey
   RULE = REFERENCE.fetch("rule")
   MESSAGE = REFERENCE.fetch("message")
   SEVERITY = REFERENCE.fetch("severity")
-  NATIVE = Nitrocop.executable or abort "No native NitroCop for this platform"
+  WITH_NITROCOP = ENV["WITH_NITROCOP"] == "1"
+  REFERENCE_GEMS = WITH_NITROCOP ? %w[rubocop nitrocop] : %w[rubocop]
+  if WITH_NITROCOP
+    require "nitrocop"
+    NATIVE = Nitrocop.executable or abort "No native NitroCop for this platform"
+  end
   CONFIG = <<~YAML
     AllCops:
       TargetRubyVersion: #{REFERENCE.fetch("target_ruby")}
@@ -32,7 +36,7 @@ module DuplicateHashKey
   def self.verify_setup!
     raise "Fixture list differs from reference.json" unless FIXTURES.keys.sort == Dir.glob("*.rb", base: CORPUS).sort
 
-    %w[rubocop nitrocop].each do |gem|
+    REFERENCE_GEMS.each do |gem|
       version = Gem.loaded_specs.fetch(gem).version.to_s
       raise "#{gem} version #{version} differs from reference.json" unless version == REFERENCE.fetch(gem)
     end
@@ -52,15 +56,15 @@ module DuplicateHashKey
     args = ["--config", ".rubocop.yml", "--format", "json", "--only", RULE, "./#{file}"]
     {
       "rubocop" => %w[bundle exec rubocop --no-server] + args,
-      "nitrocop_native" => [NATIVE] + args,
+      "nitrocop_native" => ([NATIVE] + args if WITH_NITROCOP),
       "sweep_native" => sweep && [sweep, "check", "./#{file}", "--only", RULE, "--format", "json"]
     }.compact
   end
 
   def self.metadata(sweep)
-    versions = %w[bundler rubocop rubocop-ast nitrocop].to_h { |name| [name, Gem.loaded_specs.fetch(name).version.to_s] }
+    versions = (%w[bundler rubocop-ast] + REFERENCE_GEMS).to_h { |name| [name, Gem.loaded_specs.fetch(name).version.to_s] }
     argv = commands("{file}", sweep)
-    argv["nitrocop_native"][0] = "{nitrocop_native}"
+    argv["nitrocop_native"][0] = "{nitrocop_native}" if WITH_NITROCOP
     if sweep
       argv["sweep_native"][0] = "{sweep_native}"
       version, error, status = Open3.capture3(sweep, "--version")
@@ -187,8 +191,10 @@ module DuplicateHashKey
       argv = commands(file, sweep)
       envs = argv.keys.to_h { |tool| [tool, environment(root, tool)] }
       opts = { chdir: dir, unsetenv_others: true }
-      _, error, status = Open3.capture3(envs.fetch("nitrocop_native"), NATIVE, "--init", **opts)
-      raise "NitroCop --init failed: #{error}" unless status.success?
+      if WITH_NITROCOP
+        _, error, status = Open3.capture3(envs.fetch("nitrocop_native"), NATIVE, "--init", **opts)
+        raise "NitroCop --init failed: #{error}" unless status.success?
+      end
 
       run = lambda do |tool, expected|
         env, command = envs.fetch(tool), argv.fetch(tool)
@@ -209,8 +215,9 @@ module DuplicateHashKey
   def self.check(file, sweep, source, expected)
     project(file, sweep, source) do |_, tools, run|
       results = tools.to_h { |tool| [tool, run.call(tool, expected).first] }
+      excluded = WITH_NITROCOP ? expected["nitrocop"] : ("malformed" if expected.key?("syntax_ranges"))
       { "sha256" => Digest::SHA256.hexdigest(source), "tools" => results,
-        "excluded" => expected["nitrocop"] }.compact
+        "excluded" => excluded }.compact
     end
   end
 

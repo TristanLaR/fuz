@@ -72,18 +72,3 @@ The [raw samples](benchmarks/results/2026-12-29-mixed.json) cover 1,046 files an
 | Cache disabled | 2,260.68 / 3,273.61 | 40,635.70 / 40,930.05 |
 
 All 23,064 diagnostics matched. Sweep hit all 1,046 cached results on an unchanged scan. After editing the probe, it reused 1,045 and recomputed one. These numbers measure normal policy and path filtering. They do not imply that every enabled rule saw a violation.
-
-## Three tools on the same findings
-
-Sweep matched RuboCop on the [592 names shared with NitroCop](benchmarks/results/2026-12-29-shared.json). NitroCop missed 2,434 findings and added 1,747 across 74 rules. Excluding those whole rules exposed 339 missing and five extra findings across three more rules. Only after excluding all 77 did the three tools agree. No rule was removed for a difference in Sweep.
-
-The [raw samples](benchmarks/results/2026-12-29-common.json) cover 1,010 files and 16,583 findings. Of 515 enabled rules, 493 were eligible and 135 reported findings.
-
-| 24 rounds | Sweep | NitroCop | RuboCop |
-| --- | ---: | ---: | ---: |
-| Empty cache | 1,598.88 / 1,721.78 | 1,284.38 / 1,415.01 | 10,858.83 / 12,033.64 |
-| Unchanged | 324.68 / 331.58 | 85.79 / 89.40 | 1,863.41 / 1,929.92 |
-| One file edited | 325.83 / 329.15 | 94.59 / 99.07 | 1,911.44 / 2,249.55 |
-| Cache disabled | 1,528.30 / 1,739.67 | 1,216.41 / 1,384.50 | 23,114.63 / 23,306.71 |
-
-NitroCop was fastest on this subset. The comparison includes rule, path, severity, message and starting line and column. NitroCop reports no end position in this format. Sweep additionally had to match RuboCop’s end positions, lengths and correctability. All three tools kept their normal JSON output, so the amount of data each process wrote differs. This selection measures performance on matching work for this project and cannot predict parity across all rules.

@@ -6,7 +6,6 @@ require "digest"
 require "etc"
 require "fileutils"
 require "json"
-require "nitrocop"
 require "open3"
 require "time"
 require "tmpdir"
@@ -17,7 +16,13 @@ RULES = %w[
   Style/RedundantReturn Style/StringLiterals
 ].freeze
 SOURCES = %w[rubocop rack].to_h { |name| [name, Gem.loaded_specs.fetch(name).full_gem_path] }
-NATIVE = Nitrocop.executable or abort "No NitroCop binary for this platform"
+# Keep the original comparison reproducible without loading a third engine
+# for the standard Sweep and RuboCop runs.
+def nitrocop_executable
+  require "nitrocop"
+  Nitrocop.executable or abort "No NitroCop binary for this platform"
+end
+
 GEMFILE = File.expand_path("Gemfile", __dir__)
 REPS = Integer(ENV.fetch("RUNS", "5"))
 abort "RUNS must be positive" unless REPS.positive?
@@ -100,10 +105,12 @@ def tools
   rubocop = %w[bundle exec rubocop]
   commands = {
     "rubocop" => rubocop + ["--no-server"],
-    "rubocop_server" => rubocop + ["--server"],
-    "nitrocop_gem" => %w[bundle exec nitrocop],
-    "nitrocop_native" => [NATIVE]
+    "rubocop_server" => rubocop + ["--server"]
   }
+  if ENV["WITH_NITROCOP"] == "1"
+    commands["nitrocop_gem"] = %w[bundle exec nitrocop]
+    commands["nitrocop_native"] = [nitrocop_executable]
+  end
   commands["sweep_native"] = [SWEEP, "check"] if defined?(SWEEP)
   commands
 end
@@ -123,7 +130,7 @@ end
 def prepare(env, dir, name)
   cmd = case name
         when "rubocop_server" then %w[bundle exec rubocop --start-server]
-        when /^nitrocop/ then [NATIVE, "--init"]
+        when /^nitrocop/ then [nitrocop_executable, "--init"]
         else return
         end
   # Daemons can inherit pipes, so avoid capture3 for initialization.
@@ -162,10 +169,12 @@ def scenario(kind)
     reference = nil
     begin
       envs.each { |name, env| prepare(env, dir, name) }
-      # NitroCop's JSON only lists files with violations. Check discovery separately.
-      manifest = measure(envs.fetch("nitrocop_native"), dir, [NATIVE, "-L", "."], acceptable: [0])[1]
-      found = manifest.lines.map { |path| path.strip.delete_prefix("./") }.sort
-      raise "NitroCop file list differs" unless paths == found
+      if envs.key?("nitrocop_native")
+        # Its JSON only lists files with violations. Check discovery separately.
+        manifest = measure(envs.fetch("nitrocop_native"), dir, [nitrocop_executable, "-L", "."], acceptable: [0])[1]
+        found = manifest.lines.map { |path| path.strip.delete_prefix("./") }.sort
+        raise "NitroCop file list differs" unless paths == found
+      end
 
       (0..REPS).each do |round|
         revision = %w[one_file edit_one].include?(kind) ? round : 0
@@ -205,11 +214,13 @@ def scenario(kind)
 end
 
 if $PROGRAM_NAME == __FILE__
+  gems = %w[rubocop prism rack bundler]
+  gems << "nitrocop" if ENV["WITH_NITROCOP"] == "1"
   report = {
     started_utc: Time.now.utc.iso8601, ruby: RUBY_DESCRIPTION, logical_cpus: Etc.nprocessors,
     machine: RUBY_PLATFORM.include?("darwin") ? `sysctl -n machdep.cpu.brand_string`.strip : RUBY_PLATFORM,
     runs: REPS, rules: RULES, warmups: 1, target_ruby: "3.4",
-    versions: %w[rubocop nitrocop prism rack bundler].to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
+    versions: gems.to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
     lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest,
     runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
     scenarios: {}

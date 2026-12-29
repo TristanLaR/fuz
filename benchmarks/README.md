@@ -1,6 +1,6 @@
 # Sweep compatibility and performance baseline
 
-The [original baseline](baseline.json) measures RuboCop and NitroCop on eight rules. Set `SWEEP_BIN` to measure a local Sweep release on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
+The [original baseline](baseline.json) records eight rules. Set `SWEEP_BIN` to compare a local Sweep release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
 
 ## Full rule benchmarks
 
@@ -17,17 +17,15 @@ The [original baseline](baseline.json) measures RuboCop and NitroCop on eight ru
 )
 ```
 
-Start with `--verify` for an untimed comparison. The [driver](compatibility/full_bench.rb) prints a JSON report to stdout. It exits with status 1 on a diagnostic mismatch and withholds timings. The shared-catalog check exposes differences in NitroCop and is expected to return 1 on the pinned versions.
+Start with `--verify` for an untimed comparison. The [driver](compatibility/full_bench.rb) prints a JSON report to stdout. It exits with status 1 on a diagnostic mismatch and withholds timings.
 
 ```sh
 ./benchmarks/compatibility/full_bench all --verify
-./benchmarks/compatibility/full_bench shared --verify > /tmp/sweep-shared.json
 
 RUNS=20 ./benchmarks/compatibility/full_bench all > /tmp/sweep-all.json
 RUNS=20 ./benchmarks/compatibility/full_bench plugins > /tmp/sweep-plugins.json
 RUNS=20 ./benchmarks/compatibility/full_bench mixed > /tmp/sweep-mixed.json
 RUNS=20 ./benchmarks/compatibility/full_bench default > /tmp/sweep-default.json
-RUNS=20 ./benchmarks/compatibility/full_bench matched > /tmp/sweep-matched.json
 RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
 ```
 
@@ -37,15 +35,13 @@ RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
 | `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Sweep. |
 | `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
 | `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Sweep. |
-| `shared` | Explicitly select the 592 core names in NitroCop's catalog. Require agreement from all three tools. |
-| `matched` | Start with `shared` and exclude whole rules with NitroCop differences, repeating when rule interactions change. Abort on any Sweep disagreement with RuboCop. The report retains each pass, the differences and all exclusions. |
 | `cache` | Compare two Sweep releases on the original eight rules. Set `BASE_SWEEP_BIN` to the earlier executable. |
 
 The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
 
-The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability. NitroCop's JSON provides the starting position, severity initial and message. Its zero-based columns are converted to one-based, discovery is checked separately with `-L`, and `--preview --strict=all` includes preview rules and rejects skips. The matched selection depends on this corpus. Using it to infer performance or parity across the entire NitroCop catalog would be misleading.
+The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability.
 
-Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Configuration, NitroCop dependency resolution, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and both native executables run directly.
+Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Project setup, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and Sweep launches directly.
 
 The [paired cache comparison](compatibility/cache_compare.rb) requires the exact original eight-rule finding digest and compares complete per-file reports between builds. It checks all modes before recording times and includes file counts and bytes for every sample. Use a previous release or rebuild the source from commit `4901603`.
 
@@ -100,24 +96,17 @@ Keep Sweep’s own commands. Offer compatible diagnostics and exit behavior for 
 
 [Raw samples](baseline.json) cover 20 measured rounds per scenario on an Apple M2 running Ruby 3.4.3. The full project has 1,010 files and 1,570 matching findings. Of these, 1,530 are Style/StringLiterals. This distribution makes it especially important to repeat the work on additional applications. The machine was in normal use, so treat these as local observations.
 
-Each cell shows the median and p95 wall time in milliseconds. The first three columns of results include Bundler. The last uses the same NitroCop binary directly.
-
-| Scenario | RuboCop 1.93.0 | RuboCop server | NitroCop pre12 gem | NitroCop pre12 native |
-| --- | ---: | ---: | ---: | ---: |
-| One file | 805.5 / 1,351.7 | 349.8 / 692.9 | 308.7 / 520.9 | 40.3 / 91.4 |
-| One edit | 696.5 / 727.6 | 385.5 / 407.8 | 219.9 / 233.4 | 49.2 / 51.2 |
-| Unchanged | 703.4 / 732.4 | 384.4 / 407.1 | 217.8 / 223.5 | 48.2 / 50.9 |
-| Empty cache | 2,650.8 / 4,210.9 | — | 388.7 / 800.6 | 207.9 / 449.6 |
+The original measurements and earlier multi-tool experiments remain in the raw data. The current comparisons use Sweep and RuboCop. The legacy `shared` and `matched` modes remain available to reproduce archived selections.
 
 ## Running this baseline
 
-Use a Ruby development environment with Bundler. The snapshot used Ruby 3.4.3 and Bundler 2.6.8 on Apple Silicon. Use a supported native NitroCop package. The launcher keeps gems under the local vendor directory and reuses bundled copies of JSON and Racc where available. It falls back to Homebrew Ruby on Apple Silicon if the shell has an older Ruby. Compiling missing native extensions on other setups may require a working compiler.
+Use a Ruby development environment with Bundler. The snapshot used Ruby 3.4.3 and Bundler 2.6.8 on Apple Silicon. The launcher keeps gems under the local vendor directory and reuses bundled copies of JSON and Racc where available. It falls back to Homebrew Ruby on Apple Silicon if the shell has an older Ruby. Compiling missing native extensions on other setups may require a working compiler.
 
 ```sh
-RUNS=20 ./bench > run.json
+SWEEP_BIN="$PWD/../sweep" RUNS=20 ./bench > run.json
 ```
 
-For a quick smoke test use RUNS=1. Each scenario includes one untimed conditioning round. Tools run sequentially in rotating order. Wall time includes startup, stdout capture and JSON generation. Parsing and comparison by the harness, source preparation, initial NitroCop dependency discovery and server start/stop are outside the timer. Server mode uses a temporary project and a loopback server. The harness stops it at the end of each scenario.
+Use `RUNS=1` for a quick smoke test or `WITH_NITROCOP=1` to reproduce the original tool selection. Each scenario includes one untimed conditioning round. Tools run sequentially in rotating order. Wall time includes startup, stdout capture and JSON generation. Parsing and comparison by the harness, source preparation and server start/stop are outside the timer. Server mode uses a temporary project and a loopback server. The harness stops it at the end of each scenario.
 
 The optional SWEEP_BIN must name a trusted standalone executable. The adapter expects `check --format json --only COP1,COP2,... .` and RuboCop-style JSON containing all inspected files. Change the adapter if the CLI design changes.
 
@@ -127,7 +116,7 @@ SWEEP_BIN=/absolute/path/to/head/sweep RUNS=20 ./bench > head.json
 ruby compare.rb base.json head.json
 ```
 
-To compare two reference runs, pass a third argument such as `rubocop` or `nitrocop_native`. The comparator exits 1 for incompatible reports and 2 for a potential slowdown over both 10% and 2 ms in a scenario median. These are initial review thresholds. Repeat on a quiet, fixed machine before treating a result as a regression. Run both binaries with the same harness, lockfile, Ruby and hardware. Store raw JSON per revision. Timings between unrelated machines are not comparable.
+To compare two reference runs, pass a third argument such as `rubocop`. The comparator exits 1 for incompatible reports and 2 for a potential slowdown over both 10% and 2 ms in a scenario median. These are initial review thresholds. Repeat on a quiet, fixed machine before treating a result as a regression. Run both binaries with the same harness, lockfile, Ruby and hardware. Store raw JSON per revision. Timings between unrelated machines are not comparable.
 
 ## What the numbers mean
 
@@ -138,12 +127,12 @@ To compare two reference runs, pass a third argument such as `rubocop` or `nitro
 | Unchanged | Rerun the whole project without edits and with warm caches. |
 | Empty cache | Use a new tool cache per invocation, retain default parallelism and allow ordinary OS filesystem caching. No persistent RuboCop server. |
 
-The corpus is built from the locked RuboCop and Rack gems’ Ruby library files plus one generated probe with one finding per rule. It runs no application code. The eight explicit rules are in the runner. The harness checks discovered file paths, inspected file counts, exit status and a sorted list of rule IDs, paths, severity initials and starting positions. It converts NitroCop’s zero-based columns to one-based positions. The probe changes line numbers to catch stale results. It rejects mismatches, skips and unexpected diagnostics on stderr. The digest normalizes the intentional shift in probe line numbers.
+The corpus is built from the locked RuboCop and Rack gems’ Ruby library files plus one generated probe with one finding per rule. It runs no application code. The eight explicit rules are in the runner. The harness checks discovered file paths, inspected file counts, exit status and a sorted list of rule IDs, paths, severity initials and starting positions. The probe changes line numbers to catch stale results. It rejects mismatches, skips and unexpected diagnostics on stderr. The digest normalizes the intentional shift in probe line numbers.
 
-This is a narrow smoke benchmark. It does not establish full compatibility, end-range or message parity, correction quality, or Rails plugin support. The corpus is dominated by string-literal style findings. Both tools generate their own JSON formats, with different output sizes. Compare the two Bundler commands to assess a gem workflow. Compare NitroCop native to a release-mode Sweep binary to assess native CLI performance. The gap between the two NitroCop commands includes the Ruby launcher and Bundler. Do not attribute all of it to the linter.
+This is a narrow smoke benchmark. It does not establish full compatibility, end-range or message parity, correction quality, or Rails plugin support. The corpus is dominated by string-literal style findings.
 
 ## As Sweep grows
 
 - On each performance-sensitive change, compare base and head on the same runner. Track median and p95 latency, peak process-tree memory, throughput and diagnostic deltas. This starter records timing and diagnostic checks only.
 - Expand beyond the shared rules with pinned Rails, Bundler/RubyGems and application snapshots. Include clean and error-heavy code, a 50-file patch, syntax errors, inline directives, safe fix passes and a real editor or agent loop. Publish per-rule coverage and errors separately from timing.
-- Maintain a separate workflow comparison using each tool’s full defaults. Include [RuboCop with caching](https://docs.rubocop.org/rubocop/latest/usage/caching.html), [server mode](https://docs.rubocop.org/rubocop/latest/usage/server.html), [NitroCop](https://github.com/6/nitrocop), [Standard Ruby](https://github.com/standardrb/standard) and, for formatting, [rubyfmt](https://github.com/fables-tales/rubyfmt). Do not claim equivalent work across different default policies.
+- Maintain a separate workflow comparison using each tool’s full defaults. Include [RuboCop with caching](https://docs.rubocop.org/rubocop/latest/usage/caching.html), [server mode](https://docs.rubocop.org/rubocop/latest/usage/server.html), [Standard Ruby](https://github.com/standardrb/standard) and, for formatting, [rubyfmt](https://github.com/fables-tales/rubyfmt). Do not claim equivalent work across different default policies.

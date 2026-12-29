@@ -112,36 +112,9 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 )
 ```
 
-## Comparing the shared rule names
-
-In the [unfiltered comparison](benchmarks/results/2026-12-29-shared.json), Sweep and RuboCop produced the same 20,924 findings on 1,010 files with all 592 shared rule names enabled. NitroCop reported 20,237. Against RuboCop, 2,434 were missing and 1,747 were extra across 74 rules. This run exited 1 and recorded no timings. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) explains the separate three-way timing policy.
-
 ## Release timings
 
-See [current performance measurements](PERFORMANCE.md) for the paired cache comparison and current release benchmarks. The numbers below preserve the earlier development baseline.
-
-### Earlier development measurements
-
-The [single-rule benchmark](benchmarks/duplicate_hash_key/README.md) ran on an Apple M2 with the release executable, RuboCop 1.93.0 and NitroCop 0.0.1.pre12. Each cell shows **median / p95 milliseconds** over 30 runs after one warmup. The timer includes process startup, JSON output and exit. RuboCop used Bundler with its server disabled. NitroCop and Sweep launched directly.
-
-| Lint/DuplicateHashKey input | Sweep | NitroCop | RuboCop |
-| --- | ---: | ---: | ---: |
-| Second `timeout` | 6.86 / 7.40 | 19.56 / 19.83 | 508.86 / 536.30 |
-| Clean file | 7.13 / 8.30 | 19.62 / 21.30 | 512.41 / 562.67 |
-| Changed file | 7.86 / 11.05 | 21.20 / 29.94 | 538.06 / 614.09 |
-
-[Raw single-rule samples](benchmarks/results/2026-12-29-single.json) cover 17 fixed files and one changing file. All 18 medians were below 8 ms. The harness excluded three files with key-normalization differences and three malformed files that NitroCop treated as clean. It checked each changed revision before timing, then checked every measured result. Reproduce with `RUNS=30 ./benchmarks/duplicate_hash_key/bench --cases all --sweep-bin "$PWD/sweep"`.
-
-The [eight-rule run](benchmarks/results/2026-12-29-eight.json) used 20 measured rounds per scenario. File lists, exit codes and normalized findings were checked on every invocation. All findings matched the [original baseline](benchmarks/baseline.json), which is unchanged. These are median / p95 milliseconds from the new run.
-
-| Eight-rule scenario | Sweep | Native NitroCop | RuboCop without server |
-| --- | ---: | ---: | ---: |
-| One file | 8.59 / 56.42 | 32.25 / 68.87 | 595.78 / 1,836.33 |
-| Project with one edit | 44.18 / 78.48 | 51.07 / 72.12 | 706.03 / 981.31 |
-| Unchanged project | 68.89 / 119.50 | 89.45 / 222.61 | 988.54 / 1,806.84 |
-| Empty cache | 318.30 / 6,267.36 | 260.87 / 405.10 | 3,350.47 / 5,787.31 |
-
-The project has 1,010 files and 1,570 findings. The eight-rule run had substantial variation. Two empty-cache Sweep invocations took 6.27 and 8.07 seconds. Both are included. The separate single-rule measurements describe small-file latency only.
+See [current performance measurements](PERFORMANCE.md) for the paired cache comparison and release benchmarks against RuboCop. The [earlier single-rule](benchmarks/results/2026-12-29-single.json) and [eight-rule](benchmarks/results/2026-12-29-eight.json) samples are preserved for reference.
 
 A [Sweep-only follow-up](benchmarks/results/2026-12-29-cache.json) alternated 30 fresh-cache runs with 30 runs using `--no-cache`. Every run matched the baseline finding digest. A fresh cache populated 1,010 records and took 240.80 / 336.32 ms. With caching disabled, latency was 80.69 / 160.92 ms. The longest fresh-cache repeat was 337.85 ms. This isolates the cost of populating a cache for a single check. The cause of the earlier multi-second runs remains unknown.
 

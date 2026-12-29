@@ -7,7 +7,7 @@ options = {}
 OptionParser.new do |opts|
   opts.banner = "Usage: parity [--json] [--reference-only | --sweep-bin PATH]"
   opts.on("--json", "Include normalized tool output for each fixture") { options[:json] = true }
-  opts.on("--reference-only", "Run just the pinned reference tools") { options[:reference_only] = true }
+  opts.on("--reference-only", "Skip Sweep and check the pinned reference") { options[:reference_only] = true }
   opts.on("--sweep-bin PATH", "Sweep executable (defaults to SWEEP_BIN or ./sweep)") { |s| options[:sweep_bin] = s }
 end.parse!
 abort "Unexpected arguments #{ARGV.inspect}" unless ARGV.empty?
@@ -27,7 +27,7 @@ if options[:json]
 else
   puts "Verified #{checks.size} fixtures with #{checks.values.first.fetch("tools").keys.join(", ")}"
   puts "#{valid.size} valid, #{summary['findings']} findings, #{summary['clean']} clean, #{summary['malformed']} malformed"
-  puts "#{eligible} eligible for timing. NitroCop differences excluded below."
+  puts "#{eligible} eligible for timing. Exclusions follow."
   checks.each do |name, check|
     puts "  #{name}  #{check['excluded']}" if check["excluded"]
   end

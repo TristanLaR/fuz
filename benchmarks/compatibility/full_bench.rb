@@ -52,10 +52,11 @@ class FullBench
     @three_way = %w[shared matched].include?(mode)
     return unless @three_way
 
-    catalog = measure(@env, @dir, [NATIVE, "--list-cops"], acceptable: [0])[1]
+    @native = nitrocop_executable
+    catalog = measure(@env, @dir, [@native, "--list-cops"], acceptable: [0])[1]
     @shared = @core & catalog.lines.map(&:strip)
     raise "Unexpected NitroCop catalog" unless @shared.size == 592
-    @commands[:nitrocop] = [NATIVE, "--preview", "--strict=all"]
+    @commands[:nitrocop] = [@native, "--preview", "--strict=all"]
   end
 
   def configure(selected)
@@ -323,10 +324,12 @@ class FullBench
   end
 
   def run(verify)
+    gems = %w[rubocop rack bundler]
+    gems << "nitrocop" if @three_way
     report = { started_utc: Time.now.utc.iso8601, mode: @mode, ruby: RUBY_DESCRIPTION,
                logical_cpus: Etc.nprocessors, machine: Etc.uname.slice(:sysname, :release, :machine),
                target_ruby: "3.4",
-               versions: %w[rubocop nitrocop rack bundler].to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
+               versions: gems.to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
                sweep_sha256: Digest::SHA256.file(SWEEP).hexdigest,
                lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest,
                runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
@@ -335,7 +338,7 @@ class FullBench
                inventory_sha256: Digest::SHA256.file(File.join(__dir__, "benchmark_rules.rb")).hexdigest,
                validation_sha256: Digest::SHA256.file(File.join(__dir__, "full_diagnostics.rb")).hexdigest,
                scope: preflight, runs: 0 }
-    report[:nitrocop_sha256] = Digest::SHA256.file(NATIVE).hexdigest if @three_way
+    report[:nitrocop_sha256] = Digest::SHA256.file(@native).hexdigest if @three_way
     if @extra_paths
       report[:additional_files] = @extra_paths
       report[:target_rails] = "8.0"

@@ -260,8 +260,8 @@ SWEEP_BIN="$PWD/sweep" RUNS=20 ./benchmarks/bench > /tmp/sweep-eight.json
 ```
 
 The [full benchmarks](benchmarks/README.md#full-rule-benchmarks) compare
-the default policy, all 613 core rules, all 1,037 rules with extensions,
-and the subset that also agrees with NitroCop. The
+Sweep and RuboCop under the default policy, all 613 core rules, and
+all 1,037 rules with nine extensions. The
 [single-rule workload](benchmarks/duplicate_hash_key/README.md) measures
 startup through JSON output and exit. Save new results separately from
 [the original eight-rule baseline](benchmarks/baseline.json).
