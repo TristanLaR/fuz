@@ -246,6 +246,8 @@ When adding or renaming a rule group, regenerate
 
 ## Benchmarks
 
+See [release performance](PERFORMANCE.md) for timings and workload details.
+
 Use Ruby 3.4 or later and Bundler for the reference commands. The launchers
 keep locked dependencies under `benchmarks/vendor/`. Compare positions,
 messages and exit behavior before comparing speed.

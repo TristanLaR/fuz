@@ -4,7 +4,7 @@ Sweep targets **RuboCop 1.93.0**. The December 29, 2026 development builds cover
 
 ## Rule behavior
 
-The [release report](benchmarks/results/2026-12-29-examples.json) records **37,066 of 37,066** comparable diagnostic inputs and **14,363 of 14,365** comparable correction inputs matching RuboCop. It includes the executable digest and the fixture names of every exception. These are results on the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
+The [release recheck](benchmarks/results/2026-12-29-verified-examples.json) records **37,066 of 37,066** comparable diagnostic inputs and **14,363 of 14,365** comparable correction inputs matching RuboCop. It includes the executable digest and the fixture names of every exception. The exceptions are unchanged from the [earlier run](benchmarks/results/2026-12-29-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
 
 The comparison uses the actual pinned gems as the reference. For each input it checks the rule name, message, severity and source range, including cases where the correct result is no finding. For corrections it compares the final bytes and remaining finding count. It uses `--fix` when RuboCop classifies all the edits as safe and `-A` otherwise.
 
@@ -117,6 +117,10 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 In the [unfiltered comparison](benchmarks/results/2026-12-29-shared.json), Sweep and RuboCop produced the same 20,924 findings on 1,010 files with all 592 shared rule names enabled. NitroCop reported 20,237. Against RuboCop, 2,434 were missing and 1,747 were extra across 74 rules. This run exited 1 and recorded no timings. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) explains the separate three-way timing policy.
 
 ## Release timings
+
+See [current performance measurements](PERFORMANCE.md) for the paired cache comparison and current release benchmarks. The numbers below preserve the earlier development baseline.
+
+### Earlier development measurements
 
 The [single-rule benchmark](benchmarks/duplicate_hash_key/README.md) ran on an Apple M2 with the release executable, RuboCop 1.93.0 and NitroCop 0.0.1.pre12. Each cell shows **median / p95 milliseconds** over 30 runs after one warmup. The timer includes process startup, JSON output and exit. RuboCop used Bundler with its server disabled. NitroCop and Sweep launched directly.
 

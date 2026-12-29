@@ -1,0 +1,31 @@
+# Sweep performance
+
+These are local release measurements on an Apple M2 with 8 logical CPUs, macOS arm64 and Blood 0.0.19. They cover startup, loading project settings, checking files, capturing JSON and process exit. The candidate is the native build from `d15282f`, identified in the reports by SHA-256 `ac55350f5004905a05a5a9537482b98c120804e9511e38150975ba069b40292d`. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) gives reproduction commands.
+
+Each timing cell shows **median / p95 in milliseconds**. Lower is faster. Each scenario has one untimed warmup followed by rotating tool order. The reports include all measured samples, including outliers. An empty cache means a fresh directory for persisted results. The operating system's filesystem caches remain in use.
+
+## Cache changes
+
+[Paired results](benchmarks/results/2026-12-29-cache-paired.json) compare the original Sweep release at `4901603` with the candidate. Both builds ran the same eight rules on 1,010 files for 30 rounds per scenario. Each invocation matched the [original finding digest](benchmarks/baseline.json) for 1,570 findings. The driver also checked that the two builds returned identical detailed reports for each file.
+
+| Workload | Original Sweep | Current Sweep | Median change |
+| --- | ---: | ---: | ---: |
+| Empty cache | 197.54 / 317.65 | 96.78 / 142.11 | 51.0% less time |
+| Unchanged project | 42.76 / 48.00 | 33.97 / 38.38 | 20.5% less |
+| One file edited | 42.48 / 45.68 | 34.61 / 38.99 | 18.5% less |
+| Cache disabled | 68.58 / 88.04 | 68.67 / 98.68 | 0.1% more |
+
+The first scan creates 64 result files instead of 1,010. The [batch writer](cache/batch.blood) groups records by project and path, merges results in target order and writes each changed group once. The uncached median was almost unchanged and its p95 increased. A one-off run that will never reuse these results is still faster with `--no-cache` on this workload. These are comparisons of two complete releases, including changes outside the cache.
+
+### Unrelated projects
+
+The [cache pressure test](benchmarks/results/2026-12-29-population.json) isolates a second problem. The early batch implementation at `e4d77f1` could read a large amount of unrelated data to retrieve one project's results. Four other projects added 10,000 files and about 176 MiB of results to each cache. All timed entries were still present. Both versions also retained the 10,000 other files. The checks validated 42 known findings per file and verified that warm checks did not change the cache footprint.
+
+| Warm check, 30 rounds | Shared files across projects | Project-specific files |
+| --- | ---: | ---: |
+| One file before population | 7.31 / 7.65 | 7.35 / 8.43 |
+| One file after population | 15.06 / 20.68 | 7.98 / 10.35 |
+| 50 files before population | 12.64 / 14.83 | 12.75 / 13.44 |
+| 50 files after population | 65.20 / 72.95 | 13.67 / 15.28 |
+
+After population, the current build used 293 cache files across five projects. The earlier design used 64 shared files. Keeping projects separate reduced the 50-file median by 79% on the populated cache. Sweep still enforces a shared entry budget. A project can lose cached entries when that budget is exceeded.
