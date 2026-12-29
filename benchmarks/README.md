@@ -43,6 +43,16 @@ The [validator](compatibility/full_diagnostics.rb) checks the file list, counts,
 
 Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Project setup, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and Sweep launches directly.
 
+### Check an archived result
+
+Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed` or `default` run with at least 20 rounds. It works with or without `--compare-sweep`. It needs Ruby and the saved JSON only.
+
+```sh
+ruby benchmarks/compatibility/full_report.rb benchmarks/results/2026-12-29-core-single-positions.json
+```
+
+It prints the Markdown table with **median / p95 in milliseconds**. It recalculates both statistics from the recorded samples and checks that the diagnostic comparisons, edit revisions, cache traces and write counts agree. This checks the recorded evidence. Repeating the benchmark is necessary to verify behavior on another build or machine.
+
 ### Measuring a change to reporting
 
 Use `--compare-sweep` with `all`, `plugins`, `mixed` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Sweep JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.

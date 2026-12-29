@@ -1,0 +1,48 @@
+# frozen_string_literal: true
+
+require "minitest/autorun"
+require_relative "full_report"
+
+class FullReportTest < Minitest::Test
+  def report(name = "core-single-positions")
+    JSON.parse(File.read(File.join(__dir__, "../results/2026-12-29-#{name}.json")))
+  end
+
+  def test_reproduces_paired_and_unpaired_measurements
+    assert_includes FullReport.new(report).table, "| Unchanged | 8.50 / 10.41 | 8.92 / 10.96 | 969.91 / 983.46 |"
+    table = FullReport.new(report("core-full")).table
+    assert_includes table, "| 20 rounds | Sweep | RuboCop |"
+    assert_includes table, "| Empty cache | 2,043.58 / 2,658.74 | 17,777.04 / 23,705.81 |"
+  end
+
+  def reject_change(expected)
+    data = report
+    yield data
+    error = assert_raises(RuntimeError) { FullReport.new(data).table }
+    assert_match expected, error.message
+  end
+
+  def test_rejects_an_incomplete_or_mismatched_run
+    reject_change(/20 rounds/) { |d| d["runs"] = 0 }
+    reject_change(/comparison/) { |d| d["scope"]["match"] = false }
+    reject_change(/counts/) { |d| d["scope"]["passes"].first["counts"]["rubocop"] += 1 }
+    reject_change(/differ/) { |d| d["scope"]["passes"].first["versus_rubocop"]["sweep_before"]["extra"]["count"] += 1 }
+    reject_change(/tools/) { |d| d["scenarios"]["edit_one"].delete("sweep") }
+  end
+
+  def test_rejects_stale_results_and_unexpected_writes
+    reject_change(/references/) { |d| d["edit_reference"].pop }
+    reject_change(/Stale/) { |d| d["edit_reference"][1]["diagnostic_sha256"] = d["edit_reference"][0]["diagnostic_sha256"] }
+    reject_change(/Repeated/) { |d| d["sweep_outputs"]["1"] = d["sweep_outputs"]["0"] }
+    reject_change(/cache trace/) { |d| d["base_sweep_cache_validation"]["edit_one"]["hits"] += 1 }
+    reject_change(/cache writes/) { |d| d["result_cache_writes"]["unchanged"]["sweep"][4] = 1 }
+  end
+
+  def test_recomputes_both_statistics_from_every_sample
+    reject_change(/sample set/) { |d| d["scenarios"]["disabled_cache"]["sweep"]["samples_ms"].pop }
+    reject_change(/sample set/) { |d| d["scenarios"]["empty_cache"]["rubocop"]["samples_ms"][0] = -1 }
+    %w[median_ms p95_ms].each do |key|
+      reject_change(/summary/) { |d| d["scenarios"]["edit_one"]["sweep_before"][key] += 0.01 }
+    end
+  end
+end
