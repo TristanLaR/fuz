@@ -91,6 +91,10 @@ priv fn fragment_argument_start(source: str, syntax: sweep.mainspring.RubySyntax
 }
 
 priv fn fragment_position(ctx: RuleContext, start: u64, mut inner: RuleContext) {
+    inner.fragment_column = 0
+    inner.fragment_indent = 0
+    inner.fragment_argument_column = 0
+    inner.fragment_in_string = false
     if !inner.source.contains("\n") { return }
     let line = start
     while line > 0 && ctx.source.byte(line - 1) != '\n' { line -= 1 }
@@ -241,9 +245,31 @@ priv fn fragment_aligned(ctx: RuleContext, d: Diagnostic, mut alignment: Option<
         d.end < ctx.source.len() && edit.end == d.end + 1 && ctx.source.byte(d.end) == ' '
 }
 
-priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives: bool,
+// Keep the fragment's local directives and cursor separate from its siblings.
+// Most embedded expressions are clean and need no suppression processing.
+priv fn fragment_findings(inner: RuleContext, registry: Registry, groups: Set<str>,
+                          ignore_directives: bool) -> Vec<Diagnostic> {
+    let ds: Vec<Diagnostic> = []
+    if inner.enabled(DUPLICATE_HASH_KEY) { check_duplicate_keys(inner, mut ds) }
+    run_groups(inner, groups, mut ds)
+    run_indexed(inner, registry, groups, mut ds)
+    if ds.is_empty() { return [] }
+    let switches = if ignore_directives { [] } else { collect_switches(inner) }
+    let cache: Map<str, Vec<Disabled>> = Map.new()
+    let used: Set<u64> = Set.new()
+    let cursor = Cursor {}
+    let visible: Vec<Diagnostic> = []
+    for d in move ds {
+        if inner.enabled(d.code) && !hidden_by(inner, mut d, switches, mut cache, mut used, mut cursor) {
+            visible.push(move d)
+        }
+    }
+    visible
+}
+
+priv fn check_fragments(mut ctx: RuleContext, registry: Registry, ignore_directives: bool,
                         mut raw: Vec<Diagnostic>) {
-    if ctx.syntax.interpolations.is_empty() { return }
+    if ctx.syntax.interpolations.is_empty() || ctx.fragments.is_empty() { return }
     let selected: Set<str> = Set.new()
     let groups: Set<str> = Set.new()
     for code in ctx.selected.items_view() {
@@ -251,33 +277,37 @@ priv fn check_fragments(ctx: RuleContext, registry: Registry, ignore_directives:
         let _ = selected.insert(code.clone())
         if registry.groups.get_view(code) is .Some(group) { let _ = groups.insert(group.to_owned()) }
     }
+    if selected.is_empty() { return }
+    let inner = RuleContext {
+        file: ctx.file.clone(), source: "", correcting: ctx.correcting,
+        syntax: sweep.mainspring.RubySyntax { tokens: [], keys: [], comments: [], issues: [], statements: [] },
+        selected, options: ctx.options.clone(),
+    }
+    inner.options.insert("Sweep.Interpolation", ["true"])
+    let check_send = inner.enabled("Style/SafeNavigation")
+    let positions = inner.enabled("Layout/ClosingParenthesisIndentation") ||
+        inner.enabled("Layout/FirstHashElementIndentation") || inner.enabled("Layout/FirstArrayElementIndentation")
     let alignment: Option<FragmentAlignment> = .None
-    for child in ctx.fragments {
-        let span = child.span
-        if selected.is_empty() { continue }
-        let inner = RuleContext { file: ctx.file.clone(), source: ctx.source[span.start..span.end].clone(),
-                                  syntax: child.syntax.clone(), correcting: ctx.correcting,
-                                  selected: selected.clone(), options: ctx.options.clone() }
-        inner.options.insert("Sweep.Interpolation", ["true"])
-        if child.in_string { inner.options.insert("Sweep.InString", ["true"]) }
-        if inner.enabled("Style/SafeNavigation") && fragment_in_non_dot_send(ctx, span) {
+    for i in 0..ctx.fragments.len() {
+        let span = ctx.fragments[i].span
+        inner.source = ctx.source[span.start..span.end].clone()
+        if ctx.fragments[i].in_string {
+            inner.options.insert("Sweep.InString", ["true"])
+        } else {
+            let _ = inner.options.remove("Sweep.InString")
+        }
+        if check_send && fragment_in_non_dot_send(ctx, span) {
             inner.options.insert("Sweep.InNonDotSend", ["true"])
+        } else {
+            let _ = inner.options.remove("Sweep.InNonDotSend")
         }
-        if inner.enabled("Layout/ClosingParenthesisIndentation") ||
-            inner.enabled("Layout/FirstHashElementIndentation") ||
-            inner.enabled("Layout/FirstArrayElementIndentation") {
-            fragment_position(ctx, span.start, mut inner)
-        }
-        let ds: Vec<Diagnostic> = []
-        if inner.enabled(DUPLICATE_HASH_KEY) { check_duplicate_keys(inner, mut ds) }
-        run_groups(inner, groups, mut ds)
-        run_indexed(inner, registry, groups, mut ds)
-        let switches = if ignore_directives { [] } else { collect_switches(inner) }
-        let cache: Map<str, Vec<Disabled>> = Map.new()
-        let used: Set<u64> = Set.new()
-        let cursor = Cursor {}
-        for d in move ds {
-            if !inner.enabled(d.code) || hidden_by(inner, mut d, switches, mut cache, mut used, mut cursor) { continue }
+        if positions { fragment_position(ctx, span.start, mut inner) }
+        // Enclosing positions and cross-fragment alignment require the whole
+        // tree. Lend the child to the local rule pass only, then restore it.
+        std.mem.swap(mut inner.syntax, mut ctx.fragments[i].syntax)
+        let findings = fragment_findings(inner, registry, groups, ignore_directives)
+        std.mem.swap(mut inner.syntax, mut ctx.fragments[i].syntax)
+        for d in move findings {
             if !valid_offsets(inner.source, d.start, d.end) {
                 raw.push(Diagnostic.new("InternalError", "invalid interpolation range from ${d.code}", span.start, span.end))
                 continue
@@ -316,4 +346,34 @@ test "literal-looking Ruby and disabled interpolations do not leak findings" {
     let source = r###"x = "{ a: 1, a: 2 } #{ { k: 1, k: 2 } }" # rubocop:disable Lint/DuplicateHashKey"###
     let ctx = rule_test_context(source, [DUPLICATE_HASH_KEY])
     assert analyze_context(move ctx, build_registry(), Set.new(), false).is_empty()
+}
+
+test "fragment policy is local to an expression and syntax is restored" {
+    let source = r###"puts "#{first && first.foo}"
+"#{second && second.foo}"
+puts "#{third && third.foo}"
+"#{fourth && fourth.foo}"
+"###
+    let ctx = rule_test_context(source, ["Style/SafeNavigation"])
+    let registry = build_registry()
+    assert ctx.fragments.len() == 4
+    for _ in 0..2 {
+        let ds: Vec<Diagnostic> = []
+        check_fragments(mut ctx, registry, false, mut ds)
+        assert ds.len() == 2
+        assert source[ds[0].start..ds[0].end] == "second && second.foo"
+        assert source[ds[1].start..ds[1].end] == "fourth && fourth.foo"
+        for child in ctx.fragments { assert !child.syntax.tokens.is_empty() }
+    }
+}
+
+test "string protection does not leak across a regexp interpolation" {
+    let source = r###"puts "#{if ready; first; end}"
+p /#{if ready; second; end}/
+puts "#{if ready; third; end}"
+"###
+    let ctx = rule_test_context(source, ["Style/IfUnlessModifier"])
+    let ds = analyze_context(move ctx, build_registry(), Set.new(), false)
+    assert ds.len() == 1 && ds[0].code == "Style/IfUnlessModifier"
+    assert ds[0].start == (source.find("if ready; second") ?? source.len())
 }
