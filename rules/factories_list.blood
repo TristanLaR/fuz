@@ -1,10 +1,165 @@
 namespace sweep
 
-priv fn factories_dynamic(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
-    for nested in ctx.syntax.calls {
-        if nested.selector.start >= c.selector.end && nested.span.end <= c.span.end { return true }
+// Local reads, safe navigation, super and yield are not send nodes. A
+// signed number is a literal, while every other operator is a method call.
+priv fn factories_sends(syntax: sweep.mainspring.RubySyntax, span: sweep.mainspring.Span) -> bool {
+    for call in syntax.calls {
+        if call.selector.start < span.start || call.selector.end > span.end || call.local.is_some() || call.kind is .SafeSend { continue }
+        let name = syntax.tokens[syntax.token_at(call.selector.start)].text
+        if call.receiver.is_some() || !(name is "super" | "yield") { return true }
+    }
+    for op in syntax.operators {
+        if op.span.start < span.start || op.span.end > span.end { continue }
+        let signed = op.argument.is_none() && syntax.tokens[syntax.token_at(op.operator.start)].text is "+" | "-" && op.operator.end == op.receiver.start
+        if signed && syntax.single_token(op.receiver) is .Some(i) {
+            if syntax.tokens[i].kind is .Number { continue }
+        }
+        return true
+    }
+    // A shorthand pair such as { shop: } calls shop unless it is a local.
+    for key in syntax.keys {
+        if key.span.start < span.start || key.span.end > span.end || key.expression.is_some() || !(key.kind is .Symbol) { continue }
+        if !factories_constant(key.value) && syntax.visible_local(key.value, key.span.start).is_none() { return true }
+    }
+    for i in syntax.token_at(span.start)..syntax.token_at(span.end) {
+        if syntax.tokens[i].text == "->" { return true }
     }
     false
+}
+
+// The reference searches only the last argument. Mainspring records each
+// pair of an implicit hash separately, so trailing pairs form one argument.
+priv fn factories_dynamic(ctx: RuleContext, c: sweep.mainspring.CallSite) -> bool {
+    if c.arguments.len() < 2 { return false }
+    let first = c.arguments.len() - 1
+    let pairs: Set<u64> = Set.new()
+    for key in ctx.syntax.keys {
+        if key.span.start >= c.span.start && key.span.end <= c.span.end { let _ = pairs.insert(key.span.start) }
+    }
+    if factories_pair(ctx, pairs, c.arguments[first]) {
+        while first > 1 && factories_pair(ctx, pairs, c.arguments[first - 1]) { first -= 1 }
+    }
+    let span = sweep.mainspring.Span { start: c.arguments[first].start, end: c.arguments[c.arguments.len() - 1].end }
+    if factories_sends(ctx.syntax, span) { return true }
+    for part in ctx.fragments {
+        let at = ctx.syntax.expression_offset(part.span.start)
+        if at < span.start || at >= span.end { continue }
+        if factories_sends(part.syntax, sweep.mainspring.Span { start: 0, end: part.span.end - part.span.start }) { return true }
+    }
+    false
+}
+
+priv fn factories_pair(ctx: RuleContext, pairs: Set<u64>, argument: sweep.mainspring.Span) -> bool {
+    pairs.contains(argument.start) || ctx.text(argument).starts_with("**")
+}
+
+// Blocks that use _1 or it are distinct node types, which the cop ignores.
+priv fn factories_implicit(ctx: RuleContext, block: sweep.mainspring.Span) -> bool {
+    for binding in ctx.syntax.locals {
+        if binding.kind is .Implicit && ctx.syntax.scopes[binding.scope].span.start == block.start { return true }
+    }
+    false
+}
+
+// Token range of a block's parameters, including both pipes. It is empty
+// when there are none and starts at the first token of the body.
+priv fn factories_parameters(ctx: RuleContext, block: sweep.mainspring.Span) -> (u64, u64) {
+    let tokens = ctx.syntax.tokens
+    let first = ctx.after(ctx.syntax.token_at(block.start))
+    if first >= tokens.len() { return (first, first) }
+    if tokens[first].text == "||" { return (first, first + 1) }
+    if tokens[first].text != "|" { return (first, first) }
+    let depth: u64 = 0
+    for i in first + 1..tokens.len() {
+        let text = tokens[i].text
+        if text is "(" | "[" | "{" { depth += 1 }
+        else if text is ")" | "]" | "}" { if depth == 0 { break }; depth -= 1 }
+        else if text == "|" && depth == 0 { return (first, i + 1) }
+    }
+    (first, first)
+}
+
+// Source range of a block's statements without comments or separators
+// around them. An empty body has an empty range.
+priv fn factories_statements(ctx: RuleContext, block: sweep.mainspring.Span) -> sweep.mainspring.Span {
+    let tokens = ctx.syntax.tokens
+    let (_, first) = factories_parameters(ctx, block)
+    let last = ctx.before(ctx.syntax.token_at(block.end))
+    let empty = sweep.mainspring.Span { start: block.end, end: block.end }
+    while first < tokens.len() && (tokens[first].text == ";" || (tokens[first].kind is .Whitespace | .Newline | .Comment | .Data)) { first = ctx.after(first) }
+    if last >= tokens.len() || first >= last { return empty }
+    last = ctx.before(last)
+    while last > first && tokens[last].text == ";" { last = ctx.before(last) }
+    sweep.mainspring.Span { start: tokens[first].span.start, end: tokens[last].span.end }
+}
+
+priv fn factories_word(text: str, name: str) -> bool {
+    let words = text.clone()
+    for word in words.replace("\n", " ").split(" ") { if word == name { return true } }
+    false
+}
+
+// The writer in shop.name = value is the method name=, not name.
+priv fn factories_writer(syntax: sweep.mainspring.RubySyntax, selector: sweep.mainspring.Span) -> bool {
+    let next = syntax.token_at(selector.end)
+    while next < syntax.tokens.len() && syntax.tokens[next].kind is .Whitespace { next += 1 }
+    if next >= syntax.tokens.len() || syntax.tokens[next].text != "=" { return false }
+    for call in syntax.calls { if call.selector == selector { return call.receiver.is_some() } }
+    false
+}
+
+priv fn factories_mentions(syntax: sweep.mainspring.RubySyntax, span: sweep.mainspring.Span, name: str) -> bool {
+    for key in syntax.keys {
+        if key.kind is .Symbol && key.span.start >= span.start && key.span.end <= span.end && key.value == name { return true }
+    }
+    for i in syntax.token_at(span.start)..syntax.token_at(span.end) {
+        let t = syntax.tokens[i]
+        if t.kind is .Symbol && !t.dynamic && t.value == name { return true }
+        if t.text.starts_with("%i") && t.text.len() > 3 {
+            if factories_word(t.text[3..t.text.len() - 1], name) { return true }
+        }
+        if t.kind is .Identifier && t.text == name && !factories_writer(syntax, t.span) { return true }
+    }
+    false
+}
+
+// The reference looks for the parameter's name as any symbol in the body,
+// so a factory, attribute or method with the same name also counts as a use.
+priv fn factories_uses_parameter(ctx: RuleContext, block: sweep.mainspring.Span, body: sweep.mainspring.Span) -> bool {
+    let tokens = ctx.syntax.tokens
+    let (open, end) = factories_parameters(ctx, block)
+    if end < open + 3 { return false }
+    let name = ctx.after(open)
+    let next = ctx.after(name)
+    if next < end && tokens[next].text == "," { next = ctx.after(next) }
+    if !(tokens[name].kind is .Identifier) || next + 1 != end { return false }
+    if factories_mentions(ctx.syntax, body, tokens[name].text) { return true }
+    for part in ctx.fragments {
+        let at = ctx.syntax.expression_offset(part.span.start)
+        if at < body.start || at >= body.end { continue }
+        if factories_mentions(part.syntax, sweep.mainspring.Span { start: 0, end: part.span.end - part.span.start }, tokens[name].text) { return true }
+    }
+    false
+}
+
+priv fn factories_indent(ctx: RuleContext, pos: u64) -> str {
+    let indent = ""
+    for _ in ctx.source[factories_line(ctx, pos)..pos].chars() { indent.push(" ") }
+    indent
+}
+
+// The correction rebuilds a customization block. One statement always gets
+// braces and several get do/end, whatever delimiters the source uses.
+priv fn factories_inner_block(ctx: RuleContext, block: sweep.mainspring.Span, outer: u64) -> str {
+    let body = factories_statements(ctx, block)
+    if body.start == body.end { return " ${ctx.text(block)}" }
+    let (first, end) = factories_parameters(ctx, block)
+    let args = if first == end { "" } else {
+        ctx.source[ctx.syntax.tokens[first].span.start..ctx.syntax.tokens[end - 1].span.end].clone()
+    }
+    let single = for statement in ctx.syntax.statements { if statement == body { break true } } else { false }
+    if single { return " { $args ${ctx.text(body)} }" }
+    " do $args\n${factories_indent(ctx, body.start)}${ctx.text(body)}\n${factories_indent(ctx, outer)}end"
 }
 
 priv fn factories_array(ctx: RuleContext, c: sweep.mainspring.CallSite, times: bool, mut out: Vec<Diagnostic>) {
@@ -54,25 +209,22 @@ priv fn factories_list(ctx: RuleContext, c: sweep.mainspring.CallSite, mut out: 
     let .Some(b) = p.block else { return }
     let rec = ctx.receiver(p)
     let n = ctx.selector(p)
-    let number = if n == "times" { rec.to_owned() }
-        else if n == "map" && rec.ends_with(".times") { rec[..rec.len()-6].clone() }
+    let number = if n == "times" && p.arguments.is_empty() { rec.to_owned() }
+        else if n == "map" && p.arguments.is_empty() && rec.ends_with(".times") { rec[..rec.len()-6].clone() }
         else if n == "new" && (rec == "Array" || rec == "::Array") && p.arguments.len() == 1 { ctx.argument(p,0).to_owned() }
         else { return }
-    if (std.num.parse_u64(number) ?? 0) < 2 || factories_dynamic(ctx,c) { return }
+    if (std.num.parse_u64(number) ?? 0) < 2 { return }
+    let whole = sweep.mainspring.Span { start: c.span.start, end: if c.block is .Some(inner) { inner.end } else { c.span.end } }
+    if factories_statements(ctx,b) != whole || factories_implicit(ctx,b) || factories_uses_parameter(ctx,b,whole) { return }
+    if c.block is .Some(inner) {
+        if factories_implicit(ctx,inner) { return }
+    } else if factories_dynamic(ctx,c) { return }
     let args = "$first, $number"
     for k in 1..c.arguments.len() { args.push(", ${ctx.argument(c,k)}") }
     let call = if c.parenthesized || c.block is .Some(_) { "create_list($args)" } else { "create_list $args" }
-    let end = c.span.end
     if c.block is .Some(inner) {
-        end = inner.end
-        let raw = ctx.text(inner).to_owned()
-        if raw.starts_with("do") && raw.contains("\n") {
-            let last = raw.rfind("\n") ?? return
-            let indent = ctx.source[factories_line(ctx,p.span.start)..p.span.start]
-            call.push(" ${raw[..last]}\n${indent}end")
-        } else { call.push(" $raw") }
+        call.push(factories_inner_block(ctx,inner,p.span.start))
     }
-    if factories_body(ctx,b) != ctx.source[c.span.start..end] { return }
     let d = Diagnostic.new(code,"Prefer create_list.",p.span.start,p.span.end)
     d.edit = .Some(Edit { start: p.span.start, end: b.end, replacement: "$receiver$call", safe: false })
     out.push(move d)
