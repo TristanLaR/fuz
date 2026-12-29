@@ -749,6 +749,10 @@ priv fn literals_check_string_methods(ctx: RuleContext, scan: LiteralsScan, mut 
     for i in 0..toks.len() {
         let tok = toks[i]
         if tok.kind != .Ident { continue }
+        // The identifier must be a method selector (preceded by . or &. or
+        // called on a receiver) to avoid flagging local variables.
+        let .Some(prev) = literals_prev_significant(toks, i) else { continue }
+        if !literals_tok_is(ctx.source, toks[prev], ".") && !literals_tok_is(ctx.source, toks[prev], "&.") { continue }
         let name = literals_tok_text(ctx.source, tok)
         let preferred = ""
         let found = false
@@ -761,13 +765,6 @@ priv fn literals_check_string_methods(ctx: RuleContext, scan: LiteralsScan, mut 
         if !configured.is_empty() { preferred = configured }
         found = found || !preferred.is_empty()
         if !found { continue }
-        // The identifier must be a method selector (preceded by . or &. or
-        // called on a receiver) to avoid flagging local variables.
-        let prev = literals_prev_significant(toks, i)
-        if prev.is_none() { continue }
-        let p = toks[prev ?? 0]
-        let ptext = literals_tok_text(ctx.source, p)
-        if p.kind != .Punct || (ptext != "." && ptext != "&.") { continue }
         let msg = "Prefer `$preferred` over `$name`."
         out.push(Diagnostic.fix(LIT_STRING_METHODS, msg, tok.start, tok.end, preferred))
     }
@@ -900,22 +897,19 @@ priv fn literals_check_redundant_string_escape(ctx: RuleContext, scan: LiteralsS
             lit.body_end
         } else { end }
         let at = content_start
+        let next_interp = lit.first_interp
         while at + 1 < content_end {
             if ctx.source.byte(at) != '\\' {
                 at += 1
                 continue
             }
-            let embedded = false
-            if literals_lit_has_interp(lit) {
-                for part in scan.interps {
-                    if part.lit == idx && part.start <= at && at < part.end {
-                        at = part.end
-                        embedded = true
-                        break
-                    }
-                }
+            while next_interp != LITERALS_NONE && scan.interps[next_interp].end <= at {
+                next_interp = scan.interps[next_interp].next
             }
-            if embedded { continue }
+            if next_interp != LITERALS_NONE && scan.interps[next_interp].start <= at {
+                at = scan.interps[next_interp].end
+                continue
+            }
             let esc = ctx.source.byte(at + 1)
             let next_at = at + 2
             let next_byte: u8 = if next_at < content_end { ctx.source.byte(next_at) } else { 0 }
@@ -1046,29 +1040,18 @@ priv fn literals_lit_percent_type(lit: LiteralsLit) -> str {
     ""
 }
 
-priv fn literals_interp_at(scan: LiteralsScan, lit_idx: u64, at: u64) -> Option<u64> {
-    for it in scan.interps {
-        if it.lit == lit_idx && it.parent_interp == LITERALS_NONE && it.start == at {
-            return .Some(it.end)
-        }
-    }
+// Interpolation starting at an offset. The cursor begins at the literal's
+// first_interp and only moves forward, so offsets must not decrease.
+priv fn literals_interp_at(scan: LiteralsScan, mut cursor: u64, at: u64) -> Option<u64> {
+    while cursor != LITERALS_NONE && scan.interps[cursor].start < at { cursor = scan.interps[cursor].next }
+    if cursor != LITERALS_NONE && scan.interps[cursor].start == at { return .Some(cursor) }
     .None
 }
 
-priv fn literals_interp_record_at(scan: LiteralsScan, lit_idx: u64, at: u64) -> Option<u64> {
-    for i in 0..scan.interps.len() {
-        let it = scan.interps[i]
-        if it.lit == lit_idx && it.parent_interp == LITERALS_NONE && it.start == at {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn literals_body_contains_char(source: str, scan: LiteralsScan, lit_idx: u64,
-                                    lit: LiteralsLit, ch: u8) -> bool {
+priv fn literals_body_contains_char(source: str, scan: LiteralsScan, lit: LiteralsLit, ch: u8) -> bool {
     let at = lit.body_start
     let end = lit.body_end
+    let next_interp = lit.first_interp
     while at < end {
         let b = source.byte(at)
         if b == ch { return true }
@@ -1078,8 +1061,8 @@ priv fn literals_body_contains_char(source: str, scan: LiteralsScan, lit_idx: u6
             continue
         }
         if b == '#' {
-            if literals_interp_at(scan, lit_idx, at) is .Some(next) {
-                at = next
+            if literals_interp_at(scan, mut next_interp, at) is .Some(i) {
+                at = scan.interps[i].end
                 continue
             }
         }
@@ -1102,12 +1085,12 @@ priv fn literals_body_has_escaped_delim(source: str, start: u64, end: u64, open:
     false
 }
 
-priv fn literals_percent_words(source: str, scan: LiteralsScan, lit_idx: u64,
-                               lit: LiteralsLit) -> Vec<LiteralsWord> {
+priv fn literals_percent_words(source: str, scan: LiteralsScan, lit: LiteralsLit) -> Vec<LiteralsWord> {
     let words: Vec<LiteralsWord> = []
     let enabled = lit.form == 'W' || lit.form == 'I'
     let at = lit.body_start
     let end = lit.body_end
+    let next_interp = lit.first_interp
     while at < end {
         while at < end && std.text.is_ascii_space(source.byte(at)) { at += 1 }
         if at >= end { break }
@@ -1121,9 +1104,9 @@ priv fn literals_percent_words(source: str, scan: LiteralsScan, lit_idx: u64,
             }
             if std.text.is_ascii_space(b) { break }
             if enabled && b == '#' {
-                if literals_interp_at(scan, lit_idx, at) is .Some(next) {
+                if literals_interp_at(scan, mut next_interp, at) is .Some(i) {
                     interp = true
-                    at = next
+                    at = scan.interps[i].end
                     continue
                 }
             }
@@ -1163,13 +1146,14 @@ priv fn literals_word_value(source: str, lit: LiteralsLit, word: LiteralsWord) -
     literals_decode_word_single(source, word.start, word.end, lit.open, lit.close)
 }
 
-priv fn literals_build_interpolated_word(source: str, scan: LiteralsScan, lit_idx: u64,
+priv fn literals_build_interpolated_word(source: str, scan: LiteralsScan,
                                          lit: LiteralsLit, word: LiteralsWord) -> str {
     let out = "\""
     let at = word.start
+    let next_interp = lit.first_interp
     while at < word.end {
         if source.byte(at) == '#' {
-            if literals_interp_record_at(scan, lit_idx, at) is .Some(ii) {
+            if literals_interp_at(scan, mut next_interp, at) is .Some(ii) {
                 let it = scan.interps[ii]
                 if it.is_var {
                     out.push("#{")
@@ -1187,7 +1171,7 @@ priv fn literals_build_interpolated_word(source: str, scan: LiteralsScan, lit_id
         at += 1
         while at < word.end {
             if source.byte(at) == '\\' && at + 1 < word.end { at += 2; continue }
-            if source.byte(at) == '#' && literals_interp_at(scan, lit_idx, at).is_some() { break }
+            if source.byte(at) == '#' && literals_interp_at(scan, mut next_interp, at).is_some() { break }
             at += 1
         }
         let value = literals_decode_double_content(source, seg_start, at)
@@ -1455,14 +1439,14 @@ priv fn literals_check_percent_delimiters(ctx: RuleContext, scan: LiteralsScan, 
         if preferred.open == lit.open { continue }
         let preferred_open_str = literals_char_str(preferred.open)
         let preferred_close_str = literals_char_str(preferred.close)
-        if literals_body_contains_char(ctx.source, scan, idx, lit, preferred.open) { continue }
-        if literals_body_contains_char(ctx.source, scan, idx, lit, preferred.close) { continue }
+        if literals_body_contains_char(ctx.source, scan, lit, preferred.open) { continue }
+        if literals_body_contains_char(ctx.source, scan, lit, preferred.close) { continue }
         // Same character as the delimiter currently in use.
         let used_open = lit.open
         let used_close = lit.close
         if type_str == "%w" || type_str == "%i" {
-            if literals_body_contains_char(ctx.source, scan, idx, lit, used_open) { continue }
-            if literals_body_contains_char(ctx.source, scan, idx, lit, used_close) { continue }
+            if literals_body_contains_char(ctx.source, scan, lit, used_open) { continue }
+            if literals_body_contains_char(ctx.source, scan, lit, used_close) { continue }
         } else if type_str == "%q" || type_str == "%s" || type_str == "%r" {
             if literals_body_has_escaped_delim(ctx.source, lit.body_start, lit.body_end, used_open, used_close) {
                 continue
@@ -1644,22 +1628,37 @@ priv fn literals_matching_close(source: str, toks: [LiteralsTok], open_i: u64) -
     toks.len()
 }
 
-priv fn literals_enclosing_open(source: str, toks: [LiteralsTok], before_i: u64) -> Option<u64> {
+// One opening delimiter, in token order.
+@derive(Copy)
+priv struct LiteralsGroup {
+    open: u64
+    // Matching closer, or the token count when there is none.
+    close: u64
+    // Index of the innermost group around this one.
+    parent: u64
+    // Whether WordArray's matrix guard has examined this group, and its answer.
+    checked: bool = false
+    complex: bool = false
+}
+
+// Pair every delimiter in one pass. As in literals_matching_close, any closer
+// ends the innermost group and a closer without one is ignored.
+priv fn literals_groups(source: str, toks: [LiteralsTok]) -> Vec<LiteralsGroup> {
+    let groups: Vec<LiteralsGroup> = []
     let stack: Vec<u64> = []
-    let j: u64 = 0
-    while j < before_i {
-        let t = toks[j]
-        if t.kind == .Punct {
-            let t_text = source[t.start..t.end]
-            if t_text == "(" || t_text == "[" || t_text == "{" {
-                stack.push(j)
-            } else if t_text == ")" || t_text == "]" || t_text == "}" {
-                if !stack.is_empty() { let _ = stack.try_pop() }
-            }
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind != .Punct || t.end != t.start + 1 { continue }
+        let b = source.byte(t.start)
+        if b == '(' || b == '[' || b == '{' {
+            let parent = if stack.is_empty() { LITERALS_NONE } else { stack[stack.len() - 1] }
+            stack.push(groups.len())
+            groups.push(LiteralsGroup { open: i, close: toks.len(), parent })
+        } else if b == ')' || b == ']' || b == '}' {
+            if stack.try_pop() is .Some(group) { groups[group].close = i }
         }
-        j += 1
     }
-    if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) }
+    groups
 }
 
 priv fn literals_is_array_open(source: str, toks: [LiteralsTok], i: u64) -> bool {
@@ -1721,10 +1720,14 @@ priv fn literals_array_elements(source: str, toks: [LiteralsTok], open_i: u64, c
 }
 
 priv fn literals_comments_between(scan: LiteralsScan, start: u64, end: u64) -> bool {
-    for c in scan.comments {
-        if c.start >= start && c.start < end { return true }
+    // Comments are recorded in source order, including nested ones.
+    let low: u64 = 0
+    let high = scan.comments.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if scan.comments[mid].start < start { low = mid + 1 } else { high = mid }
     }
-    false
+    low < scan.comments.len() && scan.comments[low].start < end
 }
 
 priv fn literals_elem_lit(scan: LiteralsScan, toks: [LiteralsTok], elem: LiteralsElem) -> u64 {
@@ -1824,9 +1827,9 @@ priv fn literals_symbol_complex_value(value: str) -> bool {
     literals_unbalanced_delimiters(value)
 }
 
-priv fn literals_build_percent_word_array(source: str, scan: LiteralsScan, lit_idx: u64,
+priv fn literals_build_percent_word_array(source: str, scan: LiteralsScan,
                                           lit: LiteralsLit, symbol: bool) -> str {
-    let words = literals_percent_words(source, scan, lit_idx, lit)
+    let words = literals_percent_words(source, scan, lit)
     if words.is_empty() { return "[]" }
     let out = "["
     out.push(source[lit.body_start..words[0].start].clone())
@@ -1839,7 +1842,7 @@ priv fn literals_build_percent_word_array(source: str, scan: LiteralsScan, lit_i
             out.push(source[words[0].end..words[1].start].clone())
         }
         if w.interp {
-            let quoted = literals_build_interpolated_word(source, scan, lit_idx, lit, w)
+            let quoted = literals_build_interpolated_word(source, scan, lit, w)
             if symbol { out.push(":$quoted") } else { out.push(quoted) }
         } else {
             let value = literals_word_value(source, lit, w)
@@ -1876,7 +1879,7 @@ priv fn literals_check_redundant_capital_w(ctx: RuleContext, scan: LiteralsScan,
         let lit = scan.literals[idx]
         if lit.parent_lit != LITERALS_NONE { continue }
         if lit.kind != .PercentArray || lit.form != 'W' { continue }
-        let words = literals_percent_words(ctx.source, scan, idx, lit)
+        let words = literals_percent_words(ctx.source, scan, lit)
         let needs = false
         for w in words {
             if w.interp { needs = true; break }
@@ -1895,13 +1898,10 @@ priv fn literals_check_redundant_capital_w(ctx: RuleContext, scan: LiteralsScan,
 
 // PercentLiteralCorrector helpers -------------------------------------------------
 
-priv fn literals_line_index(source: str, offset: u64) -> u64 {
+priv fn literals_newlines(source: str, start: u64, end: u64) -> u64 {
     let n: u64 = 0
-    let i: u64 = 0
-    let stop = std.num.min(offset, source.len())
-    while i < stop {
+    for i in start..end {
         if source.byte(i) == '\n' { n += 1 }
-        i += 1
     }
     n
 }
@@ -1968,8 +1968,7 @@ priv fn literals_build_percent_literal(source: str, array_start: u64, array_end:
     for v in values {
         fixed.push(literals_fix_percent_content(v, escape, delims, char == 'I'))
     }
-    let base_line = literals_line_index(source, array_start)
-    let multiline = literals_line_index(source, array_end) > base_line
+    let multiline = source[array_start..array_end].contains("\n")
     let contents = ""
     if !multiline {
         let idx: u64 = 0
@@ -1981,10 +1980,14 @@ priv fn literals_build_percent_literal(source: str, array_start: u64, array_end:
     } else {
         let array_source = source[array_start..array_end].clone()
         let lines = array_source.split("\n")
+        // Lines are numbered from the array's first line.
+        let at = array_start
+        let line: u64 = 1
         let prev_line_num: u64 = 1
         let idx: u64 = 0
         while idx < fixed.len() {
-            let word_line = literals_line_index(source, elem_starts[idx]) - base_line + 1
+            line += literals_newlines(source, at, elem_starts[idx])
+            let word_line = line
             let breaks = if word_line == prev_line_num {
                 if idx == 0 && word_line == 1 { "" } else { " " }
             } else {
@@ -2003,7 +2006,9 @@ priv fn literals_build_percent_literal(source: str, array_start: u64, array_end:
             }
             contents.push(breaks)
             contents.push(fixed[idx].clone())
-            prev_line_num = literals_line_index(source, elem_ends[idx] - 1) - base_line + 1
+            at = elem_ends[idx] - 1
+            line += literals_newlines(source, elem_starts[idx], at)
+            prev_line_num = line
             idx += 1
         }
         contents.push(literals_end_content(array_source))
@@ -2064,12 +2069,22 @@ priv fn literals_elem_ends(elems: Vec<LiteralsElem>) -> Vec<u64> {
 // all bracket arrays and at least one row contains complex content (spaces or
 // non-word characters) are not converted.
 priv fn literals_word_matrix_complex_parent(source: str, scan: LiteralsScan,
-                                            toks: [LiteralsTok], open_i: u64) -> bool {
-    let parent_opt = literals_enclosing_open(source, toks, open_i)
-    if parent_opt is .None { return false }
-    let parent = parent_opt ?? 0
+                                            toks: [LiteralsTok], mut groups: Vec<LiteralsGroup>,
+                                            group: u64) -> bool {
+    let parent = groups[group].parent
+    if parent == LITERALS_NONE { return false }
+    if !groups[parent].checked {
+        // Every row asks about the same parent, so examine it once.
+        groups[parent].checked = true
+        groups[parent].complex = literals_word_matrix_complex(source, scan, toks,
+            groups[parent].open, groups[parent].close)
+    }
+    groups[parent].complex
+}
+
+priv fn literals_word_matrix_complex(source: str, scan: LiteralsScan, toks: [LiteralsTok],
+                                     parent: u64, parent_close: u64) -> bool {
     if !literals_is_array_open(source, toks, parent) { return false }
-    let parent_close = literals_matching_close(source, toks, parent)
     if parent_close >= toks.len() { return false }
     let rows = literals_array_elements(source, toks, parent, parent_close)
     if rows.is_empty() { return false }
@@ -2100,28 +2115,21 @@ priv fn literals_word_matrix_complex_parent(source: str, scan: LiteralsScan,
     any_complex
 }
 
-priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut groups: Vec<LiteralsGroup>,
+                                  mut out: Vec<Diagnostic>) {
     let style = ctx.option(LIT_WORD_ARRAY, "EnforcedStyle", "percent")
     let percent_style = style == "percent"
     let min_size = ctx.number(LIT_WORD_ARRAY, "MinSize", 2)
     let toks = scan.tokens
 
     // Bracketed arrays.
-    let i: u64 = 0
-    while i < toks.len() {
-        if !literals_is_array_open(ctx.source, toks, i) {
-            i += 1
-            continue
-        }
-        let close_i = literals_matching_close(ctx.source, toks, i)
-        if close_i >= toks.len() {
-            i += 1
-            continue
-        }
-        if literals_word_matrix_complex_parent(ctx.source, scan, toks, i) {
-            i += 1
-            continue
-        }
+    for g in 0..groups.len() {
+        // Bracketed arrays are never reported under the brackets style.
+        if !percent_style { break }
+        let i = groups[g].open
+        if !literals_is_array_open(ctx.source, toks, i) { continue }
+        let close_i = groups[g].close
+        if close_i >= toks.len() { continue }
         let elems = literals_array_elements(ctx.source, toks, i, close_i)
         if !elems.is_empty() {
             if literals_bracket_word_values(ctx.source, scan, toks, elems) is .Some(values) {
@@ -2133,7 +2141,7 @@ priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut out:
                     if v.contains(" ") || !literals_word_matches_default(v) { complex = true; break }
                 }
                 if complex { skip = true }
-                if !skip && percent_style {
+                if !skip && !literals_word_matrix_complex_parent(ctx.source, scan, toks, mut groups, g) {
                     let escape = false
                     for v in values {
                         if literals_needs_escaping(v) { escape = true }
@@ -2148,7 +2156,6 @@ priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut out:
                 }
             }
         }
-        i += 1
     }
 
     // Percent arrays.
@@ -2157,7 +2164,7 @@ priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut out:
         if lit.parent_lit != LITERALS_NONE { continue }
         if lit.kind != .PercentArray { continue }
         if lit.form != 'w' && lit.form != 'W' { continue }
-        let words = literals_percent_words(ctx.source, scan, idx, lit)
+        let words = literals_percent_words(ctx.source, scan, lit)
         // Preserve invalid bytes only for simple hex escapes. Requoting more
         // complex sequences could change escapes or activate interpolation.
         let unsafe_bytes = false
@@ -2178,30 +2185,27 @@ priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut out:
         if unsafe_bytes { continue }
         let complex = literals_percent_word_complex_space(ctx.source, lit, words)
         if percent_style && !complex { continue }
-        let built = literals_build_percent_word_array(ctx.source, scan, idx, lit, false)
+        let built = literals_build_percent_word_array(ctx.source, scan, lit, false)
         let prefer = if built.contains("\n") { "an array literal `[...]`" } else { "`$built`" }
         let message = "Use $prefer for an array of words."
         out.push(Diagnostic.fix(LIT_WORD_ARRAY, message, lit.start, lit.end, built))
     }
 }
 
-priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, groups: [LiteralsGroup],
+                                    mut out: Vec<Diagnostic>) {
     let style = ctx.option(LIT_SYMBOL_ARRAY, "EnforcedStyle", "percent")
     let percent_style = style == "percent"
     let min_size = ctx.number(LIT_SYMBOL_ARRAY, "MinSize", 2)
     let toks = scan.tokens
 
-    let i: u64 = 0
-    while i < toks.len() {
-        if !literals_is_array_open(ctx.source, toks, i) {
-            i += 1
-            continue
-        }
-        let close_i = literals_matching_close(ctx.source, toks, i)
-        if close_i >= toks.len() {
-            i += 1
-            continue
-        }
+    for g in 0..groups.len() {
+        // Bracketed arrays are never reported under the brackets style.
+        if !percent_style { break }
+        let i = groups[g].open
+        if !literals_is_array_open(ctx.source, toks, i) { continue }
+        let close_i = groups[g].close
+        if close_i >= toks.len() { continue }
         let elems = literals_array_elements(ctx.source, toks, i, close_i)
         if !elems.is_empty() {
             if literals_bracket_symbol_values(ctx.source, scan, toks, elems) is .Some(values) {
@@ -2213,7 +2217,7 @@ priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, mut ou
                     if literals_symbol_complex_value(v) { complex = true; break }
                 }
                 if complex { skip = true }
-                if !skip && percent_style {
+                if !skip {
                     let escape = false
                     for v in values {
                         if literals_needs_escaping(v) { escape = true }
@@ -2228,7 +2232,6 @@ priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, mut ou
                 }
             }
         }
-        i += 1
     }
 
     for idx in 0..scan.literals.len() {
@@ -2236,7 +2239,7 @@ priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, mut ou
         if lit.parent_lit != LITERALS_NONE { continue }
         if lit.kind != .PercentArray { continue }
         if lit.form != 'i' && lit.form != 'I' { continue }
-        let words = literals_percent_words(ctx.source, scan, idx, lit)
+        let words = literals_percent_words(ctx.source, scan, lit)
         if lit.form == 'I' {
             let invalid = for word in words {
                 if !word.interp && literals_decode_double_bytes(ctx.source, word.start, word.end, true) is .None {
@@ -2247,7 +2250,7 @@ priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, mut ou
         }
         let complex = literals_symbol_array_complex(ctx.source, lit, words)
         if percent_style && !complex { continue }
-        let built = literals_build_percent_word_array(ctx.source, scan, idx, lit, true)
+        let built = literals_build_percent_word_array(ctx.source, scan, lit, true)
         let prefer = if built.contains("\n") { "an array literal `[...]`" } else { "`$built`" }
         let message = "Use $prefer for an array of symbols."
         out.push(Diagnostic.fix(LIT_SYMBOL_ARRAY, message, lit.start, lit.end, built))
@@ -3644,11 +3647,14 @@ priv fn check_literals(ctx: RuleContext, mut out: Vec<Diagnostic>) {
     if ctx.enabled(LIT_REDUNDANT_CAPITAL_W) {
         literals_check_redundant_capital_w(ctx, scan, mut out)
     }
-    if ctx.enabled(LIT_WORD_ARRAY) {
-        literals_check_word_array(ctx, scan, mut out)
-    }
-    if ctx.enabled(LIT_SYMBOL_ARRAY) {
-        literals_check_symbol_array(ctx, scan, mut out)
+    if ctx.enabled(LIT_WORD_ARRAY) || ctx.enabled(LIT_SYMBOL_ARRAY) {
+        let groups = literals_groups(ctx.source, scan.tokens)
+        if ctx.enabled(LIT_WORD_ARRAY) {
+            literals_check_word_array(ctx, scan, mut groups, mut out)
+        }
+        if ctx.enabled(LIT_SYMBOL_ARRAY) {
+            literals_check_symbol_array(ctx, scan, groups, mut out)
+        }
     }
     if ctx.enabled(LIT_STRING_HASH_KEYS) {
         literals_check_string_hash_keys(ctx, mut out)
