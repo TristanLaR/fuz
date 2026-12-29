@@ -2,6 +2,94 @@
 
 The [original baseline](baseline.json) measures RuboCop and NitroCop on eight rules. Set `SWEEP_BIN` to measure a local Sweep release on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
 
+## Full rule benchmarks
+
+[Build the native executable](../README.md#develop) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](compatibility/plugins/README.md) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
+
+```sh
+(
+  export HERE="$PWD/benchmarks/compatibility"
+  . "$HERE/../duplicate_hash_key/_env.sh"
+  export GEM_HOME="$BENCH_DIR/vendor/plugins"
+  export GEM_PATH="$GEM_HOME:$GEM_PATH"
+  export BUNDLE_GEMFILE="$HERE/plugins/Gemfile" BUNDLE_IGNORE_CONFIG=true
+  bundle check || bundle install --prefer-local
+)
+```
+
+Start with `--verify` for an untimed comparison. The [driver](compatibility/full_bench.rb) prints a JSON report to stdout. It exits with status 1 on a diagnostic mismatch and withholds timings. The shared-catalog check exposes differences in NitroCop and is expected to return 1 on the pinned versions.
+
+```sh
+./benchmarks/compatibility/full_bench all --verify
+./benchmarks/compatibility/full_bench shared --verify > /tmp/sweep-shared.json
+
+RUNS=20 ./benchmarks/compatibility/full_bench all > /tmp/sweep-all.json
+RUNS=20 ./benchmarks/compatibility/full_bench plugins > /tmp/sweep-plugins.json
+RUNS=20 ./benchmarks/compatibility/full_bench mixed > /tmp/sweep-mixed.json
+RUNS=20 ./benchmarks/compatibility/full_bench default > /tmp/sweep-default.json
+RUNS=20 ./benchmarks/compatibility/full_bench matched > /tmp/sweep-matched.json
+RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
+```
+
+| Mode | Selection and comparison |
+| --- | --- |
+| `all` | Enable all 613 RuboCop core rules. Compare RuboCop and Sweep. |
+| `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Sweep. |
+| `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
+| `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Sweep. |
+| `shared` | Explicitly select the 592 core names in NitroCop's catalog. Require agreement from all three tools. |
+| `matched` | Start with `shared` and exclude whole rules with NitroCop differences, repeating when rule interactions change. Abort on any Sweep disagreement with RuboCop. The report retains each pass, the differences and all exclusions. |
+| `cache` | Compare two Sweep releases on the original eight rules. Set `BASE_SWEEP_BIN` to the earlier executable. |
+
+The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
+
+The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability. NitroCop's JSON provides the starting position, severity initial and message. Its zero-based columns are converted to one-based, discovery is checked separately with `-L`, and `--preview --strict=all` includes preview rules and rejects skips. The matched selection depends on this corpus. Using it to infer performance or parity across the entire NitroCop catalog would be misleading.
+
+Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Configuration, NitroCop dependency resolution, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and both native executables run directly.
+
+The [paired cache comparison](compatibility/cache_compare.rb) requires the exact original eight-rule finding digest and compares complete per-file reports between builds. It checks all modes before recording times and includes file counts and bytes for every sample. Use a previous release or rebuild the source from commit `4901603`.
+
+```sh
+before=$(mktemp -d)
+git archive 4901603 | tar -x -C "$before"
+export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
+(cd "$before" && blood load . && blood build --release -o sweep)
+BASE_SWEEP_BIN="$before/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
+  ./benchmarks/compatibility/full_bench cache > /tmp/sweep-cache-paired.json
+```
+
+Run the suites sequentially on an idle machine. Use `RUNS=1` only as a smoke test. Reports include all measured samples and a median. At least 20 samples are required for the nearest-rank p95. Empty cache refers to each tool's persisted results. No operating-system page caches are flushed.
+
+### Cache pressure and large classes
+
+Two more benchmarks isolate different costs. Run the commands below after preparing `before` above. The [scaling test](compatibility/scaling.rb) compares RuboCop and the two native builds on one class containing 125, 250 or 500 methods. It measures `Style/DocumentationMethod` with caching disabled, using short and multiline bodies. It checks each run against RuboCop.
+
+The [population test](compatibility/cache_population.rb) compares commit `e4d77f1`, which shared cache files across projects, with the current build. It checks one file and a 50-file project before and after four unrelated projects add 10,000 files. Each synthetic file has 42 known findings. The driver checks those findings independently, traces misses and records cache size. Check the reported byte counts to see whether a build retained the intended 120–200 MiB working set.
+
+```sh
+BASE_SWEEP_BIN="$before/sweep" SWEEP_BIN="$PWD/sweep" RUNS=24 \
+  ./benchmarks/compatibility/full_bench scaling > /tmp/sweep-scaling.json
+
+shared=$(mktemp -d)
+git archive e4d77f1 | tar -x -C "$shared"
+(cd "$shared" && blood load . && blood build --release -o sweep)
+BASE_SWEEP_BIN="$shared/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
+  ./benchmarks/compatibility/full_bench population > /tmp/sweep-population.json
+```
+
+### Independent project checks
+
+The [review driver](compatibility/review_corpus.rb) reads Ruby files from an installed Homebrew tree. It copies source into temporary directories and supplies its own Ruby 3.4 configuration. The original sample includes seven vendored gems, library code and specs. `--holdout` selects separate nested files. `--metrics` sets seven complexity and length limits to zero to expose the calculated values. These checks run without timing. A changed file count stops the run. Compare the source digests when counts agree.
+
+```sh
+brew_src="$(brew --repository)/Library/Homebrew"
+./benchmarks/compatibility/full_bench review "$brew_src" > /tmp/sweep-review.json
+./benchmarks/compatibility/full_bench review --holdout "$brew_src" > /tmp/sweep-nested.json
+./benchmarks/compatibility/full_bench review --metrics "$brew_src" > /tmp/sweep-metrics.json
+```
+
+Set `BASE_SWEEP_BIN` to include an earlier build in the same comparison. The archived review used Homebrew revision `5b90e281d4e0c8fbd6ca4d8358276fb305b8d0bd` with the dependency versions listed in the driver. The source trees and binaries stay outside this repository.
+
 ## What should match RuboCop?
 
 Treat a pinned RuboCop release as the reference for each supported rule. Let projects keep their existing configuration, including nested files, inherited rules, exclusions, the TODO file, target Ruby version and inline suppressions. Test the effective configuration and the exact paths inspected. Report enabled but unsupported rules, options, plugins or dynamic configuration with their source locations. An incomplete check must be distinguishable from a clean run. In strict CI mode, fail on incomplete coverage. Keep RuboCop in CI for uncovered cases until they are verified.
