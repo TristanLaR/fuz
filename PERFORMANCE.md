@@ -12,6 +12,34 @@ Every full-rule run checks the paths, status and diagnostic details against Rubo
 
 Each scenario has one untimed warmup. Timed runs cycle through every tool order. The samples include outliers. An empty cache means a fresh directory for stored results. OS filesystem caches remain in use. All projects target Ruby 3.4 with project indexing disabled.
 
+## What this can save in CI
+
+A job with no restored lint results starts from an empty cache. These medians include the lint command itself. They exclude VM startup, checkout, dependency installation, cache transfer and any other jobs.
+
+| Fresh cache | Sweep | RuboCop | Time saved per lint step | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| [Default core policy](benchmarks/results/2026-12-29-default.json) | 1.13 s | 12.79 s | 11.66 s | 11.4× |
+| [All core rules](benchmarks/results/2026-12-29-core-full-positions.json) | 1.51 s | 15.36 s | 13.85 s | 10.2× |
+| [Core and extensions on libraries](benchmarks/results/2026-12-29-extensions.json) | 3.16 s | 22.64 s | 19.48 s | 7.2× |
+| [Core and extensions on mixed paths](benchmarks/results/2026-12-29-mixed-positions.json) | 2.97 s | 19.27 s | 16.30 s | 6.5× |
+
+If lint blocks the next step, the difference can shorten the build. If tests run in parallel and always finish later, changing the linter alone saves no developer waiting time. Use timings from your own runner and configuration before switching. These were local macOS runs. A project that restores lint results should also look at the unchanged and one-edit rows below.
+
+## Default core rules on the library project
+
+This run leaves pending rules disabled. It uses the same source files and Ruby target as the full core test.
+
+The [measurements](benchmarks/results/2026-12-29-default.json) cover 1,010 files and 4,350 findings. Of 394 enabled rules, 382 were eligible and 141 produced findings.
+
+| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| --- | ---: | ---: | ---: |
+| Empty cache | 1,126.60 / 1,240.82 | 1,265.16 / 1,360.98 | 12,788.63 / 13,249.22 |
+| Unchanged | 51.68 / 57.88 | 171.78 / 187.05 | 1,409.50 / 1,476.89 |
+| One file edited | 51.52 / 57.68 | 173.23 / 188.05 | 1,425.78 / 1,540.48 |
+| Cache disabled | 826.27 / 1,389.70 | 860.06 / 1,907.46 | 28,838.69 / 32,956.04 |
+
+The driver confirmed 1,010 cache hits on the unchanged project and exactly one miss on the edit. A warm scan still reads each source to invalidate entries by content. These timings include JSON output for all 1,010 paths.
+
 ## All 613 core rules on the project
 
 The project contains 1,009 Ruby files from the pinned RuboCop and Rack libraries plus a probe that changes once per edit.
@@ -47,6 +75,19 @@ The [measurements](benchmarks/results/2026-12-29-mixed-positions.json) cover 1,0
 | Cache disabled | 2,876.25 / 3,205.12 | 2,609.86 / 3,648.33 | 41,496.01 / 42,084.85 |
 
 On the warm project Sweep reused all 1,046 results. On an edit it reused 1,045 and recomputed one. With caching disabled, the new build’s median was 10.2% slower even though it beat the earlier build in 16 of 24 rounds. The two distributions were uneven. The median of per-round differences favored the newer build by 294 ms. These statistics answer different questions, so the uncached result warrants a repeat.
+
+## All core rules and nine extensions on the library project
+
+This run keeps the same paths as the core test and enables all nine extensions. Many extension rules require an application path, which limits their coverage on the library sources.
+
+The [measurements](benchmarks/results/2026-12-29-extensions.json) cover 1,010 files and 21,543 findings. Of 1,037 enabled rules, 730 were eligible and 244 produced findings.
+
+| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| --- | ---: | ---: | ---: |
+| Empty cache | 3,162.83 / 3,630.12 | 3,487.42 / 3,874.69 | 22,643.87 / 24,852.71 |
+| Unchanged | 153.34 / 188.08 | 458.36 / 548.22 | 4,162.68 / 4,716.99 |
+| One file edited | 155.60 / 171.60 | 461.90 / 596.35 | 3,876.92 / 4,309.90 |
+| Cache disabled | 2,354.46 / 3,056.25 | 3,192.50 / 3,419.14 | 47,681.99 / 48,430.50 |
 
 ## All 613 core rules on one file
 
