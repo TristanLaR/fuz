@@ -42,3 +42,18 @@ The [cache pressure test](benchmarks/results/2026-12-29-population.json) isolate
 | 50 files after population | 65.20 / 72.95 | 13.67 / 15.28 |
 
 After population, the current build used 293 cache files across five projects. The earlier design used 64 shared files. Keeping projects separate reduced the 50-file median by 79% on the populated cache. Sweep still enforces a shared entry budget. A project can lose cached entries when that budget is exceeded.
+
+## All 613 core rules on the project
+
+The project combines 1,009 Ruby files from Rack and RuboCop with the same changing probe. The Sweep and RuboCop reports matched at every measured revision. RuboCop ran via Bundler without its server. Sweep launched directly.
+
+The [raw samples](benchmarks/results/2026-12-29-core-full.json) cover 1,010 files and 20,930 findings. Of 613 enabled rules, 591 were eligible and 211 reported findings.
+
+| 20 rounds | Sweep | RuboCop |
+| --- | ---: | ---: |
+| Empty cache | 2,043.58 / 2,658.74 | 17,777.04 / 23,705.81 |
+| Unchanged | 462.63 / 550.93 | 3,651.94 / 4,325.83 |
+| One file edited | 466.69 / 744.72 | 3,479.32 / 5,105.78 |
+| Cache disabled | 1,665.53 / 2,170.04 | 33,564.37 / 34,964.64 |
+
+RuboCop took 8.7 times as long from an empty cache and 7.5 times as long after a single edit. An independent Sweep trace found 1,010 hits unchanged and 1,009 after one edit. Every measured unchanged run replaced zero cache files and every one-edit run replaced one. RuboCop 1.93.0 uses its default parallel mode on cached projects and switches to serial execution with `--cache false`. That switch contributes to the difference between the last row and the first.
