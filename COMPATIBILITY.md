@@ -40,7 +40,7 @@ The same suite also compares 19 interpolated assignment cases and 23 nested assi
 
 ## Project comparisons
 
-The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. Changes to safe corrections since those runs can affect which findings Sweep fixes.
+The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. The standard library has a separate comparison below because the current safety checks affect two files.
 
 | Project | Ruby files | Findings before edits | Corrected with `-a` | Corrected with `-A` |
 | --- | ---: | ---: | ---: | ---: |
@@ -49,11 +49,23 @@ The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target w
 | ActiveSupport and four dependencies | 507 | 9,904 | 9,664 | 10,968 |
 | The same dependencies with Rails enabled | 507 | 10,050 | 9,771 | 11,101 |
 | Extension sources | 551 | 410 | 171 | 217 |
-| Ruby 3.4.3 standard library | 975 | 82,458 | 84,260 | 108,467 |
 
 A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `65888d6`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
 
+### Ruby 3.4.3 standard library
+
+The [current release comparison](benchmarks/results/2026-12-29-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies.
+
+| Mode | RuboCop corrections | Sweep corrections | Different files | RuboCop remaining | Sweep remaining |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Safe (`-a`) | 84,260 | 84,253 | 2 | 20,608 | 20,612 |
+| All (`-A`) | 108,467 | 108,467 | 0 | 15,510 | 15,510 |
+
+Under `-a`, Sweep retained four assignments in `lib/rdoc/markdown.rb` and `lib/rdoc/parser/ruby.rb`. That affected later corrections and shifted line numbers. The remaining difference in counts came entirely from `Lint/UselessAssignment`. One guard is conservative even when an early return also skips the read. File permissions matched throughout. Under `-A` the two tools agreed on all reported corrections, final bytes and recheck diagnostics.
+
 A focused standard-library run with `--only Lint/UselessAssignment,Lint/UselessTimes` reported the same 14 findings in both tools. In safe mode Sweep kept three assignments in `lib/rdoc/markdown.rb` that RuboCop removed. A `break` may skip a later assignment and leave the first value in use. The [behavior test](REVIEW.md#a-valid-edit-can-still-break-a-program) demonstrates why the distinction matters. Under `-A` both tools corrected all 14 findings and produced identical files.
+
+### Additional policies
 
 The 3,153 files in the first three projects and the standard library also matched with `--enable-pending-cops` (115,589 findings) and `--preview` (83,306 findings). The separate [project index matrix](benchmarks/compatibility/index_matrix.rb) matched 61 of 61 cases using the optional Rubydex reference gem.
 
