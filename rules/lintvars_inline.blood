@@ -1,0 +1,269 @@
+namespace sweep
+
+// An interpolation belongs to the scope around its literal. Running a
+// variable rule on each fragment separately would miss reads and writes in
+// the enclosing code. Rebuild the document with every interpolated literal
+// written as a parenthesized statement list, in evaluation order, and use
+// the ordinary flow analysis on that. A heredoc runs at its opener.
+priv struct LintvarsInline {
+    source: str = ""
+    // Source text copied unchanged, in output order.
+    copies: Vec<LintvarsCopy> = []
+    // The output edges of each rewritten literal, by offset.
+    opens: Map<u64, u64> = Map.new()
+    closes: Map<u64, u64> = Map.new()
+}
+
+@derive(Copy)
+priv struct LintvarsCopy {
+    at: u64
+    start: u64
+    length: u64
+}
+
+priv struct LintvarsOrigin {
+    view: LintvarsInline
+    document: str
+}
+
+priv fn lintvars_inline_copy(mut view: LintvarsInline, start: u64, text: str) {
+    let at = view.source.len()
+    view.source.push(text)
+    if !view.copies.is_empty() {
+        let last = view.copies[view.copies.len() - 1]
+        if last.at + last.length == at && last.start + last.length == start {
+            view.copies[view.copies.len() - 1].length += text.len()
+            return
+        }
+    }
+    view.copies.push(LintvarsCopy { at, start, length: text.len() })
+}
+
+priv fn lintvars_inline_start(view: LintvarsInline, offset: u64) -> Option<u64> {
+    if view.opens.get_cloned(offset) is .Some(start) { return .Some(start) }
+    let lo: u64 = 0
+    let hi = view.copies.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if view.copies[mid].at <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let part = view.copies[lo - 1]
+    if offset - part.at >= part.length { return .None }
+    .Some(part.start + offset - part.at)
+}
+
+priv fn lintvars_inline_end(view: LintvarsInline, offset: u64) -> Option<u64> {
+    if view.closes.get_cloned(offset) is .Some(end) { return .Some(end) }
+    if offset == 0 { return .None }
+    let last = lintvars_inline_start(view, offset - 1) ?? return .None
+    .Some(last + 1)
+}
+
+// An insertion follows the token on its left.
+priv fn lintvars_inline_edit(view: LintvarsInline, edit: Edit) -> Option<Edit> {
+    let result = edit.clone()
+    result.end = lintvars_inline_end(view, edit.end) ?? return .None
+    result.start = if edit.start == edit.end { result.end } else {
+        lintvars_inline_start(view, edit.start) ?? return .None
+    }
+    if result.start > result.end { return .None }
+    .Some(move result)
+}
+
+// A finding without a complete mapping for its edit is still reported.
+priv fn lintvars_inline_finding(view: LintvarsInline, d: Diagnostic) -> Option<Diagnostic> {
+    let result = d.clone()
+    result.start = lintvars_inline_start(view, d.start) ?? return .None
+    result.end = lintvars_inline_end(view, d.end) ?? return .None
+    result.edit = .None
+    result.parts = []
+    let edit = d.edit ?? return .Some(move result)
+    let mapped = lintvars_inline_edit(view, edit) ?? return .Some(move result)
+    let parts: Vec<Edit> = []
+    for part in d.parts { parts.push(lintvars_inline_edit(view, part) ?? return .Some(move result)) }
+    result.edit = .Some(move mapped)
+    result.parts = move parts
+    .Some(move result)
+}
+
+// The text written in the document for a value in the inlined source.
+priv fn lintvars_value_text(ctx: RuleContext, model: LintvarsModel, a: LintvarsAsgn) -> str {
+    let copied = ctx.source[a.expr_start..a.expr_end].clone()
+    let .Some(site) = model.origin else { return copied }
+    let start = lintvars_inline_start(site.view, a.expr_start) ?? return copied
+    let end = lintvars_inline_end(site.view, a.expr_end) ?? return copied
+    if start > end { return copied }
+    site.document[start..end].clone()
+}
+
+// A string is one token, however many expressions it contains. Regexps,
+// symbols and word arrays never join an adjacent literal.
+priv fn lintvars_joins_strings(token: sweep.mainspring.Token) -> bool {
+    if !(token.kind is .String) { return false }
+    let t = token.text
+    if t.starts_with("\"") || t.starts_with("'") || t.starts_with("<<") || t.starts_with("?") ||
+        t.starts_with("%q") || t.starts_with("%Q") { return true }
+    t.len() > 1 && t.byte(0) == '%' && !std.text.is_ascii_alpha(t.byte(1))
+}
+
+priv fn lintvars_heredoc_body(sites: [sweep.mainspring.HeredocSite], opener: u64) -> Option<sweep.mainspring.Span> {
+    for site in sites {
+        if site.opener.start == opener { return .Some(site.body) }
+    }
+    .None
+}
+
+priv fn lintvars_document_heredocs(ctx: RuleContext) -> Vec<sweep.mainspring.HeredocSite> {
+    let sites = ctx.syntax.heredocs.clone()
+    for site in ctx.syntax.nested_heredocs { sites.push(site) }
+    for part in ctx.fragments {
+        let origin = part.span.start
+        for group in [part.syntax.heredocs.view_of(), part.syntax.nested_heredocs.view_of()] {
+            for site in group {
+                sites.push(sweep.mainspring.HeredocSite {
+                    opener: sweep.mainspring.Span { start: origin + site.opener.start, end: origin + site.opener.end },
+                    body: sweep.mainspring.Span { start: origin + site.body.start, end: origin + site.body.end },
+                    interpolated: site.interpolated,
+                })
+            }
+        }
+    }
+    sites
+}
+
+// The outermost expressions in a literal. Fragments are in source order with
+// parents first. A nested literal can start on the same byte as the fragment
+// around it, but `#{` always separates a literal from its own expressions.
+// A heredoc body inside a multiline string has its own opener.
+priv fn lintvars_literal_parts(ctx: RuleContext, sites: [sweep.mainspring.HeredocSite],
+                               range: sweep.mainspring.Span) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lo: u64 = 0
+    let hi = ctx.fragments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ctx.fragments[mid].span.start <= range.start { lo = mid + 1 } else { hi = mid }
+    }
+    let next = range.start
+    for i in lo..ctx.fragments.len() {
+        let span = ctx.fragments[i].span
+        if span.start >= range.end { break }
+        if span.start < next { continue }
+        for site in sites {
+            let body = site.body
+            if body != range && body.start >= range.start && body.end <= range.end &&
+                body.start <= span.start && span.end <= body.end { next = std.num.max(next, body.end) }
+        }
+        if span.start < next { continue }
+        out.push(i)
+        next = span.end + 1
+    }
+    out
+}
+
+priv fn lintvars_inline_stream(ctx: RuleContext, sites: [sweep.mainspring.HeredocSite],
+                               syntax: sweep.mainspring.RubySyntax, origin: u64, mut view: LintvarsInline) {
+    let tokens = syntax.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        let start = origin + token.span.start
+        if token.kind is .Data { i += 1; continue }
+        if !(token.kind is .String | .Symbol) {
+            lintvars_inline_copy(mut view, start, token.text)
+            i += 1
+            continue
+        }
+        // Adjacent strings form one literal. The run shares one list.
+        let last = i
+        if lintvars_joins_strings(token) {
+            let j = i + 1
+            while j < tokens.len() && (tokens[j].kind is .Whitespace || lintvars_joins_strings(tokens[j])) {
+                if !(tokens[j].kind is .Whitespace) { last = j }
+                j += 1
+            }
+        }
+        let parts: Vec<u64> = []
+        let heredoc = false
+        for j in i..last + 1 {
+            let at = origin + tokens[j].span.start
+            let range = sweep.mainspring.Span { start: at, end: origin + tokens[j].span.end }
+            if lintvars_heredoc_body(sites, at) is .Some(body) {
+                range = body
+                heredoc = true
+            }
+            for part in lintvars_literal_parts(ctx, sites, range) { parts.push(part) }
+        }
+        if parts.is_empty() && !heredoc {
+            for j in i..last + 1 { lintvars_inline_copy(mut view, origin + tokens[j].span.start, tokens[j].text) }
+            i = last + 1
+            continue
+        }
+        if !view.source.is_empty() {
+            let before = view.source.byte(view.source.len() - 1)
+            if before >= 128 || before == '_' || before == '?' || before == '!' ||
+                std.text.is_ascii_alnum(before) { view.source.push(" ") }
+        }
+        view.opens.insert(view.source.len(), start)
+        // Newlines separate the expressions like ordinary statements.
+        view.source.push("(\n")
+        for part in parts {
+            lintvars_inline_stream(ctx, sites, ctx.fragments[part].syntax, ctx.fragments[part].span.start, mut view)
+            view.source.push("\n")
+        }
+        view.source.push(")")
+        view.closes.insert(view.source.len(), origin + tokens[last].span.end)
+        i = last + 1
+        // A parenthesized key cannot be a label. The parser distinguishes
+        // the label's colon from the second half of a ternary.
+        if i < tokens.len() && tokens[i].text == ":" && tokens[i].span.start == tokens[last].span.end {
+            for key in syntax.keys {
+                if key.span.start != token.span.start { continue }
+                view.source.push(" =>")
+                i += 1
+                break
+            }
+        }
+    }
+}
+
+priv fn lintvars_fragment_binds(syntax: sweep.mainspring.RubySyntax) -> bool {
+    for local in syntax.locals {
+        if local.kind is .Assignment | .Rescue | .Pattern || !local.writes.is_empty() { return true }
+    }
+    // A named capture has no declaration of its own.
+    for token in syntax.tokens {
+        if token.kind is .String && token.text.starts_with("/") && token.text.contains("(?<") { return true }
+    }
+    false
+}
+
+// Returns false if no interpolation can bind a local, or if the literal is
+// somewhere Ruby accepts no equivalent expression. The caller then analyzes
+// the document as it is and reports nothing inside the interpolations.
+priv fn check_lintvars_inlined(ctx: RuleContext, mut out: Vec<Diagnostic>) -> bool {
+    let binds = for part in ctx.fragments {
+        if lintvars_fragment_binds(part.syntax) { break true }
+    } else { false }
+    if !binds { return false }
+    let view = LintvarsInline {}
+    lintvars_inline_stream(ctx, lintvars_document_heredocs(ctx), ctx.syntax, 0, mut view)
+    let syntax = sweep.mainspring.parse_versioned(view.source, ctx.syntax.version)
+    if !syntax.issues.is_empty() { return false }
+    let selected: Set<str> = Set.new()
+    let _ = selected.insert(LINTVARS_USELESS_ASSIGNMENT.clone())
+    let inner = RuleContext { file: ctx.file.clone(), source: view.source.clone(), syntax,
+                              correcting: ctx.correcting, selected, options: ctx.options.clone() }
+    let scan = lintvars_scan(inner.syntax, inner.source)
+    let defs = lintvars_defs(inner, scan)
+    let found: Vec<Diagnostic> = []
+    lintvars_named_captures(inner, scan, defs, mut found)
+    let model = lintvars_build_model(inner, scan, defs)
+    model.origin = .Some(LintvarsOrigin { view: view.clone(), document: ctx.source.clone() })
+    check_lintvars_useless_assignment(inner, scan, defs, model, mut found)
+    for d in found {
+        if lintvars_inline_finding(view, d) is .Some(finding) { out.push(finding) }
+    }
+    true
+}

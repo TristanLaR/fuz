@@ -269,6 +269,36 @@ class SweepSafeFixesTest < Minitest::Test
     RUBY
   end
 
+  def test_postfix_conditions_run_before_the_assignment
+    assert_live("v = a if b; v\n")
+    assert_live("v = a if (v = b)\nv\n")
+  end
+
+  def test_interpolations_share_live_writes_with_the_enclosing_method
+    assert_live(<<~'RUBY')
+      v = a
+      "#{v = b if b; v}"
+    RUBY
+    assert_live(<<~'RUBY')
+      "#{v = a}"
+      "#{v} #{v = b}"
+      v
+    RUBY
+    assert_live(<<~'RUBY')
+      [<<~TEXT, v]
+        #{v = a}
+      TEXT
+    RUBY
+  end
+
+  def test_interpolated_dead_write_preserves_the_rhs_and_its_side_effects
+    source = <<~'RUBY'
+      puts "é #{discard = p(a)} #{v = b}"
+      v
+    RUBY
+    assert_dead(source, source.sub("discard = ", ""))
+  end
+
   def test_interpolated_shorthand_uses_live_values
     assert_untouched(ASSIGNMENT, <<~'RUBY', output: "1\n")
       def fetch(value:) = value

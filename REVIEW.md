@@ -71,13 +71,22 @@ interpolation would also produce spurious offenses about file headers.
 Sweep now carries more reads and calls into the enclosing scopes and
 uses physical columns for several alignment checks.
 
-The [expression filter](interpolation.blood) remains a coverage risk.
-For example, `Lint/UselessAssignment` does not independently inspect every
-assignment inside an interpolation. An outer variable used by that
-interpolation is a separate case. Several layout checks operate on the
-whole source while others inspect the isolated expression. Future tests
-should pair equivalent statements in plain Ruby, strings, regular
-expressions and heredocs, including nested and multibyte examples.
+For `Lint/UselessAssignment`, Sweep now [analyzes writes in evaluation
+order](rules/lintvars_inline.blood). It constructs a temporary source view
+only when a fragment can bind a local, runs the same scope analysis as
+plain Ruby and maps edits back to the original file. A heredoc executes
+where it opens. Losing that ordering can remove the value used by a later
+argument on the same line. The [behavior tests](tests/safe_fixes.rb)
+execute examples before and after a fix.
+
+The [expression filter](interpolation.blood) still limits coverage.
+For instance, a pattern or an `alias` can accept a literal where the
+temporary statement list would be invalid. In that case Sweep falls back
+to the outer analysis and can miss an interpolated write. Other checks
+such as `Lint/ShadowedArgument` still have separate paths. A shared
+representation of expression order and enclosing bindings in Mainspring
+would reduce rule-specific reparsing. Test equivalent statements in plain
+Ruby, regular expressions, strings and heredocs before migrating each rule.
 
 ## Design decisions
 
