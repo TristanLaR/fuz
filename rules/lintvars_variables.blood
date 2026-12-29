@@ -27,6 +27,13 @@ priv struct LintvarsVar {
     decl_node_start: u64
     decl_node_end: u64
     decl_sig: u64
+    // Next variable of the same scope, and the ends of the chains of this
+    // variable's assignments and references. Every chain is in index order.
+    next: u64 = std.u64.MAX
+    first_assign: u64 = std.u64.MAX
+    last_assign: u64 = std.u64.MAX
+    first_ref: u64 = std.u64.MAX
+    last_ref: u64 = std.u64.MAX
 }
 
 @derive(Copy)
@@ -55,6 +62,7 @@ priv struct LintvarsAsgn {
     conditional: bool
     value_list: bool
     sequential: bool
+    next: u64 = std.u64.MAX
 }
 
 @derive(Copy)
@@ -66,12 +74,16 @@ priv struct LintvarsRef {
     end: u64
     explicit: bool
     op_ref: bool
+    next: u64 = std.u64.MAX
 }
 
 priv struct LintvarsModel {
     vars: Vec<LintvarsVar>
     assigns: Vec<LintvarsAsgn>
     refs: Vec<LintvarsRef>
+    // First and last variable of each scope.
+    scope_first: Vec<u64>
+    scope_last: Vec<u64>
     // Set when the analyzed source is an inlined copy of the document.
     origin: Option<LintvarsOrigin> = .None
 }
@@ -121,20 +133,11 @@ priv fn lintvars_is_scope_kind(k: LintvarsBlockKind) -> bool {
 
 priv fn lintvars_parent_scope_block(scan: LintvarsScan, block_idx: u64) -> u64 {
     if block_idx == 0 || block_idx >= scan.blocks.len() { return 0 }
-    let p = scan.blocks[block_idx].parent
-    while p != 0 && p != std.u64.MAX {
-        if p >= scan.blocks.len() { return 0 }
-        if lintvars_is_scope_kind(scan.blocks[p].kind) { return p }
-        p = scan.blocks[p].parent
-    }
-    0
+    scan.blocks[scan.blocks[block_idx].parent].scope
 }
 
 priv fn lintvars_regular_scope_at(scan: LintvarsScan, pos: u64) -> u64 {
-    let bi = lintvars_enclosing(scan, pos, false)
-    if bi == 0 { return 0 }
-    if lintvars_is_scope_kind(scan.blocks[bi].kind) { return bi }
-    lintvars_parent_scope_block(scan, bi)
+    scan.blocks[lintvars_enclosing(scan, pos)].scope
 }
 
 // Endless defs have no closing `end`, so the token scan keeps no block for
@@ -149,23 +152,10 @@ priv fn lintvars_scope_at(
     scan: LintvarsScan, defs: [LintvarsDef], pos: u64
 ) -> u64 {
     let regular = lintvars_regular_scope_at(scan, pos)
-    let regular_open = if regular == 0 { 0 } else { scan.blocks[regular].open }
-    let best: u64 = 0
-    let best_open: u64 = regular_open
-    let i: u64 = 0
-    while i < defs.len() {
-        let d = defs[i]
-        if d.block == std.u64.MAX && pos >= d.body_start && pos < d.body_end {
-            let open = d.body_start
-            if best == 0 || open >= best_open {
-                best = i
-                best_open = open
-            }
-        }
-        i += 1
-    }
-    if best != 0 && best_open >= regular_open { return scan.blocks.len() + best }
-    regular
+    if pos >= scan.endless_at.len() { return regular }
+    let di = scan.endless_at[pos]
+    if di == std.u64.MAX || defs[di].body_start < scan.blocks[regular].open { return regular }
+    scan.blocks.len() + di
 }
 
 priv fn lintvars_scope_body_bounds(
@@ -201,43 +191,32 @@ priv fn lintvars_scope_parent(
 // --- variable lookup -------------------------------------------------------
 
 priv fn lintvars_var_in_scope(
-    vars: [LintvarsVar], name: str, scope: u64, limit: u64
+    model: LintvarsModel, name: str, scope: u64, limit: u64
 ) -> Option<u64> {
-    let i: u64 = 0
-    let n = std.num.min(limit, vars.len())
-    while i < n {
-        if vars[i].scope == scope && vars[i].name == name { return .Some(i) }
-        i += 1
+    let i = model.scope_first[scope]
+    while i < limit {
+        if model.vars[i].name == name { return .Some(i) }
+        i = model.vars[i].next
     }
     .None
 }
 
 priv fn lintvars_find_var(
-    vars: [LintvarsVar], scan: LintvarsScan, defs: [LintvarsDef], name: str, scope: u64
+    model: LintvarsModel, scan: LintvarsScan, defs: [LintvarsDef], name: str, scope: u64
 ) -> Option<u64> {
-    let cur = scope
-    loop {
-        if lintvars_var_in_scope(vars, name, cur, vars.len()) is .Some(vi) {
-            return .Some(vi)
-        }
-        if cur == 0 { return .None }
-        let k: LintvarsBlockKind = if cur < scan.blocks.len() { scan.blocks[cur].kind } else { .Def }
-        if !(k is .DoBlock || k is .BraceBlock) { return .None }
-        cur = lintvars_scope_parent(scan, defs, cur)
-    }
-    .None
+    lintvars_find_var_before(model, scan, defs, name, scope, model.vars.len())
 }
 
 priv fn lintvars_accessible_vars(
-    vars: [LintvarsVar], scan: LintvarsScan, defs: [LintvarsDef], scope: u64
+    model: LintvarsModel, scan: LintvarsScan, defs: [LintvarsDef], scope: u64
 ) -> Vec<u64> {
     let out: Vec<u64> = []
     let cur = scope
     loop {
-        let i: u64 = 0
-        while i < vars.len() {
-            if vars[i].scope == cur { out.push(i) }
-            i += 1
+        let i = model.scope_first[cur]
+        while i != std.u64.MAX {
+            out.push(i)
+            i = model.vars[i].next
         }
         if cur == 0 { break }
         let k: LintvarsBlockKind = if cur < scan.blocks.len() { scan.blocks[cur].kind } else { .Def }
@@ -247,33 +226,13 @@ priv fn lintvars_accessible_vars(
     out
 }
 
-priv fn lintvars_var_has_refs(refs: [LintvarsRef], var_id: u64, explicit_only: bool) -> bool {
-    let i: u64 = 0
-    while i < refs.len() {
-        if refs[i].var_id == var_id && (!explicit_only || refs[i].explicit) { return true }
-        i += 1
+priv fn lintvars_var_has_refs(model: LintvarsModel, var_id: u64, explicit_only: bool) -> bool {
+    let i = model.vars[var_id].first_ref
+    while i != std.u64.MAX {
+        if !explicit_only || model.refs[i].explicit { return true }
+        i = model.refs[i].next
     }
     false
-}
-
-priv fn lintvars_var_ref_count(refs: [LintvarsRef], var_id: u64) -> u64 {
-    let count: u64 = 0
-    let i: u64 = 0
-    while i < refs.len() {
-        if refs[i].var_id == var_id { count += 1 }
-        i += 1
-    }
-    count
-}
-
-priv fn lintvars_var_assign_count(assigns: [LintvarsAsgn], var_id: u64) -> u64 {
-    let count: u64 = 0
-    let i: u64 = 0
-    while i < assigns.len() {
-        if assigns[i].var_id == var_id { count += 1 }
-        i += 1
-    }
-    count
 }
 
 priv fn lintvars_var_scope(scan: LintvarsScan, defs: [LintvarsDef], var: LintvarsVar) -> LintvarsBlockKind {
@@ -284,24 +243,25 @@ priv fn lintvars_var_scope(scan: LintvarsScan, defs: [LintvarsDef], var: Lintvar
     .Def
 }
 
-priv fn lintvars_var_captured(
-    vars: [LintvarsVar], scan: LintvarsScan, defs: [LintvarsDef], assigns: [LintvarsAsgn],
-    refs: [LintvarsRef], var_id: u64
-) -> bool {
-    let vs = vars[var_id].scope
-    let i: u64 = 0
-    while i < assigns.len() {
-        if assigns[i].var_id == var_id && assigns[i].scope != vs { return true }
-        i += 1
+priv fn lintvars_var_captured(model: LintvarsModel, var_id: u64) -> bool {
+    let v = model.vars[var_id]
+    let i = v.first_assign
+    while i != std.u64.MAX {
+        if model.assigns[i].scope != v.scope { return true }
+        i = model.assigns[i].next
     }
-    i = 0
-    while i < refs.len() {
-        if refs[i].var_id == var_id && refs[i].scope != vs { return true }
-        i += 1
+    i = v.first_ref
+    while i != std.u64.MAX {
+        if model.refs[i].scope != v.scope { return true }
+        i = model.refs[i].next
     }
-    let _ = scan
-    let _ = defs
     false
+}
+
+priv fn lintvars_no_indices(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..count { out.push(std.u64.MAX) }
+    out
 }
 
 // --- declaration collection ------------------------------------------------
@@ -319,9 +279,10 @@ priv fn lintvars_push_decl(
     })
 }
 
+// Returns the declarations and, for each token, the one that it names.
 priv fn lintvars_build_decls(
     ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef]
-) -> (Vec<LintvarsDecl>, Map<u64, u64>) {
+) -> (Vec<LintvarsDecl>, Vec<u64>) {
     let tokens = ctx.syntax.tokens
     let decls: Vec<LintvarsDecl> = []
     // Parameter parsing above retains punctuation and default spans for
@@ -361,13 +322,12 @@ priv fn lintvars_build_decls(
             name_start: local.declaration.start, name_end: local.declaration.end,
             node_start: local.declaration.start, node_end: local.declaration.end })
     }
-    let by_start: Map<u64, u64> = Map.new()
-    let k: u64 = 0
-    while k < decls.len() {
-        by_start.insert(decls[k].name_start, k)
-        k += 1
+    let by_sig = lintvars_no_indices(scan.sig.len())
+    for k in 0..decls.len() {
+        let pos = lintvars_sig_at(ctx, scan, decls[k].name_start)
+        if pos < scan.sig.len() && tokens[scan.sig[pos]].span.start == decls[k].name_start { by_sig[pos] = k }
     }
-    (decls, by_start)
+    (decls, by_sig)
 }
 
 // --- assignment metadata collection ----------------------------------------
@@ -413,12 +373,11 @@ priv fn lintvars_lhs_has_comma(
 }
 
 priv fn lintvars_push_draft(
-    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Map<u64, u64>, draft: LintvarsAsgnDraft
+    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Vec<u64>, draft: LintvarsAsgnDraft
 ) {
-    if by_sig.contains(draft.sig) { return }
-    let idx = drafts.len()
+    if by_sig[draft.sig] != std.u64.MAX { return }
+    by_sig[draft.sig] = drafts.len()
     drafts.push(draft)
-    by_sig.insert(draft.sig, idx)
 }
 
 priv fn lintvars_sig_at(ctx: RuleContext, scan: LintvarsScan, offset: u64) -> u64 {
@@ -427,7 +386,7 @@ priv fn lintvars_sig_at(ctx: RuleContext, scan: LintvarsScan, offset: u64) -> u6
 
 priv fn lintvars_add_assignment_drafts(
     ctx: RuleContext, scan: LintvarsScan,
-    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Map<u64, u64>
+    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Vec<u64>
 ) {
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
@@ -552,27 +511,18 @@ priv fn lintvars_block_clause_rescue(
     tokens: [sweep.mainspring.Token], scan: LintvarsScan, block_idx: u64, pos: u64
 ) -> bool {
     if block_idx >= scan.blocks.len() { return false }
-    let b = scan.blocks[block_idx]
-    let start = b.body_start
-    let q = start
-    let state: u64 = 0 // 0 normal, 1 rescue/else, 2 ensure
-    while q < pos && q < scan.sig.len() {
-        let obi = scan.open_block[q]
-        if obi != std.u64.MAX && obi != block_idx && scan.blocks[obi].open == q
-            && scan.blocks[obi].parent == block_idx {
-            let c = scan.blocks[obi].close
-            q = if c < pos { c + 1 } else { pos }
-            continue
+    // The last clause of this block before pos decides. Clauses between them
+    // belong to nested blocks.
+    let i = lintvars_first_from(scan.clauses, pos)
+    while i > 0 {
+        i -= 1
+        let q = scan.clauses[i]
+        if q < scan.blocks[block_idx].body_start { return false }
+        if lintvars_enclosing(scan, q) == block_idx && lintvars_keyword_at(tokens, scan.sig, q) {
+            return tokens[scan.sig[q]].text == "rescue"
         }
-        let t = tokens[scan.sig[q]]
-        if t.kind is .Keyword && lintvars_keyword_at(tokens, scan.sig, q) {
-            if t.text == "rescue" { state = 1 }
-            else if t.text == "else" { if state == 1 { state = 1 } }
-            else if t.text == "ensure" { state = 2 }
-        }
-        q += 1
     }
-    state == 1
+    false
 }
 
 priv fn lintvars_assignment_conditional(
@@ -588,7 +538,7 @@ priv fn lintvars_assignment_conditional(
             return true
         }
     }
-    let bi = lintvars_enclosing(scan, sig, false)
+    let bi = lintvars_enclosing(scan, sig)
     let cur = bi
     while cur != 0 {
         let k = scan.blocks[cur].kind
@@ -643,7 +593,27 @@ priv fn lintvars_add_ref(
     mut m: LintvarsModel, var_id: u64, scope: u64, sig: u64, start: u64, end: u64,
     explicit: bool, op_ref: bool
 ) {
+    let id = m.refs.len()
+    let last = m.vars[var_id].last_ref
+    if last == std.u64.MAX { m.vars[var_id].first_ref = id } else { m.refs[last].next = id }
+    m.vars[var_id].last_ref = id
     m.refs.push(LintvarsRef { var_id, scope, sig, start, end, explicit, op_ref })
+}
+
+priv fn lintvars_add_assign(mut m: LintvarsModel, a: LintvarsAsgn) {
+    let id = m.assigns.len()
+    let last = m.vars[a.var_id].last_assign
+    if last == std.u64.MAX { m.vars[a.var_id].first_assign = id } else { m.assigns[last].next = id }
+    m.vars[a.var_id].last_assign = id
+    m.assigns.push(a)
+}
+
+priv fn lintvars_add_var(mut m: LintvarsModel, move v: LintvarsVar) {
+    let id = m.vars.len()
+    let last = m.scope_last[v.scope]
+    if last == std.u64.MAX { m.scope_first[v.scope] = id } else { m.vars[last].next = id }
+    m.scope_last[v.scope] = id
+    m.vars.push(move v)
 }
 
 priv fn lintvars_add_implicit_refs(
@@ -652,7 +622,7 @@ priv fn lintvars_add_implicit_refs(
 ) {
     let start = if pos < scan.sig.len() { tokens[scan.sig[pos]].span.start } else { 0 }
     let end = if pos < scan.sig.len() { tokens[scan.sig[pos]].span.end } else { 0 }
-    let accessible = lintvars_accessible_vars(m.vars, scan, defs, scope)
+    let accessible = lintvars_accessible_vars(m, scan, defs, scope)
     for vi in accessible {
         if method_args_only && m.vars[vi].decl != .MethodArg { continue }
         lintvars_add_ref(mut m, vi, scope, pos, start, end, false, false)
@@ -660,7 +630,7 @@ priv fn lintvars_add_implicit_refs(
 }
 
 priv fn lintvars_add_var_from_decl(mut m: LintvarsModel, d: LintvarsDecl, sig: u64) {
-    m.vars.push(LintvarsVar {
+    lintvars_add_var(mut m, LintvarsVar {
         name: d.name.clone(), scope: d.scope, decl: d.decl, keyword: d.keyword,
         blockarg: d.blockarg, optarg: d.optarg, destructured: d.destructured,
         decl_start: d.name_start, decl_end: d.name_end,
@@ -701,28 +671,32 @@ priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [Lintva
     let n = sig.len()
     let decl_pair = lintvars_build_decls(ctx, scan, defs)
     let decls = decl_pair.0
-    let decl_by_start = decl_pair.1
+    let decl_by_sig = decl_pair.1
     let patterns: Set<u64> = Set.new()
     for binding in ctx.syntax.pattern_bindings { patterns.insert(binding.start) }
     let drafts: Vec<LintvarsAsgnDraft> = []
-    let draft_by_sig: Map<u64, u64> = Map.new()
+    let draft_by_sig = lintvars_no_indices(n)
     lintvars_add_assignment_drafts(ctx, scan, mut drafts, mut draft_by_sig)
-    let m = LintvarsModel { vars: [], assigns: [], refs: [] }
+    let scopes = scan.blocks.len() + defs.len()
+    let m = LintvarsModel {
+        vars: [], assigns: [], refs: [],
+        scope_first: lintvars_no_indices(scopes), scope_last: lintvars_no_indices(scopes),
+    }
     let sequential_end: u64 = 0
     let i: u64 = 0
     while i < n {
         let tok = tokens[sig[i]]
-        if decl_by_start.lookup(tok.span.start) is .Some(di) {
-            lintvars_add_var_from_decl(mut m, decls[di], i)
+        if decl_by_sig[i] != std.u64.MAX {
+            lintvars_add_var_from_decl(mut m, decls[decl_by_sig[i]], i)
             i += 1
             continue
         }
         // Subsequent pattern bindings write an existing variable.
-        if patterns.contains(tok.span.start) { i += 1; continue }
-        if draft_by_sig.lookup(i) is .Some(ai) {
-            let d = drafts[ai]
+        if patterns.len() > 0 && patterns.contains(tok.span.start) { i += 1; continue }
+        if draft_by_sig[i] != std.u64.MAX {
+            let d = drafts[draft_by_sig[i]]
             let scope = lintvars_scope_at(scan, defs, i)
-            let var_id = if lintvars_find_var(m.vars, scan, defs, tok.text, scope) is .Some(vi) {
+            let var_id = if lintvars_find_var(m, scan, defs, tok.text, scope) is .Some(vi) {
                 vi
             } else {
                 let vid = m.vars.len()
@@ -731,7 +705,7 @@ priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [Lintva
                 } else {
                     d.expr_end
                 }
-                m.vars.push(LintvarsVar {
+                lintvars_add_var(mut m, LintvarsVar {
                     name: tok.text.clone(), scope, decl: .Assignment, keyword: false,
                     blockarg: false, optarg: false, destructured: false,
                     decl_start: tok.span.start, decl_end: tok.span.end,
@@ -753,7 +727,7 @@ priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [Lintva
             // A write inside an array-valued assignment prevents correction
             // of the containing assignment and of any of its children.
             if d.sequential { sequential_end = std.num.max(sequential_end, d.expr_end) }
-            m.assigns.push(LintvarsAsgn {
+            lintvars_add_assign(mut m, LintvarsAsgn {
                 var_id, scope, sig: i, start: tok.span.start, end: tok.span.end,
                 node_start: tok.span.start, node_end,
                 op_start: d.op_start, op_end: d.op_end,
@@ -780,12 +754,12 @@ priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [Lintva
             if i > 0 && tokens[sig[i - 1]].text == "def" && i + 1 < n
                 && (tokens[sig[i + 1]].text == "." || tokens[sig[i + 1]].text == "::") {
                 let owner = lintvars_scope_at(scan, defs, i - 1)
-                if lintvars_find_var(m.vars, scan, defs, tok.text, owner) is .Some(vi) {
+                if lintvars_find_var(m, scan, defs, tok.text, owner) is .Some(vi) {
                     lintvars_add_ref(mut m, vi, owner, i, tok.span.start, tok.span.end, true, false)
                 }
             }
             if tok.text == "binding"
-                && lintvars_find_var(m.vars, scan, defs, tok.text, scope).is_none()
+                && lintvars_find_var(m, scan, defs, tok.text, scope).is_none()
                 && lintvars_is_binding_call(tokens, scan, i) {
                 lintvars_add_implicit_refs(tokens, mut m, scan, defs, i, scope, false)
                 i += 1
@@ -795,7 +769,7 @@ priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [Lintva
                 && !lintvars_label_at(tokens, sig, i)
                 && !lintvars_ident_declaration_context(tokens, scan, i)
                 && !lintvars_looks_like_method_call(tokens, scan, i) {
-                if lintvars_find_var(m.vars, scan, defs, tok.text, scope) is .Some(vi) {
+                if lintvars_find_var(m, scan, defs, tok.text, scope) is .Some(vi) {
                     lintvars_add_ref(
                         mut m, vi, scope, i, tok.span.start, tok.span.end, true, false,
                     )
@@ -880,48 +854,30 @@ priv fn lintvars_include_local_reads(ctx: RuleContext, scan: LintvarsScan, defs:
 
 // --- small shared queries --------------------------------------------------
 
+// Index of the def that opens a scope, or MAX.
 priv fn lintvars_def_for_scope(defs: [LintvarsDef], scan: LintvarsScan, scope: u64) -> u64 {
-    let i: u64 = 0
-    while i < defs.len() {
-        if lintvars_scope_for_def(scan, defs, i) == scope { return i }
-        i += 1
-    }
-    std.u64.MAX
+    if scope == 0 { return std.u64.MAX }
+    if scope < scan.blocks.len() { return scan.def_at[scan.blocks[scope].open] }
+    let di = scope - scan.blocks.len()
+    if di < defs.len() && defs[di].block == std.u64.MAX { di } else { std.u64.MAX }
 }
 
-priv fn lintvars_var_assigns(
-    assigns: [LintvarsAsgn], var_id: u64
-) -> Vec<u64> {
+priv fn lintvars_var_assigns(model: LintvarsModel, var_id: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < assigns.len() {
-        if assigns[i].var_id == var_id { out.push(i) }
-        i += 1
+    let i = model.vars[var_id].first_assign
+    while i != std.u64.MAX {
+        out.push(i)
+        i = model.assigns[i].next
     }
     out
 }
 
-priv fn lintvars_var_ref_indices(refs: [LintvarsRef], var_id: u64) -> Vec<u64> {
+priv fn lintvars_scope_vars(model: LintvarsModel, scope: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < refs.len() {
-        if refs[i].var_id == var_id { out.push(i) }
-        i += 1
+    let i = model.scope_first[scope]
+    while i != std.u64.MAX {
+        out.push(i)
+        i = model.vars[i].next
     }
     out
-}
-
-priv fn lintvars_scope_vars(vars: [LintvarsVar], scope: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < vars.len() {
-        if vars[i].scope == scope { out.push(i) }
-        i += 1
-    }
-    out
-}
-
-priv fn lintvars_var_any_ref(vars: [LintvarsVar], refs: [LintvarsRef], var_id: u64) -> bool {
-    let _ = vars
-    lintvars_var_has_refs(refs, var_id, false)
 }

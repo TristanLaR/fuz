@@ -67,6 +67,8 @@ priv struct LintvarsBlock {
     body_start: u64
     body_end: u64
     parent: u64
+    // Nearest block with its own local scope: this block or an ancestor.
+    scope: u64
     brace: bool
     lambda: bool
     name_start: u64
@@ -86,6 +88,17 @@ priv struct LintvarsScan {
     brackets: Vec<u64>
     blocks: Vec<LintvarsBlock>
     open_block: Vec<u64>
+    // Innermost block around each significant token, with one extra entry for
+    // the end of the file. An opener belongs to the block outside it.
+    enclosing: Vec<u64>
+    // Sorted positions of the rescue and ensure keywords.
+    clauses: Vec<u64>
+    // Filled by lintvars_defs: the definition that starts at each token, and
+    // whether the token belongs to a method name or a parameter list.
+    def_at: Vec<u64> = []
+    in_params: Vec<bool> = []
+    // Endless definition whose body holds each token. Empty without any.
+    endless_at: Vec<u64> = []
 }
 
 priv struct LintvarsDef {
@@ -152,16 +165,40 @@ priv fn lintvars_is_trivia(k: sweep.mainspring.TokenKind) -> bool {
 priv fn lintvars_build_sig(tokens: [sweep.mainspring.Token], lines: [u64]) -> (Vec<u64>, Vec<u64>) {
     let sig: Vec<u64> = []
     let sig_lines: Vec<u64> = []
+    let line: u64 = 1
     let i: u64 = 0
     while i < tokens.len() {
         let k = tokens[i].kind
         if !lintvars_is_trivia(k) {
+            // Tokens are in source order, so the line only moves forward.
+            let start = tokens[i].span.start
+            while line < lines.len() && lines[line] <= start { line += 1 }
             sig.push(i)
-            sig_lines.push(lintvars_line_at(lines, tokens[i].span.start))
+            sig_lines.push(line)
         }
         i += 1
     }
     (sig, sig_lines)
+}
+
+priv fn lintvars_clause_keywords(tokens: [sweep.mainspring.Token], sig: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..sig.len() {
+        let t = tokens[sig[i]]
+        if t.kind is .Keyword && (t.text == "rescue" || t.text == "ensure") { out.push(i) }
+    }
+    out
+}
+
+// Index of the first of the sorted positions that is not before `pos`.
+priv fn lintvars_first_from(positions: [u64], pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = positions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if positions[mid] < pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
 priv fn lintvars_match_brackets(tokens: [sweep.mainspring.Token], sig: [u64]) -> Vec<u64> {
@@ -342,7 +379,7 @@ priv fn lintvars_scan(syntax: sweep.mainspring.RubySyntax, source: str) -> Lintv
     let blocks: Vec<LintvarsBlock> = []
     blocks.push(LintvarsBlock {
         kind: .Top, open: 0, close: n, body_start: 0, body_end: n, parent: std.u64.MAX,
-        brace: false, lambda: false, name_start: 0, name_end: 0, header_start: 0,
+        scope: 0, brace: false, lambda: false, name_start: 0, name_end: 0, header_start: 0,
         header_end: 0, super_start: 0, super_end: 0,
         params_start: std.u64.MAX, params_end: std.u64.MAX,
     })
@@ -475,9 +512,10 @@ priv fn lintvars_scan(syntax: sweep.mainspring.RubySyntax, source: str) -> Lintv
         }
         mut_body = lintvars_skip_statement_break(tokens, sig, mut_header_end, n)
         let idx = blocks.len()
+        let scope = if lintvars_is_scope_kind(opened) { idx } else { blocks[parent].scope }
         blocks.push(LintvarsBlock {
             kind: opened, open: i, close, body_start: mut_body, body_end: close,
-            parent, brace, lambda, name_start: mut_name_start, name_end: mut_name_end,
+            parent, scope, brace, lambda, name_start: mut_name_start, name_end: mut_name_end,
             header_start: header_from, header_end: mut_header_end,
             super_start: mut_super_start, super_end: mut_super_end,
             params_start: mut_params_start, params_end: mut_params_end,
@@ -486,7 +524,23 @@ priv fn lintvars_scan(syntax: sweep.mainspring.RubySyntax, source: str) -> Lintv
         stack.push(idx)
         i += 1
     }
-    LintvarsScan { sig, sig_lines, lines, brackets, blocks, open_block }
+    let enclosing = lintvars_enclosing_index(blocks, open_block)
+    let clauses = lintvars_clause_keywords(tokens, sig)
+    LintvarsScan { sig, sig_lines, lines, brackets, blocks, open_block, enclosing, clauses }
+}
+
+// Blocks open in source order. The last one that has not closed yet is the
+// innermost, and a closing token still belongs to its block.
+priv fn lintvars_enclosing_index(blocks: [LintvarsBlock], open_block: [u64]) -> Vec<u64> {
+    let n = open_block.len()
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    for i in 0..n + 1 {
+        while blocks[stack[stack.len() - 1]].close < i { stack.truncate(stack.len() - 1) }
+        out.push(stack[stack.len() - 1])
+        if i < n && open_block[i] != std.u64.MAX { stack.push(open_block[i]) }
+    }
+    out
 }
 
 priv fn lintvars_prev_ending_token(
@@ -783,26 +837,10 @@ priv fn lintvars_blocks_of(scan: LintvarsScan, kind: LintvarsBlockKind) -> Vec<u
     out
 }
 
-// Innermost block containing sig position `pos`. When `include_open` is false
-// the opener token itself is excluded.
-priv fn lintvars_enclosing(scan: LintvarsScan, pos: u64, include_open: bool) -> u64 {
-    let found: u64 = 0
-    let i: u64 = 0
-    while i < scan.blocks.len() {
-        let b = scan.blocks[i]
-        if b.kind is .Top { i += 1; continue }
-        let inside = if b.close == scan.sig.len() {
-            b.open <= pos
-        } else {
-            b.open <= pos && pos <= b.close
-        }
-        if inside && (include_open || pos != b.open) {
-            // Prefer the innermost (larger open position).
-            if found == 0 || scan.blocks[found].open <= b.open { found = i }
-        }
-        i += 1
-    }
-    found
+// Innermost block containing sig position `pos`. The opener token itself is
+// excluded.
+priv fn lintvars_enclosing(scan: LintvarsScan, pos: u64) -> u64 {
+    scan.enclosing[std.num.min(pos, scan.sig.len())]
 }
 
 priv fn lintvars_body_first(scan: LintvarsScan, block_idx: u64) -> u64 {
@@ -820,9 +858,11 @@ priv fn lintvars_block_contains(scan: LintvarsScan, block_idx: u64, pos: u64) ->
 
 // Only Mainspring can distinguish a definition's receiver and parameters
 // from a call in an endless body or in a bare parameter's default value.
-priv fn lintvars_defs(ctx: RuleContext, scan: LintvarsScan) -> Vec<LintvarsDef> {
+priv fn lintvars_defs(ctx: RuleContext, mut scan: LintvarsScan) -> Vec<LintvarsDef> {
     let out: Vec<LintvarsDef> = []
     let tokens = ctx.syntax.tokens
+    let def_at: Vec<u64> = []
+    for _ in 0..scan.sig.len() { def_at.push(std.u64.MAX) }
     for site in ctx.syntax.definitions {
         if !(site.kind is .Method) { continue }
         let i = lintvars_sig_at(ctx, scan, site.span.start)
@@ -866,6 +906,7 @@ priv fn lintvars_defs(ctx: RuleContext, scan: LintvarsScan) -> Vec<LintvarsDef> 
             body_start = scan.blocks[block_idx].body_start
             body_end = scan.blocks[block_idx].body_end
         }
+        if def_at[i] == std.u64.MAX { def_at[i] = out.len() }
         out.push(LintvarsDef {
             def_pos: i, block: block_idx, name: name.to_owned(), name_start: site.name.start, name_end: site.name.end,
             name_sig_start: lintvars_sig_at(ctx, scan, site.name.start), name_sig_end: next,
@@ -874,6 +915,57 @@ priv fn lintvars_defs(ctx: RuleContext, scan: LintvarsScan) -> Vec<LintvarsDef> 
             body_start, body_end, close: body_end,
             span_start: site.span.start, span_end: site.span.end, endless: site.endless,
         })
+    }
+    let in_params = lintvars_param_index(scan, out)
+    let endless_at = lintvars_endless_index(scan, out)
+    scan.def_at = move def_at
+    scan.in_params = move in_params
+    scan.endless_at = move endless_at
+    out
+}
+
+priv fn lintvars_mark(mut marks: Vec<bool>, from: u64, to: u64) {
+    let i = from
+    while i < to && i < marks.len() {
+        marks[i] = true
+        i += 1
+    }
+}
+
+priv fn lintvars_param_index(scan: LintvarsScan, defs: [LintvarsDef]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..scan.sig.len() { out.push(false) }
+    for d in defs {
+        lintvars_mark(mut out, d.name_sig_start, d.name_sig_end)
+        if d.has_parens {
+            lintvars_mark(mut out, d.params_open + 1, d.params_close)
+        } else {
+            // Parenthesis-less parameter list occupies the header range.
+            lintvars_mark(mut out, d.name_sig_end, d.body_start)
+        }
+    }
+    for b in scan.blocks {
+        if b.params_start != std.u64.MAX { lintvars_mark(mut out, b.params_start, b.params_end) }
+    }
+    out
+}
+
+// The definition whose body starts last wins, and then the later definition.
+// The first definition of a file never takes part, even when it is endless:
+// its body is resolved in the scope around it.
+priv fn lintvars_endless_index(scan: LintvarsScan, defs: [LintvarsDef]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let di: u64 = 0
+    while di + 1 < defs.len() {
+        di += 1
+        let d = defs[di]
+        if d.block != std.u64.MAX || d.body_start >= d.body_end { continue }
+        if out.is_empty() {
+            for _ in 0..scan.sig.len() { out.push(std.u64.MAX) }
+        }
+        for i in d.body_start..d.body_end {
+            if out[i] == std.u64.MAX || defs[out[i]].body_start <= d.body_start { out[i] = di }
+        }
     }
     out
 }
@@ -1312,43 +1404,8 @@ priv fn lintvars_block_call_info(
     (name, has_receiver, method_pos, start_byte, end_byte)
 }
 
-priv fn lintvars_in_param_list(
-    tokens: [sweep.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], pos: u64
-) -> bool {
-    let i: u64 = 0
-    while i < defs.len() {
-        let d = defs[i]
-        if pos >= d.name_sig_start && pos < d.name_sig_end { return true }
-        if d.has_parens && d.params_open != std.u64.MAX && pos > d.params_open
-            && pos < d.params_close {
-            return true
-        }
-        if !d.has_parens && !(d.body_start == d.name_sig_end) && pos >= d.name_sig_end
-            && pos < d.body_start {
-            // Parenthesis-less parameter list occupies the header range.
-            let k = d.name_sig_end
-            while k < d.body_start {
-                if k == pos { return true }
-                k += 1
-            }
-        }
-        i += 1
-    }
-    let bi: u64 = 1
-    while bi < scan.blocks.len() {
-        let b = scan.blocks[bi]
-        if (b.kind is .DoBlock || b.kind is .BraceBlock) && b.params_start != std.u64.MAX
-            && pos >= b.params_start && pos < b.params_end {
-            return true
-        }
-        if (b.kind is .DoBlock || b.kind is .BraceBlock) && b.lambda && b.params_start != std.u64.MAX
-            && pos >= b.params_start && pos < b.params_end {
-            return true
-        }
-        bi += 1
-    }
-    let _ = tokens
-    false
+priv fn lintvars_in_param_list(scan: LintvarsScan, pos: u64) -> bool {
+    pos < scan.in_params.len() && scan.in_params[pos]
 }
 
 // Is the token at pos a reference to local variable `name`? Returns
@@ -1621,22 +1678,12 @@ priv fn lintvars_target_version(ctx: RuleContext) -> (u64, u64) {
     (major, minor)
 }
 
-// True when the innermost containing def is a Def (not Defs) with the given
-// name, returning the def index or MAX.
-priv fn lintvars_enclosing_def(
-    scan: LintvarsScan, defs: [LintvarsDef], pos: u64
-) -> u64 {
-    let bi = lintvars_enclosing(scan, pos, false)
+// Index of the innermost containing def, or MAX.
+priv fn lintvars_enclosing_def(scan: LintvarsScan, pos: u64) -> u64 {
+    let bi = lintvars_enclosing(scan, pos)
     while bi != 0 {
         let b = scan.blocks[bi]
-        if b.kind is .Def || b.kind is .Defs {
-            let i: u64 = 0
-            while i < defs.len() {
-                if defs[i].def_pos == b.open { return i }
-                i += 1
-            }
-            return std.u64.MAX
-        }
+        if b.kind is .Def || b.kind is .Defs { return scan.def_at[b.open] }
         bi = b.parent
     }
     std.u64.MAX
@@ -1645,7 +1692,7 @@ priv fn lintvars_enclosing_def(
 priv fn lintvars_enclosing_block_kind(
     scan: LintvarsScan, pos: u64, kind: LintvarsBlockKind
 ) -> u64 {
-    let bi = lintvars_enclosing(scan, pos, false)
+    let bi = lintvars_enclosing(scan, pos)
     while bi != 0 {
         let b = scan.blocks[bi]
         if b.kind == kind { return bi }

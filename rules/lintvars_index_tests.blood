@@ -1,0 +1,224 @@
+namespace sweep
+
+// Each index must answer exactly like a search of the whole file. These
+// references state the lookup rules without relying on order or nesting.
+
+priv fn lvi_enclosing(scan: LintvarsScan, pos: u64) -> u64 {
+    let found: u64 = 0
+    for i in 1..scan.blocks.len() {
+        let b = scan.blocks[i]
+        if b.open >= pos || (pos > b.close && b.close != scan.sig.len()) { continue }
+        if found == 0 || scan.blocks[found].open <= b.open { found = i }
+    }
+    found
+}
+
+priv fn lvi_scope(scan: LintvarsScan, defs: [LintvarsDef], pos: u64) -> u64 {
+    let regular = lvi_enclosing(scan, pos)
+    while regular != 0 && !lintvars_is_scope_kind(scan.blocks[regular].kind) { regular = scan.blocks[regular].parent }
+    let best: u64 = 0
+    let di: u64 = 1
+    while di < defs.len() {
+        let d = defs[di]
+        if d.block == std.u64.MAX && pos >= d.body_start && pos < d.body_end
+            && (best == 0 || d.body_start >= defs[best].body_start) { best = di }
+        di += 1
+    }
+    if best != 0 && defs[best].body_start >= scan.blocks[regular].open { return scan.blocks.len() + best }
+    regular
+}
+
+priv fn lvi_in_params(scan: LintvarsScan, defs: [LintvarsDef], pos: u64) -> bool {
+    for d in defs {
+        if pos >= d.name_sig_start && pos < d.name_sig_end { return true }
+        if d.has_parens && pos > d.params_open && pos < d.params_close { return true }
+        if !d.has_parens && pos >= d.name_sig_end && pos < d.body_start { return true }
+    }
+    for b in scan.blocks {
+        if b.params_start != std.u64.MAX && pos >= b.params_start && pos < b.params_end { return true }
+    }
+    false
+}
+
+// Walk a block and step over its children, as the clauses of a nested
+// block say nothing about this one.
+priv fn lvi_in_rescue(ctx: RuleContext, scan: LintvarsScan, block: u64, pos: u64) -> bool {
+    let tokens = ctx.syntax.tokens
+    let rescued = false
+    let q = scan.blocks[block].body_start
+    while q < pos && q < scan.sig.len() {
+        let child = scan.open_block[q]
+        if child != std.u64.MAX && child != block { q = scan.blocks[child].close + 1; continue }
+        let t = tokens[scan.sig[q]]
+        if t.kind is .Keyword && lintvars_keyword_at(tokens, scan.sig, q) {
+            if t.text == "rescue" { rescued = true }
+            if t.text == "ensure" { rescued = false }
+        }
+        q += 1
+    }
+    rescued
+}
+
+priv fn lvi_sources() -> Vec<str> {
+    [
+        "",
+        "value = 1\nvalue",
+        // Nested scopes, block arguments, block locals and lambdas.
+        r####"module Outer
+  class Inner < Base
+    LIMIT = 3
+    def run(first, second = [1, 2], *rest, key: 1, &block)
+      total = first
+      rest.each_with_index do |(name, item), i; total|
+        total = item
+        build = ->(x, y = 2) { x + y + i }
+        name.map { |x| build.call(x, total) }
+      end
+      total
+    end
+    class << self
+      def make first, second = first
+        [first, second]
+      end
+    end
+  end
+end
+"####,
+        // Endless definitions, including one in the body of another.
+        r####"def one(a) = a
+def two(b) = b.map { |c| c + 1 }
+class Box
+  def three(d) = (def four(e) = e)
+  def self.five = begin
+    f = 1
+    f
+  end
+end
+"####,
+        // Clauses of nested blocks, modifiers and every kind of branch.
+        r####"def work(input)
+  state = load rescue nil
+  begin
+    state = parse(input)
+    begin
+      state = 1
+    rescue ArgumentError => error
+      retry if (again = error)
+    ensure
+      state = 2
+    end
+    state = 3
+  rescue TypeError, KeyError => error
+    state = error
+  else
+    state = 4
+  ensure
+    obj.rescue
+    state = 5
+  end
+  for a, b in pairs do state = a end
+  while (line = gets)
+    state = line unless line.empty?
+  end
+  case input
+  in {name:, rest: [first, *]} if name
+    state = first
+  in Integer | Float => number
+    state = number
+  else
+    state = <<~TEXT
+      #{state}
+      more
+    TEXT
+  end
+  use(state) if (state = input)
+rescue => failure
+  failure
+end
+"####,
+        // The parser recovers from missing closers.
+        "def open(a)\n  items.each do |b|\n    if a\n      c = b\n",
+    ]
+}
+
+test "lintvars position indexes agree with searches of the whole file" {
+    for source in lvi_sources() {
+        let ctx = rule_test_context(source, [])
+        let scan = lintvars_scan(ctx.syntax, ctx.source)
+        let defs = lintvars_defs(ctx, mut scan)
+        for pos in 0..scan.sig.len() {
+            assert scan.sig_lines[pos] == lintvars_line_at(scan.lines, ctx.syntax.tokens[scan.sig[pos]].span.start)
+            assert lintvars_enclosing(scan, pos) == lvi_enclosing(scan, pos)
+            assert lintvars_scope_at(scan, defs, pos) == lvi_scope(scan, defs, pos)
+            assert lintvars_in_param_list(scan, pos) == lvi_in_params(scan, defs, pos)
+            let block = lintvars_enclosing(scan, pos)
+            while block != 0 {
+                let rescued = lintvars_block_clause_rescue(ctx.syntax.tokens, scan, block, pos)
+                assert rescued == lvi_in_rescue(ctx, scan, block, pos)
+                block = scan.blocks[block].parent
+            }
+        }
+        // A lookup at the end of the file finds only unclosed blocks.
+        assert lintvars_enclosing(scan, scan.sig.len()) == lvi_enclosing(scan, scan.sig.len())
+        for di in 0..defs.len() {
+            assert lintvars_def_at(scan, defs[di].def_pos) == di
+            assert lintvars_def_for_scope(defs, scan, lintvars_scope_for_def(scan, defs, di)) == di
+        }
+        assert lintvars_def_for_scope(defs, scan, 0) == std.u64.MAX
+    }
+}
+
+test "lintvars model chains hold every entry once and in order" {
+    for source in lvi_sources() {
+        let ctx = rule_test_context(source, [])
+        let scan = lintvars_scan(ctx.syntax, ctx.source)
+        let defs = lintvars_defs(ctx, mut scan)
+        let model = lintvars_build_model(ctx, scan, defs)
+        for scope in 0..scan.blocks.len() + defs.len() {
+            let expected: Vec<u64> = []
+            for i in 0..model.vars.len() {
+                if model.vars[i].scope == scope { expected.push(i) }
+            }
+            assert lintvars_scope_vars(model, scope) == expected
+        }
+        for vi in 0..model.vars.len() {
+            let writes: Vec<u64> = []
+            for i in 0..model.assigns.len() {
+                if model.assigns[i].var_id == vi { writes.push(i) }
+            }
+            assert lintvars_var_assigns(model, vi) == writes
+            let reads: Vec<u64> = []
+            for i in 0..model.refs.len() {
+                if model.refs[i].var_id == vi { reads.push(i) }
+            }
+            let chained: Vec<u64> = []
+            let next = model.vars[vi].first_ref
+            while next != std.u64.MAX {
+                chained.push(next)
+                next = model.refs[next].next
+            }
+            assert chained == reads
+        }
+    }
+}
+
+test "lintvars bindings stay separate in sibling and nested scopes" {
+    let shadowing = LINTVARS_SHADOWING_OUTER_LOCAL
+    assert lvs_spans("a.each { |x| x }\nb.each { |x| x }", shadowing).is_empty()
+    assert lvs_spans("a.each { |x| x.each { |x| x } }", shadowing) == ["x"]
+    // A binding written after the block does not exist inside it.
+    assert lvs_spans("a.each { |x| x }\nx = 1\nx", shadowing).is_empty()
+    assert lvs_spans("a.each { |x, y| b.each { |y| y } }", LINTVARS_UNUSED_BLOCK_ARGUMENT) == ["x", "y"]
+    assert lvs_spans("def f(x)\n  x\nend\ndef g(x)\n  1\nend", LINTVARS_UNUSED_METHOD_ARGUMENT) == ["x"]
+}
+
+test "lintvars clauses of one method do not protect writes in another" {
+    let source = "def a\n  x = 1\n  x = 2\n  x\nend\ndef b\n  go\nrescue\n  no\nend"
+    assert lvs_spans(source, LINTVARS_USELESS_ASSIGNMENT) == ["x"]
+}
+
+test "lintvars postfix predicates keep a write that their statement reads" {
+    let code = LINTVARS_USELESS_ASSIGNMENT
+    assert lvs_spans("def f\n  x = a\n  use(x) if (x = b)\nend", code).is_empty()
+    assert lvs_spans("def f\n  use(y) if (x = b)\nend", code) == ["x"]
+}

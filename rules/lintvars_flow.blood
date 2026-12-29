@@ -14,11 +14,25 @@ priv struct LintvarsPath {
     guard_start: u64 = 0
 }
 
+// Keywords that can divide a block into branches, protect it or restart it.
+priv fn lintvars_path_markers(ctx: RuleContext, scan: LintvarsScan, guards: LintvarsGuards) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let tokens = ctx.syntax.tokens
+    for i in 0..scan.sig.len() {
+        let t = tokens[scan.sig[i]]
+        if !(t.kind is .Keyword) || !lintvars_keyword_at(tokens, scan.sig, i) { continue }
+        if t.text == "rescue" && lintvars_is_rescue_modifier(tokens, scan.sig, scan.sig_lines, i) { continue }
+        if t.text == "rescue" || t.text == "ensure" || t.text == "retry"
+            || guards.branches.contains(t.span.start) { out.push(i) }
+    }
+    out
+}
+
 priv fn lintvars_path(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn,
-                      guards: LintvarsGuards) -> LintvarsPath {
+                      guards: LintvarsGuards, markers: [u64]) -> LintvarsPath {
     let sig = scan.sig
     let tokens = ctx.syntax.tokens
-    let bi = lintvars_enclosing(scan, a.sig, false)
+    let bi = lintvars_enclosing(scan, a.sig)
     let b = scan.blocks[bi]
     let path = LintvarsPath { block: bi, branch: b.open, split: b.close, close: b.close,
         protected_body: false, retries: false, guarded: false }
@@ -36,32 +50,23 @@ priv fn lintvars_path(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn,
     if b.kind is .For && !a.for_assign { path.guarded = true }
     // do/end blocks can have their own rescue, else and ensure clauses.
     if !(b.kind is .If | .Unless | .Case | .Begin | .Def | .Defs | .DoBlock) { return path }
-    let i = b.open + 1
-    while i < b.close && i < sig.len() {
-        let child = scan.open_block[i]
-        if child < scan.blocks.len() && scan.blocks[child].open == i && child != bi {
-            i = scan.blocks[child].close + 1
-            continue
-        }
+    let k = lintvars_first_from(markers, b.open + 1)
+    while k < markers.len() && markers[k] < b.close {
+        let i = markers[k]
+        k += 1
+        if lintvars_enclosing(scan, i) != bi { continue }
         let t = tokens[sig[i]]
-        if t.kind is .Keyword && lintvars_keyword_at(tokens, sig, i) {
-            if t.text == "rescue" && lintvars_is_rescue_modifier(tokens, sig, scan.sig_lines, i) {
-                i += 1
-                continue
-            }
-            if t.text == "retry" { path.retries = true }
-            if (t.text == "rescue" || t.text == "ensure") && i > a.sig && path.branch == b.open {
-                path.protected_body = true
-            }
-            // Only body headers divide sibling branches. The keyword in
-            // a pattern predicate or a for loop has no such effect.
-            if t.text != "ensure" && guards.branches.contains(t.span.start) {
-                if i < a.sig { path.branch = i }
-                else if !path.protected_body && path.split == b.close { path.split = i }
-            }
-            if t.text == "ensure" && i > a.sig { path.close = i }
+        if t.text == "retry" { path.retries = true }
+        if (t.text == "rescue" || t.text == "ensure") && i > a.sig && path.branch == b.open {
+            path.protected_body = true
         }
-        i += 1
+        // Only body headers divide sibling branches. The keyword in
+        // a pattern predicate or a for loop has no such effect.
+        if t.text != "ensure" && guards.branches.contains(t.span.start) {
+            if i < a.sig { path.branch = i }
+            else if !path.protected_body && path.split == b.close { path.split = i }
+        }
+        if t.text == "ensure" && i > a.sig { path.close = i }
     }
     // An elsif predicate also executes on the path to later arms.
     if path.branch != b.open && tokens[sig[path.branch]].text == "elsif"
@@ -71,19 +76,34 @@ priv fn lintvars_path(ctx: RuleContext, scan: LintvarsScan, a: LintvarsAsgn,
     path
 }
 
-priv fn lintvars_modifier_read(ctx: RuleContext, scan: LintvarsScan, model: LintvarsModel,
-                               a: LintvarsAsgn) -> bool {
+// Tell for each assignment whether it is in a postfix predicate whose
+// statement reads the variable. Assignments are in source order.
+priv fn lintvars_modifier_reads(ctx: RuleContext, scan: LintvarsScan, model: LintvarsModel) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..model.assigns.len() { out.push(false) }
     for cond in ctx.syntax.conditions {
-        if !cond.modifier || cond.predicate.start > a.start || cond.predicate.end < a.end { continue }
-        let i = lintvars_sig_at(ctx, scan, cond.keyword.start)
+        if !cond.modifier { continue }
+        let ai: u64 = 0
+        let hi = model.assigns.len()
+        while ai < hi {
+            let mid = ai + (hi - ai) / 2
+            if model.assigns[mid].start < cond.predicate.start { ai = mid + 1 } else { hi = mid }
+        }
+        if ai >= model.assigns.len() || model.assigns[ai].start >= cond.predicate.end { continue }
+        let keyword = lintvars_sig_at(ctx, scan, cond.keyword.start)
+        let i = keyword
         while i > 0 {
             let prev = ctx.syntax.tokens[scan.sig[i - 1]]
             if prev.kind is .Newline || prev.text == ";" { break }
             i -= 1
         }
-        if lintvars_ref_between(model.refs, a.var_id, i, lintvars_sig_at(ctx, scan, cond.keyword.start)) { return true }
+        while ai < model.assigns.len() && model.assigns[ai].start < cond.predicate.end {
+            let a = model.assigns[ai]
+            if a.end <= cond.predicate.end && lintvars_ref_between(model, a.var_id, i, keyword) { out[ai] = true }
+            ai += 1
+        }
     }
-    false
+    out
 }
 
 // Token ranges of the postfix predicates that run before an assignment. A
@@ -170,7 +190,7 @@ priv fn lintvars_named_captures(ctx: RuleContext, scan: LintvarsScan, defs: [Lin
                     // assignment can also leave the original value live.
                     let end = lintvars_expr_end(tokens, scan, j + 2)
                     let retained = lintvars_modifier_follows(tokens, scan, end)
-                        || lintvars_enclosing(scan, j, false) != lintvars_enclosing(scan, i, false)
+                        || lintvars_enclosing(scan, j) != lintvars_enclosing(scan, i)
                     for q in j + 2..end {
                         if tokens[scan.sig[q]].text == tok.text { retained = true; break }
                     }

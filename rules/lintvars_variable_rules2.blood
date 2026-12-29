@@ -2,21 +2,20 @@ namespace sweep
 
 // --- UselessAssignment -----------------------------------------------------
 
-priv fn lintvars_ref_between(
-    refs: [LintvarsRef], var_id: u64, lo: u64, hi: u64
-) -> bool {
-    let i: u64 = 0
-    while i < refs.len() {
-        if refs[i].var_id == var_id && refs[i].sig >= lo && refs[i].sig < hi { return true }
-        i += 1
+priv fn lintvars_ref_between(model: LintvarsModel, var_id: u64, lo: u64, hi: u64) -> bool {
+    let i = model.vars[var_id].first_ref
+    while i != std.u64.MAX {
+        let r = model.refs[i]
+        if r.sig >= lo && r.sig < hi { return true }
+        i = r.next
     }
     false
 }
 
 priv fn lintvars_assignment_in_loop_used(
-    scan: LintvarsScan, refs: [LintvarsRef], var_id: u64, sig: u64, bound: u64
+    scan: LintvarsScan, model: LintvarsModel, var_id: u64, sig: u64, bound: u64
 ) -> bool {
-    let bi = lintvars_enclosing(scan, sig, false)
+    let bi = lintvars_enclosing(scan, sig)
     let cur = bi
     while cur != 0 && cur < scan.blocks.len() {
         let k = scan.blocks[cur].kind
@@ -26,13 +25,7 @@ priv fn lintvars_assignment_in_loop_used(
             let stop = if b.close < scan.sig.len() { b.close } else { b.body_end }
             // A write after the loop cannot hide a read on the next iteration.
             if bound <= stop { return false }
-            let i: u64 = 0
-            while i < refs.len() {
-                if refs[i].var_id == var_id && refs[i].sig > b.open && refs[i].sig < stop {
-                    return true
-                }
-                i += 1
-            }
+            if lintvars_ref_between(model, var_id, b.open + 1, stop) { return true }
         }
         cur = scan.blocks[cur].parent
         if cur == std.u64.MAX { break }
@@ -41,26 +34,17 @@ priv fn lintvars_assignment_in_loop_used(
 }
 
 priv fn lintvars_assignment_in_loop_condition(
-    tokens: [sweep.mainspring.Token], scan: LintvarsScan, refs: [LintvarsRef],
+    tokens: [sweep.mainspring.Token], scan: LintvarsScan, model: LintvarsModel,
     var_id: u64, sig: u64
 ) -> bool {
-    let bi = lintvars_enclosing(scan, sig, false)
+    let bi = lintvars_enclosing(scan, sig)
     let cur = bi
     while cur != 0 && cur < scan.blocks.len() {
         let k = scan.blocks[cur].kind
         if k is .Def || k is .Defs { break }
         if k is .While || k is .Until {
             let b = scan.blocks[cur]
-            if sig > b.open {
-                let i: u64 = 0
-                while i < refs.len() {
-                    if refs[i].var_id == var_id && refs[i].sig > b.open
-                        && refs[i].sig < b.body_start {
-                        return true
-                    }
-                    i += 1
-                }
-            }
+            if sig > b.open && lintvars_ref_between(model, var_id, b.open + 1, b.body_start) { return true }
         }
         cur = scan.blocks[cur].parent
         if cur == std.u64.MAX { break }
@@ -232,23 +216,26 @@ priv fn check_lintvars_useless_assignment(
     }
     let paths: Vec<LintvarsPath> = []
     let guards = lintvars_guards(ctx.syntax, ctx.source)
-    for a in model.assigns { paths.push(lintvars_path(ctx, scan, a, guards)) }
+    let markers = lintvars_path_markers(ctx, scan, guards)
+    for a in model.assigns { paths.push(lintvars_path(ctx, scan, a, guards, markers)) }
+    let modifier_reads = lintvars_modifier_reads(ctx, scan, model)
     let ignored: Set<u64> = Set.new()
     let vi: u64 = 0
     while vi < model.vars.len() {
         let v = model.vars[vi]
         if v.name.is_empty() || v.name.byte(0) == '_' { vi += 1; continue }
-        let indices = lintvars_var_assigns(model.assigns, vi)
+        let indices = lintvars_var_assigns(model, vi)
         if indices.is_empty() { vi += 1; continue }
-        let captured = lintvars_var_captured(
-            model.vars, scan, defs, model.assigns, model.refs, vi,
-        )
-        let any_ref = lintvars_var_has_refs(model.refs, vi, false)
+        let captured = lintvars_var_captured(model, vi)
+        let any_ref = lintvars_var_has_refs(model, vi, false)
         let binding_read = false
         let last_read: u64 = 0
-        for r in model.refs {
-            if r.var_id == vi && !r.explicit && r.sig < scan.sig.len() && tokens[scan.sig[r.sig]].text == "binding" { binding_read = true }
-            if r.var_id == vi && r.sig > last_read { last_read = r.sig }
+        let next_ref = v.first_ref
+        while next_ref != std.u64.MAX {
+            let r = model.refs[next_ref]
+            next_ref = r.next
+            if !r.explicit && r.sig < scan.sig.len() && tokens[scan.sig[r.sig]].text == "binding" { binding_read = true }
+            if r.sig > last_read { last_read = r.sig }
         }
         let k: u64 = 0
         while k < indices.len() {
@@ -256,7 +243,7 @@ priv fn check_lintvars_useless_assignment(
             let a = model.assigns[ai]
             if ignored.contains(a.sig) { k += 1; continue }
             let path = paths[ai]
-            let used = lintvars_modifier_read(ctx, scan, model, a) || (path.retries && any_ref)
+            let used = modifier_reads[ai] || (path.retries && any_ref)
             let predicates = lintvars_prior_predicates(ctx, scan, a)
             let bound = std.u64.MAX
             // A local can be rebound in several independent branches. Each
@@ -304,14 +291,9 @@ priv fn check_lintvars_useless_assignment(
                 while parent != 0 && parent < scan.blocks.len() {
                     let b = scan.blocks[parent]
                     if b.kind is .Begin | .Def | .Defs | .DoBlock {
-                        for q in a.rhs_end_sig..std.num.min(b.close, scan.sig.len()) {
-                            let marker = tokens[scan.sig[q]]
-                            if marker.kind is .Keyword && (marker.text == "rescue" || marker.text == "ensure")
-                                && last_read >= q {
-                                used = true
-                                break
-                            }
-                        }
+                        let marker = lintvars_first_from(scan.clauses, a.rhs_end_sig)
+                        if marker < scan.clauses.len() && scan.clauses[marker] < b.close
+                            && scan.clauses[marker] <= last_read { used = true }
                     }
                     if lintvars_is_scope_kind(b.kind) { break }
                     parent = b.parent
@@ -334,8 +316,11 @@ priv fn check_lintvars_useless_assignment(
                     parent = b.parent
                 }
             }
-            for r in model.refs {
-                if r.var_id != vi || r.sig < a.rhs_end_sig || r.sig >= bound { continue }
+            next_ref = v.first_ref
+            while next_ref != std.u64.MAX {
+                let r = model.refs[next_ref]
+                next_ref = r.next
+                if r.sig < a.rhs_end_sig || r.sig >= bound { continue }
                 if r.sig >= path.split && r.sig < path.close { continue }
                 let shadowed = for ni in blocked {
                     let write = model.assigns[ni]
@@ -343,7 +328,7 @@ priv fn check_lintvars_useless_assignment(
                     // RuboCop stops at a write in the same branch. Reads in
                     // a nested arm or modifier still visit earlier writes.
                     if (lintvars_guard_start(guards, r.start) ?? 0) > write.start { continue }
-                    if lintvars_enclosing(scan, r.sig, false) == paths[ni].block { break true }
+                    if lintvars_enclosing(scan, r.sig) == paths[ni].block { break true }
                 } else { false }
                 if shadowed { continue }
                 if lintvars_in_ranges(predicates, r.sig) { continue }
@@ -351,12 +336,12 @@ priv fn check_lintvars_useless_assignment(
                 break
             }
             if !used {
-                used = lintvars_assignment_in_loop_used(scan, model.refs, vi, a.sig, bound)
+                used = lintvars_assignment_in_loop_used(scan, model, vi, a.sig, bound)
             }
             if !used && any_ref {
                 for span in loops {
                     if a.start < span.start || a.start >= span.end { continue }
-                    if lintvars_ref_between(model.refs, vi, lintvars_sig_at(ctx, scan, span.start),
+                    if lintvars_ref_between(model, vi, lintvars_sig_at(ctx, scan, span.start),
                         lintvars_sig_at(ctx, scan, span.end)) {
                         used = true
                         break
@@ -370,7 +355,7 @@ priv fn check_lintvars_useless_assignment(
                 }
             }
             let in_loop_cond = lintvars_assignment_in_loop_condition(
-                tokens, scan, model.refs, vi, a.sig,
+                tokens, scan, model, vi, a.sig,
             )
             if !used && !in_loop_cond {
                 lintvars_ignore_chain(ctx, model, ai, mut ignored)
