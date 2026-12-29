@@ -58,6 +58,28 @@ class SweepCliTest < Minitest::Test
     assert_includes out, "Duplicated key in hash literal."
   end
 
+  def test_else_alignment_protects_interpolated_text_in_both_commands
+    write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
+    text = <<~'RUBY'
+      x = %{#{if ready
+          run
+        else
+          wait
+        end}}
+    RUBY
+    write("string.rb", text)
+    %w[check rubocop].each do |command|
+      out, err = invoke(1, command, "--only", "Layout/ElseAlignment", "-A", "--format", "json", ".")
+      assert_empty err
+      report = JSON.parse(out)
+      assert_equal 1, report.fetch("summary").fetch("offense_count")
+      offense = report.fetch("files").find { |file| file["path"] == "string.rb" }.fetch("offenses").first
+      assert_equal ["Layout/ElseAlignment", false, false], offense.values_at("cop_name", "corrected", "correctable")
+      assert_equal [3, 3, 6], offense.fetch("location").values_at("start_line", "start_column", "last_column")
+      assert_equal text, File.binread(File.join(@dir, "string.rb"))
+    end
+  end
+
   def test_json_and_option_order
     doc = check_json(1, "--only", COP, "edit.rb")
     assert_equal "edit.rb", doc.fetch("file")
