@@ -175,7 +175,12 @@ class SweepCliTest
     assert_includes invoke(1, *args, "--cache", "true", "edit.rb").last, "Cache hit"
     assert_empty invoke(1, *args, "-C", "true", "--stdin", "edit.rb", input: SAMPLE).last
     File.symlink(".state", File.join(@dir, "other-cache"))
-    assert_empty invoke(1, *args, "-C", "true", "--cache-root", "other-cache", "edit.rb").last
+    linked = ["-C", "true", "--cache-root", "other-cache", "edit.rb"]
+    output, log = invoke(1, *args, *linked)
+    assert_equal "Cache bypassed: cache directory unavailable or contains a disallowed symlink\n", log
+    quiet, log = invoke(1, *args.reject { |arg| arg == "--debug" }, *linked)
+    assert_empty log
+    assert_equal JSON.parse(output), JSON.parse(quiet)
     assert_includes invoke(0, "clean").first, "Removed 1 cached result"
     invoke(2, "clean", "edit.rb")
   end
