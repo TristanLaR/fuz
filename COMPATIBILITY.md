@@ -21,6 +21,19 @@ The examples cover all 1,037 rule names. Static extraction from the upstream spe
 
 The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Sweep preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
 
+## New project checks
+
+The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `d15282f`. The samples now serve as regression tests.
+
+| Ruby 3.4 default policy | Files | RuboCop findings | First missing / extra | First differing files | Final missing / extra |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Review sample](benchmarks/results/2026-12-29-review.json) | 662 | 39,700 | 246 / 234 | 96 | 0 / 0 |
+| [Additional nested files](benchmarks/results/2026-12-29-nested.json) | 1,259 | 55,298 | 28 / 28 | 10 | 0 / 0 |
+
+Equal counts on the nested files initially hid 28 wrong results. One valid spec with `it %Q(description) do` accounted for 26 missing findings. Other cases included alignment in heredoc interpolations, forwarding via `super` and a delegated method alias on a continuation line.
+
+On the recheck, all 94,998 findings matched by file, rule, severity, message, exact range, length and correctability, including duplicate reports. No scan was incomplete. A [separate test](benchmarks/results/2026-12-29-metrics.json) set seven metrics limits to zero and matched 39,097 reports on the 662 review files. This checks scores in messages and does not add unique files. See [reproduction instructions](benchmarks/README.md#independent-project-checks).
+
 ## Project comparisons
 
 The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. All counts below matched on the indicated projects.
@@ -49,6 +62,8 @@ The 3,153 files in the first three projects and the standard library also matche
 - The [MCP request matrix](benchmarks/compatibility/mcp_matrix.rb) matched all 24 responses with the optional `mcp` 1.15.0 gem. The separate protocol comparison matched inspection, correction and exit. Initialization and tool discovery differ because Sweep identifies itself, has a fixed tool list and documents an additional write safeguard. MCP corrections preview by default and require `apply: true` for a disk write.
 
 ## Boundaries
+
+- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. For example, `Lint/UselessAssignment` does not run independently inside every interpolation. See the [review](REVIEW.md) for examples and suggested checks.
 
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Sweep and uses RuboCop's location fields.
 - The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Sweep includes an explicit incomplete result for the file in all three modes. In four correction runs Sweep preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
