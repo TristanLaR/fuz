@@ -66,7 +66,7 @@ Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plug
 ruby benchmarks/compatibility/full_report.rb benchmarks/results/2026-12-29-core-single-positions.json
 ```
 
-It prints the Markdown table with **median / p95 in milliseconds**. It recalculates both statistics from the recorded samples and checks that the diagnostic comparisons, edit revisions, cache traces and write counts agree. This checks the recorded evidence. Repeating the benchmark is necessary to verify behavior on another build or machine.
+It prints the Markdown table with **median / p95 in milliseconds**. It recalculates both statistics from the recorded samples and checks diagnostic comparisons, unique edit results, RuboCop parallelism, cache hits, file counts and writes. This checks the recorded evidence. Repeat the benchmark to verify behavior on another build or machine.
 
 ### Measuring a change to reporting
 

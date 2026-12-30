@@ -17,7 +17,7 @@ class FullReportTest < Minitest::Test
 
   def test_checks_revision_hashes_even_without_a_second_release
     data = report("core-full")
-    data["sweep_outputs"] = (0..data["runs"] + 1).to_h { |i| [i.to_s, { "sha256" => i.to_s }] }
+    data["sweep_outputs"] = (0..data["runs"] + 1).to_h { |i| [i.to_s, { "sha256" => format("%064x", i) }] }
     assert_includes FullReport.new(data).table, "20 rounds"
     data["sweep_outputs"]["1"] = data["sweep_outputs"]["0"]
     error = assert_raises(RuntimeError) { FullReport.new(data).table }
@@ -42,9 +42,30 @@ class FullReportTest < Minitest::Test
   def test_rejects_stale_results_and_unexpected_writes
     reject_change(/references/) { |d| d["edit_reference"].pop }
     reject_change(/Stale/) { |d| d["edit_reference"][1]["diagnostic_sha256"] = d["edit_reference"][0]["diagnostic_sha256"] }
+    reject_change(/Stale/) { |d| d["edit_reference"].last["diagnostic_sha256"] = d["edit_reference"].first["diagnostic_sha256"] }
+    reject_change(/digest/) { |d| d["edit_reference"][0]["diagnostic_sha256"] = nil }
+    reject_change(/digest/) { |d| d["sweep_outputs"]["0"]["sha256"] = "missing" }
     reject_change(/Repeated/) { |d| d["sweep_outputs"]["1"] = d["sweep_outputs"]["0"] }
     reject_change(/cache trace/) { |d| d["base_sweep_cache_validation"]["edit_one"]["hits"] += 1 }
     reject_change(/cache writes/) { |d| d["result_cache_writes"]["unchanged"]["sweep"][4] = 1 }
+  end
+
+  def test_rejects_the_wrong_rubocop_execution_mode
+    reject_change(/parallel/) { |d| d["rubocop_parallel_validation"]["cached"]["targets"] = 2 }
+    reject_change(/parallel/) { |d| d["rubocop_parallel_validation"]["disabled_cache"]["parallel"] = true }
+    data = report("core-full")
+    data["rubocop_parallel_validation"]["cached"]["parallel"] = false
+    error = assert_raises(RuntimeError) { FullReport.new(data).table }
+    assert_match(/parallel/, error.message)
+  end
+
+  def test_checks_that_the_timed_runs_stored_the_expected_results
+    reject_change(/cache files/) { |d| d["sweep_cache_validation"]["cold"]["cache_files"] = 0 }
+    reject_change(/cache files/) { |d| d["sweep_cache_validation"]["edit_one"]["cache_files"] += 1 }
+    reject_change(/cache files/) { |d| d["result_cache_files"]["empty_cache"]["sweep"] = 0 }
+    reject_change(/cache files/) { |d| d["result_cache_files"]["unchanged"]["sweep_before"] += 1 }
+    reject_change(/cache files/) { |d| d["result_cache_files"]["edit_one"]["rubocop"] -= 1 }
+    reject_change(/cache files/) { |d| d["result_cache_files"]["disabled_cache"]["rubocop"] = 1 }
   end
 
   def test_recomputes_both_statistics_from_every_sample

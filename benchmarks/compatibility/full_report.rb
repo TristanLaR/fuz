@@ -22,6 +22,7 @@ class FullReport
     raise "Expected one warmup" unless @data.fetch("warmups") == 1
 
     verify_diagnostics
+    verify_parallelism
     verify_cache
     scenarios = @data.fetch("scenarios")
     raise "Unexpected scenarios" unless scenarios.keys.sort == SCENARIOS.keys.sort
@@ -59,25 +60,57 @@ class FullReport
     raise "Incomplete edit references" unless revisions.map { |r| r.fetch("revision") } == expected
 
     digests = revisions.map { |r| r.fetch("diagnostic_sha256") }
-    raise "Stale reference after edit" if digests.each_cons(2).any? { |a, b| a == b }
+    verify_digests(digests, "Stale reference after edit")
     return unless @tools.include?("sweep_before") || @data.key?("sweep_outputs")
 
     outputs = @data.fetch("sweep_outputs")
     hashes = [0, *expected].map { |revision| outputs.fetch(revision.to_s).fetch("sha256") }
-    raise "Repeated Sweep output across revisions" unless hashes.uniq.size == hashes.size
+    verify_digests(hashes, "Repeated Sweep output across revisions")
+  end
+
+  def verify_digests(hashes, message)
+    valid = hashes.all? { |hash| hash.is_a?(String) && hash.match?(/\A[0-9a-f]{64}\z/) }
+    raise "Invalid revision digest" unless valid
+    raise message unless hashes.uniq.size == hashes.size
+  end
+
+  def verify_parallelism
+    # The driver's untimed --debug probe uses at most two paths.
+    targets = [@scope.fetch("files"), 2].min
+    probe = @data.fetch("rubocop_parallel_validation")
+    { "cached" => targets > 1, "disabled_cache" => false }.each do |mode, parallel|
+      next if probe.fetch(mode).values_at("targets", "parallel") == [targets, parallel]
+
+      raise "Unexpected RuboCop parallel mode for #{mode}"
+    end
   end
 
   def verify_cache
     files = @scope.fetch("files")
-    traces = ["sweep_cache_validation"]
-    traces << "base_sweep_cache_validation" if @tools.include?("sweep_before")
-    traces.each do |trace|
+    expected = { "rubocop" => files }
+    traces = { "sweep" => "sweep_cache_validation" }
+    traces["sweep_before"] = "base_sweep_cache_validation" if @tools.include?("sweep_before")
+    traces.each do |tool, trace|
+      count = @data.fetch(trace).fetch("cold").fetch("cache_files")
+      raise "Missing cache files for #{tool}" unless count.is_a?(Integer) && count.between?(1, files)
+
+      expected[tool] = count
       { "cold" => files, "unchanged" => 0, "edit_one" => 1 }.each do |name, misses|
         actual = @data.fetch(trace).fetch(name)
         hits = files - misses
         raise "Unexpected #{name} cache trace" unless actual.values_at("hits", "misses") == [hits, misses]
+        raise "Unexpected #{name} cache files" unless actual.fetch("cache_files") == expected.fetch(tool)
       end
     end
+    # RuboCop adds one result per revision, including the warmup. Sweep
+    # replaces a file in place. Neither should write when caching is off.
+    counts = @data.fetch("result_cache_files")
+    { "empty_cache" => expected, "unchanged" => expected,
+      "edit_one" => expected.merge("rubocop" => files + @runs + 1),
+      "disabled_cache" => expected.transform_values { 0 } }.each do |name, wanted|
+      raise "Unexpected #{name} cache files" unless counts.fetch(name) == wanted
+    end
+
     { "unchanged" => 0, "edit_one" => 1 }.each do |name, count|
       @tools.each do |tool|
         actual = @data.fetch("result_cache_writes").fetch(name).fetch(tool)
