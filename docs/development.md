@@ -39,6 +39,8 @@ ruby tests/safe_fixes.rb
 ruby benchmarks/compatibility/full_bench_test.rb
 ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/resource_report_test.rb
+ruby benchmarks/compatibility/repository_sources_test.rb
+ruby benchmarks/compatibility/repository_report_test.rb
 ruby benchmarks/compatibility/cache_population_test.rb
 ruby benchmarks/compatibility/instruction_scaling_test.rb
 ruby benchmarks/compatibility/mixed_project_test.rb
@@ -133,7 +135,7 @@ FUZ_BIN="$PWD/fuz" RUNS=20 ./benchmarks/bench > /tmp/fuz-eight.json
 The [full benchmarks](../benchmarks/README.md#full-rule-benchmarks) compare
 Fuz and RuboCop under the default policy, all 613 core rules, and
 all 1,037 rules with nine extensions. The
-[single-rule workload](../benchmarks/duplicate_hash_key/README.md) measures
+[single-rule workload](../benchmarks/README.md#single-rule-benchmark) measures
 startup through JSON output and exit. Save new results separately from
 [the original eight-rule baseline](../benchmarks/baseline.json).
 

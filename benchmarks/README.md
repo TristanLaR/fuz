@@ -1,8 +1,57 @@
-# Fuz compatibility and performance baseline
+# Reproducing Fuz benchmarks
 
-The [original baseline](baseline.json) records eight rules. Set `FUZ_BIN` to compare a local Fuz release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../docs/compatibility.md) run separately.
+To check the published numbers, use the offline reader below. To measure
+your own machine, [build a release](../docs/development.md#build-from-source)
+and use Ruby 3.4 with Bundler. Run commands from the project root unless
+noted. The launchers install locked development gems in `benchmarks/vendor/`.
+Set `FUZ_BIN` to use a different native executable.
 
-Saved measurements retain the executable names, JSON keys and checksums from the day of each run. The [full report reader](compatibility/full_report.rb) accepts both the original `sweep` keys and the current `fuz` keys. New runs use `fuz`.
+- [Public repositories and the 1,010-file control](#repository-benchmarks)
+- [Linting, parsing and memory](#project-timing-and-memory)
+- [Core rules, extensions and cache experiments](#full-rule-benchmarks)
+- [A single rule](#single-rule-benchmark) and [the original baseline](#running-this-baseline)
+- [Comparing fixes](#comparing-edits-on-real-ruby-sources) and [upstream examples](#rule-examples)
+
+## Repository benchmarks
+
+[Read the results](../docs/performance.md#direct-cli-comparison) or
+recompute the tables from the [recorded samples](results/2026-12-30-repositories.json)
+without installing either linter.
+
+```sh
+ruby benchmarks/compatibility/repository_report.rb benchmarks/results/2026-12-30-repositories.json
+```
+
+To run the comparison, use a quiet machine and a fresh directory.
+The [downloader](compatibility/repository_sources.rb) needs `curl`.
+It keeps the archives in the directory you specify so you can reuse them.
+
+```sh
+work=$(mktemp -d)
+ruby benchmarks/compatibility/repository_sources.rb "$work/archives" &&
+  RUNS=10 ./benchmarks/compatibility/full_bench repositories "$work/archives" > "$work/results.json" &&
+  ruby benchmarks/compatibility/repository_report.rb "$work/results.json"
+```
+
+The [manifest](compatibility/repository_sources.json) pins each Git commit,
+directory, file count and a digest of the sorted paths, contents and
+executable flags. The driver extracts regular `.rb` files into a temporary
+project. It ignores symlinks, configuration and dependencies from the archive.
+An unexpected source digest stops the run.
+
+The [driver](compatibility/repository_bench.rb) launches both commands
+directly, without Bundler or a server. It compares the default core rules,
+then repeats with `--lint` on both sides. The library control uses defaults
+only. All projects use the same Ruby 3.4 settings with pending rules and
+project indexing disabled.
+
+Each pair starts with an untimed comparison. If even one finding differs,
+the report records missing and extra findings by rule and skips measurement
+for that pair. An invalid scan stops the run. The driver rechecks every
+measured report, including file paths, duplicate findings and exit status.
+Each invocation must populate a new, empty result cache. The filesystem
+stays warm. Use an even `RUNS` to balance which tool starts first. Memory
+uses four additional runs on macOS with the [sampler below](#project-timing-and-memory).
 
 ## Project timing and memory
 
@@ -59,7 +108,7 @@ ruby benchmarks/compatibility/resource_report.rb benchmarks/results/2026-12-30-r
 
 ## Full rule benchmarks
 
-[Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](compatibility/plugins/README.md) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
+[Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](#bundled-extensions) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
 
 ```sh
 (
@@ -216,11 +265,15 @@ Keep Fuz’s own commands. Offer compatible diagnostics and exit behavior for ad
 
 ## Initial results
 
+Archived reports retain their original names, keys and hashes. The [reader](compatibility/full_report.rb) handles both old and current executable names.
+
 [Raw samples](baseline.json) cover 20 measured rounds per scenario on an Apple M2 running Ruby 3.4.3. The full project has 1,010 files and 1,570 matching findings. Of these, 1,530 are Style/StringLiterals. This distribution makes it especially important to repeat the work on additional applications. The machine was in normal use, so treat these as local observations.
 
 The original measurements and earlier multi-tool experiments remain in the raw data. The current comparisons use Fuz and RuboCop. The legacy `shared` and `matched` modes remain available to reproduce archived selections.
 
 ## Running this baseline
+
+Run these commands from the `benchmarks/` directory.
 
 Use a Ruby development environment with Bundler. The snapshot used Ruby 3.4.3 and Bundler 2.6.8 on Apple Silicon. The launcher keeps gems under the local vendor directory and reuses bundled copies of JSON and Racc where available. It falls back to Homebrew Ruby on Apple Silicon if the shell has an older Ruby. Compiling missing native extensions on other setups may require a working compiler.
 
@@ -228,7 +281,7 @@ Use a Ruby development environment with Bundler. The snapshot used Ruby 3.4.3 an
 FUZ_BIN="$PWD/../fuz" RUNS=20 ./bench > run.json
 ```
 
-Use `RUNS=1` for a quick smoke test or `WITH_NITROCOP=1` to reproduce the original tool selection. Each scenario includes one untimed conditioning round. Tools run sequentially in rotating order. Wall time includes startup, stdout capture and JSON generation. Parsing and comparison by the harness, source preparation and server start/stop are outside the timer. Server mode uses a temporary project and a loopback server. The harness stops it at the end of each scenario.
+Use `RUNS=1` for a quick smoke test. Each scenario includes one untimed conditioning round. Tools run sequentially in rotating order. Wall time includes startup, stdout capture and JSON generation. Parsing and comparison by the harness, source preparation and server start/stop are outside the timer. Server mode uses a temporary project and a loopback server. The harness stops it at the end of each scenario.
 
 The optional FUZ_BIN must name a trusted standalone executable. The adapter expects `check --format json --only COP1,COP2,... .` and RuboCop-style JSON containing all inspected files. Change the adapter if the CLI design changes.
 
@@ -265,8 +318,151 @@ The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy a
 
 A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../docs/engineering/review.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../docs/compatibility.md#project-comparisons).
 
-## As Fuz grows
+## Single-rule benchmark
 
-- On each performance-sensitive change, compare base and head on the same runner. Track median and p95 latency, peak process-tree memory, throughput and diagnostic deltas. This starter records timing and diagnostic checks only.
-- Expand beyond the shared rules with pinned Rails, Bundler/RubyGems and application snapshots. Include clean and error-heavy code, a 50-file patch, syntax errors, inline directives, safe fix passes and a real editor or agent loop. Publish per-rule coverage and errors separately from timing.
-- Maintain a separate workflow comparison using each tool’s full defaults. Include [RuboCop with caching](https://docs.rubocop.org/rubocop/latest/usage/caching.html), [server mode](https://docs.rubocop.org/rubocop/latest/usage/server.html), [Standard Ruby](https://github.com/standardrb/standard) and, for formatting, [rubyfmt](https://github.com/fables-tales/rubyfmt). Do not claim equivalent work across different default policies.
+The [23 fixtures](duplicate_hash_key/fixtures/) exercise
+`Lint/DuplicateHashKey` with nesting, comments, directives, multibyte text,
+different key types and partial edits. The [reference](duplicate_hash_key/reference.json)
+uses one-based positions with an exclusive end. In
+`{ timeout: 5, timeout: 30 }` the second key spans columns 15 through 21.
+
+```sh
+ruby tests/cli.rb
+./benchmarks/duplicate_hash_key/parity --json
+RUNS=30 ./benchmarks/duplicate_hash_key/bench --output "$(mktemp -d)/single.json"
+```
+
+The benchmark checks all 23 fixtures before timing. The 20 valid files
+include five clean cases and 23 warnings. Malformed input must produce
+`complete: false` and status 2 in Fuz. An unterminated string has different
+parser diagnostics in the two tools. None of the three malformed files
+contributes to a timing.
+
+Use `parity --reference-only` to check the pinned reference alone.
+The benchmark accepts `--cases all`, a comma-separated list such as
+`--cases nested_hashes.rb,comments.rb`, and `--no-edit-probe`.
+The edit case changes values and moves the reported line each round.
+Each scenario uses its own temporary project and cache, one warm-up,
+rotating launch order and validation after every run. Timings cover startup
+through JSON capture and exit, including Bundler for the reference.
+[Earlier samples](duplicate_hash_key/results.json) retain their original
+tool selection.
+
+## Rule examples
+
+The [core](compatibility/probes/) and [extension](compatibility/plugins/probes/)
+drivers generate isolated Ruby snippets from the installed gems' examples.
+Core cases include hand-written examples for missing documentation,
+encodings, heredocs and directives. Both drivers preserve indentation and
+split good and bad snippets. A snippet labeled “bad” can have zero findings
+in isolation. The reference tool determines the expected result.
+
+Run each command from the appropriate probe directory. Prepare the
+[extension bundle](#full-rule-benchmarks) before using the second driver.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+(
+  cd benchmarks/compatibility/probes
+  ./probe overview
+  ./probe oracle
+  ./probe compare --only Lint/DuplicateHashKey --max-samples 10
+  ./probe compare --dept Lint --check-fixes --jobs 4 --results .generated/lint.json
+  ./probe selftest --live
+)
+(
+  cd benchmarks/compatibility/plugins/probes
+  ./probe overview --dept Rails --json
+  ./probe oracle --jobs 4
+  ./probe compare --only RSpecRails/HttpStatus --check-fixes --json
+  ./probe selftest --live
+)
+```
+
+Each driver keeps fixtures and reference results under its ignored
+`.generated/` directory. `oracle` builds the reference without running Fuz.
+`compare` rebuilds missing or stale reference data unless you pass
+`--no-build`. Use `--only` or `--dept` with comma-separated names, `--json`
+for a summary and `--results PATH` for per-case data. Unknown filters exit 2.
+
+Both tools use the same relative paths and settings. Each case enables one
+rule, targets Ruby 3.4 and disables pending rules. Valid documented overrides
+apply to both sides. Check `ignored_headers` and `config_fallback` for skipped
+settings. Use `--no-config` only to investigate the behavior without generated
+settings. Names such as `Gemfile`, `spec/sample_spec.rb` and `sample.rake`
+exercise the rule's path filters.
+
+| Result | Meaning |
+| --- | --- |
+| `match` | Complete report with the expected status, path, rule, severity, message and exact range. |
+| `rejected` | Both parsers rejected the input at the same ranges. Tracked separately from valid inputs. |
+| `mismatch` | A valid response disagrees with the reference. |
+| `unsupported` | Fuz explicitly reports incomplete coverage. |
+| `invalid` | An inconsistent or unusable response, or an unverifiable reference case. |
+
+`--check-fixes` applies safe fixes with `--fix` and other fixes with `-A` on
+disposable copies. It compares the final byte digest and remaining finding
+count, running the reference to convergence when a second pass changes the
+result. Cases with no applicable fix count separately. The original fixtures
+must keep their digests. Exit 0 requires matching or jointly rejected inputs
+and matching applicable fixes. Exit 1 means a comparison failed. Exit 2
+indicates a driver or input error.
+
+### Bundled extensions
+
+The [lockfile](compatibility/plugins/Gemfile.lock) pins the development
+reference for each native extension. Workers verify the installed versions
+and paths, load one extension per department and check the registered rules.
+RSpecRails also uses the pinned RSpec language settings and helpers.
+
+| Department | Gem | Pinned version | Cops | Fixtures |
+| --- | --- | --- | ---: | ---: |
+| Rails | rubocop-rails | 2.38.0 | 138 | 519 |
+| RSpec | rubocop-rspec | 3.11.0 | 116 | 461 |
+| RSpecRails | rubocop-rspec_rails | 2.34.0 | 11 | 54 |
+| Performance | rubocop-performance | 1.27.0 | 52 | 151 |
+| Minitest | rubocop-minitest | 0.42.0 | 56 | 138 |
+| Capybara | rubocop-capybara | 3.1.0 | 25 | 77 |
+| FactoryBot | rubocop-factory_bot | 2.28.0 | 11 | 60 |
+| ThreadSafety | rubocop-thread_safety | 0.8.0 | 10 | 30 |
+| Rake | rubocop-rake | 0.7.1 | 5 | 14 |
+| **Total** | | | **424** | **1,504** |
+
+### Upstream specification inputs
+
+The [extractor](compatibility/probes/lib/spec_corpus.rb) verifies the archive
+digest and reads literal `expect_offense` and `expect_no_offenses` inputs,
+bounded loops and shared examples. It strips caret annotations, preserves
+static filenames and applies supported literal settings. It never runs
+upstream setup hooks. Unresolved settings use the reference defaults.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+archive=$(mktemp)
+curl -fL https://codeload.github.com/rubocop/rubocop/tar.gz/refs/tags/v1.93.0 -o "$archive" &&
+(
+  cd benchmarks/compatibility/probes
+  ./probe specs "$archive" overview
+  ./probe specs "$archive" oracle
+  ./probe specs "$archive" compare --check-fixes --jobs 2 --results .generated/specs/comparison.json
+)
+```
+
+### Upstream extension tests
+
+Set `archives` to the absolute directory containing the nine release
+tarballs listed in [archives.sha256](compatibility/plugins/probes/archives.sha256).
+The driver checks these digests before extracting examples.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+(
+  cd benchmarks/compatibility/plugins/probes
+  ./probe specs "$archives" overview
+  ./probe specs "$archives" oracle
+  ./probe specs "$archives" compare --no-build --check-fixes
+)
+```
+
+For all four comparisons in one report, see
+[reproducing the comparisons](../docs/compatibility.md#reproducing-the-comparisons).

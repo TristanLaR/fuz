@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/compatibility/plugins/README.md). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Fuz targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -10,8 +10,8 @@ The comparison uses the actual pinned gems as the reference. For each input it c
 
 | Inputs | Comparable diagnostic cases matched | Comparable corrections matched |
 | --- | ---: | ---: |
-| [Core upstream specs](../benchmarks/compatibility/probes/README.md#upstream-specification-inputs) | 22,911 / 22,911 | 10,091 / 10,093 |
-| [Extension upstream specs](../benchmarks/compatibility/plugins/README.md#upstream-extension-tests) | 9,467 / 9,467 | 2,862 / 2,862 |
+| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,911 / 22,911 | 10,091 / 10,093 |
+| [Extension upstream specs](../benchmarks/README.md#upstream-extension-tests) | 9,467 / 9,467 | 2,862 / 2,862 |
 | Core examples and hand-written fixtures | 3,185 / 3,185 | 1,046 / 1,046 |
 | Extension examples | 1,503 / 1,503 | 364 / 364 |
 
@@ -22,6 +22,20 @@ The examples cover all 1,037 rule names. Static extraction from the upstream spe
 The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
 
 ## New project checks
+
+Fuz 0.5.0 matched **32,108 of 32,125 default-rule findings** across
+[nine public source trees](performance.md#all-nine-projects). Seventeen
+reference findings were missing and Fuz reported 27 extra. Only the Rails
+Active Support and Rack samples matched in full. The [raw comparison](../benchmarks/results/2026-12-30-repositories.json)
+lists differences by rule. These checks used the same configuration
+across projects and covered diagnostics only.
+
+The separate Lint comparison uses `fuz --lint`. The native `fuz check --lint`
+command can report additional `Lint/RedundantCopDisableDirective` findings.
+For instance, it reported 25 more on the RubyGems.org application files.
+Use the same command mode when reproducing a result.
+
+### Earlier project checks
 
 Fuz matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](../benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
 
@@ -99,7 +113,7 @@ The [parser results](../benchmarks/results/2026-12-30-syntax.json) collect the `
 
 ## Reproducing the comparisons
 
-[Build the release executable](development.md#build-from-source) and install the pinned [development dependencies](../benchmarks/README.md). The [core](../benchmarks/compatibility/probes/README.md#upstream-specification-inputs) and [extension](../benchmarks/compatibility/plugins/README.md#upstream-extension-tests) guides describe the pinned upstream archives. With `archive` set to the core tarball and `archives` set to the extension archive directory, run all four comparisons from the project root.
+[Build the release executable](development.md#build-from-source) and install the pinned [development dependencies](../benchmarks/README.md). The [core](../benchmarks/README.md#upstream-specification-inputs) and [extension](../benchmarks/README.md#upstream-extension-tests) sections describe the pinned upstream archives. With `archive` set to the core tarball and `archives` set to the extension archive directory, run all four comparisons from the project root.
 
 ```sh
 ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \

@@ -1,6 +1,102 @@
 # Fuz performance
 
+## Direct CLI comparison
+
+We ran Fuz 0.5.0 and RuboCop 1.93.0 on the same Apple M2 with eight
+logical CPUs. Each command started in the same project directory with
+its own empty result cache.
+
+```sh
+fuz --format json .
+rubocop --no-server --format json .
+```
+
+Both commands ran directly, without `bundle exec`, using their usual
+parallelism. Each project used one shared configuration targeting Ruby 3.4
+with pending rules and project indexing disabled. The source projects’ own
+configuration, extensions and dependencies were excluded. Timings cover CLI
+startup, file discovery, checks, writing the cache, capturing JSON and exit.
+The filesystem was warm. Installation and checkout were outside the timer.
+
+Times are medians of ten runs per command after one untimed comparison.
+We alternated which tool ran first and kept every sample. Speedup divides
+the reference median by the Fuz median. Memory is the median of four
+separate [sampled peak footprints](#how-to-read-the-measurements) for the
+whole process group in MiB. Short spikes can fall between samples.
+
+### Default core rules
+
+Each row below matched the reference on every run. The library project
+contains 128,200 lines from RuboCop 1.93.0, Rack 3.2.9 and one generated
+file. The separate Rack row reuses some of those files.
+
+| Source | Files | Findings | Fuz | RuboCop | Speedup | Peak MiB, Fuz / RuboCop |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Library project | 1,010 | 4,350 | 654.31 ms | 13,019.16 ms | 19.9× | 37.82 / 706.87 |
+| Rails · Active Support `lib/` | 289 | 5,215 | 201.45 ms | 4,142.08 ms | 20.6× | 35.74 / 587.98 |
+| Rack `lib/` | 49 | 3,387 | 87.10 ms | 2,880.10 ms | 33.1× | 24.56 / 546.33 |
+
+On the library project, the sampler observed one Fuz process and a
+RuboCop parent with eight workers in every memory run. Across the full
+group, Fuz used **94.6% less memory** at the median sampled peak.
+
+### Lint rules only
+
+We repeated the comparison on **all nine projects**, adding
+`--lint` to both commands. These timings cover just the Lint department.
+For example, the Mastodon sample has 28 findings under `--lint` and 6,086
+under the default rules.
+
+| Source | Files | Findings | Fuz | RuboCop | Speedup | Peak MiB, Fuz / RuboCop |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mastodon `app/` | 1,301 | 28 | 183.70 ms | 3,531.09 ms | 19.2× | 20.77 / 492.21 |
+| RubyGems.org `app/` | 529 | 7 | 102.84 ms | 2,041.40 ms | 19.9× | 17.17 / 443.25 |
+| Rails · Active Support `lib/` | 289 | 194 | 95.89 ms | 1,875.60 ms | 19.6× | 17.48 / 438.46 |
+| RSpec Core `lib/` | 73 | 12 | 54.10 ms | 1,319.36 ms | 24.4× | 18.56 / 418.14 |
+| Rack `lib/` | 49 | 80 | 51.16 ms | 1,180.09 ms | 23.1× | 16.33 / 408.14 |
+
+### All nine projects
+
+The nine directories contain 2,788 regular `.rb` files. Each link goes to
+the exact commit tested. Read each cell as **matching findings / missing
+from Fuz / extra in Fuz**. Bold cells matched completely. A changed message
+or range can count as both a missing finding and an extra one.
+
+| Source | Ruby files | Defaults | `--lint` |
+| --- | ---: | ---: | ---: |
+| [Fizzy · `app/`](https://github.com/basecamp/fizzy/tree/09537ed92f83f42ba401654fc8f827c10d350e09/app) | 382 | 6,329 / 4 / 8 | 61 / 0 / 1 |
+| [Jekyll · `lib/`](https://github.com/jekyll/jekyll/tree/97c3bdc822df9d5bea4c269b29a28de5a5e29d70/lib) | 89 | 2,185 / 1 / 6 | 12 / 1 / 0 |
+| [Mastodon · `app/`](https://github.com/mastodon/mastodon/tree/aa681189f3ef03f319cdb8674c3bdb623f6da4f1/app) | 1,301 | 6,082 / 4 / 4 | **28 / 0 / 0** |
+| [RSpec Core · `rspec-core/lib/`](https://github.com/rspec/rspec/tree/16ab9026d72f69bd428a9662a1bf8e6cea947e4c/rspec-core/lib) | 73 | 1,214 / 0 / 2 | **12 / 0 / 0** |
+| [Rack · `lib/`](https://github.com/rack/rack/tree/52941a02842fd956e3c5532147116354a0240149/lib) | 49 | **3,387 / 0 / 0** | **80 / 0 / 0** |
+| [Rails · Active Support · `activesupport/lib/`](https://github.com/rails/rails/tree/3f290b759c8e2ffe7c257951b1255740751355e4/activesupport/lib) | 289 | **5,215 / 0 / 0** | **194 / 0 / 0** |
+| [RubyGems.org · `app/`](https://github.com/rubygems/rubygems.org/tree/a6032cae17084387d2cb18e9bf39123ccd53e215/app) | 529 | 4,849 / 0 / 2 | **7 / 0 / 0** |
+| [Sidekiq · `lib/`](https://github.com/sidekiq/sidekiq/tree/db3a06ee152973b885abeac2c5d8045e3d12c58c/lib) | 69 | 2,623 / 8 / 4 | 80 / 1 / 2 |
+| [Sinatra · `lib/`](https://github.com/sinatra/sinatra/tree/2e3f79139154b8bfdaad7ad516f35dcb0e70446a/lib) | 7 | 224 / 0 / 1 | 10 / 0 / 1 |
+
+With the default rules, Fuz matched **32,108 of 32,125** reference findings,
+missed **17** and reported **27** extra. Two of nine directories matched
+in full. The other seven have no default-rule timing. Equal totals alone
+can hide differences. On Mastodon, for example, both tools reported 6,086
+findings, but only 6,082 agreed in every field.
+
+The [comparison](../benchmarks/compatibility/full_diagnostics.rb) checks
+the file list, exit status and every finding’s rule, severity, message,
+start and end positions, length and correctability. It retains duplicates
+and ignores ordering, a leading `./` in paths and a redundant rule name
+prefix in messages. These are lint checks. They don’t compare the edits a
+fix would make or measure any project’s own CI workflow.
+
+[Raw results and per-rule differences](../benchmarks/results/2026-12-30-repositories.json) ·
+[Run it yourself](../benchmarks/README.md#repository-benchmarks)
+
 ## Linting, parsing and syntax checks
+
+This earlier 24-run experiment used the same Fuz binary, sources, settings
+and 4,350 findings as the library project above. The [control test](../benchmarks/compatibility/repository_report_test.rb)
+compares the recorded digests. Here we ran `fuz check` directly, launched
+RuboCop through Bundler and included two syntax tools in the rotation.
+The difference between experiments cannot be attributed to Bundler alone.
 
 Fuz 0.5.0 checked **128,200 lines of Ruby in 640 ms** on an Apple M2.
 RuboCop 1.93.0 took **13.16 s**. Both reported the same 4,350 offenses
@@ -9,6 +105,8 @@ this workload. A CI job that waits longer on other steps may see a smaller
 change in overall build time.
 
 ### Linting with an empty result cache
+
+![Median times and sampled peak memory with Bundler on the reference side. Fuz used 640 ms and 38 MiB. RuboCop used 13.16 s and 770 MiB.](assets/fresh-lint.svg)
 
 | Command | Median | p95 | Peak group footprint | Peak process RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -27,11 +125,11 @@ offenses. Every scan had to match the complete file list, exit status and
 all diagnostics, including duplicates, severity, message, exact range,
 length and correctability.
 
-Fuz ran directly. RuboCop ran via Bundler with its usual parallel workers
-and no server. Both tools started with an empty results directory and
-populated their caches. OS file caches stayed warm. Timings include
-startup, configuration, discovery, linting, JSON output and exit. They
-exclude installation, checkout and the comparison itself.
+RuboCop used its usual parallel workers without a server. Both tools
+started with an empty results directory and populated their caches.
+OS file caches stayed warm. Timings include startup, configuration,
+discovery, linting, JSON output and exit. They exclude installation,
+checkout and the comparison itself.
 
 ### How long does parsing alone take?
 
