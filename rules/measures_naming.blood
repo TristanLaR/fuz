@@ -145,6 +145,21 @@ priv fn measures_delete_sigils(name: str) -> str {
 
 // ---- Naming/AccessorMethodName ----
 
+// The parameter list omits `...`, `**nil` and destructured arguments.
+// Check its delimiters so that those still count.
+priv fn measures_takes_arguments(d: MeasuresDef) -> bool {
+    if d.param_open == std.u64.MAX { return !d.params.is_empty() }
+    d.param_close > d.param_open + 1
+}
+
+priv fn measures_takes_one_argument(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> bool {
+    if d.params.is_empty() { return false }
+    let bare = d.param_open == std.u64.MAX
+    let first = if bare { d.name_sig_end } else { d.param_open + 1 }
+    let end = if bare { d.body_start_sig } else { d.param_close }
+    d.params[0].sig_start == first && !measures_range_has_top_comma(ctx.syntax.tokens, scan.sig, first, end)
+}
+
 priv fn measures_check_accessor(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
     let code = "Naming/AccessorMethodName"
     if !ctx.enabled(code) { return }
@@ -152,9 +167,9 @@ priv fn measures_check_accessor(ctx: RuleContext, scan: MeasuresScan, mut out: V
     for d in defs {
         let name = d.name
         if name.ends_with("!") || name.ends_with("?") || name.ends_with("=") { continue }
-        if name.starts_with("get_") && d.params.is_empty() {
+        if name.starts_with("get_") && !measures_takes_arguments(d) {
             measures_add(mut out, code, "Do not prefix reader method names with `get_`.", d.name_start, d.name_end)
-        } else if name.starts_with("set_") && d.params.len() == 1 && d.params[0].kind is .Arg {
+        } else if name.starts_with("set_") && measures_takes_one_argument(ctx, scan, d) && d.params[0].kind is .Arg {
             measures_add(mut out, code, "Do not prefix writer method names with `set_`.", d.name_start, d.name_end)
         }
     }
@@ -1827,7 +1842,6 @@ priv fn measures_top_statements(ctx: RuleContext, scan: MeasuresScan, block_idx:
                     || t == "=>" || t == "?" || t == ":" || t == "(" || t == "[" || t == "{"))
                 || t == "and" || t == "or" || t == "then" || t == "do"
                 || tokens[sig[i + 1]].text == "." || tokens[sig[i + 1]].text == "&."
-                || tokens[sig[i + 1]].text == "::"
             if !continues {
                 if i >= cur { out.push((cur, i + 1)) }
                 cur = i + 1
@@ -1940,6 +1954,34 @@ priv fn measures_dynamic_method_arg(
     (false, "")
 }
 
+// A modifier or a low-precedence operator owns the assignment before it.
+// Ruby stores the body of `unless`, `while` and `until` as the last child,
+// so the assignment still ends a method that has no other statement.
+priv fn measures_memo_ends_body(ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, sole: bool) -> bool {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let modified = false
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        let close = measures_pm_block_end(scan, i, end)
+        if close > i { i = close + 1; continue }
+        let t = tokens[sig[i]].text
+        if depth == 0 && measures_keyword_at(tokens, sig, i) {
+            if (t == "and" || t == "or") && !modified { return false }
+            if (t == "if" || t == "unless" || t == "while" || t == "until")
+                && !measures_statement_keyword(tokens, sig, scan.lines, i) {
+                if t == "if" || modified || !sole { return false }
+                modified = true
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    true
+}
+
 priv fn measures_memo_or_asgn(
     ctx: RuleContext, scan: MeasuresScan, block_idx: u64, method_name: str, style: str, mut out: Vec<Diagnostic>
 ) {
@@ -1951,6 +1993,7 @@ priv fn measures_memo_or_asgn(
     let last = stmts[stmts.len() - 1]
     let s = last.0
     let e = last.1
+    let sole = stmts.len() == 1
     // A sole case/if expression has its else body as its last AST child.
     if stmts.len() == 1 && s < scan.open_block.len() && scan.open_block[s] != std.u64.MAX {
         let branch = scan.open_block[s]
@@ -1962,12 +2005,14 @@ priv fn measures_memo_or_asgn(
             if tokens[sig[marker.0]].text != "else" || marker.1 != marker.0 + 1 { return }
             s = parts[parts.len() - 1].0
             e = block.close
+            sole = false
         }
     }
     if s + 1 >= e { return }
     let tok = tokens[sig[s]]
     if !(tok.kind is .Identifier) || !tok.text.starts_with("@") || tok.text.starts_with("@@") { return }
     if tokens[sig[s + 1]].text != "||=" { return }
+    if !measures_memo_ends_body(ctx, scan, s, e, sole) { return }
     measures_memo_emit(ctx, code, method_name, style, tok.text.clone(), sig[s], mut out)
 }
 
@@ -2012,6 +2057,7 @@ priv fn measures_memo_defined(
     let lhs = tokens[sig[last.0]]
     if !(lhs.kind is .Identifier) || !lhs.text.starts_with("@") || lhs.text.starts_with("@@") { return }
     if tokens[sig[last.0 + 1]].text != "=" { return }
+    if !measures_memo_ends_body(ctx, scan, last.0, last.1, false) { return }
     let ivar_text = lhs.text.clone()
     // first must be an `if` node matching (if (defined? @ivar) (return @ivar) nil)
     let found = false
@@ -2381,6 +2427,40 @@ priv fn measures_pm_wayward(name: str, wayward: Vec<str>) -> bool {
     measures_list_has(wayward, name)
 }
 
+priv fn measures_pm_parenthesized(ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64) -> bool {
+    let tokens = ctx.syntax.tokens
+    start < end && tokens[scan.sig[start]].text == "("
+        && measures_matching_close(tokens, scan.sig, start, "(") + 1 == end
+}
+
+// A method body or a conditional branch returns the last statement inside
+// its parentheses. Only one pair is unwrapped. Operands keep theirs.
+priv fn measures_pm_branch_values(
+    ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, wayward: Vec<str>
+) -> Vec<MeasuresPmKind> {
+    if !measures_pm_parenthesized(ctx, scan, start, end) {
+        return measures_pm_last_expr_values(ctx, scan, start, end, wayward)
+    }
+    if start + 2 == end { return [.NonBoolLit] }
+    let .Some(last) = measures_pm_last_statement(ctx, scan, start + 1, end - 1) else { return [.Unknown] }
+    measures_pm_last_expr_values(ctx, scan, last.0, last.1, wayward)
+}
+
+// Parentheses after `return` hold its arguments. Several statements inside
+// them count as several values, which return an array.
+priv fn measures_pm_return_values(
+    ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, wayward: Vec<str>
+) -> Vec<MeasuresPmKind> {
+    if start >= end || measures_range_has_top_comma(ctx.syntax.tokens, scan.sig, start, end) { return [.NonBoolLit] }
+    if !measures_pm_parenthesized(ctx, scan, start, end) {
+        return measures_pm_last_expr_values(ctx, scan, start, end, wayward)
+    }
+    if start + 2 == end { return [.NonBoolLit] }
+    let .Some(last) = measures_pm_last_statement(ctx, scan, start + 1, end - 1) else { return [.Unknown] }
+    if last.0 != start + 1 { return [.NonBoolLit] }
+    measures_pm_last_expr_values(ctx, scan, last.0, last.1, wayward)
+}
+
 priv fn measures_pm_last_expr_values(
     ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, wayward: Vec<str>
 ) -> Vec<MeasuresPmKind> {
@@ -2415,7 +2495,7 @@ priv fn measures_pm_last_expr_values(
         if depth == 0 && i > start && tokens[sig[i]].kind is .Keyword
             && (t == "if" || t == "unless" || t == "while" || t == "until")
             && !measures_statement_keyword(tokens, sig, scan.lines, i) {
-            let before = measures_pm_last_expr_values(ctx, scan, start, i, wayward.clone())
+            let before = measures_pm_branch_values(ctx, scan, start, i, wayward.clone())
             for v in before { out.push(v) }
             if t == "if" || t == "unless" { out.push(.NonBoolLit) }
             return out
@@ -2423,6 +2503,10 @@ priv fn measures_pm_last_expr_values(
         if t == "(" || t == "[" || t == "{" { depth += 1 }
         if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
         i += 1
+    }
+    // return node, which owns any operator in its value
+    if first.kind is .Keyword && first.text == "return" {
+        return measures_pm_return_values(ctx, scan, start + 1, end, wayward)
     }
     // ternary at top level
     let q: u64 = std.u64.MAX
@@ -2440,8 +2524,8 @@ priv fn measures_pm_last_expr_values(
         j += 1
     }
     if q != std.u64.MAX && c != std.u64.MAX {
-        for v in measures_pm_last_expr_values(ctx, scan, q + 1, c, wayward.clone()) { out.push(v) }
-        for v in measures_pm_last_expr_values(ctx, scan, c + 1, end, wayward.clone()) { out.push(v) }
+        for v in measures_pm_branch_values(ctx, scan, q + 1, c, wayward.clone()) { out.push(v) }
+        for v in measures_pm_branch_values(ctx, scan, c + 1, end, wayward.clone()) { out.push(v) }
         return out
     }
     // and/or split
@@ -2459,16 +2543,6 @@ priv fn measures_pm_last_expr_values(
         if t == "(" || t == "[" || t == "{" { d3 += 1 }
         if (t == ")" || t == "]" || t == "}") && d3 > 0 { d3 -= 1 }
         k += 1
-    }
-    // return node
-    if first.kind is .Keyword && first.text == "return" {
-        if start + 1 >= end { out.push(.NonBoolLit); return out }
-        // multiple return values
-        if measures_range_has_top_comma(tokens, sig, start + 1, end) {
-            out.push(.NonBoolLit)
-            return out
-        }
-        return measures_pm_last_expr_values(ctx, scan, start + 1, end, wayward)
     }
     if first.kind is .Keyword && first.text == "super" { out.push(.Super); return out }
     if first.kind is .Keyword && first.text == "not" { out.push(.BooleanCall); return out }
@@ -2553,14 +2627,21 @@ priv fn measures_range_has_top_comma(
     false
 }
 
+// Find the last statement in the range and classify it.
 priv fn measures_pm_statement_last_values(
     ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, wayward: Vec<str>
 ) -> Vec<MeasuresPmKind> {
-    // Find the last statement in the range and classify it.
-    if start >= end { 
-        let out: Vec<MeasuresPmKind> = [.NonBoolLit]
-        return out
-    }
+    if start >= end { return [.NonBoolLit] }
+    let .Some(last) = measures_pm_last_statement(ctx, scan, start, end) else { return [.Unknown] }
+    // After another statement, parentheses are a node of their own.
+    if last.0 > start { return measures_pm_last_expr_values(ctx, scan, last.0, last.1, wayward) }
+    measures_pm_branch_values(ctx, scan, last.0, last.1, wayward)
+}
+
+// None when a rescue or ensure clause wraps the statements.
+priv fn measures_pm_last_statement(
+    ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64
+) -> Option<(u64, u64)> {
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
     let cur = start
@@ -2582,7 +2663,7 @@ priv fn measures_pm_statement_last_values(
         // A method-level rescue or ensure wraps the entire implicit return.
         if depth == 0 && (t == "ensure" || (t == "rescue" && measures_statement_keyword(tokens, sig, scan.lines, i))) && tokens[sig[i]].kind is .Keyword
             && !measures_member_before(tokens, sig, i) && !measures_label_before_colon(tokens, sig, i) {
-            return [.Unknown]
+            return .None
         }
         if t == "(" || t == "[" || t == "{" { depth += 1 }
         if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
@@ -2593,11 +2674,12 @@ priv fn measures_pm_statement_last_values(
             && t != "if" && t != "unless" && t != "and" && t != "or" && t != "&&" && t != "||" {
             cur = i + 1
         }
+        if depth == 0 && t == ";" && i + 1 < end { cur = i + 1 }
         i += 1
     }
     let limit = end
     while limit > cur && tokens[sig[limit - 1]].text == ";" { limit -= 1 }
-    measures_pm_last_expr_values(ctx, scan, cur, limit, wayward)
+    .Some((cur, limit))
 }
 
 priv fn measures_pm_if_chain(
@@ -2714,13 +2796,14 @@ priv fn measures_check_predicate_method(ctx: RuleContext, scan: MeasuresScan, mu
             || measures_allowed_patterns_ok(ctx, code, name.clone())
             || measures_is_operator_method(name.clone()) { continue }
         if allow_bang && name.ends_with("!") { continue }
+        let body_start = d.body_start_sig
         // empty method body
-        if d.body_start_sig > d.body_end_sig || d.body_end_sig >= sig.len() { continue }
+        if body_start > d.body_end_sig || d.body_end_sig >= sig.len() { continue }
         // avoid treating `end`-only body as a statement
-        if tokens[sig[d.body_start_sig]].text == "end" { continue }
+        if tokens[sig[body_start]].text == "end" { continue }
         let vals: Vec<MeasuresPmKind> = []
         // explicit return nodes anywhere in the body
-        let i = d.body_start_sig
+        let i = body_start
         while i <= d.body_end_sig {
             let tok = tokens[sig[i]]
             if tok.kind is .Keyword && tok.text == "return" && !measures_member_before(tokens, sig, i)
@@ -2753,10 +2836,8 @@ priv fn measures_check_predicate_method(ctx: RuleContext, scan: MeasuresScan, mu
                         }
                         if re == r {
                             vals.push(.NonBoolLit)
-                        } else if measures_range_has_top_comma(tokens, sig, r, re) {
-                            vals.push(.NonBoolLit)
                         } else {
-                            for v in measures_pm_last_expr_values(ctx, scan, r, re, wayward) {
+                            for v in measures_pm_return_values(ctx, scan, r, re, wayward) {
                                 vals.push(v)
                             }
                         }
@@ -2766,8 +2847,7 @@ priv fn measures_check_predicate_method(ctx: RuleContext, scan: MeasuresScan, mu
             i += 1
         }
         // implicit return: last statement of method body
-        let body_vals = measures_pm_statement_last_values(ctx, scan, d.body_start_sig,
-                                                          d.body_end_sig + 1, wayward)
+        let body_vals = measures_pm_statement_last_values(ctx, scan, body_start, d.body_end_sig + 1, wayward)
         for v in body_vals { vals.push(v) }
         if conservative && measures_pm_acceptable_conservative(vals.clone()) { continue }
         let is_pred = name.ends_with("?")
