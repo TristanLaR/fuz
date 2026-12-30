@@ -1,48 +1,99 @@
 # Fuz private alpha
 
-Start with a read-only check of a project you know. Keep your existing
-RuboCop job required in CI. Use Fuz's results to find disagreements in
-file selection, findings and timing.
+Choose **one** package for your machine. The archive is the simplest
+way to try Fuz. The local gem is useful if you pin tools with Bundler.
+Both contain the same executable. No registry account is needed.
 
-## Run the binary
+This build is for [private evaluation](LICENSE). See the
+[release notes](RELEASE_NOTES.md) for features and known differences.
+Keep RuboCop as the required check while you compare results.
 
-For archives made before the rename, follow the guide inside the archive.
-Its executable and checksum keep their original names.
+## Choose your platform
 
-When switching to Fuz, point your editor and CI commands at the new
-executable. If you configured a fix-all action, use `source.fixAll.fuz`.
-Fuz starts with a fresh cache and leaves the previous cache alone.
-You can regenerate an existing `.rubocop_todo.yml` from the private alpha
-if its contents and checksum are intact. Fuz refuses to overwrite hand edits.
+Run the command for your machine in the directory containing the package
+and its matching `.sha256` file. Keep that shell open for the next step.
 
-The Mac build needs Apple Silicon and macOS 15 or later. It has an ad hoc
-signature and has not been notarized. If macOS blocks the download, use
-a local build from a trusted checkout or ask the maintainer for a signed
-build. Do not disable system protections.
-
-The Linux build targets x86-64 with glibc. We tested it on Debian 13
-with glibc 2.41. Its newest required symbol version is GLIBC_2.34.
-Alpine's default musl environment needs a different build.
-
-Keep the archive and its matching `.sha256` file together. From their
-directory, substitute your archive name in the first command. On Linux,
-you can use `sha256sum -c` in place of `shasum -a 256 -c`. Stop if the
-checksum fails.
+**Apple Silicon, macOS 15 or later**
 
 ```sh
-archive='fuz-<version>-alpha-<platform>-<build>.tar.gz'
-shasum -a 256 -c "$archive.sha256" &&
-  tar -xzf "$archive" &&
-  cd "${archive%.tar.gz}" &&
-  ./fuz --version
+pkg=fuz-0.1.0.alpha.1-arm64-darwin
 ```
 
-Only the `fuz` executable is needed to check a project. It runs without
-Ruby, Bundler, a server, or network access. From the extracted directory,
-store its absolute path before changing directories.
+The executable has an ad hoc signature and has not been notarized. If
+macOS blocks a download, ask the maintainer for a signed build or use
+a trusted local checkout. Keep system protections enabled.
+
+**Linux x86-64, glibc 2.36 or later**
 
 ```sh
-fuz="$PWD/fuz"
+pkg=fuz-0.1.0.alpha.1-x86_64-linux-gnu
+```
+
+The Linux build uses packed relative relocations, which require
+[glibc 2.36](https://github.com/bminor/glibc/blob/glibc-2.36/NEWS).
+It was tested on Debian 13 with glibc 2.41. It does not run on Alpine's
+default musl environment. On Linux use `sha256sum -c` if `shasum` is absent.
+
+## Option 1. Standalone archive
+
+Use a fresh directory. Stop if the checksum fails. This verifies the
+download against the checksum supplied by the maintainer.
+
+```sh
+shasum -a 256 -c "$pkg.tar.gz.sha256" &&
+  tar -xzf "$pkg.tar.gz" &&
+  fuz="$PWD/$pkg/fuz" &&
+  "$fuz" --version
+```
+
+You can move the extracted directory anywhere. To use `fuz` as a command
+for the current session, run `export PATH="$(dirname "$fuz"):$PATH"`.
+The examples below use the full path so another command or alias named
+`fuz` cannot take precedence.
+
+## Option 2. Install the local gem
+
+Use RubyGems from a writable Ruby installation. Keep the `--local` flag
+and give it the exact file you received. The private alpha is unavailable
+on RubyGems.org.
+
+```sh
+shasum -a 256 -c "$pkg.gem.sha256" &&
+  gem install --local --no-document "./$pkg.gem" &&
+  fuz_dir="$(gem contents fuz --version 0.1.0.alpha.1 --show-install-dir)" &&
+  fuz="$fuz_dir/libexec/fuz" &&
+  "$fuz" --version
+```
+
+Run `export PATH="$fuz_dir/libexec:$PATH"` to use `fuz` in this shell.
+The gem contains no Ruby wrapper. Once installed, the binary runs
+without Ruby, Bundler, a server or network access. Both options print
+`fuz 0.1.0`, the native engine version for package `0.1.0.alpha.1`.
+
+### Bundler and CI
+
+To pin the gem, keep the verified package in a private cache on the
+runner. Put the matching `.gem` file in `vendor/cache/` and add this
+line to the evaluation project's Gemfile.
+
+```ruby
+gem "fuz", "0.1.0.alpha.1", require: false
+```
+
+With the project's other dependencies already cached, run these commands
+from the project root. Keep the private package out of public repositories,
+caches and logs. Use the archive instead if you want to avoid Gemfile edits.
+
+```sh
+bundle install --local &&
+  fuz_dir="$(bundle info fuz --path)" &&
+  fuz="$fuz_dir/libexec/fuz" &&
+  "$fuz" --version
+```
+
+## Check your project
+
+```sh
 cd /path/to/ruby-project
 "$fuz" check --no-cache --only Lint/DuplicateHashKey lib
 "$fuz" check --no-cache .
@@ -80,6 +131,19 @@ directory without `--no-cache`.
 
 For a discrepancy, record the archive name, OS, command, exit status,
 RuboCop version and smallest example that reproduces it. Remove secrets,
-private paths and unrelated source before sharing anything. To stop the
-trial, remove the optional CI step and the extracted directory. No service
-needs to be stopped.
+private paths and unrelated source before sharing anything.
+
+## Upgrade or remove
+
+When upgrading from an earlier private build, point editor and CI
+commands at the new executable. Use `source.fixAll.fuz` for the editor
+fix-all action. The previous cache stays untouched. Fuz can regenerate
+an unmodified alpha TODO with its original checksum and refuses to replace
+a hand-edited file. Earlier archives keep their original names and guides.
+
+To end the trial, remove the optional CI step, any trial Gemfile and
+lockfile changes, the private package files and the extracted directory.
+For a gem installed with `gem install`, run
+`gem uninstall fuz --version 0.1.0.alpha.1` in that same Ruby environment.
+Close the shell to undo the temporary PATH change. No service needs to
+be stopped.

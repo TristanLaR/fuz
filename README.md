@@ -7,8 +7,11 @@ executable is written in Blood and runs without a Ruby installation.
 [How RuboCop and Fuz find the same bug](HOW_IT_WORKS.md) follows one
 line of Ruby through both linters and explains where Fuz saves time.
 
-For a private trial, follow the [alpha guide](ALPHA.md). Keep RuboCop as
-the required CI check while comparing reports on your own project.
+**Fuz 0.1.0.alpha.1** is packaged for invited testers as a
+standalone archive or local gem. Follow the [installation guide](ALPHA.md)
+for Apple Silicon Macs and x86-64 Linux. See the [release notes](RELEASE_NOTES.md)
+and [private evaluation terms](LICENSE). Keep RuboCop as the required CI
+check while comparing reports on your own project.
 
 For a terminal or CI job, use the command-line interface (CLI), starting
 with `fuz check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
@@ -192,8 +195,8 @@ or background process.
 Keep all production logic in Blood, including Ruby parsing, configuration,
 rules, fixes, formatting and diagnostics. Ship a single native process
 using the Blood runtime and platform system libraries. It must work without
-a VM, subprocess, daemon, foreign parser or Ruby launcher. A future gem
-should install the native executable directly.
+a VM, subprocess, daemon, foreign parser or Ruby launcher. The gem installs
+the same native executable at `libexec/fuz`.
 
 [Mainspring](mainspring/parser.blood) is the reusable Ruby syntax layer.
 `fuz.mainspring.parse_ruby(source)` returns
@@ -259,27 +262,37 @@ When adding or renaming a rule group, regenerate
 
 ## Package a private alpha
 
-After testing a release build, run `ruby script/package_alpha.rb` on the
-target system. It reads `./fuz` or `FUZ_BIN`, packages the executable,
-the [tester guide](ALPHA.md) and the license notices, and tests a fresh
-extraction. The resulting archive and SHA-256 file stay in `dist/` unless
-you provide a different output directory. Ruby is only used for packaging
-and testing. This command neither publishes the build nor notarizes it.
+Run the packager once on each target with the tested release binary.
+It reads `./fuz` or `FUZ_BIN` and stages the exact files listed in
+[fuz.gemspec](fuz.gemspec). Use the packaging script so the binary is
+placed at `libexec/fuz` and the gem platform comes from the executable.
+Ruby is needed for packaging and the installation tests. The standalone
+executable runs without it.
 
-### Gem distribution plan
+```sh
+out=dist/fuz-0.1.0.alpha.1
+ruby script/package_alpha.rb "$out"
+case "$(uname -sm)" in
+  "Darwin arm64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.1-arm64-darwin.gem" ;;
+  "Linux x86_64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.1-x86_64-linux-gnu.gem" ;;
+esac
+```
 
-**Fuz has not been published on RubyGems.** For now, build from source or
-use a private archive.
+The script writes a `.tar.gz`, a `.gem` and a SHA-256 sidecar for each.
+It compares the extracted files with the inputs and runs the standalone
+smoke test once on the shared executable. It refuses to overwrite a
+different build with the same name. The installation test uses temporary
+RubyGems and Bundler directories and runs entirely offline.
 
-For teams that want to pin Fuz in a lockfile, a platform-specific gem can
-carry the native executable at `libexec/fuz`. The
-[RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
-expects Ruby scripts, so the gem would leave that list empty. Bundler can
-install it with `require: false`. CI can resolve the package directory once
-with `bundle info fuz --path` and run the pinned binary directly.
-This avoids a Ruby startup on every invocation and also works when another
-tool has the same command name. A local macOS arm64 packaging experiment
-preserved both the binary's bytes and its executable mode.
+The [RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
+expects Ruby scripts. Fuz leaves that list empty. Follow the
+[local gem instructions](ALPHA.md#option-2-install-the-local-gem) to select
+the native command on your PATH or run the pinned executable directly in CI.
+
+The package version adds a prerelease suffix to the engine version. Keep
+the version, date and evaluation terms in sync before preparing a new
+package. This private gem restricts registry pushes to a non-resolving
+host. The packaging script never publishes, signs or notarizes a release.
 
 ## Benchmarks
 
