@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz 0.5.4 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features. The results below come from earlier versions.
+Fuz 0.5.4 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -25,7 +25,7 @@ The spec probes still report a failing overall status. RuboCop rejected 10 core 
 
 ## Project checks
 
-Fuz 0.5.2 and 0.5.3 both matched all **32,125 default-rule findings** and **486 Lint
+Fuz 0.5.2, 0.5.3 and 0.5.4 each matched all **32,125 default-rule findings** and **486 Lint
 findings** in separate runs on 2,788 files from [nine projects](performance.md#all-nine-projects).
 The [replay test](../benchmarks/compatibility/repository_report_test.rb)
 compared the file list, exit status and full diagnostics against the

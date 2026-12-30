@@ -57,7 +57,7 @@ under the default rules.
 
 ### All nine projects
 
-Fuz 0.5.2 matched all 32,125 default-rule findings and 486 Lint findings in
+Fuz 0.5.4 matched all 32,125 default-rule findings and 486 Lint findings in
 an [untimed replay](compatibility.md#project-checks). The measurements and
 differences below are from the original 0.5.0 run.
 
@@ -93,6 +93,15 @@ fix would make or measure any project’s own CI workflow.
 
 [Raw results and per-rule differences](../benchmarks/results/2026-12-30-repositories.json) ·
 [Run it yourself](../benchmarks/README.md#repository-benchmarks)
+
+### Fuz 0.5.4 upgrade check
+
+On the Apple M2, Fuz 0.5.3 and 0.5.4 both matched all 4,318 recorded
+RuboCop findings on the 1,000-file sample from RuboCop and Rack. We
+alternated the two Fuz versions over [ten runs per cache state](../benchmarks/results/2026-12-30-fuz-0.5.4-toolchain.json).
+The median fell from 561 to 542 ms with an empty result cache and
+from 49 to 47 ms with a populated cache. The runs overlap in both
+cases, so small differences may reflect normal variation.
 
 ## Linting, parsing and syntax checks
 
