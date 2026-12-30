@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz targets **RuboCop 1.93.0**. Fuz 0.5.2 covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Fuz 0.5.3 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -17,7 +17,7 @@ The comparison uses the actual pinned gems as the reference. For each input it c
 
 The examples cover all 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
 
-**Five diagnostics differ in a scope label.** All five are `Lint/DuplicateMethods` messages that name the enclosing scope differently, such as `::Object#foo` where RuboCop prints `Object#foo`. The rule, severity and source range match in each case.
+**Fuz 0.5.3 fixed the five scope names that differed in 0.5.2.** A targeted comparison matched all 80 upstream `Lint/DuplicateMethods` cases, including classes assigned to constants such as `self::A` and blocks with implicit parameters. The full comparison above is from 0.5.2.
 
 **84 corrections differ under `--fix`.** Fuz 0.5.2 makes more conservative edits in safe mode. It left 82 of these inputs unchanged and applied part of the correction in the other two. With `-A` all 84 match RuboCop. The report lists the rule and fixture for each one.
 
@@ -25,7 +25,7 @@ The spec probes still report a failing overall status. RuboCop rejected 10 core 
 
 ## Project checks
 
-Fuz 0.5.2 matched all **32,125 default-rule findings** and **486 Lint
+Fuz 0.5.2 and 0.5.3 both matched all **32,125 default-rule findings** and **486 Lint
 findings** in separate runs on 2,788 files from [nine projects](performance.md#all-nine-projects).
 The [replay test](../benchmarks/compatibility/repository_report_test.rb)
 compared the file list, exit status and full diagnostics against the
