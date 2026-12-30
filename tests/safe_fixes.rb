@@ -365,6 +365,21 @@ class SweepSafeFixesTest < Minitest::Test
     assert_dead(body, body.sub("v = 2", "2"))
   end
 
+  def test_a_successful_first_alternative_skips_the_next_write
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "1\n")
+      v = 1
+      case "a"
+      in "a" | "#{v = 2}" then p v
+      end
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "1\n")
+      v = 1
+      case 1
+      when 1, (v = 2) then p v
+      end
+    RUBY
+  end
+
   def test_interpolated_shorthand_uses_live_values
     assert_untouched(ASSIGNMENT, <<~'RUBY', output: "1\n")
       def fetch(value:) = value
