@@ -36,13 +36,10 @@ priv fn parse_declaration(tokens: [Token], mut st: ParseState) -> bool fails { P
 priv fn parse_statement(tokens: [Token], mut st: ParseState) -> StatementSite fails { ParseIssue } {
     let start = tokens[st.pos].span.start
     let text = tokens[st.pos].text
-    match text {
-        "return" => parse_return(tokens, mut st)?,
-        "break" | "next" => parse_jump_args(tokens, mut st)?,
-        "redo" | "retry" => parse_bare_jump(tokens, mut st)?,
-        _ => {
-            let _ = unmodified_statement(tokens, mut st)?
-        },
+    if jump_expression(text) {
+        parse_jump_statement(tokens, mut st, false)?
+    } else {
+        let _ = unmodified_statement(tokens, mut st)?
     }
     let expression = Span { start, end: st.last_end }
     let repeated = parse_modifiers(tokens, mut st, start)?
@@ -76,19 +73,6 @@ priv fn assignment_item(tokens: [Token], mut st: ParseState, first: bool) -> Exp
     if consume(tokens, mut st, "*") {
         command = false
         skip_lines(tokens, mut st)
-    }
-    if tokens[st.pos].text == "not" {
-        let mark = tokens[st.pos].span
-        let next = tokens[next_significant(tokens, st.pos + 1)]
-        if next.text != "(" {
-            advance(tokens, mut st)
-            fail malformed(next.span, "expected a `(` after `not`")
-        }
-        if next.span.start != mark.end {
-            advance(tokens, mut st)
-            st.related_issues.push(malformed(next.span, "unexpected '(', expecting end-of-input"))
-            fail malformed(point_at(mark.end), "expected a `(` immediately after `not`")
-        }
     }
     let item = parse_assignment(tokens, mut st, command)?
     let tail = tokens[st.pos]
@@ -131,13 +115,9 @@ priv fn finish_assignment_list(tokens: [Token], mut st: ParseState, start: u64) 
 priv fn rescue_expression(tokens: [Token], mut st: ParseState, assignment: bool, statement: bool)
     -> Expr fails { ParseIssue } {
     let outer = st.retry_context
-    let jump = st.allow_jump_expr
     st.retry_context = RetryContext { clause: .Rescue, scope: st.scope }
-    st.allow_jump_expr = true
-    defer {
-        st.retry_context = outer
-        st.allow_jump_expr = jump
-    }
+    st.jump_at = .Some(st.pos)
+    defer { st.retry_context = outer }
     if assignment && tokens[st.pos].text == "*" {
         fail invalid_splat_operand(tokens, mut st, "expected a value after the `rescue` modifier")
     }
@@ -165,7 +145,7 @@ priv fn parse_modifiers(tokens: [Token], mut st: ParseState, start: u64) -> bool
                     fallback: Span { start: first, end: st.last_end } })
                 fallback
             }
-        if value is .Void { fail malformed(mark, "Void value expression.") }
+        if condition && value is .Void { fail malformed(mark, "Void value expression.") }
     }
 }
 
@@ -589,12 +569,29 @@ priv fn parse_endless_body(tokens: [Token], mut st: ParseState, open: Span) fail
         st.body = outer
         st.endless_depth = outer_endless
     }
-    if tokens[st.pos].text == "return" {
-        parse_return(tokens, mut st)?
+    // An endless body may be a command. In an ordinary expression the
+    // lower precedence 'and', 'or', 'in' and '=>' belong outside the def.
+    if jump_expression(tokens[st.pos].text) {
+        parse_jump_statement(tokens, mut st, true)?
+    } else if low_not(tokens, st.pos) {
+        let _ = parse_expression_value(tokens, mut st, true)?
     } else {
         if tokens[st.pos].text == "*" { fail invalid_splat_operand(tokens, mut st, "could not parse the endless method body") }
-        let _ = parse_expression_value(tokens, mut st, true)?
+        let _ = parse_assignment(tokens, mut st, true)?
     }
+    let command_body = after_command(st)
+    while tokens[st.pos].text == "rescue" {
+        let protected = Span { start, end: st.last_end }
+        let keyword = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if operand_boundary(tokens[st.pos]) { fail missing_modifier(tokens, mut st, keyword, "rescue") }
+        let fallback = tokens[st.pos].span.start
+        let _ = rescue_expression(tokens, mut st, true, false)?
+        st.rescue_modifiers.push(RescueModifier { protected, keyword,
+            fallback: Span { start: fallback, end: st.last_end } })
+    }
+    if command_body { st.write_end = st.last_end }
     let span = Span { start, end: st.last_end }
     st.bodies[body].statements.push(StatementSite { span, expression: span })
     st.bodies[body].closing = Span { start: st.last_end, end: st.last_end }
@@ -813,8 +810,9 @@ priv fn parse_class_definition(tokens: [Token], mut st: ParseState) fails { Pars
         let receiver = parse_expression_value(tokens, mut st, true)?
         if receiver is .Void { fail malformed(open, "Void value expression.") }
         st.definitions[index].name = Span { start, end: st.last_end }
-        if !separator(tokens[st.pos]) && tokens[st.pos].text != "end" {
-            fail malformed(tokens[st.pos].span, "Expected a line break after the class header.")
+        if !separator(tokens[st.pos]) && !(tokens[st.pos].kind is .Eof) {
+            let (span, unexpected) = argument_lookahead(tokens, st.pos)
+            fail malformed(span, "$unexpected; expected a newline or a ';' after the singleton class")
         }
     } else {
         // The namespace may be an expression (obj.class::Inner or
@@ -1848,40 +1846,52 @@ priv fn parse_block(
     st.parameters = outer
 }
 
-priv fn parse_return(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
-    let open = tokens[st.pos].span
+// This form bypasses the ordinary binary and method-call parsers. A
+// keyword that exits the statement still cannot be used as a receiver.
+priv fn parse_jump_statement(tokens: [Token], mut st: ParseState, endless: bool) fails { ParseIssue } {
+    let start = tokens[st.pos].span.start
+    parse_jump(tokens, mut st)?
+    let tail = tokens[st.pos].text
+    if endless && tail is "and" | "or" { return }
+    if binary_op(tail) || tail is "." | "&." {
+        fail void_expression(tokens, st, start)
+    }
+}
+
+// The right operand of && / || and a ternary arm can only take a bare
+// jump. At lower precedence a jump may own arguments, but the surrounding
+// expression still owns its operators and any list separator.
+priv fn jump_has_arguments(tokens: [Token], st: ParseState) -> bool {
+    if st.jump_at == .Some(st.pos) && st.operand_at != .Some(st.pos) { return false }
+    let next = tokens[next_significant(tokens, st.pos + 1)]
+    !no_args_follows(next) && !(next.text is "&&" | "||" | "." | "&." | ",")
+}
+
+priv fn parse_jump(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let keyword = tokens[st.pos]
+    if keyword.text is "redo" | "retry" {
+        parse_bare_jump(tokens, mut st)?
+        return
+    }
+    let open = keyword.span
     let outside = st.definition is .ClassBody && st.parameters is .Outside
+    let arguments = jump_has_arguments(tokens, st)
     advance(tokens, mut st)
-    invalid_jump_block(tokens, st)?
+    if tokens[st.pos].text == "&" { fail malformed(tokens[st.pos].span, "unexpected '&', expecting end-of-input") }
     let args: Vec<Span> = []
     let implicit_hash = false
-    if !no_args_follows(tokens[st.pos]) {
+    if arguments {
         implicit_hash = pair_at(tokens, st.pos)
         if st.version.at_least(3, 3) && label_at(tokens, st.pos) {
             fail malformed(tokens[st.pos + 1].span, "unexpected ':', expecting end-of-input")
         }
         args = argument_spans(tokens, mut st, "")?
     }
+    if keyword.text != "return" { return }
     let span = Span { start: open.start, end: st.last_end }
     if outside { fail malformed(span, "Invalid return in class/module body") }
     if st.body is .Some(body) {
         st.returns.push(ReturnSite { body, keyword: open, span, arguments: args, implicit_hash })
-    }
-}
-
-// A jump takes values, so it cannot pass a block.
-priv fn invalid_jump_block(tokens: [Token], st: ParseState) fails { ParseIssue } {
-    if tokens[st.pos].text == "&" { fail malformed(tokens[st.pos].span, "unexpected '&', expecting end-of-input") }
-}
-
-priv fn parse_jump_args(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
-    advance(tokens, mut st)
-    invalid_jump_block(tokens, st)?
-    if !no_args_follows(tokens[st.pos]) {
-        if st.version.at_least(3, 3) && label_at(tokens, st.pos) {
-            fail malformed(tokens[st.pos + 1].span, "unexpected ':', expecting end-of-input")
-        }
-        argument_list(tokens, mut st, "")?
     }
 }
 

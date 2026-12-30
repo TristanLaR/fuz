@@ -138,7 +138,8 @@ priv fn after_statement_write(st: ParseState) -> bool { st.write_end > 0 && st.l
 // With adjacent parentheses, not(x) is itself a primary and can
 // receive a subsequent send. With whitespace, not negates the send.
 priv fn low_not(tokens: [Token], i: u64) -> bool {
-    tokens[i].kind is .Keyword && tokens[i].text == "not" && tokens[i + 1].text != "("
+    tokens[i].kind is .Keyword && tokens[i].text == "not" &&
+        (tokens[i + 1].text != "(" || tokens[i + 1].span.start != tokens[i].span.end)
 }
 
 priv fn parse_low(tokens: [Token], mut st: ParseState, command: bool) -> Expr fails { ParseIssue } {
@@ -153,13 +154,13 @@ priv fn parse_low(tokens: [Token], mut st: ParseState, command: bool) -> Expr fa
     let left = parse_match(tokens, mut st, command)?
     if negated { record_prefix(tokens, mut st, prefix, operand) }
     if negated && left is .Void {
-        fail malformed(tokens[st.pos].span, "Void value expression.")
+        fail void_expression(tokens, st, tokens[operand].span.start)
     }
     loop {
         let op = tokens[st.pos]
         if after_statement_write(st) { break }
         if op.kind is .Keyword && (op.text == "and" || op.text == "or") {
-            if left is .Void { fail malformed(op.span, "Void value expression.") }
+            if left is .Void { fail void_expression(tokens, st, tokens[prefix].span.start) }
             let lhs = Span { start: tokens[prefix].span.start, end: st.last_end }
             advance(tokens, mut st)
             skip_lines(tokens, mut st)
@@ -169,13 +170,14 @@ priv fn parse_low(tokens: [Token], mut st: ParseState, command: bool) -> Expr fa
                 advance(tokens, mut st)
                 skip_lines(tokens, mut st)
             }
-            let saved = st.allow_jump_expr
-            st.allow_jump_expr = true
+            st.jump_at = .Some(right_prefix)
             let right_operand = st.pos
-            let _ = parse_match(tokens, mut st, command)?
-            if right_prefix < right_operand { record_prefix(tokens, mut st, right_prefix, right_operand) }
+            let right = parse_match(tokens, mut st, command)?
+            if right_prefix < right_operand {
+                if right is .Void { fail void_expression(tokens, st, tokens[right_operand].span.start) }
+                record_prefix(tokens, mut st, right_prefix, right_operand)
+            }
             record_logic(mut st, lhs, op.span, tokens[right_prefix].span.start)
-            st.allow_jump_expr = saved
             left = .Value
         } else {
             break
@@ -289,7 +291,7 @@ priv fn assignment_tail(tokens: [Token], mut st: ParseState, command: bool,
                 "unexpected multiple assignment; multiple assignment is not allowed in this context"))
         }
         let complete = value_list || after_command(st) || after_statement_write(st)
-        if rhs is .Void { fail malformed(op, "Void value expression.") }
+        if rhs is .Void { fail void_expression(tokens, st, first) }
         let rescue = tokens[st.pos].span
         let protected = Span { start: first, end: st.last_end }
         if consume(tokens, mut st, "rescue") {
@@ -327,9 +329,6 @@ priv fn parse_ternary(
         record_condition(mut st, tokens[st.pos].span, start, first_assignment, .None)
         let predicate = Span { start, end: st.last_end }
         let mark = tokens[st.pos].span
-        let saved = st.allow_jump_expr
-        st.allow_jump_expr = true
-        defer { st.allow_jump_expr = saved }
         if cond is .Void { fail malformed(mark, "Void value expression.") }
         advance(tokens, mut st)
         skip_lines(tokens, mut st)
@@ -341,6 +340,7 @@ priv fn parse_ternary(
             fail malformed(mark, "expected an expression after `?` in the ternary operator")
         }
         if tokens[st.pos].text == "*" { fail invalid_ternary_splat(tokens, mut st) }
+        st.jump_at = .Some(st.pos)
         let yes = tokens[st.pos].span.start
         // The branches accept assignments and jumps. A command call with
         // arguments needs parentheses to keep the colon unambiguous.
@@ -364,6 +364,7 @@ priv fn parse_ternary(
         if tokens[st.pos].text == "*" {
             fail invalid_splat_operand(tokens, mut st, "expected an expression after `:` in the ternary operator")
         }
+        st.jump_at = .Some(st.pos)
         let no = tokens[st.pos].span.start
         let _ = parse_assignment(tokens, mut st, false)?
         st.ternaries.push(TernarySite { span: Span { start, end: st.last_end },
@@ -371,6 +372,17 @@ priv fn parse_ternary(
         return .Value
     }
     cond
+}
+
+// The diagnostic points at the jump, including any values it returns.
+// A grouped jump has its own statement span inside the grouping.
+priv fn void_expression(tokens: [Token], st: ParseState, start: u64) -> ParseIssue {
+    let span = Span { start, end: st.last_end }
+    if tokens[token_lower_bound(tokens, start)].text == "(" && !st.groupings.is_empty() {
+        let group = st.groupings[st.groupings.len() - 1]
+        if group.span == span && group.statements.len() == 1 { span = group.statements[0] }
+    }
+    malformed(span, "unexpected void value expression")
 }
 
 priv fn jump_expression(text: str) -> bool {
@@ -436,7 +448,7 @@ priv fn parse_binary(
         let prec = binary_precedence(op_token.text)
         if prec == 0 || prec < min_prec { break }
         let op = op_token.span
-        if left is .Void { fail malformed(op, "Void value expression.") }
+        if left is .Void { fail void_expression(tokens, st, start) }
         if comparison_op(op_token.text) {
             if compared { fail malformed(op, "Comparison operators cannot be chained.") }
             compared = true
@@ -453,15 +465,13 @@ priv fn parse_binary(
         // e.g. `a + obj.x = 1`. The assignment owns its entire value, even
         // across lower-precedence operators. Only && and || permit jumps.
         let logical = op_token.text == "&&" || op_token.text == "||"
-        let saved = st.allow_jump_expr
-        if logical { st.allow_jump_expr = true }
+        if logical { st.jump_at = .Some(st.pos) }
         let at = st.pos
         let before = st.calls.len()
         // A bare command cannot start a binary operator's right operand.
         // Explicit parentheses and the low-precedence and/or grammar can.
         let right = parse_binary(tokens, mut st, prec + 1, false)?
         let _ = assignment_tail(tokens, mut st, false, at, before, right)?
-        st.allow_jump_expr = saved
         if logical {
             record_logic(mut st, receiver, op, tokens[at].span.start)
         } else {
@@ -528,7 +538,7 @@ priv fn parse_unary(
             let _ = assignment_tail(tokens, mut st, command, operand, before, result)?
         }
         record_prefix(tokens, mut st, prefix, operand)
-        if result is .Void { fail malformed(tokens[st.pos].span, "Void value expression.") }
+        if result is .Void { fail void_expression(tokens, st, tokens[operand].span.start) }
         return .Value
     }
     result
@@ -547,6 +557,14 @@ priv fn parse_operand(
         if !command && st.last_end == tokens[at].span.end { result = .Method }
     } else {
         result = primary(tokens, mut st)?
+        // For recovery, consume the entire invalid jump so that both
+        // the void expression and its first forbidden argument have
+        // the right location. Do not mistake the argument for a sibling.
+        if !command && st.last_end > tokens[at].span.end && tokens[at].kind is .Keyword &&
+            jump_expression(tokens[at].text) && st.defined_operand != .Some(at) {
+            let (span, unexpected) = argument_lookahead(tokens, next_significant(tokens, at + 1))
+            st.related_issues.push(malformed(span, "$unexpected, expecting end-of-input"))
+        }
     }
     let primary_span = Span { start: tokens[at].span.start, end: st.last_end }
     let call = st.calls.len()
@@ -655,7 +673,7 @@ priv fn parse_suffixes(
         }
         let next = tokens[st.pos]
         if result is .Void && (next.text == "." || next.text == "&." || next.text == "::" || next.text == "[") {
-            fail malformed(next.span, "Void value expression.")
+            fail void_expression(tokens, st, origin)
         }
         // Whitespace before :: starts a rooted command argument for
         // a method, but a resolved local or other value is a receiver.
@@ -867,7 +885,8 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
             }
             // An operand of && or a ternary is an argument, where a jump
             // takes no values. After 'and' or 'or' it is an expression.
-            if st.allow_jump_expr && !top && st.operand_at != .Some(st.pos) {
+            let jump = st.jump_at == .Some(st.pos)
+            if jump && !top && st.operand_at != .Some(st.pos) {
                 let next = tokens[next_significant(tokens, st.pos + 1)]
                 if can_start_expression(next) && !no_args_follows(next) {
                     let (span, unexpected) = argument_lookahead(tokens, next_significant(tokens, st.pos + 1))
@@ -875,10 +894,10 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
                 }
             }
             let before = st.related_issues.len()
-            if current.text == "return" { parse_return(tokens, mut st)? }
-            else if current.text == "next" || current.text == "break" { parse_jump_args(tokens, mut st)? }
-            else { parse_bare_jump(tokens, mut st)? }
-            if !st.allow_jump_expr && (!top || binary_op(tokens[st.pos].text)) && st.related_issues.len() == before {
+            parse_jump(tokens, mut st)?
+            if jump { return .Void }
+            let tail = tokens[st.pos].text
+            if (!top || binary_op(tail) || tail is "." | "&.") && st.related_issues.len() == before {
                 let span = Span { start: current.span.start, end: st.last_end }
                 st.related_issues.push(malformed(span, "unexpected void value expression"))
             }
@@ -917,20 +936,12 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
             return .Value
         },
         "not" => {
-            advance(tokens, mut st)
-            if tokens[st.pos].text != "(" { fail malformed(current.span, "Expected '(' after 'not'.") }
-            let first = tokens[st.pos].span.start
-            let _ = primary(tokens, mut st)?
-            st.operators.push(OperatorCall { span: Span { start: current.span.start, end: st.last_end },
-                operator: current.span, receiver: Span { start: first, end: st.last_end } })
+            parse_not_operand(tokens, mut st)?
             return .Value
         },
         "(" => {
             let saved_do = st.suppress_do
             let enclosing = st.enclosure
-            let negated = if previous_code(tokens, st.pos) is .Some(prior) {
-                tokens[prior].text == "not" && tokens[prior].span.end == current.span.start
-            } else { false }
             st.enclosure = .Group
             st.suppress_do = false
             defer {
@@ -964,11 +975,8 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
             }
             // A group is a sequence of Ruby statements. A jump can start
             // the first statement without becoming a valid assignment RHS.
-            let jump = tokens[st.pos].text
-            if jump == "return" || jump == "break" || jump == "next" || jump == "redo" || jump == "retry" {
-                if jump == "return" { parse_return(tokens, mut st)? }
-                else if jump == "break" || jump == "next" { parse_jump_args(tokens, mut st)? }
-                else { parse_bare_jump(tokens, mut st)? }
+            if jump_expression(tokens[st.pos].text) {
+                parse_jump_statement(tokens, mut st, false)?
                 if !modifier_keyword(tokens[st.pos].text) { inner = .Void }
             } else if multiple_assignment {
                 parse_multiple_assignment(tokens, mut st)?
@@ -977,8 +985,7 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
             } else {
                 let start = st.pos
                 let before = st.calls.len()
-                // The parentheses of not(x) hold an operand, not statements.
-                if !negated { st.statement_at = .Some(start) }
+                st.statement_at = .Some(start)
                 inner = parse_expression_value(tokens, mut st, true)?
                 multiple_assignment = tokens[st.pos].text == ","
                 if !finish_target_list(tokens, mut st, start, before, inner)? {
