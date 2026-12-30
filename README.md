@@ -245,6 +245,7 @@ ruby tests/safe_fixes.rb
 ruby benchmarks/compatibility/full_bench_test.rb
 ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/cache_population_test.rb
+ruby benchmarks/compatibility/instruction_scaling_test.rb
 ruby benchmarks/compatibility/mixed_project_test.rb
 ```
 
