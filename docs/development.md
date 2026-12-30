@@ -2,8 +2,10 @@
 
 ## Build from source
 
-The [package manifest](../package.blood) pins [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
-If you already use Blood, run `blood toolchain install 0.0.28` to install it alongside your other versions.
+The [package manifest](../package.blood) pins the Blood compiler for local builds and CI.
+If you already use Blood, run `blood --version` here to select the pinned
+version. Blood can install it alongside your other versions.
+
 On macOS with the standalone Command Line Tools wrapper, set the compiler
 before building.
 
@@ -17,6 +19,22 @@ From the repository root, build the native executable and run it directly.
 blood build --release -o fuz
 ./fuz --help
 ```
+
+### Updating Blood
+
+Compare `blood --version` in the checkout with the
+[latest release](https://github.com/anomalyco/blood/releases/latest).
+`blood update --check` can report the machine default even when this
+project uses a newer compiler. To try a release, run
+`blood toolchain install X.Y.Z` followed by `blood toolchain use X.Y.Z`
+here. Keep the existing packages for comparison.
+
+Refresh both archive checksums in [CI](../.github/workflows/ci.yml) from the
+verified release and compare the bundled [notices](../licenses/blood/) with
+the new toolchain. Run the tests on the new build and [replay the project
+checks](../benchmarks/README.md#repository-benchmarks) before comparing
+timings. Keep compiler upgrades separate from rule changes so differences
+are easy to trace.
 
 ## Run the tests
 
