@@ -1,10 +1,19 @@
-# Sweep private alpha
+# Fuz private alpha
 
 Start with a read-only check of a project you know. Keep your existing
-RuboCop job required in CI. Use Sweep's results to find disagreements in
+RuboCop job required in CI. Use Fuz's results to find disagreements in
 file selection, findings and timing.
 
 ## Run the binary
+
+For archives made before the rename, follow the guide inside the archive.
+Its executable and checksum keep their original names.
+
+When switching to Fuz, point your editor and CI commands at the new
+executable. If you configured a fix-all action, use `source.fixAll.fuz`.
+Fuz starts with a fresh cache and leaves the previous cache alone.
+You can regenerate an existing `.rubocop_todo.yml` from the private alpha
+if its contents and checksum are intact. Fuz refuses to overwrite hand edits.
 
 The Mac build needs Apple Silicon and macOS 15 or later. It has an ad hoc
 signature and has not been notarized. If macOS blocks the download, use
@@ -21,22 +30,22 @@ you can use `sha256sum -c` in place of `shasum -a 256 -c`. Stop if the
 checksum fails.
 
 ```sh
-archive='sweep-<version>-alpha-<platform>-<build>.tar.gz'
+archive='fuz-<version>-alpha-<platform>-<build>.tar.gz'
 shasum -a 256 -c "$archive.sha256" &&
   tar -xzf "$archive" &&
   cd "${archive%.tar.gz}" &&
-  ./sweep --version
+  ./fuz --version
 ```
 
-Only the `sweep` executable is needed to check a project. It runs without
+Only the `fuz` executable is needed to check a project. It runs without
 Ruby, Bundler, a server, or network access. From the extracted directory,
 store its absolute path before changing directories.
 
 ```sh
-sweep="$PWD/sweep"
+fuz="$PWD/fuz"
 cd /path/to/ruby-project
-"$sweep" check --no-cache --only Lint/DuplicateHashKey lib
-"$sweep" check --no-cache .
+"$fuz" check --no-cache --only Lint/DuplicateHashKey lib
+"$fuz" check --no-cache .
 ```
 
 Exit 0 means the check completed with no findings at the failure threshold.
@@ -46,27 +55,27 @@ of these commands rewrites source files.
 
 ## Compare with RuboCop
 
-Sweep targets RuboCop 1.93.0. Use the same checkout, working directory,
+Fuz targets RuboCop 1.93.0. Use the same checkout, working directory,
 configuration and paths for both tools. If the project already uses
 Bundler and RuboCop, these commands keep the reports outside the repository.
 
 ```sh
 reports=$(mktemp -d)
-sweep_exit=0
+fuz_exit=0
 rubocop_exit=0
-"$sweep" rubocop --cache false --format json . > "$reports/sweep.json" || sweep_exit=$?
+"$fuz" rubocop --cache false --format json . > "$reports/fuz.json" || fuz_exit=$?
 bundle exec rubocop --cache false --format json . > "$reports/rubocop.json" || rubocop_exit=$?
-printf 'Sweep exit %s, RuboCop exit %s, reports in %s\n' "$sweep_exit" "$rubocop_exit" "$reports"
+printf 'Fuz exit %s, RuboCop exit %s, reports in %s\n' "$fuz_exit" "$rubocop_exit" "$reports"
 ```
 
 Each command can exit 1 when it reports findings. In CI, collect each
 exit code independently. Compare the inspected paths first, then the rule,
 message, severity and location of each offense. The reports identify the
-tools differently, and some fixes are marked unsafe in Sweep.
+tools differently, and some fixes are marked unsafe in Fuz.
 
 Custom Ruby cops, dynamically executed configuration and Ruby formatter
 classes require RuboCop. Keep automatic correction off for this trial.
-To measure a normal cached run, repeat `"$sweep" check .` in the same
+To measure a normal cached run, repeat `"$fuz" check .` in the same
 directory without `--no-cache`.
 
 For a discrepancy, record the archive name, OS, command, exit status,

@@ -1,14 +1,14 @@
-# Where Sweep spends time
+# Where Fuz spends time
 
-Checking one edited file, linting a whole project in CI and analyzing one very large Ruby class exercise different parts of Sweep. For CI, the most useful number is **time from starting the linter to receiving its complete report**. To improve a rule, counting CPU instructions helps isolate repeated work without charging the rule for time the machine spent on other jobs.
+Checking one edited file, linting a whole project in CI and analyzing one very large Ruby class exercise different parts of Fuz. For CI, the most useful number is **time from starting the linter to receiving its complete report**. To improve a rule, counting CPU instructions helps isolate repeated work without charging the rule for time the machine spent on other jobs.
 
-The [earlier benchmarks](PERFORMANCE.md#fresh-ci-run-with-default-rules) compare Sweep and RuboCop. This review compares **Sweep against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. The production changes are on `main` through `a73de1f`. The private alpha remains at `3df6e46`.
+The [earlier benchmarks](PERFORMANCE.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. This review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. The production changes are on `main` through `a73de1f`. The private alpha remains at `3df6e46`.
 
 ## How close is another 10×?
 
 One group of four rules took about a tenth of the instructions on a file designed to expose repeated scans. On that same file under the default policy, the saving was **20.5%**. On a real 1,010-file project the latest batch saved **2.3%** in one paired instruction sample. Different files trigger different checks. None of these observations establishes a tenfold reduction in overall lint time.
 
-For a 10× speedup, the entire lint step would have to finish in 10% of its current time. Even if every rule became free, Sweep would still have to start, discover files, read and parse the source, and write the report. A useful next profile would measure how much of the total each of those stages takes on a clean CI worker.
+For a 10× speedup, the entire lint step would have to finish in 10% of its current time. Even if every rule became free, Fuz would still have to start, discover files, read and parse the source, and write the report. A useful next profile would measure how much of the total each of those stages takes on a clean CI worker.
 
 ## What changed in Blood
 
@@ -74,8 +74,8 @@ A [separate experiment on the original code](benchmarks/results/2026-12-30-linux
 
 ## What to borrow from Ruff
 
-- **Keep shared indexes close to the parser.** Ruff [indexes ranges once](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_python_index/src/indexer.rs#L17-L31) and [dispatches checks as it visits syntax](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/checkers/ast/mod.rs#L1-L22). Sweep already has ordered syntax tables. A useful next experiment is sharing one selector lookup across checks interested in the same method, as in [Ruff's call analysis](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/checkers/ast/analyze/expression.rs#L1730).
-- **Make common checks cheap.** Ruff stores [enabled rules in a bit set](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/registry/rule_set.rs#L8-L14) and gives [operators and keywords distinct token kinds](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_python_ast/src/token.rs#L135). Test a small group first. Sweep supports extension rules and Ruby keywords used as method names. Any faster representation needs to preserve both.
-- **Keep the cache contract.** Ruff [uses file metadata](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff/src/cache.rs#L73-L82). Sweep hashes content so same-size edits with preserved timestamps still invalidate the result. Both tools can [process files in parallel](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff/src/commands/check.rs#L82). Increasing worker counts does little for the one-large-file case.
+- **Keep shared indexes close to the parser.** Ruff [indexes ranges once](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_python_index/src/indexer.rs#L17-L31) and [dispatches checks as it visits syntax](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/checkers/ast/mod.rs#L1-L22). Fuz already has ordered syntax tables. A useful next experiment is sharing one selector lookup across checks interested in the same method, as in [Ruff's call analysis](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/checkers/ast/analyze/expression.rs#L1730).
+- **Make common checks cheap.** Ruff stores [enabled rules in a bit set](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_linter/src/registry/rule_set.rs#L8-L14) and gives [operators and keywords distinct token kinds](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff_python_ast/src/token.rs#L135). Test a small group first. Fuz supports extension rules and Ruby keywords used as method names. Any faster representation needs to preserve both.
+- **Keep the cache contract.** Ruff [uses file metadata](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff/src/cache.rs#L73-L82). Fuz hashes content so same-size edits with preserved timestamps still invalidate the result. Both tools can [process files in parallel](https://github.com/astral-sh/ruff/blob/0.17.8/crates/ruff/src/commands/check.rs#L82). Increasing worker counts does little for the one-large-file case.
 
 The best next test is a second, unrelated Ruby application with a realistic configuration. Check diagnostic equality first. Then compare complete lint steps with new and restored caches separately, including small files and peak memory.

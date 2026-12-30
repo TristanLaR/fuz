@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Sweep targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](benchmarks/compatibility/plugins/README.md). Sweep runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Fuz targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](benchmarks/compatibility/plugins/README.md). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -17,13 +17,13 @@ The comparison uses the actual pinned gems as the reference. For each input it c
 
 The examples cover all 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
 
-**Two corrections differ in safe mode.** In two `Style/RedundantSelf` examples, a pattern match binds a local variable with the same name as a method. Removing `self.` changes which value Ruby reads. Sweep reports the same offense and requires `-A` for that change. With `-A` both examples produce RuboCop's bytes.
+**Two corrections differ in safe mode.** In two `Style/RedundantSelf` examples, a pattern match binds a local variable with the same name as a method. Removing `self.` changes which value Ruby reads. Fuz reports the same offense and requires `-A` for that change. With `-A` both examples produce RuboCop's bytes.
 
-The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Sweep preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
+The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
 
 ## New project checks
 
-Sweep matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
+Fuz matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
 
 The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `a2937a9`. The samples now serve as regression tests.
 
@@ -40,7 +40,7 @@ The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) i
 
 The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. The [initial 42 groups](benchmarks/results/2026-12-30-supplemental.json) matched, including individual edits in RuboCop JSON. The [alpha recheck](benchmarks/results/2026-12-30-alpha-supplemental.json) matched all 46 groups after adding embedded writes in literals and shadowed arguments with both settings for `IgnoreImplicitReferences`.
 
-A [separate comparison](benchmarks/results/2026-12-30-alpha-match-safety.json) runs 47 small programs chosen to stress conditional writes. Both tools reported the same `Lint/UselessAssignment` offenses when ignoring the correction safety flag. RuboCop's `-a` changed the observed result in 41 programs. Sweep's `-a` preserved the result in all 47 and produced identical source on a second pass. Under `-A` both tools wrote the same bytes, including the behavior-changing edits. These cases target a known hazard and cannot estimate its frequency in projects.
+A [separate comparison](benchmarks/results/2026-12-30-alpha-match-safety.json) runs 47 small programs chosen to stress conditional writes. Both tools reported the same `Lint/UselessAssignment` offenses when ignoring the correction safety flag. RuboCop's `-a` changed the observed result in 41 programs. Fuz's `-a` preserved the result in all 47 and produced identical source on a second pass. Under `-A` both tools wrote the same bytes, including the behavior-changing edits. These cases target a known hazard and cannot estimate its frequency in projects.
 
 The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
 
@@ -62,14 +62,14 @@ A fix can expose more findings on a subsequent pass, so the number corrected can
 
 The [current release comparison](benchmarks/results/2026-12-30-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies.
 
-| Mode | RuboCop corrections | Sweep corrections | Different files | RuboCop remaining | Sweep remaining |
+| Mode | RuboCop corrections | Fuz corrections | Different files | RuboCop remaining | Fuz remaining |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Safe (`-a`) | 84,260 | 84,253 | 2 | 20,608 | 20,612 |
 | All (`-A`) | 108,467 | 108,467 | 0 | 15,510 | 15,510 |
 
-Under `-a`, Sweep retained four assignments in `lib/rdoc/markdown.rb` and `lib/rdoc/parser/ruby.rb`. That affected later corrections and shifted line numbers. The remaining difference in counts came entirely from `Lint/UselessAssignment`. One guard is conservative even when an early return also skips the read. File permissions matched throughout. Under `-A` the two tools agreed on all reported corrections, final bytes and recheck diagnostics.
+Under `-a`, Fuz retained four assignments in `lib/rdoc/markdown.rb` and `lib/rdoc/parser/ruby.rb`. That affected later corrections and shifted line numbers. The remaining difference in counts came entirely from `Lint/UselessAssignment`. One guard is conservative even when an early return also skips the read. File permissions matched throughout. Under `-A` the two tools agreed on all reported corrections, final bytes and recheck diagnostics.
 
-A focused standard-library run with `--only Lint/UselessAssignment,Lint/UselessTimes` reported the same 14 findings in both tools. In safe mode Sweep kept three assignments in `lib/rdoc/markdown.rb` that RuboCop removed. A `break` may skip a later assignment and leave the first value in use. The [behavior test](REVIEW.md#a-valid-edit-can-still-break-a-program) demonstrates why the distinction matters. Under `-A` both tools corrected all 14 findings and produced identical files.
+A focused standard-library run with `--only Lint/UselessAssignment,Lint/UselessTimes` reported the same 14 findings in both tools. In safe mode Fuz kept three assignments in `lib/rdoc/markdown.rb` that RuboCop removed. A `break` may skip a later assignment and leave the first value in use. The [behavior test](REVIEW.md#a-valid-edit-can-still-break-a-program) demonstrates why the distinction matters. Under `-A` both tools corrected all 14 findings and produced identical files.
 
 ### Additional policies
 
@@ -82,20 +82,20 @@ The [parser results](benchmarks/results/2026-12-30-syntax.json) collect the `sum
 - The [mutation matrix](benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
 - [Syntax checks](benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
 - The [assignment matrix](benchmarks/compatibility/assignment_matrix.rb) matched all 560 comparisons of 80 inputs on seven targets. It includes writes through call results, block receivers, signed literals, nested rest targets, low-precedence operators and interrupted edits. The native check also verifies that malformed inputs are marked incomplete.
-- The [version matrix](benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Sweep reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
+- The [version matrix](benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Fuz reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
 - The CLI comparison matched 71 scenarios. Separate checks matched 61 commands, 64 file discovery cases, 108 configuration cases, 58 directive cases, 40 preview cases and 31 TODO scenarios.
 - The [multibyte comparison](benchmarks/compatibility/multibyte_matrix.rb) matched 24 valid and 99 malformed files across 20 encodings and aliases. Both correction modes preserved the original encoding on 48 valid files, including 24 with data after `__END__`. Each withheld all writes when the batch also contained invalid files. The [round-trip check](benchmarks/compatibility/multibyte_roundtrip.rb) compared the decoded diff and corrected bytes for 1,335,511 reversible non-ASCII mappings against Ruby 3.4.3.
 - The [editor tests](benchmarks/compatibility/editor_matrix.rb) matched 248 responses across eight configurations. All 22 language server checks in the [protocol matrix](benchmarks/compatibility/protocol_matrix.rb) matched, including diagnostics, UTF-16 edits, quick fixes and formatting.
-- The [MCP request matrix](benchmarks/compatibility/mcp_matrix.rb) matched all 24 responses with the optional `mcp` 1.15.0 gem. The separate protocol comparison matched inspection, correction and exit. Initialization and tool discovery differ because Sweep identifies itself, has a fixed tool list and documents an additional write safeguard. MCP corrections preview by default and require `apply: true` for a disk write.
+- The [MCP request matrix](benchmarks/compatibility/mcp_matrix.rb) matched all 24 responses with the optional `mcp` 1.15.0 gem. The separate protocol comparison matched inspection, correction and exit. Initialization and tool discovery differ because Fuz identifies itself, has a fixed tool list and documents an additional write safeguard. MCP corrections preview by default and require `apply: true` for a disk write.
 
 ## Boundaries
 
 - Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. The [review](REVIEW.md) explains when variable analysis falls back to the outer document and why a failed pattern match can make an apparently unused assignment observable.
 
-- Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Sweep and uses RuboCop's location fields.
-- The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Sweep includes an explicit incomplete result for the file in all three modes. In four correction runs Sweep preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
-- The output comparison matched 37 of 38 cases. When two formatters target one file, Sweep writes the final report atomically. RuboCop left part of the previous report at the end of that file. Use a separate output path for each report.
-- The language server and MCP run in the foreground over stdio. Sweep never starts a Ruby VM or a RuboCop server daemon.
+- Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Fuz and uses RuboCop's location fields.
+- The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Fuz includes an explicit incomplete result for the file in all three modes. In four correction runs Fuz preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
+- The output comparison matched 37 of 38 cases. When two formatters target one file, Fuz writes the final report atomically. RuboCop left part of the previous report at the end of that file. Use a separate output path for each report.
+- The language server and MCP run in the foreground over stdio. Fuz never starts a Ruby VM or a RuboCop server daemon.
 
 ## Reproducing the comparisons
 
@@ -103,7 +103,7 @@ The [parser results](benchmarks/results/2026-12-30-syntax.json) collect the `sum
 
 ```sh
 ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \
-  --plugin-specs "$archives" --sweep-bin "$PWD/sweep" > /tmp/sweep-examples.json
+  --plugin-specs "$archives" --fuz-bin "$PWD/fuz" > /tmp/fuz-examples.json
 ```
 
 The [runner](benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes the known differences, reference failures and rejected inputs above. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
@@ -111,7 +111,7 @@ The [runner](benchmarks/compatibility/verify_examples.rb) checks the binary dige
 Run the standalone, encoding and project checks from the same directory.
 
 ```sh
-export SWEEP_BIN="$PWD/sweep"
+export FUZ_BIN="$PWD/fuz"
 ruby tests/cli.rb
 ruby tests/cache.rb
 ruby tests/safe_fixes.rb
@@ -119,12 +119,12 @@ ruby tests/multibyte.rb
 ruby benchmarks/compatibility/encoding_tables.rb --check
 ruby benchmarks/compatibility/multibyte_tables.rb --check
 ruby benchmarks/compatibility/multibyte_roundtrip.rb
-./benchmarks/compatibility/corpus --sweep-bin "$SWEEP_BIN"
-./benchmarks/compatibility/corpus --extra --sweep-bin "$SWEEP_BIN"
-./benchmarks/compatibility/corpus --stdlib --sweep-bin "$SWEEP_BIN"
-./benchmarks/compatibility/plugins/corpus --sweep-bin "$SWEEP_BIN"
-./benchmarks/compatibility/plugins/dependencies --sweep-bin "$SWEEP_BIN"
-./benchmarks/compatibility/plugins/dependencies --rails --sweep-bin "$SWEEP_BIN"
+./benchmarks/compatibility/corpus --fuz-bin "$FUZ_BIN"
+./benchmarks/compatibility/corpus --extra --fuz-bin "$FUZ_BIN"
+./benchmarks/compatibility/corpus --stdlib --fuz-bin "$FUZ_BIN"
+./benchmarks/compatibility/plugins/corpus --fuz-bin "$FUZ_BIN"
+./benchmarks/compatibility/plugins/dependencies --fuz-bin "$FUZ_BIN"
+./benchmarks/compatibility/plugins/dependencies --rails --fuz-bin "$FUZ_BIN"
 ```
 
 Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the copies. The core and dependency drivers also support `--enable-pending-cops` and `--preview`. The standard library source comes from the Ruby installation running the reference. Its file count varies with that installation.
@@ -134,7 +134,7 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   export HERE="$PWD/benchmarks/duplicate_hash_key"
   . "$HERE/_env.sh"
   bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb
-  SWEEP_BIN="$PWD/sweep" bundle exec ruby benchmarks/compatibility/match_safety.rb
+  FUZ_BIN="$PWD/fuz" bundle exec ruby benchmarks/compatibility/match_safety.rb
   bundle exec ruby benchmarks/compatibility/multibyte_matrix.rb
   bundle exec ruby benchmarks/compatibility/syntax_matrix.rb
   bundle exec ruby benchmarks/compatibility/edit_matrix.rb

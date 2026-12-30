@@ -1,6 +1,8 @@
-# Sweep compatibility and performance baseline
+# Fuz compatibility and performance baseline
 
-The [original baseline](baseline.json) records eight rules. Set `SWEEP_BIN` to compare a local Sweep release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
+The [original baseline](baseline.json) records eight rules. Set `FUZ_BIN` to compare a local Fuz release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
+
+Saved measurements retain the executable names, JSON keys and checksums from the day of each run. The [full report reader](compatibility/full_report.rb) accepts both the original `sweep` keys and the current `fuz` keys. New runs use `fuz`.
 
 ## Full rule benchmarks
 
@@ -22,23 +24,23 @@ Start with `--verify` for an untimed comparison. The [driver](compatibility/full
 ```sh
 ./benchmarks/compatibility/full_bench all --verify
 
-RUNS=20 ./benchmarks/compatibility/full_bench all > /tmp/sweep-all.json
-RUNS=20 ./benchmarks/compatibility/full_bench plugins > /tmp/sweep-plugins.json
-RUNS=20 ./benchmarks/compatibility/full_bench mixed > /tmp/sweep-mixed.json
-RUNS=20 ./benchmarks/compatibility/full_bench default > /tmp/sweep-default.json
-RUNS=20 ./benchmarks/compatibility/full_bench stdlib > /tmp/sweep-stdlib.json
-RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
+RUNS=20 ./benchmarks/compatibility/full_bench all > /tmp/fuz-all.json
+RUNS=20 ./benchmarks/compatibility/full_bench plugins > /tmp/fuz-plugins.json
+RUNS=20 ./benchmarks/compatibility/full_bench mixed > /tmp/fuz-mixed.json
+RUNS=20 ./benchmarks/compatibility/full_bench default > /tmp/fuz-default.json
+RUNS=20 ./benchmarks/compatibility/full_bench stdlib > /tmp/fuz-stdlib.json
+RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/fuz-one.json
 ```
 
 | Mode | Selection and comparison |
 | --- | --- |
-| `all` | Enable all 613 RuboCop core rules. Compare RuboCop and Sweep. |
-| `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Sweep. |
+| `all` | Enable all 613 RuboCop core rules. Compare RuboCop and Fuz. |
+| `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Fuz. |
 | `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
-| `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Sweep. |
+| `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Fuz. |
 | `stdlib` | Apply the same default policy to a copy of the installed Ruby standard library and the edit probe. |
 | `gitlab` | Check all 6,882 Ruby files from the pinned GitLab application tree with core defaults and pending rules enabled. |
-| `cache` | Compare two Sweep releases on the original eight rules. Set `BASE_SWEEP_BIN` to the earlier executable. |
+| `cache` | Compare two Fuz releases on the original eight rules. Set `BASE_FUZ_BIN` to the earlier executable. |
 
 The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed`, `stdlib` or `gitlab`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
 
@@ -49,18 +51,18 @@ For `gitlab`, point `GITLAB_APP` at the `app/` directory from [gitlabhq/gitlabhq
 ```sh
 export GITLAB_APP=/path/to/gitlab/app
 ./benchmarks/compatibility/full_bench gitlab --verify
-RUNS=20 ./benchmarks/compatibility/full_bench gitlab > /tmp/sweep-gitlab.json
+RUNS=20 ./benchmarks/compatibility/full_bench gitlab > /tmp/fuz-gitlab.json
 ```
 
 Both tools use Ruby 3.4 syntax with `NewCops: enable` and project indexing disabled. The run excludes GitLab’s own configuration, custom rules and plugins. The empty-cache and unchanged checks use the original file contents. Each edit adds a different amount of trailing whitespace on the first line of the temporary `app/models/user.rb`. This changes a real diagnostic without introducing a synthetic file. RuboCop checks each revision independently before timing starts.
 
-The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability.
+The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Fuz it compares rule, path, severity, message, first and last line and column, length and correctability.
 
-Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Project setup, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Sweep debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and Sweep launches directly.
+Each scenario has a conditioning round followed by rotating tool order. The wall clock covers process startup, JSON output capture and process exit. Project setup, result comparison and file edits happen outside the timer. Each empty-cache invocation uses its own disposable directory. Unchanged and one-edit runs start from primed caches. Every edit shifts diagnostics in the probe and is checked against an uncached reference for that revision. The rest of the project must still match the original result. An untimed Fuz debug trace checks cold, warm and one-edit invalidation. The disabled scenario passes `--cache false` to each tool. RuboCop 1.93.0 disables its usual parallel mode with this flag. RuboCop runs via Bundler without its server, and Fuz launches directly.
 
 ### Check an archived result
 
-Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed`, `stdlib` or `default` run with at least 20 rounds. It works with or without `--compare-sweep`. It needs Ruby and the saved JSON only.
+Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed`, `stdlib` or `default` run with at least 20 rounds. It works with or without `--compare-fuz`. It needs Ruby and the saved JSON only.
 
 ```sh
 ruby benchmarks/compatibility/full_report.rb benchmarks/results/2026-12-29-core-single-positions.json
@@ -70,7 +72,7 @@ It prints the Markdown table with **median / p95 in milliseconds**. It recalcula
 
 ### Measuring a change to reporting
 
-Use `--compare-sweep` with `all`, `plugins`, `mixed`, `stdlib` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Sweep JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.
+Use `--compare-fuz` with `all`, `plugins`, `mixed`, `stdlib` or `default` to compare two builds against the same RuboCop invocation. The driver gives each build a separate cache and requires identical Fuz JSON at each revision, including proposed fixes, file order and diagnostics. It checks both binaries again when the run finishes. Use this when the older and newer builds should agree exactly and share the same cache layout. Choose a multiple of six rounds so every tool order occurs equally often.
 
 For the release before the position lookup changes, run the following in the repository root.
 
@@ -78,9 +80,9 @@ For the release before the position lookup changes, run the following in the rep
 positions=$(mktemp -d)
 git archive d15282f | tar -x -C "$positions"
 export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
-(cd "$positions" && blood load . && blood build --release -o sweep)
-BASE_SWEEP_BIN="$positions/sweep" SWEEP_BIN="$PWD/sweep" RUNS=24 \
-  ./benchmarks/compatibility/full_bench all --compare-sweep > /tmp/sweep-reporting.json
+(cd "$positions" && blood load . && blood build --release -o fuz)
+BASE_FUZ_BIN="$positions/fuz" FUZ_BIN="$PWD/fuz" RUNS=24 \
+  ./benchmarks/compatibility/full_bench all --compare-fuz > /tmp/fuz-reporting.json
 ```
 
 ### Comparing cache changes
@@ -91,9 +93,9 @@ The [paired cache comparison](compatibility/cache_compare.rb) requires the exact
 before=$(mktemp -d)
 git archive 4901603 | tar -x -C "$before"
 export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
-(cd "$before" && blood load . && blood build --release -o sweep)
-BASE_SWEEP_BIN="$before/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
-  ./benchmarks/compatibility/full_bench cache > /tmp/sweep-cache-paired.json
+(cd "$before" && blood load . && blood build --release -o fuz)
+BASE_FUZ_BIN="$before/fuz" FUZ_BIN="$PWD/fuz" RUNS=30 \
+  ./benchmarks/compatibility/full_bench cache > /tmp/fuz-cache-paired.json
 ```
 
 Run the suites sequentially on an idle machine. Use `RUNS=1` only as a smoke test. Reports include all measured samples and a median. At least 20 samples are required for the nearest-rank p95. Empty cache refers to each tool's persisted results. No operating-system page caches are flushed.
@@ -105,14 +107,14 @@ Two more benchmarks isolate different costs. Run the commands below after prepar
 The [population test](compatibility/cache_population.rb) compares commit `e4d77f1`, which shared cache files across projects, with the current build. It checks one file and a 50-file project before and after four unrelated projects add 10,000 files. Each synthetic file has 42 known findings. The driver checks those findings independently, traces misses and records cache size. Check the reported byte counts to see whether a build retained the intended 120–200 MiB working set.
 
 ```sh
-BASE_SWEEP_BIN="$before/sweep" SWEEP_BIN="$PWD/sweep" RUNS=24 \
-  ./benchmarks/compatibility/full_bench scaling > /tmp/sweep-scaling.json
+BASE_FUZ_BIN="$before/fuz" FUZ_BIN="$PWD/fuz" RUNS=24 \
+  ./benchmarks/compatibility/full_bench scaling > /tmp/fuz-scaling.json
 
 shared=$(mktemp -d)
 git archive e4d77f1 | tar -x -C "$shared"
-(cd "$shared" && blood load . && blood build --release -o sweep)
-BASE_SWEEP_BIN="$shared/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
-  ./benchmarks/compatibility/full_bench population > /tmp/sweep-population.json
+(cd "$shared" && blood load . && blood build --release -o fuz)
+BASE_FUZ_BIN="$shared/fuz" FUZ_BIN="$PWD/fuz" RUNS=30 \
+  ./benchmarks/compatibility/full_bench population > /tmp/fuz-population.json
 ```
 
 ### Where a rule spends CPU time
@@ -120,14 +122,14 @@ BASE_SWEEP_BIN="$shared/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
 The [macOS instruction counter](compatibility/instruction_scaling.rb) compares two existing release binaries. It uses `/usr/bin/time -l` to count retired instructions and peak footprint for a fresh process, including JSON output. It runs serially without a result cache. Give it two different paths.
 
 ```sh
-BASE_SWEEP_BIN=/path/to/before SWEEP_BIN=/path/to/after \
+BASE_FUZ_BIN=/path/to/before FUZ_BIN=/path/to/after \
   SHAPES=branch,service SIZES=400,800 RUNS=2 \
   ./benchmarks/compatibility/full_bench instructions
 ```
 
 For the four-rule experiment, set `ONLY=Lint/NumericOperationWithConstantResult,Style/ZeroLengthPredicate,Lint/SuppressedExceptionInNumberConversion,Style/RedundantParentheses` on that command. Omit `ONLY` for the default policy with pending cops disabled. The shapes `mixed`, `branch` and `service` repeat a method. Each unit of `interpolation` adds two statements containing two interpolations each.
 
-The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Sweep JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
+The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Fuz JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
 
 ### Linux profile-guided optimization
 
@@ -146,40 +148,40 @@ The [review driver](compatibility/review_corpus.rb) reads Ruby files from an ins
 
 ```sh
 brew_src="$(brew --repository)/Library/Homebrew"
-./benchmarks/compatibility/full_bench review "$brew_src" > /tmp/sweep-review.json
-./benchmarks/compatibility/full_bench review --holdout "$brew_src" > /tmp/sweep-nested.json
-./benchmarks/compatibility/full_bench review --metrics "$brew_src" > /tmp/sweep-metrics.json
+./benchmarks/compatibility/full_bench review "$brew_src" > /tmp/fuz-review.json
+./benchmarks/compatibility/full_bench review --holdout "$brew_src" > /tmp/fuz-nested.json
+./benchmarks/compatibility/full_bench review --metrics "$brew_src" > /tmp/fuz-metrics.json
 ```
 
-Set `BASE_SWEEP_BIN` to include an earlier build in the same comparison. The archived review used Homebrew revision `5b90e281d4e0c8fbd6ca4d8358276fb305b8d0bd` with the dependency versions listed in the driver. The source trees and binaries stay outside this repository.
+Set `BASE_FUZ_BIN` to include an earlier build in the same comparison. The archived review used Homebrew revision `5b90e281d4e0c8fbd6ca4d8358276fb305b8d0bd` with the dependency versions listed in the driver. The source trees and binaries stay outside this repository.
 
 ## What should match RuboCop?
 
 Treat a pinned RuboCop release as the reference for each supported rule. Let projects keep their existing configuration, including nested files, inherited rules, exclusions, the TODO file, target Ruby version and inline suppressions. Test the effective configuration and the exact paths inspected. Report enabled but unsupported rules, options, plugins or dynamic configuration with their source locations. An incomplete check must be distinguishable from a clean run. In strict CI mode, fail on incomplete coverage. Keep RuboCop in CI for uncovered cases until they are verified.
 
-Keep Sweep’s own commands. Offer compatible diagnostics and exit behavior for adoption. Compare rule ID, path, severity, complete span, suppression behavior, outcome and the resulting bytes of safe fixes. Require a second fix pass to be a no-op. Keep unsafe edits opt-in. Check formatters separately for idempotence and semantic preservation. Never count skipped checks as successful matches.
+Keep Fuz’s own commands. Offer compatible diagnostics and exit behavior for adoption. Compare rule ID, path, severity, complete span, suppression behavior, outcome and the resulting bytes of safe fixes. Require a second fix pass to be a no-op. Keep unsafe edits opt-in. Check formatters separately for idempotence and semantic preservation. Never count skipped checks as successful matches.
 
 ## Initial results
 
 [Raw samples](baseline.json) cover 20 measured rounds per scenario on an Apple M2 running Ruby 3.4.3. The full project has 1,010 files and 1,570 matching findings. Of these, 1,530 are Style/StringLiterals. This distribution makes it especially important to repeat the work on additional applications. The machine was in normal use, so treat these as local observations.
 
-The original measurements and earlier multi-tool experiments remain in the raw data. The current comparisons use Sweep and RuboCop. The legacy `shared` and `matched` modes remain available to reproduce archived selections.
+The original measurements and earlier multi-tool experiments remain in the raw data. The current comparisons use Fuz and RuboCop. The legacy `shared` and `matched` modes remain available to reproduce archived selections.
 
 ## Running this baseline
 
 Use a Ruby development environment with Bundler. The snapshot used Ruby 3.4.3 and Bundler 2.6.8 on Apple Silicon. The launcher keeps gems under the local vendor directory and reuses bundled copies of JSON and Racc where available. It falls back to Homebrew Ruby on Apple Silicon if the shell has an older Ruby. Compiling missing native extensions on other setups may require a working compiler.
 
 ```sh
-SWEEP_BIN="$PWD/../sweep" RUNS=20 ./bench > run.json
+FUZ_BIN="$PWD/../fuz" RUNS=20 ./bench > run.json
 ```
 
 Use `RUNS=1` for a quick smoke test or `WITH_NITROCOP=1` to reproduce the original tool selection. Each scenario includes one untimed conditioning round. Tools run sequentially in rotating order. Wall time includes startup, stdout capture and JSON generation. Parsing and comparison by the harness, source preparation and server start/stop are outside the timer. Server mode uses a temporary project and a loopback server. The harness stops it at the end of each scenario.
 
-The optional SWEEP_BIN must name a trusted standalone executable. The adapter expects `check --format json --only COP1,COP2,... .` and RuboCop-style JSON containing all inspected files. Change the adapter if the CLI design changes.
+The optional FUZ_BIN must name a trusted standalone executable. The adapter expects `check --format json --only COP1,COP2,... .` and RuboCop-style JSON containing all inspected files. Change the adapter if the CLI design changes.
 
 ```sh
-SWEEP_BIN=/absolute/path/to/base/sweep RUNS=20 ./bench > base.json
-SWEEP_BIN=/absolute/path/to/head/sweep RUNS=20 ./bench > head.json
+FUZ_BIN=/absolute/path/to/base/fuz RUNS=20 ./bench > base.json
+FUZ_BIN=/absolute/path/to/head/fuz RUNS=20 ./bench > head.json
 ruby compare.rb base.json head.json
 ```
 
@@ -210,7 +212,7 @@ The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy a
 
 A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../REVIEW.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../COMPATIBILITY.md#project-comparisons).
 
-## As Sweep grows
+## As Fuz grows
 
 - On each performance-sensitive change, compare base and head on the same runner. Track median and p95 latency, peak process-tree memory, throughput and diagnostic deltas. This starter records timing and diagnostic checks only.
 - Expand beyond the shared rules with pinned Rails, Bundler/RubyGems and application snapshots. Include clean and error-heavy code, a 50-file patch, syntax errors, inline directives, safe fix passes and a real editor or agent loop. Publish per-rule coverage and errors separately from timing.

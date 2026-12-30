@@ -1,8 +1,8 @@
 # Engineering review and follow-up
 
-**Rollout recommendation.** Run Sweep alongside RuboCop in check mode first.
+**Rollout recommendation.** Run Fuz alongside RuboCop in check mode first.
 Compare the actual reports for the project and Ruby version you ship. Start
-changes with `sweep check --diff`, review them in version control and run
+changes with `fuz check --diff`, review them in version control and run
 the project's tests. Keep broad automatic writes out of unattended jobs
 until the affected rules have been exercised on that project.
 
@@ -40,9 +40,9 @@ definition header. [Behavior tests](tests/safe_fixes.rb) execute small,
 authored programs before and after correction and compare their results.
 They exercise the successful first lookup, fallback and miss, side effects,
 explicit and implicit arguments, and endless definitions. Ruby is used
-only by the development tests. Sweep never executes the inspected program.
+only by the development tests. Fuz never executes the inspected program.
 
-A second example shows why Sweep sometimes keeps a RuboCop finding but
+A second example shows why Fuz sometimes keeps a RuboCop finding but
 withholds its fix under `-a`.
 
 ```ruby
@@ -60,7 +60,7 @@ p [sample(true), sample(false)]
 ```
 
 RuboCop 1.93.0 removed the first assignment under `-a`. The output changed
-from `[1, 2]` to `[nil, 2]`. Sweep preserved the original program under
+from `[1, 2]` to `[nil, 2]`. Fuz preserved the original program under
 `-a`, and its JSON marked the proposed edit unsafe. With `-A`, both tools
 applied the edit and changed the output. The [guard](rules/lintvars_edit_safety.blood)
 is conservative. It can also withhold an edit when a `break` skips the
@@ -83,7 +83,7 @@ Removing the assignment in the pattern changes the output to `1`. The
 opposite can also happen. In `in "a" | "#{value = 2}"`, matching `"a"`
 skips the write, so removing the earlier assignment can lose a live
 value. Mainspring records later alternatives in a pattern or `when` list.
-Sweep uses those ranges to distinguish a skipped write from two ordered
+Fuz uses those ranges to distinguish a skipped write from two ordered
 writes within one test. The [match safety comparison](benchmarks/compatibility/match_safety.rb)
 checks the diagnostics, runs the resulting programs and verifies that
 a second safe correction changes nothing.
@@ -114,10 +114,10 @@ files in the run match exactly.
 A string interpolation can read a method argument, call `super` or add
 a branch to the enclosing method. Running all file rules inside every
 interpolation would also produce spurious offenses about file headers.
-Sweep now carries more reads and calls into the enclosing scopes and
+Fuz now carries more reads and calls into the enclosing scopes and
 uses physical columns for several alignment checks.
 
-For `Lint/UselessAssignment` and `Lint/ShadowedArgument`, Sweep now
+For `Lint/UselessAssignment` and `Lint/ShadowedArgument`, Fuz now
 [analyzes writes in evaluation order](rules/lintvars_inline.blood).
 It constructs a temporary source view
 only when a fragment can bind a local, runs the same scope analysis as
@@ -142,7 +142,7 @@ reuse those facts without another parse.
 
 | Keep | Why it matters |
 | --- | --- |
-| The split between Mainspring syntax and Sweep policy | Syntax and ranges are reusable. Rule settings, suppression and corrections stay in Sweep. |
+| The split between Mainspring syntax and Fuz policy | Syntax and ranges are reusable. Rule settings, suppression and corrections stay in Fuz. |
 | Content-based cache keys and isolated project storage | Same-size edits with restored timestamps must miss. Unrelated projects should have little influence on a warm check. |
 | A single owner for output and writes | Parallel workers inspect files. A deterministic merge keeps diagnostic order and corrections reproducible. |
 | Validation before writing | Reparse corrections, detect cycles, recheck the file and preserve encodings and data after `__END__`. |

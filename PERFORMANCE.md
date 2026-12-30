@@ -1,35 +1,35 @@
-# Sweep performance
+# Fuz performance
 
 The [latest default run](benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
 
-The [development performance review](PERFORMANCE_REVIEW.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
+These measurements predate the rename to Fuz. The linked reports preserve the original binary names and hashes. The [development performance review](PERFORMANCE_REVIEW.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
 
 ## Fresh CI run with default rules
 
-The project contains RuboCop and Rack sources plus one editable probe, totaling 128,200 lines. Of 394 enabled rules, 382 applied to these paths and 141 produced findings. Both Sweep builds produced identical JSON for each revision. The reference comparison checks paths, rule, severity, message, positions, length and whether a correction is available.
+The project contains RuboCop and Rack sources plus one editable probe, totaling 128,200 lines. Of 394 enabled rules, 382 applied to these paths and 141 produced findings. Both Fuz builds produced identical JSON for each revision. The reference comparison checks paths, rule, severity, message, positions, length and whether a correction is available.
 
-Each cell shows **median / p95 in milliseconds** for startup through JSON output and exit. Here Sweep is `5d5da42` and Earlier Sweep is `65888d6`. RuboCop uses its normal parallel mode with caching enabled.
+Each cell shows **median / p95 in milliseconds** for startup through JSON output and exit. Here Fuz is `5d5da42` and Earlier Fuz is `65888d6`. RuboCop uses its normal parallel mode with caching enabled.
 
-| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 607.73 / 916.84 | 1,089.56 / 1,727.08 | 11,893.27 / 16,015.78 |
 | Unchanged | 57.35 / 69.56 | 56.59 / 90.85 | 1,747.52 / 2,697.92 |
 | One file edited | 55.59 / 61.35 | 56.34 / 66.64 | 1,529.12 / 2,116.49 |
 | Cache disabled | 443.08 / 1,957.83 | 893.41 / 4,512.92 | 30,181.33 / 157,508.27 |
 
-The release shares source positions across rules and reuses earlier analysis. The combined changes cut the fresh median by 44%. The two Sweep builds finished within 1 ms of each other on both warm medians. RuboCop runs serially when caching is disabled. Other work on the machine affected that last scenario, which has large outliers. All samples are included.
+The release shares source positions across rules and reuses earlier analysis. The combined changes cut the fresh median by 44%. The two Fuz builds finished within 1 ms of each other on both warm medians. RuboCop runs serially when caching is disabled. Other work on the machine affected that last scenario, which has large outliers. All samples are included.
 
 ## Earlier measurements of the cache changes
 
-On the 1,010-file project with all 613 core rules enabled, Sweep took **94 ms on an unchanged project and 95 ms after one edit**. The earlier Sweep build took 396 ms and 394 ms, respectively. Both builds returned the same JSON for every revision. RuboCop 1.93.0 took 2.26 s and 2.64 s for the same checks.
+On the 1,010-file project with all 613 core rules enabled, Fuz took **94 ms on an unchanged project and 95 ms after one edit**. The earlier Fuz build took 396 ms and 394 ms, respectively. Both builds returned the same JSON for every revision. RuboCop 1.93.0 took 2.26 s and 2.64 s for the same checks.
 
 Each cell shows **median / p95 in milliseconds**. Lower is faster. The timer covers startup, configuration, checking, JSON capture and process exit on an Apple M2 with 8 logical CPUs and macOS arm64. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) includes reproduction commands and an [offline check](benchmarks/README.md#check-an-archived-result) for the tables.
 
-- **Sweep** is the Blood 0.0.19 release from `65888d6`, SHA-256 `d9eba18e1dd38cb0d5bbbd8848b97dcf1612235ded54c0d605a797f4cb32a31e`.
-- **Earlier Sweep** is `d15282f`, before the position lookup changes. Both builds use the same on-disk cache layout. Separate cache tests below compare against two older builds.
-- **RuboCop** runs through Bundler without a server. On projects with multiple files its normal cached mode uses parallel workers. With `--cache false` it switches to serial execution. That contributes to the longer uncached times. Sweep launches directly.
+- **Fuz** is the Blood 0.0.19 release from `65888d6`, SHA-256 `d9eba18e1dd38cb0d5bbbd8848b97dcf1612235ded54c0d605a797f4cb32a31e`.
+- **Earlier Fuz** is `d15282f`, before the position lookup changes. Both builds use the same on-disk cache layout. Separate cache tests below compare against two older builds.
+- **RuboCop** runs through Bundler without a server. On projects with multiple files its normal cached mode uses parallel workers. With `--cache false` it switches to serial execution. That contributes to the longer uncached times. Fuz launches directly.
 
-Every full-rule run checks the paths, status and diagnostic details against RuboCop. The comparison preserves duplicate findings and includes severity, message, start and end positions, length and correctability. Each edit changes the probe's line numbers. An independent uncached reference checks that revision. The two Sweep builds must also emit byte-identical JSON, including proposed edits.
+Every full-rule run checks the paths, status and diagnostic details against RuboCop. The comparison preserves duplicate findings and includes severity, message, start and end positions, length and correctability. Each edit changes the probe's line numbers. An independent uncached reference checks that revision. The two Fuz builds must also emit byte-identical JSON, including proposed edits.
 
 Each scenario has one untimed warmup. Timed runs cycle through every tool order. The samples include outliers. An empty cache means a fresh directory for stored results. OS filesystem caches remain in use. All projects target Ruby 3.4 with project indexing disabled.
 
@@ -37,7 +37,7 @@ Each scenario has one untimed warmup. Timed runs cycle through every tool order.
 
 A job with no restored lint results starts from an empty cache. These medians include the lint command itself. They exclude VM startup, checkout, dependency installation, cache transfer and any other jobs.
 
-| Fresh cache | Sweep | RuboCop | Time saved per lint step | Speedup |
+| Fresh cache | Fuz | RuboCop | Time saved per lint step | Speedup |
 | --- | ---: | ---: | ---: | ---: |
 | [Default core policy](benchmarks/results/2026-12-29-default.json) | 1.13 s | 12.79 s | 11.66 s | 11.4× |
 | [All core rules](benchmarks/results/2026-12-29-core-full-positions.json) | 1.51 s | 15.36 s | 13.85 s | 10.2× |
@@ -52,7 +52,7 @@ This run leaves pending rules disabled. It uses the same source files and Ruby t
 
 The [measurements](benchmarks/results/2026-12-29-default.json) cover 1,010 files and 4,350 findings. Of 394 enabled rules, 382 were eligible and 141 produced findings.
 
-| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 1,126.60 / 1,240.82 | 1,265.16 / 1,360.98 | 12,788.63 / 13,249.22 |
 | Unchanged | 51.68 / 57.88 | 171.78 / 187.05 | 1,409.50 / 1,476.89 |
@@ -67,7 +67,7 @@ The project contains 1,009 Ruby files from the pinned RuboCop and Rack libraries
 
 The [measurements](benchmarks/results/2026-12-29-core-full-positions.json) cover 1,010 files and 20,930 findings. Of 613 enabled rules, 591 were eligible and 211 produced findings.
 
-| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 1,511.12 / 1,679.76 | 1,880.09 / 1,993.04 | 15,359.99 / 16,034.26 |
 | Unchanged | 94.28 / 104.68 | 395.78 / 409.63 | 2,259.84 / 2,666.35 |
@@ -80,7 +80,7 @@ The cache already hit on all 1,010 files before the optimization. Generating a 7
 
 [Source position lookups](diagnostic.blood) now save a checkpoint at a character boundary every 256 bytes. [JSON output](output/json.blood) uses the difference between normalized positions to measure multiline ranges, and suppression checks reuse locations computed during annotation. The [position tests](diagnostic_tests.blood) cover multibyte characters, CRLF, overlapping ranges and backward lookups.
 
-Both Sweep builds used 64 cache files. An untimed trace showed 1,010 hits for the unchanged project and 1,009 after an edit. Every timed warm check replaced zero cache files, and every one-edit check replaced one. The median time for both workloads fell by about 76%. The builds also differ in parser and rule fixes, so this comparison measures the combined change.
+Both Fuz builds used 64 cache files. An untimed trace showed 1,010 hits for the unchanged project and 1,009 after an edit. Every timed warm check replaced zero cache files, and every one-edit check replaced one. The median time for both workloads fell by about 76%. The builds also differ in parser and rule fixes, so this comparison measures the combined change.
 
 ## All core rules and nine extensions on a mixed project
 
@@ -88,14 +88,14 @@ The original library project gains [36 application files](benchmarks/compatibili
 
 The [measurements](benchmarks/results/2026-12-29-mixed-positions.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
 
-| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 2,965.27 / 3,142.58 | 3,321.58 / 3,497.50 | 19,269.21 / 20,004.01 |
 | Unchanged | 160.69 / 170.13 | 470.52 / 475.11 | 3,227.25 / 3,934.09 |
 | One file edited | 162.67 / 168.46 | 474.13 / 479.45 | 3,223.86 / 3,786.21 |
 | Cache disabled | 2,876.25 / 3,205.12 | 2,609.86 / 3,648.33 | 41,496.01 / 42,084.85 |
 
-On the warm project Sweep reused all 1,046 results. On an edit it reused 1,045 and recomputed one. With caching disabled, the new build’s median was 10.2% slower even though it beat the earlier build in 16 of 24 rounds. The two distributions were uneven. The median of per-round differences favored the newer build by 294 ms. These statistics answer different questions, so we repeated the comparison.
+On the warm project Fuz reused all 1,046 results. On an edit it reused 1,045 and recomputed one. With caching disabled, the new build’s median was 10.2% slower even though it beat the earlier build in 16 of 24 rounds. The two distributions were uneven. The median of per-round differences favored the newer build by 294 ms. These statistics answer different questions, so we repeated the comparison.
 
 ## Repeat on the mixed project
 
@@ -103,14 +103,14 @@ A repeat checks the noisy cache-disabled comparison with the same two executable
 
 The [measurements](benchmarks/results/2026-12-29-mixed-repeat.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
 
-| 30 rounds | Sweep | Earlier Sweep | RuboCop |
+| 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 3,033.28 / 3,512.46 | 3,508.73 / 5,073.10 | 20,463.65 / 22,589.05 |
 | Unchanged | 161.65 / 172.03 | 471.61 / 488.50 | 3,328.17 / 4,949.78 |
 | One file edited | 166.10 / 177.47 | 474.75 / 508.70 | 3,537.01 / 4,456.87 |
 | Cache disabled | 2,855.44 / 3,171.78 | 2,852.28 / 3,531.25 | 40,703.52 / 41,137.90 |
 
-The repeat put the two uncached medians within 3.2 ms of each other. Sweep finished first among the two builds in 23 of 30 paired rounds, with a median paired saving of 325 ms. The change in each build’s median varied between runs, so the data does not establish a stable uncached speedup for the position changes. The warm improvement held across both experiments.
+The repeat put the two uncached medians within 3.2 ms of each other. Fuz finished first among the two builds in 23 of 30 paired rounds, with a median paired saving of 325 ms. The change in each build’s median varied between runs, so the data does not establish a stable uncached speedup for the position changes. The warm improvement held across both experiments.
 
 ## All core rules and nine extensions on the library project
 
@@ -118,7 +118,7 @@ This run keeps the same paths as the core test and enables all nine extensions. 
 
 The [measurements](benchmarks/results/2026-12-29-extensions.json) cover 1,010 files and 21,543 findings. Of 1,037 enabled rules, 730 were eligible and 244 produced findings.
 
-| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 3,162.83 / 3,630.12 | 3,487.42 / 3,874.69 | 22,643.87 / 24,852.71 |
 | Unchanged | 153.34 / 188.08 | 458.36 / 548.22 | 4,162.68 / 4,716.99 |
@@ -131,7 +131,7 @@ The probe is a small Ruby file with a changing line offset. This run measures in
 
 The [measurements](benchmarks/results/2026-12-29-core-single-positions.json) cover one file and 13 findings. Of 613 enabled rules, 591 were eligible and 11 produced findings.
 
-| 30 rounds | Sweep | Earlier Sweep | RuboCop |
+| 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 10.55 / 11.61 | 11.06 / 11.82 | 1,030.88 / 1,055.59 |
 | Unchanged | 8.50 / 10.41 | 8.92 / 10.96 | 969.91 / 983.46 |
@@ -146,7 +146,7 @@ The same probe runs with pending rules disabled.
 
 The [measurements](benchmarks/results/2026-12-29-default-single.json) cover one file and 8 findings. Of 394 enabled rules, 382 were eligible and 8 produced findings.
 
-| 30 rounds | Sweep | Earlier Sweep | RuboCop |
+| 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
 | Empty cache | 10.59 / 12.11 | 10.94 / 11.73 | 844.04 / 860.00 |
 | Unchanged | 8.75 / 10.49 | 9.18 / 9.66 | 796.42 / 813.38 |
@@ -155,9 +155,9 @@ The [measurements](benchmarks/results/2026-12-29-default-single.json) cover one 
 
 ## What changed in the cache
 
-The [paired comparison](benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `4901603`. Every run matched the [original digest](benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Sweep builds produced the same detailed per-file reports.
+The [paired comparison](benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `4901603`. Every run matched the [original digest](benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Fuz builds produced the same detailed per-file reports.
 
-| Workload, 30 rounds | Original Sweep | Sweep | Median time saved |
+| Workload, 30 rounds | Original Fuz | Fuz | Median time saved |
 | --- | ---: | ---: | ---: |
 | Empty cache | 209.29 / 341.08 | 96.92 / 154.02 | 53.7% |
 | Unchanged | 46.40 / 100.16 | 36.08 / 59.85 | 22.2% |
@@ -177,7 +177,7 @@ The [cache pressure test](benchmarks/results/2026-12-29-population-positions.jso
 | 50 files before population | 12.17 / 14.13 | 12.12 / 12.72 |
 | 50 files after population | 75.54 / 102.63 | 15.66 / 25.29 |
 
-After population, each cache held about 176 MiB of results. Neither build evicted a test file or an outside file. The current build used 288 cache files across five projects and took 79% less time on the 50-file scan. Both builds kept a stable cache footprint during warm checks. Sweep still enforces a shared entry budget, so an over-budget cache can evict results.
+After population, each cache held about 176 MiB of results. Neither build evicted a test file or an outside file. The current build used 288 cache files across five projects and took 79% less time on the 50-file scan. Both builds kept a stable cache footprint during warm checks. Fuz still enforces a shared entry budget, so an over-budget cache can evict results.
 
 ## Earlier measurements
 

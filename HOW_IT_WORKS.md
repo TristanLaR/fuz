@@ -1,4 +1,4 @@
-# How RuboCop and Sweep find the same bug
+# How RuboCop and Fuz find the same bug
 
 What timeout will this Ruby code use?
 
@@ -16,10 +16,10 @@ program. Let's follow this one through both linters.
 ## Try it in a minute
 
 Save the line above as `settings.rb` in a scratch directory. With
-[Sweep on your path](ALPHA.md), run the following command.
+[Fuz on your path](ALPHA.md), run the following command.
 
 ```sh
-sweep check --only Lint/DuplicateHashKey settings.rb
+fuz check --only Lint/DuplicateHashKey settings.rb
 ```
 
 ```text
@@ -28,8 +28,10 @@ settings.rb:1:25: warning: Lint/DuplicateHashKey: Duplicated key in hash literal
                           ^^^^^^^
 ```
 
-RuboCop calls a rule a **cop** and a finding an **offense**. If you have
-RuboCop 1.93.0 installed, try the same cop.
+RuboCop calls a rule a **cop** and a finding an **offense**. That's where
+Fuz gets its name. Fuzz is lint, and “the fuzz” is slang for the police.
+
+If you have RuboCop 1.93.0 installed, try the same cop.
 
 ```sh
 rubocop _1.93.0_ --only Lint/DuplicateHashKey settings.rb
@@ -61,9 +63,9 @@ and calls the interested cops as it goes. At this hash it calls
 on the duplicate key cop. The cop compares the keys and reports the
 repeated one. Many cops share that walk.
 
-## How Sweep sees the code
+## How Fuz sees the code
 
-Sweep ships as one native executable compiled from Blood. Its Ruby parser,
+Fuz ships as one native executable compiled from Blood. Its Ruby parser,
 **Mainspring**, records what it finds in lists that rules can reuse. Each
 entry points back to the original text. Here's a simplified view of the
 keys in our example.
@@ -73,15 +75,15 @@ keys in our example.
 | 1 | Symbol | timeout | 13–19 |
 | 1 | Symbol | timeout | 25–31 |
 
-[Sweep's rule](duplicate_hash_key.blood) keeps a set of keys it has seen.
-The first entry goes into the set. The second is already there, so Sweep
+[Fuz's rule](duplicate_hash_key.blood) keeps a set of keys it has seen.
+The first entry goes into the set. The second is already there, so Fuz
 reports its recorded location. The key kind matters because `"timeout"`
 and `:timeout` are different Ruby keys. The hash number matters because
 two **separate** hashes can each have a `:timeout`.
 
 ## Where the speed comes from
 
-- **Starting up.** Sweep can begin reading files without starting Ruby and
+- **Starting up.** Fuz can begin reading files without starting Ruby and
   loading gems. That matters most when an editor checks a single file.
 - **Checking a file.** Rules share [source positions and token indexes](mainspring/source_index.blood).
   For example, a rule can jump to the first token in a method and stop at
@@ -89,14 +91,14 @@ two **separate** hashes can each have a `:timeout`.
   a million lines.
 - **Checking a project.** Both tools can spread files across CPU cores and
   [reuse cached results](https://github.com/rubocop/rubocop/blob/v1.93.0/lib/rubocop/result_cache.rb).
-  Sweep still reads the contents to catch edits that preserve the timestamp.
+  Fuz still reads the contents to catch edits that preserve the timestamp.
 
 In [24 rounds on an Apple M2](PERFORMANCE.md#fresh-ci-run-with-default-rules),
 both tools checked 1,010 files with the default rules and reported the
 same **4,350 findings**. These are median times from launch through JSON
 output and exit.
 
-| Project check | Sweep | RuboCop 1.93.0 |
+| Project check | Fuz | RuboCop 1.93.0 |
 | --- | ---: | ---: |
 | Empty result cache | 0.61 s | 11.89 s |
 | Nothing changed | 0.057 s | 1.75 s |
@@ -109,13 +111,13 @@ choices. It can't assign a share of the saving to any one of them.
 
 On save, an editor can check just the current file. In a
 [separate single-file test](PERFORMANCE.md#default-rules-on-one-file),
-an earlier Sweep build took 10 ms and RuboCop took 834 ms. Each command
+an earlier Fuz build took 10 ms and RuboCop took 834 ms. Each command
 started fresh. RuboCop server mode can avoid much of that startup cost
 and wasn't tested here.
 
 ## What to keep in mind
 
-Sweep reimplements rules in Blood. It can't load your team's custom Ruby
+Fuz reimplements rules in Blood. It can't load your team's custom Ruby
 cops or run Ruby configuration code. Even built-in rules can differ on
 [edge cases](COMPATIBILITY.md). For the [private alpha](ALPHA.md), keep
 RuboCop as the required CI check and compare reports with automatic fixes

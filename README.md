@@ -1,20 +1,20 @@
-# Sweep
+# Fuz
 
-Fuz is a Ruby linter and formatter. It runs as one native
-Blood executable. It reads Ruby source and RuboCop project settings directly.
-No Ruby installation is needed to use the executable.
+Fuz is a fast Ruby linter and formatter by [Tristan La Rusic](https://github.com/TristanLaR).
+It reads Ruby source and RuboCop settings directly. The single native
+executable is written in Blood and runs without a Ruby installation.
 
-[How RuboCop and Sweep find the same bug](HOW_IT_WORKS.md) follows one
-line of Ruby through both linters and explains where Sweep saves time.
+[How RuboCop and Fuz find the same bug](HOW_IT_WORKS.md) follows one
+line of Ruby through both linters and explains where Fuz saves time.
 
 For a private trial, follow the [alpha guide](ALPHA.md). Keep RuboCop as
 the required CI check while comparing reports on your own project.
 
 For a terminal or CI job, use the command-line interface (CLI), starting
-with `sweep check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
+with `fuz check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
 to check unsaved text or request changes.
 
-Sweep targets **RuboCop 1.93.0**. The native registry covers 613 core cops
+Fuz targets **RuboCop 1.93.0**. The native registry covers 613 core cops
 and 424 cops from nine bundled extensions. Matching a rule name is only the
 first check. See [compatibility and verification](COMPATIBILITY.md) for
 the comparisons, known differences, and runtime limits. The
@@ -23,13 +23,14 @@ builds, their regression tests and remaining design work.
 
 ## Check a file
 
-[Build the executable](#develop) and run it from the package root. Use
-`--only` when you want to check a single rule.
+[Build the executable](#develop) and run it from the package root. Using
+`./fuz` selects this build even if you have another command or alias named
+`fuz`. Use `--only` to check a single rule.
 
 ```sh
-./sweep check settings.rb
-./sweep check --only Lint/DuplicateHashKey settings.rb
-./sweep check --only Lint/DuplicateHashKey --format json settings.rb
+./fuz check settings.rb
+./fuz check --only Lint/DuplicateHashKey settings.rb
+./fuz check --only Lint/DuplicateHashKey --format json settings.rb
 ```
 
 For `{ timeout: 5, timeout: 30 }` the second command reports the second key.
@@ -47,12 +48,12 @@ outside the diagnostic range.
 ## Inspect a project
 
 ```sh
-./sweep check .
-./sweep check --changed --format json-lines
-./sweep check --show-settings lib/user.rb --format json
-./sweep check --list-target-files lib
-./sweep rule Lint/DuplicateHashKey
-./sweep rubocop --only Lint,Layout --format json lib
+./fuz check .
+./fuz check --changed --format json-lines
+./fuz check --show-settings lib/user.rb --format json
+./fuz check --list-target-files lib
+./fuz rule Lint/DuplicateHashKey
+./fuz rubocop --only Lint,Layout --format json lib
 ```
 
 `check` uses concise human output by default. Passing `rubocop` or omitting
@@ -60,7 +61,7 @@ the subcommand selects RuboCop-style options and reports. A project scan
 discovers configuration for each path, applies file filters, and can check
 files concurrently. Use `--no-parallel` to run serially.
 
-Sweep caches completed checks by file contents, path, effective settings,
+Fuz caches completed checks by file contents, path, effective settings,
 executable identity and relevant permissions. It reads the source on every
 check, so an edit with the same size and modification time still invalidates
 the result. A normal project shares up to 64 cache files. An unchanged scan
@@ -68,7 +69,7 @@ rewrites none, and an edit updates only the affected cache file. Small
 `MaxFilesInCache` limits below 256 use individual slots.
 
 Use `--debug` to see hits and misses, `--no-cache` for a one-off check, or
-`sweep clean` to remove recognized cache entries. Stdin, corrections and
+`fuz clean` to remove recognized cache entries. Stdin, corrections and
 project-index checks bypass this cache. See the
 [release measurements](COMPATIBILITY.md#release-timings).
 
@@ -99,33 +100,34 @@ names or departments. `--explain NAME` shows rule examples and settings.
 
 A trailing `# rubocop:disable Lint/DuplicateHashKey` suppresses a finding
 on that line. A standalone directive covers subsequent lines until the
-matching `# rubocop:enable Lint/DuplicateHashKey`. Sweep also recognizes
+matching `# rubocop:enable Lint/DuplicateHashKey`. Fuz also recognizes
 `todo`, next-statement directives, and `push`/`pop`. Use
 `--display-suppressed` to inspect suppressed findings.
 
 ## Preview or apply changes
 
 ```sh
-./sweep check --diff lib
-./sweep check --fix lib
-./sweep rubocop -A lib
-./sweep format --check lib
-./sweep format --diff lib
-./sweep format lib
+./fuz check --diff lib
+./fuz check --fix lib
+./fuz rubocop -A lib
+./fuz fmt --check lib
+./fuz format --diff lib
+./fuz format lib
 ```
 
-`--diff` and `format --check` leave files untouched. `--fix` or `-a` applies
-corrections classified as safe. Review the diff and run your tests before
+`fmt` is short for `format`. `--diff` and `format --check` leave files
+untouched. `--fix` or `-a` applies corrections classified as safe.
+Review the diff and run your tests before
 committing changes. **`-A` includes unsafe corrections** that can change
 behavior. `format` without a preview flag applies layout corrections.
 Some findings have no automatic fix.
 
-Sweep treats removing `self.` as unsafe when the bare name could read
+Fuz treats removing `self.` as unsafe when the bare name could read
 a local variable instead of calling the method. In Ruby 3.4 it also
 preserves `self.it` when removing the receiver would make a block with
 explicit parameters invalid.
 
-Sweep reparses after each batch of edits. An incomplete scan, invalid
+Fuz reparses after each batch of edits. An incomplete scan, invalid
 rewritten source, or a correction cycle prevents a successful write.
 For a gradual rollout, `--auto-gen-config` and `--regenerate-todo` manage
 RuboCop TODO exclusions. These commands write project configuration.
@@ -136,7 +138,7 @@ Read an unsaved buffer under its intended project path with `--stdin`.
 
 ```sh
 printf '%s\n' '{ timeout: 5, timeout: 30 }' |
-  ./sweep check --stdin settings.rb --only Lint/DuplicateHashKey --format json
+  ./fuz check --stdin settings.rb --only Lint/DuplicateHashKey --format json
 ```
 
 The native single-document response uses one-based lines and Unicode
@@ -159,8 +161,9 @@ character columns. The end position is exclusive.
 ```
 
 Use `--format json-lines` for one document per line in a project.
-`sweep rubocop --format json` emits `metadata`, `files` and `summary`
-with RuboCop's inclusive `last_column`. The metadata identifies Sweep.
+`fuz rubocop --format json` emits `metadata`, `files` and `summary`
+with RuboCop's inclusive `last_column`. The metadata reports `ruby_engine`
+as `fuz` and includes `fuz_version`.
 Check the process status as well as the report. A partial result can
 contain useful findings.
 
@@ -174,11 +177,12 @@ A native document is clean when `complete` is true and `diagnostics` is
 empty. With `--only Lint/Syntax`, a recognized syntax error is itself a
 finding. An ordinary lint run on malformed code reports an incomplete check.
 
-Editors can start `sweep server` to use the Language Server Protocol (LSP).
-`sweep --lsp` selects RuboCop-compatible behavior.
+Editors can start `fuz server` to use the Language Server Protocol (LSP).
+Use `source.fixAll.fuz` for the fix-all action. `fuz --lsp` selects
+RuboCop-compatible behavior.
 
 An AI coding tool that supports the Model Context Protocol (MCP) can start
-`sweep --mcp` to inspect files, explain rules and preview corrections.
+`fuz --mcp` to inspect files, explain rules and preview corrections.
 A correction writes to disk only when the tool sends `apply: true`. Both
 protocols use standard input and output. Ordinary checks need no server
 or background process.
@@ -192,10 +196,10 @@ a VM, subprocess, daemon, foreign parser or Ruby launcher. A future gem
 should install the native executable directly.
 
 [Mainspring](mainspring/parser.blood) is the reusable Ruby syntax layer.
-`sweep.mainspring.parse_ruby(source)` returns
+`fuz.mainspring.parse_ruby(source)` returns
 [tokens and syntax](mainspring/syntax.blood) with zero-based, end-exclusive
 byte ranges in the UTF-8 text passed to the parser. The token stream
-preserves whitespace, comments and unparsed input. Sweep owns file
+preserves whitespace, comments and unparsed input. Fuz owns file
 discovery, rule policy, suppressions and rendering.
 
 [Mainspring's source decoder](mainspring/encoding.blood) reads an encoding
@@ -213,7 +217,7 @@ supply Unicode text.
 
 Treat source and configuration as data. Never execute project code or
 fall back to a Ruby parser or RuboCop at runtime. Unknown extensions,
-unsupported syntax and dynamic configuration that Sweep cannot resolve must
+unsupported syntax and dynamic configuration that Fuz cannot resolve must
 produce explicit errors. The development-only comparison tools live under
 [benchmarks](benchmarks/).
 
@@ -227,8 +231,8 @@ export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
 blood check
 blood test
 blood lint
-blood build --release -o sweep
-./sweep --help
+blood build --release -o fuz
+./fuz --help
 ```
 
 The black-box test driver uses Ruby with Minitest. It copies the executable
@@ -256,7 +260,7 @@ When adding or renaming a rule group, regenerate
 ## Package a private alpha
 
 After testing a release build, run `ruby script/package_alpha.rb` on the
-target system. It reads `./sweep` or `SWEEP_BIN`, packages the executable,
+target system. It reads `./fuz` or `FUZ_BIN`, packages the executable,
 the [tester guide](ALPHA.md) and the license notices, and tests a fresh
 extraction. The resulting archive and SHA-256 file stay in `dist/` unless
 you provide a different output directory. Ruby is only used for packaging
@@ -264,16 +268,15 @@ and testing. This command neither publishes the build nor notarizes it.
 
 ### Gem distribution plan
 
-**The private alpha uses the archives above.** No gem has been published
-for this project. The existing
-[`sweep` gem](https://rubygems.org/gems/sweep) is an unrelated UI testing tool.
+**Fuz has not been published on RubyGems.** For now, build from source or
+use a private archive.
 
-For teams that want to pin Sweep in a lockfile, a platform-specific gem can
-carry the native executable at `libexec/sweep`. The
+For teams that want to pin Fuz in a lockfile, a platform-specific gem can
+carry the native executable at `libexec/fuz`. The
 [RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
 expects Ruby scripts, so the gem would leave that list empty. Bundler can
 install it with `require: false`. CI can resolve the package directory once
-with `bundle info "$gem_name" --path` and run the pinned binary directly.
+with `bundle info fuz --path` and run the pinned binary directly.
 This avoids a Ruby startup on every invocation and also works when another
 tool has the same command name. A local macOS arm64 packaging experiment
 preserved both the binary's bytes and its executable mode.
@@ -290,14 +293,14 @@ keep locked dependencies under `benchmarks/vendor/`. Compare positions,
 messages and exit behavior before comparing speed.
 
 ```sh
-./benchmarks/duplicate_hash_key/parity --sweep-bin "$PWD/sweep"
-RUNS=30 ./benchmarks/duplicate_hash_key/bench --sweep-bin "$PWD/sweep" --output /tmp/sweep-single.json
-./benchmarks/compatibility/corpus --eight --sweep-bin "$PWD/sweep"
-SWEEP_BIN="$PWD/sweep" RUNS=20 ./benchmarks/bench > /tmp/sweep-eight.json
+./benchmarks/duplicate_hash_key/parity --fuz-bin "$PWD/fuz"
+RUNS=30 ./benchmarks/duplicate_hash_key/bench --fuz-bin "$PWD/fuz" --output /tmp/fuz-single.json
+./benchmarks/compatibility/corpus --eight --fuz-bin "$PWD/fuz"
+FUZ_BIN="$PWD/fuz" RUNS=20 ./benchmarks/bench > /tmp/fuz-eight.json
 ```
 
 The [full benchmarks](benchmarks/README.md#full-rule-benchmarks) compare
-Sweep and RuboCop under the default policy, all 613 core rules, and
+Fuz and RuboCop under the default policy, all 613 core rules, and
 all 1,037 rules with nine extensions. The
 [single-rule workload](benchmarks/duplicate_hash_key/README.md) measures
 startup through JSON output and exit. Save new results separately from

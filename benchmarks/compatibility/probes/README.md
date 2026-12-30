@@ -1,6 +1,6 @@
-# Sweep differential probes
+# Fuz differential probes
 
-Development-only differential harness for Sweep. It lives under
+Development-only differential harness for Fuz. It lives under
 `benchmarks/compatibility/probes/` and never changes the shared baseline,
 Gemfiles, or production code. Generated fixtures and the oracle live in the
 ignored `.generated/` directory.
@@ -26,12 +26,12 @@ per-offense correction edits, safe flags, and one-pass fix metadata.
 
 ## Usage
 
-Run from this directory. No working Sweep is needed to build the oracle.
+Run from this directory. No working Fuz is needed to build the oracle.
 
 ```sh
 ./probe overview [--only COPS] [--dept DEPTS] [--json]
 ./probe oracle [--only COPS] [--dept DEPTS] [--output PATH] [--no-progress] [--json]
-./probe compare [--sweep-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH]
+./probe compare [--fuz-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH]
                 [--json] [--results PATH] [--max-samples N] [--jobs N]
                 [--no-config] [--check-fixes] [--no-build] [--no-progress]
 ./probe selftest [--live]
@@ -50,17 +50,17 @@ Examples:
 # Build the compact ignored oracle (default .generated/oracle.json)
 ./probe oracle
 
-# Compare filtered rules quickly against ./sweep
+# Compare filtered rules quickly against ./fuz
 ./probe compare --only Lint/DuplicateHashKey --max-samples 10
 
 # Department filter, machine-readable summary, full per-fixture results
 ./probe compare --dept Lint --json --results .generated/lint-results.json
 
-# Use an explicit executable or SWEEP_BIN; parallelize a full run if useful
-SWEEP_BIN=/path/to/sweep ./probe compare --only Style/StringLiterals
+# Use an explicit executable or FUZ_BIN; parallelize a full run if useful
+FUZ_BIN=/path/to/fuz ./probe compare --only Style/StringLiterals
 ./probe compare --jobs 8 --results .generated/all-results.json
 
-# Legacy optionless invocation for Sweep builds without --config
+# Legacy optionless invocation for Fuz builds without --config
 ./probe compare --no-config --only Lint/DuplicateHashKey
 
 # Also compare --fix/-A corrections on disposable copies
@@ -73,14 +73,14 @@ SWEEP_BIN=/path/to/sweep ./probe compare --only Style/StringLiterals
 `compare` invokes exactly:
 
 ```sh
-SWEEP_BIN check --config fixtures/.sweep-config-<sha256>.yml --only COP --format json RELATIVE_FIXTURE_PATH
+FUZ_BIN check --config fixtures/.fuz-config-<sha256>.yml --only COP --format json RELATIVE_FIXTURE_PATH
 ```
 
 with the `.generated/` directory as cwd and a minimal environment. With
 `--no-config`, it preserves the original optionless command:
 
 ```sh
-SWEEP_BIN check --only COP --format json RELATIVE_FIXTURE_PATH
+FUZ_BIN check --only COP --format json RELATIVE_FIXTURE_PATH
 ```
 
 Every fixture is a separate process. The generated config is content-addressed
@@ -93,7 +93,7 @@ and the same relative fixture path. A fixture whose oracle record has
 `config_fallback` omits its rejected header settings so both sides see the
 fallback defaults. If the oracle is missing or stale, `compare` builds the full
 oracle on demand unless `--no-build` is given; oracle generation never invokes
-Sweep.
+Fuz.
 
 ## Fix comparison (`--check-fixes`)
 
@@ -106,7 +106,7 @@ For each applicable fixture the harness:
 
 - copies the fixture bytes into a run-unique disposable tree under
   `.generated/fix-runs/` (mirroring the fixture's relative path), runs
-  `SWEEP_BIN check [--config ...] --fix|-A --only COP --format json
+  `FUZ_BIN check [--config ...] --fix|-A --only COP --format json
   RELATIVE_FIXTURE_PATH` there, then removes the copy;
 - uses `--fix` when the oracle says all replacements are safe and `-A` when the
   oracle says the fix is unsafe/all;
@@ -116,11 +116,11 @@ For each applicable fixture the harness:
   (computed on demand, never writing the shared oracle), and checks the
   post-fix diagnostic count;
 - checks that the original fixture bytes still match the oracle digest.
-  Original fixtures are never passed to Sweep in fix mode and are never
+  Original fixtures are never passed to Fuz in fix mode and are never
   modified.
 
 `--check-fixes` verifies final corrected text, not JSON correction edits
-(Sweep's RuboCop JSON currently exposes `corrected`/`correctable` but no
+(Fuz's RuboCop JSON currently exposes `corrected`/`correctable` but no
 replacement payload). Exit status is `0` only when the diagnostic comparison
 passes and, when requested, every applicable fix matches; otherwise `1`.
 Machine-readable reports keep the existing `summary`/`results` schema and add
@@ -131,17 +131,17 @@ and `fix_results` (`--results`).
 
 | Bucket | Meaning |
 | --- | --- |
-| `match` | Valid complete Sweep report, matching exit status, `file`, code, severity, message, and start/end positions for every diagnostic. |
+| `match` | Valid complete Fuz report, matching exit status, `file`, code, severity, message, and start/end positions for every diagnostic. |
 | `mismatch` | Valid complete report but a different exit status or diagnostic list. Samples include expected/actual plus missing/extra diagnostics. |
-| `unsupported` | Sweep exits 2 with `complete: false` and an unsupported/incomplete diagnostic (`UnsupportedRule`, `UnsupportedSyntax`, `Unsupported*`, `SyntaxError`). Never a pass. |
-| `rejected` | The pinned parser reports a syntax error and Sweep returns exit 2, `complete: false` and exactly the same error ranges with nonempty `SyntaxError` diagnostics. Tracked separately from valid-source matches. Error wording can differ. |
-| `invalid` | The reference failed without a verifiable syntax error, or Sweep violates the JSON contract (bad JSON, wrong file, bad positions, inconsistent exit/complete fields, unexpected stderr, non-unsupported incomplete error). Never a pass. |
+| `unsupported` | Fuz exits 2 with `complete: false` and an unsupported/incomplete diagnostic (`UnsupportedRule`, `UnsupportedSyntax`, `Unsupported*`, `SyntaxError`). Never a pass. |
+| `rejected` | The pinned parser reports a syntax error and Fuz returns exit 2, `complete: false` and exactly the same error ranges with nonempty `SyntaxError` diagnostics. Tracked separately from valid-source matches. Error wording can differ. |
+| `invalid` | The reference failed without a verifiable syntax error, or Fuz violates the JSON contract (bad JSON, wrong file, bad positions, inconsistent exit/complete fields, unexpected stderr, non-unsupported incomplete error). Never a pass. |
 
 The oracle JSON is compact (`JSON.generate`, no duplicated source) and stores
 source hashes; fixtures are regenerated/verified from the corpus. All oracle
 offenses omit suppressed (`:disabled`/`:todo`) offenses like RuboCop's JSON
 formatter. The comparison ignores oracle-only correction metadata when matching
-Sweep diagnostics, but keeps it available in `.generated/oracle.json`.
+Fuz diagnostics, but keeps it available in `.generated/oracle.json`.
 `--check-fixes` uses the same buckets for corrected results: `match` means the
 final bytes hash and post-fix diagnostic count match RuboCop; any mismatch,
 unsupported response, or invalid report is never a pass.
@@ -156,7 +156,7 @@ CLI, harness, or oracle errors. An unimplemented rule is reported as
 
 A second corpus reads literal `expect_offense` and `expect_no_offenses` inputs
 from the pinned RuboCop source archive. Run these commands in this directory
-with `SWEEP_BIN` set to the absolute path of the compiled executable.
+with `FUZ_BIN` set to the absolute path of the compiled executable.
 
 ```sh
 archive="$(mktemp)"
@@ -172,7 +172,7 @@ harness. It never loads the spec files or runs their setup hooks. Each case
 is an isolated Ruby input with its static filename and supported literal
 `cop_config` settings. Caret annotations are removed. The installed RuboCop
 1.93.0 gem computes the findings and corrected text under the same target
-Ruby version and options used for Sweep.
+Ruby version and options used for Fuz.
 
 The pinned archive yields 22,924 distinct inputs across 608 core cops.
 The extractor expands bounded literal loops and shared examples. It skips

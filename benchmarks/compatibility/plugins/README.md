@@ -1,4 +1,4 @@
-# Sweep plugin differential probes
+# Fuz plugin differential probes
 
 Development-only differential oracle and comparison harness for the 424 cops
 in the nine RuboCop plugins locked by
@@ -41,14 +41,14 @@ them.
 
 ## Usage
 
-Run from `benchmarks/compatibility/plugins/probes/`. A working Sweep is not
+Run from `benchmarks/compatibility/plugins/probes/`. A working Fuz is not
 needed to extract the corpus or build the oracle.
 
 ```sh
 ./probe overview [--only COPS] [--dept DEPTS] [--json]
 ./probe oracle [--only COPS] [--dept DEPTS] [--output PATH] [--jobs N]
                [--no-progress] [--json]
-./probe compare [--sweep-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH]
+./probe compare [--fuz-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH]
                 [--json] [--results PATH] [--max-samples N] [--jobs N]
                 [--no-config] [--check-fixes] [--no-build] [--no-progress]
 ./probe selftest [--live]
@@ -68,7 +68,7 @@ Examples:
 # Build the ignored plugin oracle (default .generated/oracle.json)
 ./probe oracle --jobs 4
 
-# Compare one plugin cop against ./sweep
+# Compare one plugin cop against ./fuz
 ./probe compare --only RSpecRails/HttpStatus --no-config --max-samples 3
 
 # Compare corrections/fixes on disposable copies
@@ -196,7 +196,7 @@ any selected result is mismatch/unsupported/invalid; `2` for harness errors.
 
 ### Upstream extension tests
 
-Sweep bundles the nine pinned extensions as native Blood rules. The
+Fuz bundles the nine pinned extensions as native Blood rules. The
 documentation examples above exercise all 424 names. The test archives
 supply another 9,474 inputs for 418 of those rules. See the
 [compatibility report](../../../COMPATIBILITY.md) for the latest results.
@@ -208,7 +208,7 @@ run the following commands with `archives` set to the absolute directory path.
 ```sh
 ./probe specs "$archives" overview
 ./probe specs "$archives" oracle
-./probe specs "$archives" compare --sweep-bin "$PWD/../../../../sweep" --no-build --check-fixes
+./probe specs "$archives" compare --fuz-bin "$PWD/../../../../fuz" --no-build --check-fixes
 ```
 
 The extractor verifies each archive before reading the test files. It
