@@ -57,6 +57,10 @@ under the default rules.
 
 ### All nine projects
 
+Fuz 0.5.2 matched all 32,125 default-rule findings and 486 Lint findings in
+an [untimed replay](compatibility.md#project-checks). The measurements and
+differences below are from the original 0.5.0 run.
+
 The nine directories contain 2,788 regular `.rb` files. Each link goes to
 the exact commit tested. Read each cell as **matching findings / missing
 from Fuz / extra in Fuz**. Bold cells matched completely. A changed message
@@ -74,7 +78,7 @@ or range can count as both a missing finding and an extra one.
 | [Sidekiq · `lib/`](https://github.com/sidekiq/sidekiq/tree/db3a06ee152973b885abeac2c5d8045e3d12c58c/lib) | 69 | 2,623 / 8 / 4 | 80 / 1 / 2 |
 | [Sinatra · `lib/`](https://github.com/sinatra/sinatra/tree/2e3f79139154b8bfdaad7ad516f35dcb0e70446a/lib) | 7 | 224 / 0 / 1 | 10 / 0 / 1 |
 
-With the default rules, Fuz matched **32,108 of 32,125** reference findings,
+With the default rules, Fuz 0.5.0 matched **32,108 of 32,125** reference findings,
 missed **17** and reported **27** extra. Two of nine directories matched
 in full. The other seven have no default-rule timing. Equal totals alone
 can hide differences. On Mastodon, for example, both tools reported 6,086

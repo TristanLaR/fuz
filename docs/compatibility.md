@@ -21,19 +21,34 @@ The examples cover all 1,037 rule names. Static extraction from the upstream spe
 
 The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
 
-## New project checks
+## Project checks
 
-Fuz 0.5.0 matched **32,108 of 32,125 default-rule findings** across
-[nine public source trees](performance.md#all-nine-projects). Seventeen
-reference findings were missing and Fuz reported 27 extra. Only the Rails
-Active Support and Rack samples matched in full. The [raw comparison](../benchmarks/results/2026-12-30-repositories.json)
-lists differences by rule. These checks used the same configuration
-across projects and covered diagnostics only.
+Fuz 0.5.2 matched all **32,125 default-rule findings** and **486 Lint
+findings** in separate runs on 2,788 files from [nine projects](performance.md#all-nine-projects).
+The [replay test](../benchmarks/compatibility/repository_report_test.rb)
+compared the file list, exit status and full diagnostics against the
+recorded RuboCop results. It used one configuration for all projects.
+This resolved the 17 missing and 27 extra default-rule findings in the
+[0.5.0 run](../benchmarks/results/2026-12-30-repositories.json).
 
 The separate Lint comparison uses `fuz --lint`. The native `fuz check --lint`
 command can report additional `Lint/RedundantCopDisableDirective` findings.
 For instance, it reported 25 more on the RubyGems.org application files.
 Use the same command mode when reproducing a result.
+
+### Using each project's own configuration
+
+In a [separate test of 12 configurations](../benchmarks/results/2026-12-30-project-configs.json),
+Fuz and RuboCop agreed on 68 findings across 664 original files in RSpec,
+Sinatra, Fizzy, Rake, IRB, redis-rb and Thor. Six of those samples were
+clean. Adding a file with deliberate offenses to each project produced
+57 more matching findings, with at least one in every project.
+
+The other five configurations stopped with exit 2. Rails required
+`rubocop-md`, Rack required `rubocop-packaging`, and Mastodon required
+`rubocop-i18n`. Jekyll loaded custom Ruby code and RubyGems.org used Ruby
+YAML tags. Keep RuboCop for these configurations. None of these five
+projects counted as a clean scan.
 
 ### Earlier project checks
 
@@ -58,9 +73,9 @@ A [separate comparison](../benchmarks/results/2026-12-30-alpha-match-safety.json
 
 The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](../tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
 
-## Project comparisons
+## Earlier correction comparisons
 
-The [corpus driver](../benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. The standard library has a separate comparison below because the current safety checks affect two files.
+The [corpus driver](../benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. The standard library has a separate comparison below because the safe corrections differed in two files.
 
 | Project | Ruby files | Findings before edits | Corrected with `-a` | Corrected with `-A` |
 | --- | ---: | ---: | ---: | ---: |
@@ -74,7 +89,7 @@ A fix can expose more findings on a subsequent pass, so the number corrected can
 
 ### Ruby 3.4.3 standard library
 
-The [current release comparison](../benchmarks/results/2026-12-30-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies.
+The [earlier correction comparison](../benchmarks/results/2026-12-30-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies. These results predate the stricter safe fixes in 0.5.2.
 
 | Mode | RuboCop corrections | Fuz corrections | Different files | RuboCop remaining | Fuz remaining |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -91,10 +106,11 @@ The 3,153 files in the first three projects and the standard library also matche
 
 ## Syntax, configuration and integrations
 
-The [parser results](../benchmarks/results/2026-12-30-syntax.json) collect the `summary` objects from the five syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
+The [0.5.2 parser results](../benchmarks/results/2026-12-30-fuz-0.5.2-syntax.json) include each comparison's summary, the names of mismatched inputs and the executable and input digests.
 
 - The [mutation matrix](../benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
 - [Syntax checks](../benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](../benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
+- The [operand matrix](../benchmarks/compatibility/operand_matrix.rb) combines commands, jumps, negation and assignments. All five command modes agreed with RuboCop on 479 valid and 907 invalid inputs. Full syntax diagnostics matched on 1,313 of 1,386 inputs. The remaining 73 differed in wording, location or follow-up errors. CI fails if validity changes, a scan is unsupported or a batch fails.
 - The [assignment matrix](../benchmarks/compatibility/assignment_matrix.rb) matched all 560 comparisons of 80 inputs on seven targets. It includes writes through call results, block receivers, signed literals, nested rest targets, low-precedence operators and interrupted edits. The native check also verifies that malformed inputs are marked incomplete.
 - The [version matrix](../benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Fuz reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
 - The CLI comparison matched 71 scenarios. Separate checks matched 61 commands, 64 file discovery cases, 108 configuration cases, 58 directive cases, 40 preview cases and 31 TODO scenarios.
@@ -148,13 +164,15 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 ```sh
 (
   export HERE="$PWD/benchmarks/duplicate_hash_key"
+  export FUZ_BIN="$PWD/fuz"
   . "$HERE/_env.sh"
   bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb
-  FUZ_BIN="$PWD/fuz" bundle exec ruby benchmarks/compatibility/match_safety.rb
+  bundle exec ruby benchmarks/compatibility/match_safety.rb
   bundle exec ruby benchmarks/compatibility/multibyte_matrix.rb
   bundle exec ruby benchmarks/compatibility/syntax_matrix.rb
   bundle exec ruby benchmarks/compatibility/edit_matrix.rb
   bundle exec ruby benchmarks/compatibility/assignment_matrix.rb
+  bundle exec ruby benchmarks/compatibility/operand_matrix.rb
   bundle exec ruby benchmarks/compatibility/mutation_matrix.rb
   bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended --guard
   bundle exec ruby benchmarks/compatibility/encoding_matrix.rb --guard

@@ -39,6 +39,14 @@ executable flags. The driver extracts regular `.rb` files into a temporary
 project. It ignores symlinks, configuration and dependencies from the archive.
 An unexpected source digest stops the run.
 
+To check a new binary against the recorded RuboCop results without timing
+either tool, reuse the downloaded archives.
+
+```sh
+FUZ_BIN="$PWD/fuz" FUZ_REPOSITORY_ARCHIVES="$work/archives" \
+  ruby benchmarks/compatibility/repository_report_test.rb
+```
+
 The [driver](compatibility/repository_bench.rb) launches both commands
 directly, without Bundler or a server. It compares the default core rules,
 then repeats with `--lint` on both sides. The library control uses defaults
@@ -333,7 +341,7 @@ The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy a
 ./benchmarks/compatibility/corpus --stdlib --only Lint/UselessAssignment,Lint/UselessTimes --autocorrect
 ```
 
-A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../docs/engineering/review.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../docs/compatibility.md#project-comparisons).
+A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../docs/engineering/review.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../docs/compatibility.md#earlier-correction-comparisons).
 
 ## Single-rule benchmark
 
