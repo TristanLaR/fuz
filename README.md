@@ -261,6 +261,28 @@ extraction. The resulting archive and SHA-256 file stay in `dist/` unless
 you provide a different output directory. Ruby is only used for packaging
 and testing. This command neither publishes the build nor notarizes it.
 
+### Gem distribution plan
+
+**The private alpha uses the archives above.** The proposed gem name is
+`fuz`. It hasn't been registered. The existing
+[`sweep` gem](https://rubygems.org/gems/sweep) is an unrelated UI testing tool.
+
+For teams that want to pin Sweep in a lockfile, a platform-specific gem can
+carry the native executable at `libexec/sweep`. The
+[RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
+expects Ruby scripts, so the gem would leave that list empty. Bundler would
+handle installation with `gem "fuz", require: false`. After installation,
+CI could resolve the directory once and run the binary directly.
+
+```sh
+sweep_dir=$(bundle info fuz --path) || exit 1
+"$sweep_dir/libexec/sweep" check .
+```
+
+This also selects the pinned binary when another tool named `sweep` is on
+`PATH`. A local macOS arm64 packaging experiment preserved both the binary's
+bytes and its executable mode. A public gem would still need its own release.
+
 ## Benchmarks
 
 On the 1,010-file benchmark with 613 core rules enabled, a warm check took
