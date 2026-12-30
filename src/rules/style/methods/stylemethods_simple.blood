@@ -637,10 +637,139 @@ priv fn stylemethods_operator_names() -> Vec<str> {
     v
 }
 
+// Binary operators from loosest to tightest, or zero for other text.
+priv fn stylemethods_operator_level(op: str) -> u64 {
+    match op {
+        "<=>" | "==" | "===" | "!=" | "=~" | "!~" => 1,
+        "<" | "<=" | ">" | ">=" => 2,
+        "|" | "^" => 3,
+        "&" => 4,
+        "<<" | ">>" => 5,
+        "+" | "-" => 6,
+        "*" | "/" | "%" => 7,
+        "**" => 8,
+        _ => 0,
+    }
+}
+
+// Names, numbers and paths such as `@a`, `B::C` or `d.e`.
+priv fn stylemethods_plain_operand(text: str) -> bool {
+    if text.is_empty() || text.contains("..") { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !stylemethods_ident_continue(b) && b != '@' && b != '$' && b != ':' && b != '.' { return false }
+        i += 1
+    }
+    true
+}
+
+// Whether an argument keeps its meaning directly after an operator of this
+// level. Anything unrecognized needs parentheses.
+priv fn stylemethods_infix_argument(ctx: RuleContext, arg: fuz.mainspring.Span, level: u64) -> bool {
+    if stylemethods_plain_operand(ctx.text(arg)) { return true }
+    let first = ctx.syntax.token_at(arg.start)
+    if first < ctx.syntax.tokens.len() && ctx.syntax.tokens[first].span == arg { return true }
+    for site in ctx.syntax.collections {
+        if site.span == arg { return true }
+    }
+    for site in ctx.syntax.groupings {
+        if site.span == arg { return true }
+    }
+    for op in ctx.syntax.operators {
+        if op.span != arg { continue }
+        if op.argument is .Some(_) { return stylemethods_operator_level(ctx.text(op.operator)) > level }
+        return ctx.text(op.operator) != "not" && stylemethods_plain_operand(ctx.text(op.receiver))
+    }
+    for call in ctx.syntax.calls {
+        if call.span == arg { return call.kind is .Index || call.parenthesized || call.arguments.is_empty() }
+    }
+    false
+}
+
+// Whether the code around a call binds tighter than an infix operator.
+priv fn stylemethods_tight_operand(ctx: RuleContext, whole: fuz.mainspring.Span) -> bool {
+    for op in ctx.syntax.operators {
+        if op.receiver != whole && op.argument != .Some(whole) { continue }
+        let text = ctx.text(op.operator)
+        if text == "!" || text == "~" || stylemethods_operator_level(text) > 0 { return true }
+    }
+    for call in ctx.syntax.calls {
+        if call.receiver == .Some(whole) { return true }
+        // `a.* b.+(c)` can lose both dots in the same pass.
+        if !call.parenthesized && call.arguments.len() == 1 && call.arguments[0] == whole &&
+            stylemethods_operator_level(ctx.selector(call)) > 0 { return true }
+    }
+    false
+}
+
+// The finding for a dotted operator, with an edit only when infix syntax can
+// express the same call.
+priv fn stylemethods_infix_change(
+    ctx: RuleContext, dot: fuz.mainspring.Span, op: fuz.mainspring.Span,
+    trailing: Option<fuz.mainspring.Span>, scoped: bool
+) -> Diagnostic {
+    let code = "Style/OperatorMethodCall"
+    let msg = "Redundant dot detected."
+    let source = ctx.source
+    let finding = Diagnostic.new(code, msg, dot.start, dot.end)
+    let site = for i in 0..ctx.syntax.calls.len() {
+        if ctx.syntax.calls[i].selector == op { break i }
+    } else { std.u64.MAX }
+    if site == std.u64.MAX { return finding }
+    let call = ctx.syntax.calls[site]
+    let .Some(receiver) = call.receiver else { return finding }
+    // Keywords and command calls have no unparenthesized operand form.
+    if call.arguments.len() != 1 || call.implicit_hash is .Some(_) { return finding }
+    for other in ctx.syntax.calls {
+        if other.span == receiver && !other.parenthesized && !other.arguments.is_empty() &&
+            !(other.kind is .Index) { return finding }
+    }
+    if stylemethods_comments_in(source, ctx.syntax.comments, receiver.end, op.end) { return finding }
+    let operator = ctx.text(op)
+    let level = stylemethods_operator_level(operator)
+    let arg = call.arguments[0]
+    // The sign of `-2.+(3)` belongs to the number, but `-2 ** 3` negates the power.
+    let start = receiver.start
+    if operator == "**" && (ctx.text(receiver).starts_with("-") || ctx.text(receiver).starts_with("+")) {
+        return finding
+    }
+    if std.text.is_ascii_digit(source.byte(start)) {
+        if operator == "**" && start > 0 && (source.byte(start - 1) == 45 || source.byte(start - 1) == 43) {
+            return finding
+        }
+        for prefix in ctx.syntax.operators {
+            let sign = ctx.text(prefix.operator)
+            if prefix.argument is .None && prefix.operator.end == start && (sign == "-" || sign == "+") {
+                start = prefix.operator.start
+            }
+        }
+    }
+    let tight = scoped || stylemethods_tight_operand(ctx, fuz.mainspring.Span { start, end: call.span.end })
+    let plain = stylemethods_infix_argument(ctx, arg, level)
+    if tight || (!plain && !call.parenthesized) {
+        // Rebuild the call, unless a comment or heredoc body lies inside it.
+        if stylemethods_comments_in(source, ctx.syntax.comments, start, call.span.end) { return finding }
+        for heredoc in ctx.syntax.heredocs {
+            if heredoc.body.start < call.span.end && start < heredoc.body.end { return finding }
+        }
+        let argument = if plain { ctx.text(arg).to_owned() } else { "(${ctx.text(arg)})" }
+        let infix = "${source[start..receiver.end]} ${operator} ${argument}"
+        let replacement = if tight { "(${infix})" } else { infix }
+        return Diagnostic.edit(code, msg, dot.start, dot.end, start, call.span.end, replacement)
+    }
+    let replacement = " ${operator}"
+    if op.end < source.len() && !stylemethods_is_space_byte(source.byte(op.end)) { replacement.push(" ") }
+    // An operator on its own line would start another statement.
+    let from = if source[receiver.end..dot.start].contains("\n") { receiver.end } else { dot.start }
+    let edits: Vec<(u64, u64, str)> = [(from, op.end, replacement)]
+    if trailing is .Some(comma) { edits.push((comma.start, comma.end, "")) }
+    stylemethods_replace_all_edits(source, edits, dot.start, dot.end, code, msg, true)
+}
+
 priv fn check_stylemethods_operator_method_call(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
     let code = "Style/OperatorMethodCall"
     if !ctx.enabled(code) { return }
-    let source = ctx.source
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
     let ops = stylemethods_operator_names()
@@ -728,37 +857,11 @@ priv fn check_stylemethods_operator_method_call(ctx: RuleContext, scan: StyleMet
             }
         }
         if arg_count != 1 || invalid { i += 1; continue }
-        let dot_start = tokens[sig[i]].span.start
-        let dot_end = tokens[sig[i]].span.end
-        let sel_end = op_tok.span.end
-        let repl = ""
-        repl.push(" ")
-        repl.push(op_tok.text)
-        let after_pos = sel_end
-        let has_space_after = after_pos < source.len() && stylemethods_is_space_byte(source.byte(after_pos))
-        if !has_space_after { repl.push(" ") }
-        let edits: Vec<(u64, u64, str)> = [(dot_start, sel_end, repl)]
-        if trailing_comma < sig.len() {
-            let comma = tokens[sig[trailing_comma]]
-            edits.push((comma.span.start, comma.span.end, ""))
-        }
-        if call_end > sel && call_end < sig.len() &&
-            ((i >= 2 && ops.contains(tokens[sig[i - 2]].text)) ||
-             (call_end + 1 < sig.len() && tokens[sig[call_end + 1]].text == ".")) {
-            if tokens[sig[sel + 1]].text == "(" && tokens[sig[call_end]].text == ")" && first_arg < call_end {
-                let last = if trailing_comma < sig.len() { trailing_comma - 1 } else { call_end - 1 }
-                let receiver = source[recv.span.start..recv.span.end]
-                let argument = source[tokens[sig[first_arg]].span.start..tokens[sig[last]].span.end]
-                out.push(Diagnostic.edit(code, "Redundant dot detected.", dot_start, dot_end,
-                    recv.span.start, tokens[sig[call_end]].span.end, "(${receiver} ${op_tok.text} ${argument})"))
-                i += 1
-                continue
-            }
-            edits.push((recv.span.start, recv.span.start, "("))
-            let finish = tokens[sig[call_end]].span.end
-            edits.push((finish, finish, ")"))
-        }
-        out.push(stylemethods_replace_all_edits(source, edits, dot_start, dot_end, code, "Redundant dot detected.", true))
+        let trailing: Option<fuz.mainspring.Span> = .None
+        if trailing_comma < sig.len() { trailing = .Some(tokens[sig[trailing_comma]].span) }
+        // `x.+(y)::Z` looks up a constant in the result of the call.
+        let scoped = call_end + 1 < sig.len() && tokens[sig[call_end + 1]].text == "::"
+        out.push(stylemethods_infix_change(ctx, tokens[sig[i]].span, op_tok.span, trailing, scoped))
         i += 1
     }
 }

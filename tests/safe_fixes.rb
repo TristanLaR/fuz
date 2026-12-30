@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Behavior tests of the variable corrections. Every snippet is authored here,
+# Behavior tests of safe corrections. Every snippet is authored here,
 # deterministic, and executed before and after `check --fix`.
 require "fileutils"
 require "json"
@@ -40,7 +40,8 @@ class FuzSafeFixesTest < Minitest::Test
 
   def execute(source)
     out, err, status = Open3.capture3(RbConfig.ruby, "--disable=gems", "-W0", "-", chdir: @dir, stdin_data: source)
-    status.success? ? out : "#{out}#{err.lines.first}"
+    assert status.success?, "Ruby failed on:\n#{source}\n#{err}"
+    out
   end
 
   # Behavior is compared before text, so a failure shows the damage first.
@@ -510,5 +511,160 @@ class FuzSafeFixesTest < Minitest::Test
       end
       p f
     RUBY
+  end
+
+  def test_behavior_preserves_non_offenses
+    assert_untouched("Style/SelfAssignment", "z = 3\nz = z + 1, 2\np z\n")
+    assert_untouched("Style/RedundantBegin", "p [begin; 2; 3; end]\n")
+    assert_untouched("Layout/SpaceAfterNot", "x = true\np x.!\np false\n")
+  end
+
+  # Some of these edits can be made safe by grouping an expression. Others
+  # must be withheld. Either way the program must still run, produce the same
+  # output and reach a fixed point with both safe entry points.
+  def assert_preserves_behavior(cop, source)
+    File.write(@path, source)
+    original = execute(source)
+    refute_empty check(cop), "No diagnostic for #{cop} in #{source}"
+    check(cop, "--fix")
+    fixed = File.read(@path)
+    assert_equal original, execute(fixed), "#{cop} changed behavior:\n#{fixed}"
+    out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
+                                     "--only", cop, "sample.rb", chdir: @dir)
+    assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
+    assert_equal fixed, File.read(@path), "rubocop -a must reach the same fixed point"
+  end
+
+  {
+    positional_hash: ["Lint/RedundantSplatExpansion", <<~'RUBY'],
+      def f(*args, **kwargs)
+        p [args, kwargs]
+      end
+      f(*[a: 1])
+    RUBY
+    regex_escape: ["Style/RedundantRegexpCharacterClass", <<~'RUBY'],
+      p /(a)\1[1]/.match?("aa1")
+    RUBY
+    octal_boundary: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p "\1#{2}".bytes
+    RUBY
+    octal_two_edits: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p "\1#{nil}#{2}".bytes
+    RUBY
+    heredoc_indent: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p <<~A
+        #{"  foo"}
+      A
+    RUBY
+    heredoc_terminator: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p <<A
+      #{'A'}
+      text
+      A
+    RUBY
+    signed_power: ["Style/OperatorMethodCall", "p(-2.**(2))\n"],
+    operator_not: ["Style/OperatorMethodCall", "x = 3\np !x.==(3)\n"],
+    operator_argument: ["Style/OperatorMethodCall", "x = 3\ny = x.* 1 + 2\np y\n"],
+    implicit_block: ["Style/ExplicitBlockArgument", <<~'RUBY'],
+      def emit
+        [1].each { |v| yield v }
+      end
+      begin
+        p emit.class
+      rescue LocalJumpError
+        puts :no_block
+      end
+    RUBY
+    many_yields: ["Style/ExplicitBlockArgument", <<~'RUBY'],
+      def pairs
+        yield 1, 2
+      end
+      def emit
+        pairs { |v| yield v }
+      end
+      emit { |*items| p items }
+    RUBY
+    underscore_use: [ASSIGNMENT, "def f\n  _ = :keep\n  a, b = 1, 2\n  p [_, b]\nend\nf\n"],
+    exception_observes_assignment: ["Style/ParallelAssignment", <<~'RUBY'],
+      def sample
+        a = 1
+        a, b = 2, Integer("bad")
+        p [a, b]
+      rescue ArgumentError
+        p a
+      end
+      sample
+    RUBY
+    parallel_reader: ["Style/ParallelAssignment", "def x = @x\n@x = 1\n@x, b = 6, x\np b\n"],
+    block_local_separator: ["Style/Semicolon", "[1].each { |x; y| y = x; p y }\n"],
+    keyword_precedence: ["Style/TernaryParentheses", "a = b = true\np((a and b) ? 1 : 2)\n"],
+    list_result: ["Style/RedundantAssignment", "def sample\n  x = 1, 2\n  x\nend\np sample\n"],
+    return_splat: ["Style/RedundantAssignment", "def sample\n  x = *nil\n  x\nend\np sample\n"],
+    lambda_no_parameters: ["Style/Lambda", "p lambda { || 1 }.call\n"],
+    joined_heredocs: ["Layout/HeredocIndentation", <<~'RUBY'],
+      p <<~A + <<~'B'
+        first
+      A
+        second
+      B
+    RUBY
+    rescue_names: ["Naming/RescuedExceptionsVariableName", <<~'RUBY'],
+      def sample
+        a = begin
+          raise 'first'
+        rescue => ex
+          ex.message
+        end
+        b = begin
+          raise 'second'
+        rescue => ex
+          ex.message
+        end
+        p [a, b]
+      end
+      sample
+    RUBY
+    rescue_instance: ["Naming/RescuedExceptionsVariableName", "begin\n  raise 'failure'\nrescue => @err\n  p @err.message\nend\n"],
+    lhs_dependency: ["Style/ParallelAssignment", "i = 0\nx = []\ni, x[i] = 1, 9\np [i, x]\n"],
+    interpolated_dependency: ["Style/ParallelAssignment", <<~'RUBY'],
+      a = 1
+      a, c = 5, "#{a}"
+      p [a, c]
+    RUBY
+    assignment_value: ["Style/ParallelAssignment", "def sample\n  a, b = 1, 2\nend\np sample\n"],
+    renamed_index: [ASSIGNMENT, "def sample\n  k = :a\n  h = {}\n  k, h[k] = 1, 2\n  h\nend\np sample\n"],
+    rescue_command: ["Style/RescueModifier", "p Integer('x'), 2 rescue p :caught\n"],
+    rescue_ternary: ["Style/RescueModifier", "p true ? Integer('x') : 2 rescue p :caught\n"],
+    removed_local: ["Lint/LiteralAsCondition", "a = 1 if false\np a\n"],
+    branch_value: ["Lint/LiteralAsCondition", "x = if true\n  p :first\n  :second\nend\np x\n"],
+    evaluated_condition: ["Lint/LiteralAsCondition", "[p(1)] && p(2)\n"],
+    ternary_guard: ["Style/SoleNestedConditional", "a = b = true\nc = d = false\nif a ? b : c\n  p :wrong if d\nend\n"],
+    operator_order: ["Style/OperatorMethodCall", "x = 3\np x.+(1) * 2\n"],
+    block_arity: ["Style/ExplicitBlockArgument", "def sample\n  [1].each { yield }\nend\nsample { |v| p v }\n"],
+    block_destructure: ["Style/ExplicitBlockArgument", <<~'RUBY'],
+      def sample
+        { a: 1 }.each { |k, v| yield k, v }
+      end
+      sample { |*args| p args }
+    RUBY
+    numbered_parameter: ["Style/EachForSimpleLoop", "(1..3).each { p _1 }\n"],
+    loop_return: ["Style/EachForSimpleLoop", "def sample\n  (1..3).each { p :x }\nend\np sample\n"],
+    implicit_local: ["Style/RedundantSelf", "def v = :method\n/(?<v>.)/ =~ 'a'\np self.v\n"],
+    toplevel_accessor: ["Style/TrivialAccessors", "def v = @v\n@v = 3\np v\n"],
+    return_value: ["Lint/TopLevelReturnWithArgument", "return (p 6)\n"],
+    literal_array: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p "values: #{[1,2]}"
+    RUBY
+    literal_rational: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p "rational: #{1r}"
+    RUBY
+    literal_regex: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p /a#{'\.'}b/.match?('acb')
+    RUBY
+    regexp_assertion: ["Style/RedundantRegexpCharacterClass", "p /[\\A]/.match?('x')\n"],
+    splat_assignment: ["Lint/RedundantSplatExpansion", "a, b = *[1], 2\np [a, b]\n"],
+    grouped_assignment: ["Style/RedundantCondition", "a = nil\nx = if a then a else b, c = 1, 2 end\np x\n"]
+  }.each do |name, (cop, source)|
+    define_method("test_behavior_#{name}") { assert_preserves_behavior(cop, source) }
   end
 end

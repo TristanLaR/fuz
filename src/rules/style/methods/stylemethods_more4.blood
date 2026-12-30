@@ -899,6 +899,86 @@ priv fn stylemethods_method_around(
     .None
 }
 
+// How passing the method's block compares with yielding from a literal one.
+@derive(Copy, Eq)
+priv enum StyleMethodsBlockPass { Same, Differs, Broken }
+
+priv fn stylemethods_block_pass(ctx: RuleContext, call: fuz.mainspring.CallSite, count: u64) -> StyleMethodsBlockPass {
+    let name = ctx.selector(call)
+    let receiver = ctx.receiver(call)
+    // These run a passed block with another self, or as a method or class body.
+    if stylemethods_in_list(["instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
+                             "module_exec", "define_method", "define_singleton_method"], name) { return .Broken }
+    // `lambda(&block)` does not create a lambda and raises from Ruby 3.3.
+    if name == "lambda" && call.receiver is .None { return .Broken }
+    if name == "new" && stylemethods_in_list(["Class", "Module", "Struct", "::Class", "::Module", "::Struct"], receiver) {
+        return .Broken
+    }
+    if name == "define" && (receiver == "Data" || receiver == "::Data") { return .Broken }
+    if name == "proc" && call.receiver is .None { return .Differs }
+    // A passed block receives everything the call yields. The literal block
+    // can drop values or, as in `hash.each { |k, v| }`, split a single one.
+    let pairs = stylemethods_in_list(["each_with_index", "with_index", "each_with_object", "with_object",
+                                      "inject", "reduce", "sort", "sort!", "max", "min"], name)
+    let same = match count {
+        0 => name == "synchronize" || (name == "loop" && call.receiver is .None),
+        1 => stylemethods_in_list(["each", "each_key", "each_value", "each_index", "times", "upto", "downto"], name),
+        2 => pairs,
+        _ => false,
+    }
+    // Passing &nil removes the block entirely. Enumerable calls can then
+    // return an Enumerator instead of raising LocalJumpError on yield.
+    if !same { return .Differs }
+    for condition in ctx.syntax.conditions {
+        if condition.modified is .Some(body) && body.start <= call.span.start && body.end >= call.span.end &&
+            ctx.text(condition.keyword) == "if" && ctx.text(condition.predicate) == "block_given?" {
+            return .Same
+        }
+    }
+    .Differs
+}
+
+// Whether a new block parameter would capture an existing use of its name.
+priv fn stylemethods_block_name_taken(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, name: str) -> bool {
+    // Nested parameters and assignments also make the name unavailable.
+    for local in syntax.locals {
+        if local.name == name && method.start <= local.declaration.start && local.declaration.start < method.end &&
+            !(local.kind is .Pattern | .Implicit | .Captured) { return true }
+    }
+    // A bare name without a local calls a method.
+    for call in syntax.calls {
+        if call.kind is .Bare && call.local is .None && call.receiver is .None && !call.parenthesized &&
+            call.arguments.is_empty() && method.start <= call.span.start && call.span.end <= method.end {
+            let token = syntax.token_at(call.selector.start)
+            if token < syntax.tokens.len() && syntax.tokens[token].text == name { return true }
+        }
+    }
+    for usage in syntax.embedded_names {
+        if usage.name == name && method.start <= usage.at && usage.at < method.end { return true }
+    }
+    false
+}
+
+// Whether a named block parameter still holds the method's block at each use.
+priv fn stylemethods_block_name_stable(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, name: str) -> bool {
+    let bindings: u64 = 0
+    for local in syntax.locals {
+        if local.name != name || local.declaration.start < method.start || local.declaration.start >= method.end { continue }
+        if !local.writes.is_empty() { return false }
+        bindings += 1
+    }
+    bindings <= 1
+}
+
+// Whether a call is in the body of a block or lambda, other than its own block.
+priv fn stylemethods_nested_in_block(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, span: fuz.mainspring.Span) -> bool {
+    for scope in syntax.scopes {
+        if (scope.kind is .Block | .Lambda) && method.start <= scope.span.start && scope.span.start < span.start &&
+            span.end <= scope.span.end { return true }
+    }
+    false
+}
+
 priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
     let code = "Style/ExplicitBlockArgument"
     if !ctx.enabled(code) { return }
@@ -969,24 +1049,23 @@ priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: Style
             }
         }
         if has_forward { continue }
-        let block_name = if has_blockarg && !existing_block_name.is_empty() {
-            existing_block_name
-        } else { "block" }
-        if !has_blockarg {
-            // Nested parameters and assignments also make the name unavailable.
-            let taken = false
-            for local in ctx.syntax.locals {
-                if local.name == block_name && method.start <= local.declaration.start &&
-                    local.declaration.start < method.end &&
-                    !(local.kind is .Pattern | .Implicit | .Captured) { taken = true }
-            }
-            if taken {
-                out.push(Diagnostic.new(code, msg, block_start, block_end))
-                continue
-            }
+        let command = !call.parenthesized && !call.arguments.is_empty() && !(call.kind is .Index)
+        // `def run(&)` can only pass its block on as `&`.
+        let block_name = if has_blockarg { existing_block_name } else { "block" }
+        let anonymous_allowed = ctx.syntax.version.at_least(3, 4) ||
+            !stylemethods_nested_in_block(ctx.syntax, method, call.span)
+        let correctable = if !has_blockarg {
+            !stylemethods_block_name_taken(ctx.syntax, method, block_name)
+        } else if block_name.is_empty() {
+            // Without parentheses a trailing `&` continues on the next line.
+            anonymous_allowed && !command
+        } else { stylemethods_block_name_stable(ctx.syntax, method, block_name) }
+        let pass = stylemethods_block_pass(ctx, call, block_params.len())
+        if !correctable || pass == .Broken {
+            out.push(Diagnostic.new(code, msg, block_start, block_end))
+            continue
         }
         let edits: Vec<(u64, u64, str)> = []
-        let command = !call.parenthesized && !call.arguments.is_empty() && !(call.kind is .Index)
         if command {
             let arg = call.arguments[call.arguments.len() - 1]
             for inner in ctx.syntax.calls {
@@ -1028,6 +1107,10 @@ priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: Style
             for param in def_params {
                 if param.kind == .BlockArg || source[param.start..param.end] == "**nil" { continue }
                 if param.kind == .Destructure { can_forward = false; break }
+                if param.name.is_empty() && !(ctx.syntax.version.at_least(3, 2) && anonymous_allowed) {
+                    can_forward = false
+                    break
+                }
                 if param.kind == .RestArg { forwarded.push("*") }
                 if param.kind == .KwRestArg { forwarded.push("**") }
                 if param.kind == .KwArg || param.kind == .KwOptArg { forwarded.push("${param.name}: ") }
@@ -1062,7 +1145,7 @@ priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: Style
         if block_end > send_end {
             edits.push((send_end, block_end, ""))
         }
-        let change = stylemethods_replace_all_edits(source, edits, block_start, block_end, code, msg, true)
+        let change = stylemethods_replace_all_edits(source, edits, block_start, block_end, code, msg, pass == .Same)
         // Each proposal must also work when earlier calls were suppressed.
         // All yielding calls in this method need the same signature change.
         if !has_blockarg && !change.parts.is_empty() && change.parts[0].end <= block_start {
@@ -1097,23 +1180,85 @@ priv fn stylemethods_forward_edit(
     Diagnostic.fix(code, msg, start, end, replacement)
 }
 
-// Anonymous block forwarding requires parentheses around the entire command
-// argument list, including any leading ordinary arguments.
+// Forwarded arguments at the end of an unparenthesized list require parentheses
+// around the entire list, including any leading ordinary arguments.
+priv fn stylemethods_forward_wrap(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
+    msg: str, start: u64, end: u64, first_arg: u64, replacement: str
+) -> Option<Diagnostic> {
+    let first = stylemethods_sig_of_byte(scan, tokens, first_arg)
+    if first == 0 || first >= scan.sig.len() { return .None }
+    let prev = tokens[scan.sig[first - 1]]
+    if prev.span.end >= first_arg || prev.text == "(" || prev.text == "[" { return .None }
+    .Some(Diagnostic.edit("Style/ArgumentsForwarding", msg, start, end,
+        prev.span.end, end, "(${source[first_arg..start]}${replacement})"))
+}
+
 priv fn stylemethods_forward_block(
     source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
     msg: str, start: u64, end: u64, first_arg: u64
 ) -> Diagnostic {
     if first_arg < start {
-        let first = stylemethods_sig_of_byte(scan, tokens, first_arg)
-        if first > 0 && first < scan.sig.len() {
-            let prev = tokens[scan.sig[first - 1]]
-            if prev.span.end < first_arg && prev.text != "(" {
-                return Diagnostic.edit("Style/ArgumentsForwarding", msg, start, end,
-                    prev.span.end, end, "(${source[first_arg..start]}&)")
-            }
-        }
+        if stylemethods_forward_wrap(source, tokens, scan, msg, start, end, first_arg, "&") is .Some(d) { return d }
     }
     stylemethods_forward_edit(source, tokens, scan, msg, start, end, "&")
+}
+
+priv fn stylemethods_forward_all(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, start: u64, end: u64, first_arg: u64
+) -> Diagnostic {
+    let msg = "Use shorthand syntax `...` for arguments forwarding."
+    stylemethods_forward_wrap(source, tokens, scan, msg, start, end, first_arg, "...")
+        ?? Diagnostic.fix("Style/ArgumentsForwarding", msg, start, end, "...")
+}
+
+// A call that forwards at least one parameter of its method.
+@derive(Copy)
+priv struct StyleMethodsForward {
+    span: fuz.mainspring.Span
+    rest: Option<fuz.mainspring.Span> = .None
+    kwrest: Option<fuz.mainspring.Span> = .None
+    block: Option<fuz.mainspring.Span> = .None
+    first_arg: u64
+    last_end: u64
+    parenthesized: bool = false
+    // Start of the last anonymous `*`.
+    star: Option<u64> = .None
+    // `...` can replace the forwarded arguments.
+    all: bool = false
+    // The call passes on an anonymous `*, **, &` as a whole.
+    anonymous: bool = false
+}
+
+// Blocks and lambdas around a call, including the block of the call itself
+// and blocks attached to a call further along the same chain.
+priv fn stylemethods_inside_block(syntax: fuz.mainspring.RubySyntax, span: fuz.mainspring.Span) -> bool {
+    for call in syntax.calls {
+        if call.block is .Some(block) {
+            if call.span.start <= span.start && span.end <= block.end { return true }
+        }
+    }
+    for scope in syntax.scopes {
+        if scope.kind is .Lambda && scope.span.start <= span.start && span.end <= scope.span.end { return true }
+    }
+    false
+}
+
+// `...` can replace a splat only when nothing but keywords or a block follows.
+priv fn stylemethods_no_post_splat(ctx: RuleContext, call: fuz.mainspring.CallSite, rest: Option<fuz.mainspring.Span>) -> bool {
+    let .Some(splat) = rest else { return true }
+    for a in call.arguments {
+        if a.start < splat.end { continue }
+        if ctx.source.byte(a.start) == '&' { return true }
+        if call.implicit_hash is .Some(id) {
+            if ctx.syntax.implicit_hashes[id].span.start <= a.start { return true }
+        }
+        for site in ctx.syntax.collections {
+            if site.hash && site.span == a { return true }
+        }
+        return false
+    }
+    true
 }
 
 priv fn stylemethods_push_once(
@@ -1136,7 +1281,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
     let block_names = stylemethods_list_option(ctx, code, "RedundantBlockArgumentNames", block_names_fallback)
     let use_anonymous = ctx.flag(code, "UseAnonymousForwarding", true)
     let allow_only_rest = ctx.flag(code, "AllowOnlyRestArgument", true)
-    let msg_all = "Use shorthand syntax `...` for arguments forwarding."
+    let version = ctx.syntax.version
     let msg_args = "Use anonymous positional arguments forwarding (`*`)."
     let msg_kwargs = "Use anonymous keyword arguments forwarding (`**`)."
     let msg_block = "Use anonymous block arguments forwarding (`&`)."
@@ -1210,9 +1355,6 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             }
             j += 1
         }
-        // Collect send classifications inside the method body.
-        // Each entry: (call_end_abs, forward_rest span Option, forward_kwrest Option, forward_block Option,
-        //              arg_count, last_arg_end, first_forward_start)
         let body_start_byte = tokens[sig[body_start]].span.start
         let body_end_byte = method.span.end
         // Interpolated expressions are separate from the outer string token.
@@ -1230,61 +1372,73 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                 if token.text == block_name { block_referenced = true }
             }
         }
-        // Per-send forwarding classification records.
-        let rec_start: Vec<u64> = []
-        let rec_first_arg: Vec<u64> = []
-        let rec_rest: Vec<(u64, u64)> = []
-        let rec_kw: Vec<(u64, u64)> = []
-        let rec_blk: Vec<(u64, u64)> = []
-        let rec_all: Vec<bool> = []
-        let rec_last: Vec<u64> = []
+        let params_have_default = false
+        let params_have_keyword = false
+        for p in params {
+            if p.kind == .OptArg { params_have_default = true }
+            if p.kind == .KwArg || p.kind == .KwOptArg { params_have_keyword = true }
+        }
+        let forwardable_count = (if has_rest { 1 } else { 0 })
+            + (if has_kwrest { 1 } else { 0 }) + (if has_block { 1 } else { 0 })
+        let params_anonymous = has_rest && has_kwrest && has_block && params_len >= 3 &&
+            rest_name.is_empty() && kwrest_name.is_empty() && block_name.is_empty() &&
+            params[params_len - 3].start == rest_start
+        let forwards: Vec<StyleMethodsForward> = []
+        // Another call passes on an anonymous `*` or `**` by itself.
+        let anonymous_elsewhere = false
         for call in ctx.syntax.calls {
             if call.arguments.is_empty() { continue }
             if call.span.start < body_start_byte || call.span.end > body_end_byte { continue }
-            let frest: (u64, u64) = (0, 0)
-            let fkw: (u64, u64) = (0, 0)
-            let fblk: (u64, u64) = (0, 0)
-            let has_frest = false
-            let has_fkw = false
-            let has_fblk = false
-            let extra_arg = call.block is .Some(_)
-            let last_arg_end: u64 = 0
+            let argc = call.arguments.len()
+            let fwd = StyleMethodsForward { span: call.span, first_arg: call.arguments[0].start,
+                last_end: call.arguments[argc - 1].end, parenthesized: call.parenthesized }
+            let anonymous_kwrest = false
             for a in call.arguments {
-                if a.end > last_arg_end { last_arg_end = a.end }
-                let text = source[a.start..a.end].trim().clone()
+                let text: view str = source[a.start..a.end]
                 if text.starts_with("**") {
-                    let name = text[2..].trim().clone()
-                    if has_kwrest && !kwrest_referenced && name == kwrest_name && !has_fkw {
-                        fkw = (a.start, a.end)
-                        has_fkw = true
-                    } else { extra_arg = true }
+                    let name = text[2..].trim()
+                    if name.is_empty() {
+                        anonymous_kwrest = true
+                    } else if has_kwrest && !kwrest_referenced && name == kwrest_name && fwd.kwrest is .None {
+                        fwd.kwrest = .Some(a)
+                    }
                 } else if text.starts_with("*") {
-                    let name = text[1..].trim().clone()
-                    if has_rest && !rest_referenced && name == rest_name && !has_frest {
-                        frest = (a.start, a.end)
-                        has_frest = true
-                    } else { extra_arg = true }
+                    let name = text[1..].trim()
+                    if name.is_empty() {
+                        fwd.star = .Some(a.start)
+                    } else if has_rest && !rest_referenced && name == rest_name && fwd.rest is .None {
+                        fwd.rest = .Some(a)
+                    }
                 } else if text.starts_with("&") {
-                    let name = text[1..].trim().clone()
-                    if has_block && !block_referenced && name == block_name && !has_fblk {
-                        fblk = (a.start, a.end)
-                        has_fblk = true
-                    } else { extra_arg = true }
-                } else if has_frest || has_fkw || has_fblk {
-                    extra_arg = true
+                    let name = text[1..].trim()
+                    if name.is_empty() || (has_block && !block_referenced && name == block_name) {
+                        fwd.block = .Some(a)
+                    }
                 }
             }
-            if !has_frest && !has_fkw && !has_fblk { continue }
-            // Classification :all or not.
-            let all = has_frest && has_fkw && !extra_arg && frest.0 < fkw.0 && (!has_fblk || fkw.0 < fblk.0)
-                && (if has_block { has_fblk } else { !allow_only_rest })
-            rec_start.push(call.span.start)
-            rec_first_arg.push(if call.parenthesized || has_frest || has_fkw { fblk.0 } else { call.arguments[0].start })
-            rec_last.push(last_arg_end)
-            rec_rest.push(frest)
-            rec_kw.push(fkw)
-            rec_blk.push(fblk)
-            rec_all.push(all)
+            if fwd.rest is .None && fwd.kwrest is .None && fwd.block is .None {
+                if fwd.star is .Some(_) || anonymous_kwrest { anonymous_elsewhere = true }
+                continue
+            }
+            // An implicit hash is one argument, however many pairs it has.
+            let entries: u64 = 1
+            if call.implicit_hash is .Some(id) { entries = ctx.syntax.implicit_hashes[id].entries }
+            let selector = ctx.selector(call)
+            fwd.anonymous = params_anonymous && argc >= 3 && entries == 1 && selector != "super" && selector != "yield" &&
+                fwd.star == .Some(call.arguments[argc - 3].start) && ctx.argument(call, argc - 2) == "**" &&
+                ctx.argument(call, argc - 1) == "&" && !stylemethods_inside_block(ctx.syntax, call.span)
+            let missing = (has_rest && !rest_name.is_empty() && fwd.rest is .None) ||
+                (has_kwrest && !kwrest_name.is_empty() && fwd.kwrest is .None)
+            fwd.all = fwd.anonymous || (!rest_referenced && !kwrest_referenced && !block_referenced &&
+                // `def foo(a = 1, ...)` is a syntax error up to Ruby 3.0.
+                (version.at_least(3, 1) || !params_have_default) &&
+                // Ruby 3.2 can forward a lone `*args` or `**kwargs` anonymously.
+                (!version.at_least(3, 2) || (fwd.rest is .Some(_) && fwd.kwrest is .Some(_))) &&
+                call.block is .None && (if has_block { fwd.block is .Some(_) } else { !allow_only_rest }) &&
+                !params_have_keyword && (fwd.kwrest is .None || entries == 1) &&
+                ((!missing && params_len == forwardable_count && argc - (entries - 1) == forwardable_count) ||
+                 (version.at_least(3, 0) && stylemethods_no_post_splat(ctx, call, fwd.rest))))
+            forwards.push(fwd)
         }
         if has_kwrest && !kwrest_name.is_empty() && !kwrest_referenced && use_anonymous {
             let pos = body_start
@@ -1296,68 +1450,73 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                     if begin > body_start && tokens[sig[begin]].text == "{" && stylemethods_in_list(["=", "<<"], tokens[sig[begin - 1]].text) {
                         let start = tokens[sig[pos]].span.start
                         let end = tokens[sig[pos + 1]].span.end
-                        rec_start.push(start)
-                        rec_first_arg.push(start)
-                        rec_last.push(end)
-                        rec_rest.push((0, 0))
-                        rec_kw.push((start, end))
-                        rec_blk.push((0, 0))
-                        rec_all.push(false)
+                        let span = fuz.mainspring.Span { start, end }
+                        forwards.push(StyleMethodsForward { span, kwrest: .Some(span), first_arg: start, last_end: end })
                     }
                 }
                 pos += 1
             }
         }
-        if rec_start.is_empty() { continue }
-        let all_are_all = true
-        for a in rec_all {
-            if !a { all_are_all = false }
+        if forwards.is_empty() { continue }
+        // Outer calls come first, as in the reference's tree order.
+        forwards.sort_by() { a, b =>
+            if a.span.start == b.span.start { b.span.end.cmp(a.span.end) } else { a.span.start.cmp(b.span.start) }
         }
-        let forwardable_count = (if has_rest { 1 } else { 0 })
-            + (if has_kwrest { 1 } else { 0 }) + (if has_block { 1 } else { 0 })
-        let mut_forward_all = all_are_all && (params_len == forwardable_count)
-        if forwardable_count == 3 && all_are_all && params_len >= 3 &&
-            params[params_len - 3].start == rest_start { mut_forward_all = true }
-        if mut_forward_all {
-            // Emit shorthand `...` offenses for each forwarding send and the definition.
-            let ri: u64 = 0
-            while ri < rec_start.len() {
-                let first_start = if rec_rest[ri].0 != 0 { rec_rest[ri].0 } else { rec_kw[ri].0 }
-                let last_end = rec_last[ri]
-                stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_all, first_start, last_end, "..."))
-                ri += 1
+        let forward_all = !anonymous_elsewhere
+        for fwd in forwards {
+            if !fwd.all { forward_all = false }
+        }
+        let block_first = if r.has_parens || has_rest || has_kwrest { block_start } else { params[0].start }
+        if forward_all {
+            let block_only = false
+            for fwd in forwards {
+                let start = fwd.star ?? fwd.last_end
+                if fwd.rest is .Some(rest) {
+                    start = rest.start
+                } else if fwd.kwrest is .Some(kwrest) {
+                    start = kwrest.start
+                } else if !fwd.anonymous {
+                    // A block alone never becomes `...`. Ruby 3.1 can forward it anonymously.
+                    block_only = true
+                    if fwd.block is .Some(block) {
+                        if version.at_least(3, 1) && !block_name.is_empty() && !stylemethods_inside_block(ctx.syntax, fwd.span) {
+                            let first = if fwd.parenthesized { block.start } else { fwd.first_arg }
+                            stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, block_first))
+                            stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block.start, block.end, first))
+                        }
+                    }
+                    break
+                }
+                stylemethods_push_once(mut reported, mut out, stylemethods_forward_all(source, tokens, scan, start, fwd.last_end, fwd.first_arg))
             }
-            // Definition argument range.
-            let first_def_start = if has_rest { rest_start } else { kwrest_start }
-            out.push(stylemethods_forward_edit(source, tokens, scan, msg_all, first_def_start, last_param_end, "..."))
-        } else if use_anonymous {
-            let emitted_rest = false
-            let emitted_kw = false
-            let emitted_blk = false
-            let ri: u64 = 0
-            while ri < rec_start.len() {
-                if rec_rest[ri].0 != 0 && !rest_name.is_empty() {
-                    if !emitted_rest {
-                        out.push(stylemethods_forward_edit(source, tokens, scan, msg_args, rest_start, rest_end, "*"))
-                        emitted_rest = true
-                    }
-                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rec_rest[ri].0, rec_rest[ri].1, "*"))
+            if !block_only {
+                let start = if has_rest { rest_start } else { kwrest_start }
+                stylemethods_push_once(mut reported, mut out, stylemethods_forward_all(source, tokens, scan, start, last_param_end, params[0].start))
+            }
+        } else if use_anonymous && version.at_least(3, 2) {
+            // Ruby 3.3.0 rejects anonymous arguments inside a block, so before
+            // 3.4 either every call can change or none does.
+            let correctable = true
+            if !version.at_least(3, 4) {
+                for fwd in forwards {
+                    if stylemethods_inside_block(ctx.syntax, fwd.span) { correctable = false; break }
                 }
-                if rec_kw[ri].0 != 0 && !kwrest_name.is_empty() {
-                    if !emitted_kw {
-                        out.push(stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest_start, kwrest_end, "**"))
-                        emitted_kw = true
-                    }
-                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, rec_kw[ri].0, rec_kw[ri].1, "**"))
+            }
+            if !correctable { continue }
+            for fwd in forwards {
+                if fwd.rest is .Some(rest) {
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rest_start, rest_end, "*"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rest.start, rest.end, "*"))
                 }
-                if rec_blk[ri].0 != 0 && !block_name.is_empty() {
-                    if !emitted_blk {
-                        out.push(stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, if r.has_parens || has_rest || has_kwrest { block_start } else { params[0].start }))
-                        emitted_blk = true
-                    }
-                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, rec_blk[ri].0, rec_blk[ri].1, rec_first_arg[ri]))
+                if fwd.kwrest is .Some(kwrest) {
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest_start, kwrest_end, "**"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest.start, kwrest.end, "**"))
                 }
-                ri += 1
+                if fwd.block is .Some(block) && !block_name.is_empty() {
+                    let first = if fwd.parenthesized || fwd.rest is .Some(_) || fwd.kwrest is .Some(_) { block.start } else { fwd.first_arg }
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, block_first))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block.start, block.end, first))
+                }
             }
         }
     }
