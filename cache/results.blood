@@ -180,25 +180,36 @@ priv fn cache_selected(plan: CachePlan, project: Project, registry: Registry, pa
     true
 }
 
-priv fn decode_record(path: str) -> Option<CacheRecord> needs { std.sys.Fs } {
+// Small cache limits address individual slots. Give them the same payload
+// and checksum handling as shards, while recognizing old single-file slots
+// for replacement and clean.
+priv fn decode_record(path: str) -> Option<CacheItem> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CACHE_PACK_LIMIT) ?? return .None
     let text = bytes.to_str() ?? return .None
+    if text.starts_with("[") {
+        let items = cache_parse_pack(text, true) ?? return .None
+        if items.len() != 1 { return .None }
+        return .Some(items.pop() ?? return .None)
+    }
     let record = std.json.decode<CacheRecord>(text) ?? return .None
     if record.version != "sweep-v1" || record.key.len() != 64 || record.route.len() != 64 ||
         std.json.encode(record) != text { return .None }
-    .Some(record)
-}
-
-priv fn cache_checksum(route: str, key: str, diagnostics: Vec<Diagnostic>) -> str {
-    cache_digest("$route:$key:${std.json.encode(diagnostics)}")
+    let body = std.json.encode(record.diagnostics)
+    if cache_item_sum(record.route, record.key, body) != record.checksum { return .None }
+    let address = CacheAddress { route: record.route, key: record.key, checksum: record.checksum }
+    .Some(CacheItem { address, body })
 }
 
 priv fn cached_diagnostics(move diagnostics: Vec<Diagnostic>, source: str) -> Option<Vec<Diagnostic>> {
     for d in diagnostics {
-        if d.corrected || d.edition != 0 || severity_rank(d.severity) == 0 ||
+        if d.corrected || d.annotated || d.proposed.is_some() || d.edition != 0 ||
+            d.report_extension > 0xffffffff || severity_rank(d.severity) == 0 ||
             !valid_offsets(source, d.start, d.end) { return .None }
         if d.edit is .Some(e) {
             if !valid_offsets(source, e.start, e.end) { return .None }
+        }
+        for part in d.parts {
+            if !valid_offsets(source, part.start, part.end) { return .None }
         }
     }
     .Some(move diagnostics)
@@ -219,7 +230,7 @@ priv fn cache_read(plan: CachePlan, target: Target, mode: str, engine: str,
         let index = shard.by_route.get(slot.route) ?? return .None
         let item = shard.items[index]
         if item.address.key != slot.key { return .None }
-        let diagnostics = std.json.decode<Vec<Diagnostic>>(item.body) ?? return .None
+        let diagnostics = cache_decode_body(item.body) ?? return .None
         return cached_diagnostics(move diagnostics, source)
     }
     let fields: Vec<str> = [plan.policy.clone(), target.file.clone(), target.absolute.clone()]
@@ -247,15 +258,14 @@ priv fn cache_read(plan: CachePlan, target: Target, mode: str, engine: str,
         }
         if !(stat.kind is .File) { continue }
         let record = decode_record(path) ?? continue
-        if record.route == slot.route {
+        if record.address.route == slot.route {
             slot.path = path
             slot.previous = .Some(stat)
-            if record.key != slot.key || cache_checksum(record.route, record.key, record.diagnostics) != record.checksum {
-                return .None
-            }
-            return cached_diagnostics(move record.diagnostics, source)
+            if record.address.key != slot.key { return .None }
+            let diagnostics = cache_decode_body(record.body) ?? return .None
+            return cached_diagnostics(move diagnostics, source)
         }
-        if slot.path.is_empty() && cache_checksum(record.route, record.key, record.diagnostics) == record.checksum {
+        if slot.path.is_empty() {
             slot.path = path
             slot.previous = .Some(stat)
         }
@@ -275,17 +285,14 @@ priv fn cache_unchanged(slot: ResultSlot) -> bool needs { std.sys.Fs } {
 priv fn cache_store(slot: ResultSlot, result: CheckedFile, packed: bool)
     -> Option<CacheItem> needs { std.sys.Fs } {
     if slot.key.is_empty() || is_incomplete(result) || result.updated.is_some() || !result.corrected.is_empty() { return .None }
-    if packed {
-        let body = std.json.encode(result.diagnostics)
-        if body.len() + 512 > CACHE_PACK_LIMIT { return .None }
-        let checksum = cache_item_sum(slot.route, slot.key, body)
-        let address = CacheAddress { route: slot.route.clone(), key: slot.key.clone(), checksum }
-        return .Some(CacheItem { address, body, fresh: true })
-    }
-    let checksum = cache_checksum(slot.route, slot.key, result.diagnostics)
-    let record = CacheRecord { version: "sweep-v1", route: slot.route.clone(), key: slot.key.clone(), checksum,
-                               diagnostics: result.diagnostics.clone() }
-    if !slot.path.is_empty() { cache_commit(slot, std.json.encode(record)) }
+    if !packed && slot.path.is_empty() { return .None }
+    let body = cache_encode_body(result.diagnostics) ?? return .None
+    if body.len() + 512 > CACHE_PACK_LIMIT { return .None }
+    let checksum = cache_item_sum(slot.route, slot.key, body)
+    let address = CacheAddress { route: slot.route.clone(), key: slot.key.clone(), checksum }
+    let item = CacheItem { address, body, fresh: true }
+    if packed { return .Some(move item) }
+    cache_commit(slot, cache_pack_text([item], 1))
     .None
 }
 
@@ -331,8 +338,7 @@ priv fn cache_clean(opts: CheckOptions) -> Outcome needs { std.sys.Fs } {
                 let pack = cache_load_pack(path, true) ?? continue
                 count = pack.len()
             } else {
-                let record = decode_record(path) ?? continue
-                if cache_checksum(record.route, record.key, record.diagnostics) != record.checksum { continue }
+                if decode_record(path).is_none() { continue }
             }
             // A concurrent replacement no longer belongs to the snapshot we checked.
             if !cache_unchanged(ResultSlot { path: path.clone(), previous: .Some(previous) }) { continue }

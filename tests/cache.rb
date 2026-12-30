@@ -276,6 +276,40 @@ class SweepCacheTest < Minitest::Test
     end
   end
 
+  def test_dense_file_fits_both_shared_packs_and_individual_slots
+    # Small source, but its diagnostics take well over 4 MiB uncompressed.
+    path = File.join(@dir, "dense.rb")
+    lines = Array.new(16_000, "a = 1  \n")
+    cmd = ["check", "--cache-root", @root, "--debug", "--format=rubocop",
+           "--only", "Layout/TrailingWhitespace", "dense.rb"]
+    # Compare with assert so a failure does not diff megabytes of JSON.
+    verify = lambda do |count|
+      File.write(path, lines.join)
+      expected = invoke(*cmd, "--no-cache").first(2)
+      report = JSON.parse(expected.last)
+      assert_equal 1, expected.first
+      assert_equal count, report.dig("summary", "offense_count")
+      assert report.fetch("files").first.fetch("offenses").all? { |offense| offense.dig("correction", "edits")&.any? },
+             "every offense must carry its edits"
+      %w[miss hit].each do |event|
+        status, out, log = invoke(*cmd)
+        assert_equal "Cache #{event}: dense.rb\n", log
+        assert expected == [status, out], "cache #{event} must match the uncached report"
+      end
+    end
+
+    [CONFIG, CONFIG.sub("AllCops:\n", "AllCops:\n  MaxFilesInCache: 8\n")].each do |config|
+      File.write(@config, config)
+      lines[lines.size / 2] = lines.first
+      verify.call(lines.size)
+      # Keep the size identical so only the content can invalidate the result.
+      lines[lines.size / 2] = "a = 123\n"
+      verify.call(lines.size - 1)
+      assert_includes invoke("clean", "--cache-root", @root)[1], "Removed 1 cached result"
+      assert_empty Dir.glob(File.join(@root, "**", "results-*.json"))
+    end
+  end
+
   def test_check_cannot_overwrite_an_explicit_cache_file_input
     [8, 20_000].product(%w[--no-parallel --parallel]).each do |limit, flag|
       File.write(@config, CONFIG.sub("AllCops:\n", "AllCops:\n  MaxFilesInCache: #{limit}\n"))

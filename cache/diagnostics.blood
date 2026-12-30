@@ -1,0 +1,161 @@
+namespace sweep
+
+// A file can repeat the same finding thousands of times. Keep the pack
+// envelope and its checksums unchanged, but store repeated strings once per
+// file. The old array representation is still read and used for small lists.
+@derive(std.Json)
+priv struct CacheTable {
+    format: str
+    strings: Vec<str>
+    rows: Vec<u64>
+    edits: Vec<u64>
+}
+
+priv const CACHE_TABLE_MIN_ROWS: u64 = 32
+priv const CACHE_ROW_WIDTH: u64 = 11
+priv const CACHE_EDIT_WIDTH: u64 = 6
+priv const CACHE_MAX_ROWS: u64 = 65536
+priv const CACHE_MAX_EDITS: u64 = 131072
+// Bound expansion independently of the size on disk. A short dictionary
+// reference must not be able to duplicate an arbitrary string without limit.
+priv const CACHE_TEXT_BUDGET: u64 = 16777216
+
+priv struct CacheDictionary {
+    keys: Map<str, u64> = Map.new()
+    strings: Vec<str> = []
+    remaining: u64 = CACHE_TEXT_BUDGET
+}
+
+// Zero denotes an absent optional string. Empty strings have real indices.
+priv fn cache_intern(mut dict: CacheDictionary, value: str) -> Option<u64> {
+    if value.len() > dict.remaining { return .None }
+    dict.remaining -= value.len()
+    if dict.keys.lookup(value) is .Some(index) { return .Some(index) }
+    dict.strings.push(value.clone())
+    let index = dict.strings.len()
+    dict.keys.insert(value.clone(), index)
+    .Some(index)
+}
+
+priv fn cache_append_edit(mut edits: Vec<u64>, mut dict: CacheDictionary, edit: Edit) -> bool {
+    if edits.len() / CACHE_EDIT_WIDTH >= CACHE_MAX_EDITS { return false }
+    let flags: u64 = 0
+    if edit.safe { flags |= 1 }
+    if edit.prepend { flags |= 2 }
+    if edit.shared { flags |= 4 }
+    edits.push(edit.start)
+    edits.push(edit.end)
+    edits.push(cache_intern(mut dict, edit.replacement) ?? return false)
+    edits.push(flags)
+    edits.push(edit.before)
+    edits.push(edit.after)
+    true
+}
+
+priv fn cache_encode_body(diagnostics: Vec<Diagnostic>) -> Option<str> {
+    if diagnostics.len() < CACHE_TABLE_MIN_ROWS { return .Some(std.json.encode(diagnostics)) }
+    if diagnostics.len() > CACHE_MAX_ROWS { return .None }
+    let dict = CacheDictionary {}
+    let rows = Vec.with_capacity<u64>(diagnostics.len() * CACHE_ROW_WIDTH)
+    let edits: Vec<u64> = []
+    for d in diagnostics {
+        // Corrective passes never populate the result cache.
+        if d.corrected || d.annotated || d.proposed.is_some() || d.edition != 0 { return .None }
+        let flags: u64 = 0
+        if d.edit.is_some() { flags |= 1 }
+        if d.suppressed { flags |= 2 }
+        if d.batch_only { flags |= 4 }
+        if d.make_executable { flags |= 8 }
+        rows.push(d.start)
+        rows.push(d.end)
+        rows.push(cache_intern(mut dict, d.code) ?? return .None)
+        rows.push(cache_intern(mut dict, d.message) ?? return .None)
+        rows.push(cache_intern(mut dict, d.severity) ?? return .None)
+        rows.push(flags)
+        rows.push(d.insertion_anchor_length)
+        rows.push(d.append_anchor_length)
+        rows.push(d.report_extension)
+        let justification: u64 = 0
+        if d.justification is .Some(text) { justification = cache_intern(mut dict, text) ?? return .None }
+        rows.push(justification)
+        rows.push(d.parts.len())
+        // Each finding owns a contiguous run: its optional replacement,
+        // followed by the ordered edits displayed in RuboCop reports.
+        if d.edit is .Some(e) {
+            if !cache_append_edit(mut edits, mut dict, e) { return .None }
+        }
+        for part in d.parts {
+            if !cache_append_edit(mut edits, mut dict, part) { return .None }
+        }
+    }
+    let table = CacheTable { format: "findings-v1", strings: dict.strings, rows, edits }
+    .Some(std.json.encode(table))
+}
+
+priv fn cache_string(strings: [str], index: u64, mut remaining: u64) -> Option<str> {
+    if index == 0 || index > strings.len() { return .None }
+    let value = strings[index - 1]
+    if value.len() > remaining { return .None }
+    remaining -= value.len()
+    .Some(value.clone())
+}
+
+priv fn cache_take_edit(table: CacheTable, mut next: u64, mut remaining: u64) -> Option<Edit> {
+    let i = next
+    if i + CACHE_EDIT_WIDTH > table.edits.len() { return .None }
+    let flags = table.edits[i + 3]
+    if flags > 7 { return .None }
+    let replacement = cache_string(table.strings, table.edits[i + 2], mut remaining) ?? return .None
+    next += CACHE_EDIT_WIDTH
+    .Some(Edit {
+        start: table.edits[i], end: table.edits[i + 1], replacement,
+        safe: (flags & 1) != 0, prepend: (flags & 2) != 0, shared: (flags & 4) != 0,
+        before: table.edits[i + 4], after: table.edits[i + 5],
+    })
+}
+
+priv fn cache_expand_table(table: CacheTable) -> Option<Vec<Diagnostic>> {
+    if table.format != "findings-v1" || table.rows.len() < CACHE_TABLE_MIN_ROWS * CACHE_ROW_WIDTH ||
+        table.rows.len() % CACHE_ROW_WIDTH != 0 ||
+        table.edits.len() % CACHE_EDIT_WIDTH != 0 || table.rows.len() / CACHE_ROW_WIDTH > CACHE_MAX_ROWS ||
+        table.edits.len() / CACHE_EDIT_WIDTH > CACHE_MAX_EDITS { return .None }
+    let diagnostics: Vec<Diagnostic> = []
+    let next: u64 = 0
+    let remaining = CACHE_TEXT_BUDGET
+    let rows = table.rows
+    for n in 0..rows.len() / CACHE_ROW_WIDTH {
+        let i = n * CACHE_ROW_WIDTH
+        let flags = rows[i + 5]
+        if flags > 15 { return .None }
+        let d = Diagnostic {
+            start: rows[i], end: rows[i + 1],
+            code: cache_string(table.strings, rows[i + 2], mut remaining) ?? return .None,
+            message: cache_string(table.strings, rows[i + 3], mut remaining) ?? return .None,
+            severity: cache_string(table.strings, rows[i + 4], mut remaining) ?? return .None,
+            suppressed: (flags & 2) != 0, batch_only: (flags & 4) != 0, make_executable: (flags & 8) != 0,
+            insertion_anchor_length: rows[i + 6], append_anchor_length: rows[i + 7], report_extension: rows[i + 8],
+        }
+        if rows[i + 9] != 0 {
+            d.justification = .Some(cache_string(table.strings, rows[i + 9], mut remaining) ?? return .None)
+        }
+        if (flags & 1) != 0 {
+            d.edit = .Some(cache_take_edit(table, mut next, mut remaining) ?? return .None)
+        }
+        let count = rows[i + 10]
+        if count > (table.edits.len() - next) / CACHE_EDIT_WIDTH { return .None }
+        for _ in 0..count {
+            d.parts.push(cache_take_edit(table, mut next, mut remaining) ?? return .None)
+        }
+        diagnostics.push(move d)
+    }
+    if next != table.edits.len() { return .None }
+    .Some(move diagnostics)
+}
+
+priv fn cache_decode_body(body: str) -> Option<Vec<Diagnostic>> {
+    if body.starts_with("[") {
+        return .Some(std.json.decode<Vec<Diagnostic>>(body) ?? return .None)
+    }
+    let table = std.json.decode<CacheTable>(body) ?? return .None
+    cache_expand_table(table)
+}
