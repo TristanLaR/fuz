@@ -1,5 +1,24 @@
 # Sweep performance
 
+The [latest default run](benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
+
+## Fresh CI run with default rules
+
+The project contains RuboCop and Rack sources plus one editable probe, totaling 128,200 lines. Of 394 enabled rules, 382 applied to these paths and 141 produced findings. Both Sweep builds produced identical JSON for each revision. The reference comparison checks paths, rule, severity, message, positions, length and whether a correction is available.
+
+Each cell shows **median / p95 in milliseconds** for startup through JSON output and exit. Here Sweep is `5d5da42` and Earlier Sweep is `65888d6`. RuboCop uses its normal parallel mode with caching enabled.
+
+| 24 rounds | Sweep | Earlier Sweep | RuboCop |
+| --- | ---: | ---: | ---: |
+| Empty cache | 607.73 / 916.84 | 1,089.56 / 1,727.08 | 11,893.27 / 16,015.78 |
+| Unchanged | 57.35 / 69.56 | 56.59 / 90.85 | 1,747.52 / 2,697.92 |
+| One file edited | 55.59 / 61.35 | 56.34 / 66.64 | 1,529.12 / 2,116.49 |
+| Cache disabled | 443.08 / 1,957.83 | 893.41 / 4,512.92 | 30,181.33 / 157,508.27 |
+
+The release shares source positions across rules and reuses earlier analysis. The combined changes cut the fresh median by 44%. The two Sweep builds finished within 1 ms of each other on both warm medians. RuboCop runs serially when caching is disabled. Other work on the machine affected that last scenario, which has large outliers. All samples are included.
+
+## Earlier measurements of the cache changes
+
 On the 1,010-file project with all 613 core rules enabled, Sweep took **94 ms on an unchanged project and 95 ms after one edit**. The earlier Sweep build took 396 ms and 394 ms, respectively. Both builds returned the same JSON for every revision. RuboCop 1.93.0 took 2.26 s and 2.64 s for the same checks.
 
 Each cell shows **median / p95 in milliseconds**. Lower is faster. The timer covers startup, configuration, checking, JSON capture and process exit on an Apple M2 with 8 logical CPUs and macOS arm64. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) includes reproduction commands and an [offline check](benchmarks/README.md#check-an-archived-result) for the tables.
