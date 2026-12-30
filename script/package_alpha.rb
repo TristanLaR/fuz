@@ -157,7 +157,9 @@ Dir.mktmpdir(".fuz-package-", out) do |dir|
     binary = File.realpath(ENV.fetch("FUZ_BIN", File.join(ROOT, "fuz")))
     abort "Fuz executable does not match the gem release" unless capture(binary, "--version") == "fuz #{spec.version}"
   end
-  spec.platform = platform_for(binary)
+  platform = platform_for(binary)
+  spec.platform = platform
+  abort "Update RubyGems to package #{platform} without changing its name" unless spec.platform.to_s == platform
   files = spec.files.to_h do |path|
     [path, File.binread(path == "libexec/fuz" ? binary : File.join(ROOT, path))]
   end

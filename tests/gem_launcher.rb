@@ -12,6 +12,7 @@ ROOT = File.expand_path("..", __dir__)
 def fixture(version, native: true)
   spec = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")).dup
   spec.version = version
+  spec.platform = Gem::Platform::CURRENT
   spec.metadata = spec.metadata.reject { |key, _| key == "fuz_native" } unless native
   spec.files = %w[exe/fuz lib/rubygems_plugin.rb libexec/fuz]
   File.write("libexec/fuz", <<~SHELL)

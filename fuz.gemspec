@@ -6,7 +6,6 @@ Gem::Specification.new do |spec|
   spec.name = "fuz"
   spec.version = "0.5.2"
   spec.date = "2026-12-30"
-  spec.platform = Gem::Platform::CURRENT
   spec.required_ruby_version = ">= 2.6"
   spec.authors = ["Tristan La Rusic"]
   spec.summary = "A native Ruby linter and formatter"
