@@ -11,9 +11,14 @@ signature and has not been notarized. If macOS blocks the download, use
 a local build from a trusted checkout or ask the maintainer for a signed
 build. Do not disable system protections.
 
+The Linux build targets x86-64 with glibc. We tested it on Debian 13
+with glibc 2.41. Its newest required symbol version is GLIBC_2.34.
+Alpine's default musl environment needs a different build.
+
 Keep the archive and its matching `.sha256` file together. From their
-directory, substitute your archive name in the first command. Stop if
-the checksum fails.
+directory, substitute your archive name in the first command. On Linux,
+you can use `sha256sum -c` in place of `shasum -a 256 -c`. Stop if the
+checksum fails.
 
 ```sh
 archive='sweep-<version>-alpha-<platform>-<build>.tar.gz'

@@ -66,6 +66,28 @@ applied the edit and changed the output. The [guard](rules/lintvars_edit_safety.
 is conservative. It can also withhold an edit when a `break` skips the
 only subsequent read. A control-flow analysis could distinguish those cases.
 
+Case tests have a similar hazard. This program prints `2`. The failed
+match still evaluates the interpolation before the `else` branch runs.
+
+```ruby
+value = 1
+case "miss"
+in "#{value = 2}"
+  p :matched
+else
+  p value
+end
+```
+
+Removing the assignment in the pattern changes the output to `1`. The
+opposite can also happen. In `in "a" | "#{value = 2}"`, matching `"a"`
+skips the write, so removing the earlier assignment can lose a live
+value. Mainspring records later alternatives in a pattern or `when` list.
+Sweep uses those ranges to distinguish a skipped write from two ordered
+writes within one test. The [match safety comparison](benchmarks/compatibility/match_safety.rb)
+checks the diagnostics, runs the resulting programs and verifies that
+a second safe correction changes nothing.
+
 **Next safety test.** Each time a fix moves or removes an expression, test
 each branch with a side effect and a local that shadows a method. Assert
 both the observable result and the final source. Reparse, convergence
@@ -95,22 +117,26 @@ interpolation would also produce spurious offenses about file headers.
 Sweep now carries more reads and calls into the enclosing scopes and
 uses physical columns for several alignment checks.
 
-For `Lint/UselessAssignment`, Sweep now [analyzes writes in evaluation
-order](rules/lintvars_inline.blood). It constructs a temporary source view
+For `Lint/UselessAssignment` and `Lint/ShadowedArgument`, Sweep now
+[analyzes writes in evaluation order](rules/lintvars_inline.blood).
+It constructs a temporary source view
 only when a fragment can bind a local, runs the same scope analysis as
 plain Ruby and maps edits back to the original file. A heredoc executes
 where it opens. Losing that ordering can remove the value used by a later
 argument on the same line. The [behavior tests](tests/safe_fixes.rb)
 execute examples before and after a fix.
 
-The [expression filter](interpolation.blood) still limits coverage.
-For instance, a pattern or an `alias` can accept a literal where the
-temporary statement list would be invalid. In that case Sweep falls back
-to the outer analysis and can miss an interpolated write. Other checks
-such as `Lint/ShadowedArgument` still have separate paths. A shared
-representation of expression order and enclosing bindings in Mainspring
-would reduce rule-specific reparsing. Test equivalent statements in plain
-Ruby, regular expressions, strings and heredocs before migrating each rule.
+Replacing a symbol in `alias` or `undef` with a statement list used to
+invalidate the whole view. The parser now knows the original kind and
+exact bounds of each expanded literal. It accepts those groups in the
+analysis view while rejecting an ordinary assignment group in the same
+slot in user code. The same technique covers pattern range endpoints.
+
+The [expression filter](interpolation.blood) still limits other rules.
+If a view cannot be parsed, variable analysis falls back to the original
+document and can miss embedded writes. A shared representation of
+evaluation order and enclosing bindings in Mainspring would let other rules
+reuse those facts without another parse.
 
 ## Design decisions
 

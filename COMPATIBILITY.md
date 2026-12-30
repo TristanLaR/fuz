@@ -38,7 +38,9 @@ On the recheck, all 94,998 findings matched by file, rule, severity, message, ex
 
 The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
 
-The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. [All 42 groups](benchmarks/results/2026-12-30-supplemental.json) in that suite matched, including the individual edits in RuboCop JSON.
+The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. The [initial 42 groups](benchmarks/results/2026-12-30-supplemental.json) matched, including individual edits in RuboCop JSON. The [alpha recheck](benchmarks/results/2026-12-30-alpha-supplemental.json) matched all 46 groups after adding embedded writes in literals and shadowed arguments with both settings for `IgnoreImplicitReferences`.
+
+A [separate comparison](benchmarks/results/2026-12-30-alpha-match-safety.json) runs 47 small programs chosen to stress conditional writes. Both tools reported the same `Lint/UselessAssignment` offenses when ignoring the correction safety flag. RuboCop's `-a` changed the observed result in 41 programs. Sweep's `-a` preserved the result in all 47 and produced identical source on a second pass. Under `-A` both tools wrote the same bytes, including the behavior-changing edits. These cases target a known hazard and cannot estimate its frequency in projects.
 
 The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
 
@@ -88,7 +90,7 @@ The [parser results](benchmarks/results/2026-12-30-syntax.json) collect the `sum
 
 ## Boundaries
 
-- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. For example, `Lint/UselessAssignment` tracks writes in interpolations in their enclosing scope, but an interpolated literal used in a pattern or alias can force a fallback that misses those writes. See the [review](REVIEW.md) for examples and suggested checks.
+- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. The [review](REVIEW.md) explains when variable analysis falls back to the outer document and why a failed pattern match can make an apparently unused assignment observable.
 
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Sweep and uses RuboCop's location fields.
 - The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Sweep includes an explicit incomplete result for the file in all three modes. In four correction runs Sweep preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
@@ -132,6 +134,7 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   export HERE="$PWD/benchmarks/duplicate_hash_key"
   . "$HERE/_env.sh"
   bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb
+  SWEEP_BIN="$PWD/sweep" bundle exec ruby benchmarks/compatibility/match_safety.rb
   bundle exec ruby benchmarks/compatibility/multibyte_matrix.rb
   bundle exec ruby benchmarks/compatibility/syntax_matrix.rb
   bundle exec ruby benchmarks/compatibility/edit_matrix.rb
