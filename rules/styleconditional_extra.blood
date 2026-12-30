@@ -260,42 +260,66 @@ priv fn sic_block_inverse(ctx: RuleContext, code: str, method: str) -> Option<st
     sic_block_default_inverse(method)
 }
 
-priv fn sic_call_with_start(ctx: RuleContext, start_byte: u64) -> Option<u64> {
-    let best: Option<u64> = .None
-    let i: u64 = 0
-    while i < ctx.syntax.calls.len() {
+// Prefix negations form a much shorter list than the calls in most files.
+// Both the operator and its next significant token are in increasing order.
+@derive(Copy)
+priv struct SicNegation {
+    pos: u64
+    start: u64
+    operand: u64
+    receiver: Option<u64> = .None
+    covered_until: u64 = 0
+}
+
+priv fn sic_negation_bound(prefixes: [SicNegation], offset: u64, operand: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = prefixes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = if operand { prefixes[mid].operand } else { prefixes[mid].start }
+        if at < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn sic_inverse_prefixes(ctx: RuleContext, model: SicModel) -> Vec<SicNegation> {
+    let prefixes: Vec<SicNegation> = []
+    for i in 0..model.sig.len() {
+        let tok = ctx.syntax.tokens[model.sig[i]]
+        if !((tok.kind is .Punct && tok.text == "!") || (tok.kind is .Keyword && tok.text == "not")) { continue }
+        if i + 1 >= model.sig.len() || sic_is_member_or_label(ctx, model, i) { continue }
+        if sic_mtext(ctx, model, i + 1) == "!" || (i > 0 && sic_mtext(ctx, model, i - 1) == "!") { continue }
+        prefixes.push(SicNegation { pos: i, start: tok.span.start, operand: sic_start_byte(ctx, model, i + 1) })
+    }
+    if prefixes.is_empty() { return prefixes }
+
+    // Calls are ordered by selector, so their receivers and blocks need
+    // not start in order. Match only positions needed by this rule.
+    for i in 0..ctx.syntax.calls.len() {
         let call = ctx.syntax.calls[i]
-        if call.span.start == start_byte && call.receiver.is_some() {
-            if best is .None { best = .Some(i) }
-            else if best is .Some(b) {
-                if call.span.end > ctx.syntax.calls[b].span.end { best = .Some(i) }
+        if call.receiver.is_some() {
+            let j = sic_negation_bound(prefixes, call.span.start, true)
+            if j < prefixes.len() && prefixes[j].operand == call.span.start {
+                // Prefer the longest chain. Equal ends keep the first site.
+                if prefixes[j].receiver is .Some(prev) {
+                    if call.span.end > ctx.syntax.calls[prev].span.end { prefixes[j].receiver = .Some(i) }
+                } else { prefixes[j].receiver = .Some(i) }
             }
         }
-        i += 1
+        if call.block is .Some(block) && sic_block_default_inverse(ctx.selector(call)).is_some() {
+            // Mark the first prefix in the interval. A running maximum
+            // carries coverage over nested and overlapping blocks.
+            let j = sic_negation_bound(prefixes, block.start, false)
+            if j < prefixes.len() && prefixes[j].start < block.end && block.end > prefixes[j].covered_until {
+                prefixes[j].covered_until = block.end
+            }
+        }
     }
-    best
+    prefixes
 }
 
 priv fn sic_call_source(ctx: RuleContext, call: sweep.mainspring.CallSite) -> str {
     ctx.source[call.span.start..call.span.end].clone()
-}
-
-priv fn sic_enclosing_inverse_block_method(ctx: RuleContext, model: SicModel, pos: u64) -> str {
-    let offset = sic_start_byte(ctx, model, pos)
-    let i: u64 = 0
-    while i < ctx.syntax.calls.len() {
-        let call = ctx.syntax.calls[i]
-        if call.block is .Some(block) && block.start <= offset && offset < block.end {
-            if pos > 0 {
-                let prev = sic_mtext(ctx, model, pos - 1)
-                if prev == "&&" || prev == "||" || prev == "and" || prev == "or" { return "" }
-            }
-            let name = ctx.selector(call).to_owned()
-            if sic_block_default_inverse(name.clone()) is .Some(_) { return name }
-        }
-        i += 1
-    }
-    ""
 }
 
 priv fn sic_camel_constant(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
@@ -325,160 +349,156 @@ priv fn sic_inverse_class_check(ctx: RuleContext, model: SicModel, method: str,
 priv fn styleconditional_check_inverse_methods(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
     let code = "Style/InverseMethods"
     if !ctx.enabled(code) { return }
-    // Prefix negation forms.
-    let i: u64 = 0
-    while i < model.sig.len() {
+    let prefixes = sic_inverse_prefixes(ctx, model)
+    let covered_until: u64 = 0
+    for prefix in prefixes {
+        let i = prefix.pos
         let tok = ctx.syntax.tokens[model.sig[i]]
-        if ((tok.kind is .Punct && tok.text == "!") || (tok.kind is .Keyword && tok.text == "not"))
-            && !sic_is_member_or_label(ctx, model, i) {
-            if i + 1 < model.sig.len() && sic_mtext(ctx, model, i + 1) == "!" { i += 1; continue }
-            if i > 0 && sic_mtext(ctx, model, i - 1) == "!" { i += 1; continue }
-            if !sic_enclosing_inverse_block_method(ctx, model, i).is_empty() { i += 1; continue }
-            if i + 1 >= model.sig.len() { i += 1; continue }
-            let next_byte = sic_start_byte(ctx, model, i + 1)
-            let next_text = sic_mtext(ctx, model, i + 1)
-            if tok.text == "not" && next_text != "(" {
-                // The receiver of low-precedence not may itself be a logical
-                // expression. Only invert a comparison covering it completely.
-                for negation in ctx.syntax.operators {
-                    if negation.operator != tok.span { continue }
-                    // The call must consume the entire operand. In
-                    // `not a.any? && b` the logical expression is negated.
-                    if sic_call_with_start(ctx, next_byte) is .Some(index) {
-                        let call = ctx.syntax.calls[index]
-                        let stop = if call.block is .Some(b) { b.end } else { call.span.end }
-                        let method = ctx.selector(call).to_owned()
-                        let unsafe_send = call.kind is .SafeSend && (method == "any?" || method == "none?" ||
-                            method == "<" || method == ">" || method == "<=" || method == ">=")
-                        if !unsafe_send && call.span.start == negation.receiver.start && stop == negation.receiver.end &&
-                            sic_method_inverse(ctx, code, method) is .Some(inverse) {
-                            let edits: Vec<SicEdit> = [
-                                sic_edit(tok.span.start, next_byte, ""),
-                                sic_edit(call.selector.start, call.selector.end, inverse),
-                            ]
-                            out.push(sic_diag(code, "Use `$inverse` instead of inverting `$method`.",
-                                tok.span.start, stop, ctx.source, edits))
-                        }
-                    }
-                    for comparison in ctx.syntax.operators {
-                        if comparison.span != negation.receiver || comparison.argument.is_none() { continue }
-                        let op = comparison.operator
-                        let method = ctx.source[op.start..op.end].clone()
-                        let .Some(inverse) = sic_method_inverse(ctx, code, method) else { continue }
-                        let pos = sic_sig_index_at(ctx, model, op.start)
-                        let last = ctx.syntax.token_at(comparison.span.end)
-                        if pos == SIC_NONE || last == 0 || last > model.raw_to_sig.len() { continue }
-                        let end = model.raw_to_sig[last - 1]
-                        if end == SIC_NONE || sic_inverse_class_check(ctx, model, method, i + 1, pos, pos + 1, end + 1) { continue }
+        if covered_until < prefix.covered_until { covered_until = prefix.covered_until }
+        if prefix.start < covered_until {
+            if i == 0 { continue }
+            let prev = sic_mtext(ctx, model, i - 1)
+            if prev != "&&" && prev != "||" && prev != "and" && prev != "or" { continue }
+        }
+        let next_byte = prefix.operand
+        let next_text = sic_mtext(ctx, model, i + 1)
+        if tok.text == "not" && next_text != "(" {
+            // The receiver of low-precedence not may itself be a logical
+            // expression. Only invert a comparison covering it completely.
+            for negation in ctx.syntax.operators {
+                if negation.operator != tok.span { continue }
+                // The call must consume the entire operand. In
+                // `not a.any? && b` the logical expression is negated.
+                if prefix.receiver is .Some(index) {
+                    let call = ctx.syntax.calls[index]
+                    let stop = if call.block is .Some(b) { b.end } else { call.span.end }
+                    let method = ctx.selector(call).to_owned()
+                    let unsafe_send = call.kind is .SafeSend && (method == "any?" || method == "none?" ||
+                        method == "<" || method == ">" || method == "<=" || method == ">=")
+                    if !unsafe_send && call.span.start == negation.receiver.start && stop == negation.receiver.end &&
+                        sic_method_inverse(ctx, code, method) is .Some(inverse) {
                         let edits: Vec<SicEdit> = [
                             sic_edit(tok.span.start, next_byte, ""),
-                            sic_edit(op.start, op.end, inverse),
+                            sic_edit(call.selector.start, call.selector.end, inverse),
                         ]
                         out.push(sic_diag(code, "Use `$inverse` instead of inverting `$method`.",
-                            tok.span.start, comparison.span.end, ctx.source, edits))
+                            tok.span.start, stop, ctx.source, edits))
                     }
                 }
-                i += 1
-                continue
+                for comparison in ctx.syntax.operators {
+                    if comparison.span != negation.receiver || comparison.argument.is_none() { continue }
+                    let op = comparison.operator
+                    let method = ctx.source[op.start..op.end].clone()
+                    let .Some(inverse) = sic_method_inverse(ctx, code, method) else { continue }
+                    let pos = sic_sig_index_at(ctx, model, op.start)
+                    let last = ctx.syntax.token_at(comparison.span.end)
+                    if pos == SIC_NONE || last == 0 || last > model.raw_to_sig.len() { continue }
+                    let end = model.raw_to_sig[last - 1]
+                    if end == SIC_NONE || sic_inverse_class_check(ctx, model, method, i + 1, pos, pos + 1, end + 1) { continue }
+                    let edits: Vec<SicEdit> = [
+                        sic_edit(tok.span.start, next_byte, ""),
+                        sic_edit(op.start, op.end, inverse),
+                    ]
+                    out.push(sic_diag(code, "Use `$inverse` instead of inverting `$method`.",
+                        tok.span.start, comparison.span.end, ctx.source, edits))
+                }
             }
-            if next_text == "(" {
-                // !(call) form.
-                let close = sic_match_close(ctx, model.sig, i + 1)
-                if close < model.sig.len() {
-                    // A chained selector receives the grouped expression before ! applies.
-                    if close + 1 < model.sig.len() && sic_member_before(ctx, model.sig, close + 2) {
-                        i += 1
-                        continue
+            continue
+        }
+        if next_text == "(" {
+            // !(call) form.
+            let close = sic_match_close(ctx, model.sig, i + 1)
+            if close < model.sig.len() {
+                // A chained selector receives the grouped expression before ! applies.
+                if close + 1 < model.sig.len() && sic_member_before(ctx, model.sig, close + 2) {
+                    continue
+                }
+                // Find a top-level binary operator inside.
+                let inner_s = i + 2
+                let inner_e = close
+                let op_pos = SIC_NONE
+                let depth: u64 = 0
+                let k = inner_s
+                while k < inner_e {
+                    let t = sic_mtext(ctx, model, k)
+                    if depth == 0 && sic_method_default_inverse(t.clone()) is .Some(_)
+                        && t != "any?" && t != "none?" && t != "even?" && t != "odd?" {
+                        op_pos = k
+                        break
                     }
-                    // Find a top-level binary operator inside.
-                    let inner_s = i + 2
-                    let inner_e = close
-                    let op_pos = SIC_NONE
-                    let depth: u64 = 0
-                    let k = inner_s
-                    while k < inner_e {
-                        let t = sic_mtext(ctx, model, k)
-                        if depth == 0 && sic_method_default_inverse(t.clone()) is .Some(_)
-                            && t != "any?" && t != "none?" && t != "even?" && t != "odd?" {
-                            op_pos = k
-                            break
-                        }
-                        if t == "(" || t == "[" || t == "{" { depth += 1 }
-                        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-                        k += 1
-                    }
-                    if op_pos == SIC_NONE && inner_s < inner_e {
-                        for call in ctx.syntax.calls {
-                            if call.span.start != sic_start_byte(ctx, model, inner_s) || call.span.end != sic_end_byte(ctx, model, inner_e - 1)
-                                || call.receiver.is_none() { continue }
-                            let method = ctx.selector(call).to_owned()
-                            if method != "any?" && method != "none?" { continue }
-                            let .Some(inverse) = sic_method_inverse(ctx, code, method) else { continue }
-                            let prefix = ctx.source[call.span.start..call.selector.start]
-                            if prefix.ends_with("&.") { continue }
-                            let args = ctx.source[call.selector.end..call.span.end]
-                            let end = sic_end_byte(ctx, model, close)
-                            let edits: Vec<SicEdit> = [sic_edit(tok.span.start, end, "$prefix$inverse$args")]
-                            out.push(sic_diag(code, "Use `$inverse` instead of inverting `$method`.", tok.span.start, end, ctx.source, edits))
-                            break
-                        }
-                    }
-                    if op_pos != SIC_NONE && !sic_logical_root(ctx, model, inner_s, inner_e) {
-                        let method = sic_mtext(ctx, model, op_pos).to_owned()
-                        let inv = sic_method_inverse(ctx, code, method.clone())
-                        if inv is .Some(inverse) {
-                            let lhs_from = inner_s
-                            let lhs_to = op_pos
-                            let rhs_from = op_pos + 1
-                            let rhs_to = inner_e
-                            if !sic_inverse_class_check(ctx, model, method.clone(), lhs_from, lhs_to, rhs_from, rhs_to) {
-                                let node_start = tok.span.start
-                                let node_end = ctx.syntax.tokens[model.sig[close]].span.end
-                                let lhs = sic_slice(ctx, model, lhs_from, lhs_to)
-                                let rhs = sic_slice(ctx, model, rhs_from, rhs_to)
-                                let replacement = "$lhs $inverse $rhs"
-                                if i > 0 && sic_is_operator_text(sic_mtext(ctx, model, i - 1))
-                                    && sic_mtext(ctx, model, i - 1) != "=" { replacement = "($replacement)" }
-                                let msg = "Use `$inverse` instead of inverting `$method`."
-                                let edits: Vec<SicEdit> = [sic_edit(node_start, node_end, replacement)]
-                                out.push(sic_diag(code, msg, node_start, node_end, ctx.source, edits))
-                            }
-                        }
+                    if t == "(" || t == "[" || t == "{" { depth += 1 }
+                    else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                    k += 1
+                }
+                if op_pos == SIC_NONE && inner_s < inner_e {
+                    for call in ctx.syntax.calls {
+                        if call.span.start != sic_start_byte(ctx, model, inner_s) || call.span.end != sic_end_byte(ctx, model, inner_e - 1)
+                            || call.receiver.is_none() { continue }
+                        let method = ctx.selector(call).to_owned()
+                        if method != "any?" && method != "none?" { continue }
+                        let .Some(inverse) = sic_method_inverse(ctx, code, method) else { continue }
+                        let prefix = ctx.source[call.span.start..call.selector.start]
+                        if prefix.ends_with("&.") { continue }
+                        let args = ctx.source[call.selector.end..call.span.end]
+                        let end = sic_end_byte(ctx, model, close)
+                        let edits: Vec<SicEdit> = [sic_edit(tok.span.start, end, "$prefix$inverse$args")]
+                        out.push(sic_diag(code, "Use `$inverse` instead of inverting `$method`.", tok.span.start, end, ctx.source, edits))
+                        break
                     }
                 }
-                i += 1
-                continue
-            }
-            // !receiver.method
-            let call_idx = sic_call_with_start(ctx, next_byte)
-            if call_idx is .Some(ci) {
-                let call = ctx.syntax.calls[ci]
-                let method = ctx.selector(call).to_owned()
-                let inv_opt = sic_method_inverse(ctx, code, method.clone())
-                if inv_opt is .Some(inverse) {
-                    if true {
-                        let recv_span = call.receiver ?? sweep.mainspring.Span { start: next_byte, end: next_byte }
-                        let between = ctx.source[recv_span.end..call.selector.start].clone()
-                        let safe_bad = between.contains("&.")
-                            && (method == "<" || method == ">" || method == "<=" || method == ">="
-                                || method == "any?" || method == "none?")
-                        if !safe_bad {
-                            let node_end = if call.block is .Some(block) { block.end }
-                                else if call.span.end >= call.selector.end { call.span.end }
-                                else { sic_end_byte(ctx, model, sic_expr_end_after(ctx, model, i + 1)) }
+                if op_pos != SIC_NONE && !sic_logical_root(ctx, model, inner_s, inner_e) {
+                    let method = sic_mtext(ctx, model, op_pos).to_owned()
+                    let inv = sic_method_inverse(ctx, code, method.clone())
+                    if inv is .Some(inverse) {
+                        let lhs_from = inner_s
+                        let lhs_to = op_pos
+                        let rhs_from = op_pos + 1
+                        let rhs_to = inner_e
+                        if !sic_inverse_class_check(ctx, model, method.clone(), lhs_from, lhs_to, rhs_from, rhs_to) {
                             let node_start = tok.span.start
+                            let node_end = ctx.syntax.tokens[model.sig[close]].span.end
+                            let lhs = sic_slice(ctx, model, lhs_from, lhs_to)
+                            let rhs = sic_slice(ctx, model, rhs_from, rhs_to)
+                            let replacement = "$lhs $inverse $rhs"
+                            if i > 0 && sic_is_operator_text(sic_mtext(ctx, model, i - 1))
+                                && sic_mtext(ctx, model, i - 1) != "=" { replacement = "($replacement)" }
                             let msg = "Use `$inverse` instead of inverting `$method`."
-                            let edits: Vec<SicEdit> = [
-                                sic_edit(node_start, next_byte, ""),
-                                sic_edit(call.selector.start, call.selector.end, inverse),
-                            ]
+                            let edits: Vec<SicEdit> = [sic_edit(node_start, node_end, replacement)]
                             out.push(sic_diag(code, msg, node_start, node_end, ctx.source, edits))
                         }
                     }
                 }
             }
+            continue
         }
-        i += 1
+        // !receiver.method
+        let call_idx = prefix.receiver
+        if call_idx is .Some(ci) {
+            let call = ctx.syntax.calls[ci]
+            let method = ctx.selector(call).to_owned()
+            let inv_opt = sic_method_inverse(ctx, code, method.clone())
+            if inv_opt is .Some(inverse) {
+                if true {
+                    let recv_span = call.receiver ?? sweep.mainspring.Span { start: next_byte, end: next_byte }
+                    let between = ctx.source[recv_span.end..call.selector.start].clone()
+                    let safe_bad = between.contains("&.")
+                        && (method == "<" || method == ">" || method == "<=" || method == ">="
+                            || method == "any?" || method == "none?")
+                    if !safe_bad {
+                        let node_end = if call.block is .Some(block) { block.end }
+                            else if call.span.end >= call.selector.end { call.span.end }
+                            else { sic_end_byte(ctx, model, sic_expr_end_after(ctx, model, i + 1)) }
+                        let node_start = tok.span.start
+                        let msg = "Use `$inverse` instead of inverting `$method`."
+                        let edits: Vec<SicEdit> = [
+                            sic_edit(node_start, next_byte, ""),
+                            sic_edit(call.selector.start, call.selector.end, inverse),
+                        ]
+                        out.push(sic_diag(code, msg, node_start, node_end, ctx.source, edits))
+                    }
+                }
+            }
+        }
     }
     // Inverse blocks.
     let c: u64 = 0
