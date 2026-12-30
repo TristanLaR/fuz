@@ -5,6 +5,26 @@ require "tmpdir"
 require_relative "repository_sources"
 
 class RepositorySourcesTest < Minitest::Test
+  def test_library_sample_is_determined_by_paths_alone
+    Dir.mktmpdir do |dir|
+      sources = %w[a b].to_h do |name|
+        root = File.join(dir, name)
+        FileUtils.mkdir_p(File.join(root, "lib"))
+        %w[x.rb y.rb readme.txt].each { |file| File.write(File.join(root, "lib", file), name) }
+        [name, root]
+      end
+      expected = %w[a/lib/x.rb a/lib/y.rb b/lib/x.rb b/lib/y.rb].sort_by { |p| Digest::SHA256.hexdigest(p) }.first(3).sort
+      [sources, sources.to_a.reverse.to_h].each_with_index do |input, index|
+        target = File.join(dir, index.to_s)
+        Dir.mkdir(target)
+        assert_raises(RuntimeError) { RepositorySources.sample_libraries(input, target, size: 5) }
+        assert_equal expected, RepositorySources.sample_libraries(input, target, size: 3)
+        assert_equal expected, Dir.glob("**/*", base: target).select { |p| File.file?(File.join(target, p)) }
+        File.write(File.join(sources.fetch("a"), "lib/x.rb"), "different content")
+      end
+    end
+  end
+
   def fixture(*names, prefix: "app", pax: nil, mode: 0o644)
     Dir.mktmpdir do |tmp|
       archive = File.join(tmp, "repo.tar.gz")
@@ -34,7 +54,11 @@ class RepositorySourcesTest < Minitest::Test
 
   def test_keeps_executable_bit_without_importing_arbitrary_permissions
     fixture("repo/app/command.rb", mode: 0o4777) do |paths, dir|
-      assert_equal 0o700, File.stat(File.join(dir, paths.first)).mode & 0o7777
+      file = File.join(dir, paths.first)
+      assert_equal 0o700, File.stat(file).mode & 0o7777
+      digest = RepositorySources.source_digest(dir, paths)
+      File.chmod(0o600, file)
+      refute_equal digest, RepositorySources.source_digest(dir, paths)
     end
   end
 

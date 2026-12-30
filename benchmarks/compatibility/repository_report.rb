@@ -29,18 +29,27 @@ class RepositoryReport
       raise "Unexpected reference configuration"
     end
     projects = @data.fetch("repositories")
-    raise "Incomplete project list" unless projects.keys.sort == RepositorySources::PINS.keys.sort
+    large = @data["suite"] == "large"
+    pins = large ? RepositorySources::LARGE : RepositorySources::PINS
+    raise "Incomplete project list" unless projects.keys.sort == pins.keys.sort
 
     rows = ["| Project | Rules | Files | Matched | Missing | Extra | Fuz ms | RuboCop ms | Speedup | Fuz MiB | RuboCop MiB |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     control = @data.fetch("control")
-    rows << row("control", "default", control.fetch("files"), control.fetch("default"))
-    RepositorySources::PINS.each do |name, pin|
+    if large && (control.fetch("files") != RepositorySources::SAMPLE_SIZE ||
+                 control.fetch("source_sha256") != RepositorySources::SAMPLE_SHA256 ||
+                 @data.fetch("repository_memory_runs") != 0)
+      raise "Unexpected large benchmark inputs"
+    end
+    rows << row(large ? "libraries" : "control", "default", control.fetch("files"), control.fetch("default"))
+    policies = large ? %w[default] : %w[default lint]
+    pins.each do |name, pin|
       project = projects.fetch(name)
       raise "Wrong sources for #{name}" unless project.slice(*pin.keys) == pin
+      raise "Wrong policies for #{name}" unless project.fetch("policies").keys.sort == policies
 
-      %w[default lint].each do |policy|
-        rows << row(name, policy, pin.fetch("files"), project.fetch("policies").fetch(policy))
+      policies.each do |policy|
+        rows << row(name, policy, pin.fetch("files"), project.fetch("policies").fetch(policy), memory: !large)
       end
     end
     rows.join("\n")
@@ -48,7 +57,7 @@ class RepositoryReport
 
   private
 
-  def row(name, policy, files, report)
+  def row(name, policy, files, report, memory: true)
     args = (policy == "lint" ? ["--lint"] : []) + %w[--format json .]
     expected = { "fuz" => ["fuz", *args], "rubocop" => ["rubocop", "--no-server", *args] }
     raise "Unexpected commands" unless report.fetch("commands") == expected
@@ -79,8 +88,8 @@ class RepositoryReport
       return "#{prefix} — | — | — | — | — |"
     end
     fuz, rubocop = TOOLS.map { |tool| timing(report.fetch("timing").fetch(tool)) }
-    memory = TOOLS.map { |tool| footprint(report, tool) }
-    format("%s %.2f | %.2f | %.1f× | %s | %s |", prefix, fuz, rubocop, rubocop / fuz, *memory)
+    footprints = TOOLS.map { |tool| footprint(report, tool, memory ? @memory_runs : 0) }
+    format("%s %.2f | %.2f | %.1f× | %s | %s |", prefix, fuz, rubocop, rubocop / fuz, *footprints)
   end
 
   def median(values)
@@ -100,8 +109,8 @@ class RepositoryReport
     ms
   end
 
-  def footprint(report, tool)
-    return "—" if @memory_runs.zero? && !report.key?("memory")
+  def footprint(report, tool, count)
+    return "—" if count.zero? && !report.key?("memory")
 
     runs = report.fetch("memory").fetch(tool)
     complete = runs.all? do |r|
@@ -109,7 +118,7 @@ class RepositoryReport
       r.fetch("samples").positive? && r.fetch("peak_group_footprint_bytes").positive? &&
         r.fetch("peak_process_rss_bytes").positive? && (tool == "fuz" ? processes == 1 : processes >= 3)
     end
-    raise "Incomplete process samples" unless @memory_runs == 4 && runs.size == @memory_runs && complete
+    raise "Incomplete process samples" unless count == 4 && runs.size == count && complete
 
     format("%.2f", median(runs.map { |r| r.fetch("peak_group_footprint_bytes") }) / 1024**2)
   end

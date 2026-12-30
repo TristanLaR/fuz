@@ -47,6 +47,27 @@ class RepositoryReportTest < Minitest::Test
     assert_match(/×/, rows.find { |line| line.include?("mastodon | lint") })
   end
 
+  def test_large_suite_uses_the_pinned_sample_and_complete_application_trees
+    @report = read("large-projects")
+    rows = table.lines
+    assert_equal 5, rows.size
+    assert_includes rows[2], "| libraries | default | 1000 |"
+    assert_includes rows[3], "| mastodon | default | 1301 | 6086 | 0 | 0 |"
+    assert_includes rows[4], "| gitlab | default | 6882 | 42099 | 0 | 0 |"
+    rows.drop(2).each { |row| assert_includes row, "×" }
+    @report.fetch("control")["files"] -= 1
+    reject_report(/large benchmark inputs/)
+  end
+
+  def test_large_suite_rejects_replaced_sources_and_missing_diagnostics
+    @report = read("large-projects")
+    @report.fetch("control")["source_sha256"] = "0" * 64
+    reject_report(/large benchmark inputs/)
+    @report = read("large-projects")
+    @report.dig("repositories", "gitlab", "policies", "default", "diagnostic_sha256")["fuz"] = "0" * 64
+    reject_report(/diagnostics/)
+  end
+
   def test_rejects_a_speedup_when_total_counts_hide_differences
     mismatch = @projects.fetch("mastodon").fetch("policies").fetch("default")
     assert_equal mismatch.fetch("rubocop"), mismatch.fetch("fuz")
@@ -88,5 +109,38 @@ class RepositoryReportTest < Minitest::Test
     @default.delete("memory")
     @projects.each_value { |p| p["policies"].each_value { |result| result.delete("memory") } }
     assert_match(/× \| — \| — \|/, table.lines[2])
+  end
+
+  # Set FUZ_REPOSITORY_ARCHIVES to the output of repository_sources.rb to
+  # replay both policies against the original nine RuboCop fingerprints.
+  # No timing runs, network access or second installation of RuboCop needed.
+  if ENV.key?("FUZ_REPOSITORY_ARCHIVES")
+    require "open3"
+    require "tmpdir"
+    require_relative "full_diagnostics"
+
+    def test_release_matches_pinned_rubocop_findings_on_every_project
+      binary = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../../fuz", __dir__)))
+      archives = File.realpath(ENV.fetch("FUZ_REPOSITORY_ARCHIVES"))
+      table # Validate the archived source pins, settings and commands.
+      @projects.each do |name, project|
+        Dir.mktmpdir("fuz-replay-") do |root|
+          dir = File.join(root, "project")
+          Dir.mkdir(dir)
+          paths = RepositorySources.install(archives, name, dir)
+          File.write(File.join(dir, ".rubocop.yml"), @report.fetch("config"))
+          project.fetch("policies").each do |policy, reference|
+            args = reference.fetch("commands").fetch("fuz").drop(1)
+            env = { "PATH" => "", "XDG_CACHE_HOME" => File.join(root, policy) }
+            out, err, status = Open3.capture3(env, binary, *args, chdir: dir, unsetenv_others: true)
+            assert_empty err, "#{name} #{policy}"
+            rows = FullDiagnostics.validate(:fuz, out, status.exitstatus, paths)
+            assert_equal reference.fetch("rubocop"), rows.length, "#{name} #{policy}"
+            digest = Digest::SHA256.hexdigest(JSON.generate(rows.sort_by { |row| JSON.generate(row) }))
+            assert_equal reference.fetch("diagnostic_sha256").fetch("rubocop"), digest, "#{name} #{policy}"
+          end
+        end
+      end
+    end
   end
 end

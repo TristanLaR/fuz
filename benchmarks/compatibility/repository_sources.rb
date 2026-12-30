@@ -5,10 +5,39 @@ require "digest"
 require "json"
 require "rubygems/package"
 require "zlib"
+require_relative "gitlab_project"
 
 module RepositorySources
   PINS = JSON.parse(File.read(File.join(__dir__, "repository_sources.json"))).freeze
+  LARGE = {
+    "mastodon" => PINS.fetch("mastodon"),
+    "gitlab" => {
+      "repository" => "gitlabhq/gitlabhq", "commit" => GitLabProject::COMMIT,
+      "directory" => "app", "files" => GitLabProject::FILES,
+      "source_sha256" => "dfaab1baa05f2c53c0fb76944d5e4853143bfc0125ab33f943b41c1bea3f581e"
+    }.freeze
+  }.freeze
+  SAMPLE_SIZE = 1_000
+  SAMPLE_SHA256 = "82f867b942b08b68e176c04224b028d21afc8136a0be728b19501817161129de"
   module_function
+
+  # Sample by path alone, independent of source length, diagnostics or timing.
+  # The edit probe in the cache benchmark is intentionally absent here.
+  def sample_libraries(sources, dir, size: SAMPLE_SIZE)
+    raise "Expected an empty destination" unless Dir.empty?(dir)
+
+    files = sources.flat_map do |name, root|
+      Dir.glob("lib/**/*.rb", base: root).map { |path| ["#{name}/#{path}", File.join(root, path)] }
+    end
+    raise "Not enough Ruby files for the sample" if files.length < size
+
+    files.sort_by { |path, _| Digest::SHA256.hexdigest(path) }.first(size).map do |path, source|
+      dest = File.join(dir, path)
+      FileUtils.mkdir_p(File.dirname(dest))
+      FileUtils.cp(source, dest)
+      path
+    end.sort
+  end
 
   def validate(path)
     parts = path.split("/", -1)
@@ -69,15 +98,18 @@ module RepositorySources
     paths.sort
   end
 
-  def install(archives, name, dir)
-    pin = PINS.fetch(name)
-    paths = extract(File.join(archives, "#{name}.tar.gz"), dir, prefix: pin.fetch("directory"))
+  def source_digest(dir, paths)
     entries = paths.map do |path|
       file = File.join(dir, path)
       [path, Digest::SHA256.file(file).hexdigest, (File.stat(file).mode & 0o111).positive?]
     end
-    digest = Digest::SHA256.hexdigest(JSON.generate(entries))
-    unless paths.length == pin.fetch("files") && digest == pin.fetch("source_sha256")
+    Digest::SHA256.hexdigest(JSON.generate(entries))
+  end
+
+  def install(archives, name, dir, pins: PINS)
+    pin = pins.fetch(name)
+    paths = extract(File.join(archives, "#{name}.tar.gz"), dir, prefix: pin.fetch("directory"))
+    unless paths.length == pin.fetch("files") && source_digest(dir, paths) == pin.fetch("source_sha256")
       raise "Unexpected sources for #{name} at #{pin.fetch('commit')}"
     end
     paths
@@ -85,11 +117,12 @@ module RepositorySources
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "Usage: ruby repository_sources.rb ARCHIVE_DIR" unless ARGV.size == 1
+  pins = ARGV.delete("--large") ? RepositorySources::LARGE : RepositorySources::PINS
+  abort "Usage: ruby repository_sources.rb [--large] ARCHIVE_DIR" unless ARGV.size == 1
 
   dir = ARGV.first
   FileUtils.mkdir_p(dir)
-  RepositorySources::PINS.each do |name, pin|
+  pins.each do |name, pin|
     path = File.join(dir, "#{name}.tar.gz")
     next if File.file?(path)
 
