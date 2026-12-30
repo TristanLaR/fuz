@@ -299,6 +299,72 @@ class SweepSafeFixesTest < Minitest::Test
     assert_dead(source, source.sub("discard = ", ""))
   end
 
+  def test_interpolated_method_names_keep_evaluation_order_and_side_effects
+    source = <<~'RUBY'
+      class Methods
+        def original = "called"
+        def unused = "unused"
+        alias :"#{name = :copy}" :"#{old = p(:original)}"
+        undef :"#{discard = p(:unused)}"
+        p new.public_send(name)
+      end
+    RUBY
+    fixed = source.sub("old = ", "").sub("discard = ", "")
+    assert_correction(ASSIGNMENT, source, fixed, output: ":original\n:unused\n\"called\"\n")
+  end
+
+  def test_interpolated_pattern_keeps_the_assignment_read_by_the_guard
+    source = <<~'RUBY'
+      case ["abc", "xyz"]
+      in ["#{prefix = 'abc'}", "#{discard = p('xyz')}"] if prefix.size == 3
+        p prefix
+      end
+    RUBY
+    assert_correction(ASSIGNMENT, source, source.sub("discard = ", ""), output: "\"xyz\"\n\"abc\"\n")
+  end
+
+  def test_a_failed_match_can_write_a_value_used_in_the_else_branch
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "2\n")
+      value = 1
+      case "miss"
+      in "#{value = 2}"
+        p :matched
+      else
+        p value
+      end
+    RUBY
+  end
+
+  def test_a_missed_when_clause_and_a_failed_guard_can_change_live_locals
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "2\n")
+      value = 1
+      case 0
+      when (value = 2) then p :matched
+      else p value
+      end
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "2\n")
+      value = 1
+      case 0
+      in Integer if (value = 2) == 1 then p :matched
+      else p value
+      end
+    RUBY
+  end
+
+  def test_an_unexecuted_branch_still_declares_a_local_for_its_sibling
+    assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "nil\n")
+      def value = :method
+      if false
+        value = 2
+      else
+        p value
+      end
+    RUBY
+    body = "v = a\nif b\n  v = 2\nelse\n  p v\nend\n"
+    assert_dead(body, body.sub("v = 2", "2"))
+  end
+
   def test_interpolated_shorthand_uses_live_values
     assert_untouched(ASSIGNMENT, <<~'RUBY', output: "1\n")
       def fetch(value:) = value
