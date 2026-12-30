@@ -254,12 +254,6 @@ priv fn sio_format_adjacent_strings(ctx: RuleContext, m: SioModel, right: u64) -
     true
 }
 
-priv fn sio_format_rhs_end(ctx: RuleContext, m: SioModel, start: u64) -> u64 {
-    let last = start
-    while sio_format_adjacent_strings(ctx, m, last + 1) { last += 1 }
-    sio_expr_end_after(ctx, m, last)
-}
-
 priv fn sio_array_or_hash_rhs(ctx: RuleContext, m: SioModel, rhs: sweep.mainspring.Span) -> (str, u64, u64) {
     // Returns (kind: "array"/"hash"/"", open_pos, close_pos)
     let (lf, lt) = sio_sig_range(ctx, m, rhs.start, rhs.end)
@@ -431,93 +425,81 @@ priv fn sio_format_method_display(style: str) -> str {
     if style == "percent" { "String#%" } else { style.clone() }
 }
 
+// A percent operation can contain another format call. RuboCop reports both
+// selectors, but only the outermost eligible expression owns an edit in this
+// pass. Its edit can be just the selector even though it covers the call.
+priv struct SioFormatOffense {
+    span: sweep.mainspring.Span
+    diagnostic: Diagnostic
+}
 
-priv fn sio_format_lhs_pos(ctx: RuleContext, m: SioModel, op_pos: u64) -> u64 {
-    if op_pos == 0 { return 0 }
-    if sio_token_is_string_node(ctx, ctx.syntax.tokens[m.sig[op_pos - 1]]) {
-        let first = op_pos - 1
-        while sio_format_adjacent_strings(ctx, m, first) { first -= 1 }
-        return first
+priv fn sio_percent_offense(ctx: RuleContext, m: SioModel, style: str,
+                           span: sweep.mainspring.Span, selector: sweep.mainspring.Span,
+                           receiver: sweep.mainspring.Span, rhs: sweep.mainspring.Span,
+                           mut found: Vec<SioFormatOffense>) {
+    if style == "percent" { return }
+    let (lf, lt) = sio_sig_range(ctx, m, receiver.start, receiver.end)
+    let string = lf < lt
+    for i in lf..lt {
+        if !sio_token_is_string_node(ctx, ctx.syntax.tokens[m.sig[i]]) { string = false; break }
     }
-    let prev_end = sio_end_byte(ctx, m, op_pos - 1)
-    let best_start: u64 = SIO_NONE
-    let best_len: u64 = SIO_NONE
-    for call in ctx.syntax.calls {
-        if call.span.end == prev_end {
-            let len = call.span.end - call.span.start
-            if best_len == SIO_NONE || len < best_len {
-                best_start = call.span.start
-                best_len = len
-            }
-        }
+    if !string {
+        let (kind, _, _) = sio_array_or_hash_rhs(ctx, m, rhs)
+        if kind.is_empty() { return }
     }
-    if best_start != SIO_NONE {
-        return sio_sig_pos_at_or_after(ctx, m, best_start)
+    let msg = "Favor `$style` over `String#%`."
+    let diagnostic = sio_diag("Style/FormatString", msg, selector.start, selector.end)
+    if !string || sio_rhs_autocorrectable(ctx, m, rhs) {
+        let args = sio_percent_format_rhs_args(ctx, m, rhs)
+        let replacement = "$style(${ctx.text(receiver)}, $args)"
+        diagnostic.edit = .Some(Edit { start: span.start, end: span.end, replacement })
     }
-    sio_expr_start_before(ctx, m, op_pos)
+    found.push(SioFormatOffense { span, diagnostic })
 }
 
 priv fn sio_check_format_string(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
     let code = "Style/FormatString"
     if !ctx.enabled(code) { return }
     let style = ctx.option(code, "EnforcedStyle", "format")
-    // format/sprintf calls.
+    let found: Vec<SioFormatOffense> = []
     for call in ctx.syntax.calls {
-        if !(call.kind is .Send) || call.receiver.is_some() { continue }
+        if !(call.kind is .Send) { continue }
         let name = sio_call_method(ctx, call)
-        if name != "format" && name != "sprintf" { continue }
-        if call.arguments.len() < 2 { continue }
-        let detected = name.to_owned()
-        if detected == style { continue }
+        if call.receiver is .Some(receiver) {
+            if name == "%" && call.arguments.len() == 1 {
+                sio_percent_offense(ctx, m, style, call.span, call.selector, receiver, call.arguments[0], mut found)
+            }
+            continue
+        }
+        if (name != "format" && name != "sprintf") || name == style || call.arguments.len() < 2 { continue }
         let prefer = sio_format_method_display(style)
-        let current = sio_format_method_display(detected.clone())
-        let msg = "Favor `$prefer` over `$current`."
+        let msg = "Favor `$prefer` over `$name`."
         let sel = call.selector
-        if style == "percent" {
+        let diagnostic = if style == "percent" {
             let .Some(replacement) = sio_format_to_percent(ctx, m, call) else { continue }
-            out.push(sio_diag_fix(code, msg, sel.start, sel.end,
-                                  call.span.start, call.span.end, replacement, true))
+            sio_diag_fix(code, msg, sel.start, sel.end, call.span.start, call.span.end, replacement, true)
         } else {
-            out.push(sio_diag_fix(code, msg, sel.start, sel.end,
-                                  sel.start, sel.end, style, true))
+            sio_diag_fix(code, msg, sel.start, sel.end, sel.start, sel.end, style, true)
+        }
+        found.push(SioFormatOffense { span: call.span, diagnostic })
+    }
+    for op in ctx.syntax.operators {
+        if ctx.text(op.operator) != "%" { continue }
+        let .Some(rhs) = op.argument else { continue }
+        sio_percent_offense(ctx, m, style, op.span, op.operator, op.receiver, rhs, mut found)
+    }
+    if found.len() > 1 {
+        found.sort_by { (a: SioFormatOffense, b: SioFormatOffense) -> Ordering =>
+            if a.span.start == b.span.start { b.span.end.cmp(a.span.end) }
+            else { a.span.start.cmp(b.span.start) }
         }
     }
-    // String#% operator.
-    let i: u64 = 0
-    while i < m.sig.len() {
-        let tok = ctx.syntax.tokens[m.sig[i]]
-        if tok.kind is .Punct && tok.text == "%" && !sio_member_before(ctx, m, i) && !sio_label_before_colon(ctx, m, i) {
-            let ls = sio_format_lhs_pos(ctx, m, i)
-            let re = sio_format_rhs_end(ctx, m, i + 1)
-            if ls < i && re != SIO_NONE && re >= i + 1 {
-                let lhs_span = sweep.mainspring.Span {
-                    start: sio_start_byte(ctx, m, ls), end: sio_end_byte(ctx, m, i - 1) }
-                let rhs_span = sweep.mainspring.Span {
-                    start: sio_start_byte(ctx, m, i + 1), end: sio_end_byte(ctx, m, re) }
-                let lhs_string = sio_token_is_string_node(ctx, ctx.syntax.tokens[m.sig[i - 1]])
-                let (rhs_kind, _ro, _rc) = sio_array_or_hash_rhs(ctx, m, rhs_span)
-                if !(lhs_string || !rhs_kind.is_empty()) { i += 1; continue }
-                let detected = "percent"
-                if detected != style {
-                    let prefer = sio_format_method_display(style)
-                    let current = "String#%"
-                    let msg = "Favor `$prefer` over `$current`."
-                    let editable = !(lhs_string && !sio_rhs_autocorrectable(ctx, m, rhs_span))
-                    let node_start = lhs_span.start
-                    let node_end = rhs_span.end
-                    if editable {
-                        let receiver = ctx.source[lhs_span.start..lhs_span.end].clone()
-                        let args = sio_percent_format_rhs_args(ctx, m, rhs_span)
-                        let replacement = "$style($receiver, $args)"
-                        out.push(sio_diag_fix(code, msg, tok.span.start, tok.span.end,
-                                              node_start, node_end, replacement, true))
-                    } else {
-                        out.push(sio_diag(code, msg, tok.span.start, tok.span.end))
-                    }
-                }
-            }
-        }
-        i += 1
+    let covered: u64 = 0
+    for entry in move found {
+        let d = entry.diagnostic
+        if entry.span.end <= covered { d.edit = .None }
+        else if d.edit.is_some() { covered = entry.span.end }
+        out.push(move d)
     }
 }
 
