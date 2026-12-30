@@ -1,4 +1,4 @@
-# Fuz 0.5.1 (alpha)
+# Fuz 0.5.2 (alpha)
 
 Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
@@ -9,6 +9,18 @@ same 4,318 findings as RuboCop 1.93.0. Median time from startup through
 JSON output was 606 ms versus 12.74 s on an Apple M2 and 398 ms versus
 7.42 s on x86-64 Linux. Each comparison used four runs with empty caches
 and the same default rules.
+
+## Changes in 0.5.2
+
+- Withhold fixes that can change evaluation order, variable bindings,
+  block arguments, or return values. Review opt-in changes with `-A --diff`.
+- Recheck files before writing, preserve hard links and permissions, and
+  roll back earlier writes if another file fails. Stage generated TODOs
+  together with the config that loads them.
+- Handle incomplete edits inside interpolations and nested expressions.
+  Reject excessive nesting with a diagnostic.
+- Match configuration warnings in `fuz rubocop` and keep `fuz check` strict.
+  Cache entries follow the running executable, even through a launcher.
 
 ## Changes in 0.5.1
 
@@ -50,9 +62,10 @@ fuz check .
 ## Known differences
 
 Fuz cannot run custom Ruby cops, executable configuration or Ruby
-formatter classes. It rejects some configurations that RuboCop accepts
-with a warning, including an unknown option on a known cop or an invalid
-`Severity`. Treat exit 2 as a failed or incomplete inspection.
+formatter classes. For unknown options on a known cop or an invalid
+`Severity`, `fuz rubocop` can warn and continue. The native `fuz check`
+command rejects those settings. Treat exit 2 as a failed or incomplete
+inspection.
 
 Use `fuz rubocop` to compare exit codes and diagnostics. A syntax error
 can produce a `Lint/Syntax` offense with exit 1 in that mode. The native

@@ -1,9 +1,9 @@
-# Install Fuz 0.5.1 (alpha)
+# Install Fuz 0.5.2 (alpha)
 
 Choose **one** package for your machine. The gem installs the `fuz`
 command and works with Bundler. The standalone archive needs no Ruby
 installation. Both contain the same native executable for your platform.
-Run `fuz --version` to confirm you have `fuz 0.5.1`.
+Run `fuz --version` to confirm you have `fuz 0.5.2`.
 
 Fuz is [MIT licensed](LICENSE). See the [release notes](RELEASE_NOTES.md)
 for known differences and the [third-party notices](licenses/README.md)
@@ -30,7 +30,7 @@ keep that shell open for the next step.
 **Apple Silicon, macOS 15 or later**
 
 ```sh
-pkg=fuz-0.5.1-arm64-darwin
+pkg=fuz-0.5.2-arm64-darwin
 ```
 
 The executable has an ad hoc signature and has not been notarized by
@@ -41,7 +41,7 @@ build from a trusted checkout or wait for a notarized release.
 **Linux x86-64, glibc 2.36 or later**
 
 ```sh
-pkg=fuz-0.5.1-x86_64-linux-gnu
+pkg=fuz-0.5.2-x86_64-linux-gnu
 ```
 
 The Linux build uses packed relative relocations, which require
@@ -93,7 +93,7 @@ If `$HOME/.local/bin` is already on your PATH and has no command named
 You can also run this version directly without changing your PATH.
 
 ```sh
-fuz_dir="$(gem contents fuz --version 0.5.1 --show-install-dir)" &&
+fuz_dir="$(gem contents fuz --version 0.5.2 --show-install-dir)" &&
   fuz="$fuz_dir/libexec/fuz" &&
   "$fuz" --version
 ```
@@ -103,7 +103,7 @@ fuz_dir="$(gem contents fuz --version 0.5.1 --show-install-dir)" &&
 To pin this alpha, add this line to your project's Gemfile.
 
 ```ruby
-gem "fuz", "0.5.1", require: false
+gem "fuz", "0.5.2", require: false
 ```
 
 For an offline install, put the verified `.gem` for the runner's platform
@@ -162,7 +162,10 @@ message, severity and location of each offense. The reports identify the
 tools differently, and some fixes are marked unsafe in Fuz.
 
 Custom Ruby cops, dynamically executed configuration and Ruby formatter
-classes require RuboCop. Keep automatic correction off for this trial.
+classes require RuboCop. Keep automatic correction off for this trial. When you try fixes, start
+with a clean working tree. A power loss or forced kill can interrupt
+rollback. Check your changes and any hidden files containing `.blood-tmp-`
+beside the affected sources before deleting recovery copies.
 To measure a normal cached run, repeat `fuz check .` in the same
 directory without `--no-cache`.
 
@@ -181,6 +184,6 @@ a hand-edited file. Earlier archives keep their original names and guides.
 To remove Fuz, undo the optional CI, Gemfile and lockfile changes and
 delete any downloaded packages and extracted directories.
 For a gem installed with `gem install`, run
-`gem uninstall fuz --version 0.5.1 --executables` in that same
+`gem uninstall fuz --version 0.5.2 --executables` in that same
 Ruby environment. If you supplied `--bindir` when installing, supply that
 directory again when uninstalling. No service needs to be stopped.

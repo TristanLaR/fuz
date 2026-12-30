@@ -6,7 +6,7 @@ Check just the files you changed or lint the whole project in CI.
 Fuz can drop into existing RuboCop workflows. Its standalone binary
 runs without Ruby, project gems or a background service.
 
-> **Fuz 0.5.1 is in alpha.** Commit your changes or keep a backup before
+> **Fuz 0.5.2 is in alpha.** Commit your changes or keep a backup before
 > applying fixes or formatting files.
 
 ## Benchmarks
@@ -20,8 +20,8 @@ Fuz linted **1,000 Ruby files in 606 ms**. Sampled peak memory was
 | Mastodon `app/` | 1,301 | 456 ms | 9.70 s | 21.3× |
 | GitLab `app/` | 6,882 | 3.43 s | 77.66 s | 22.6× |
 
-Both tools ran the same default rules and reported identical findings.
-[Median times](benchmarks/results/2026-12-30-large-projects.json) cover
+Fuz 0.5.0 and RuboCop 1.93.0 ran the same default rules and reported
+identical findings. [Median times](benchmarks/results/2026-12-30-large-projects.json) cover
 four runs on an Apple M2 with empty caches, from startup through JSON output.
 
 ## Why it's fast
@@ -40,10 +40,10 @@ To try the alpha, install the local gem for your platform.
 
 ```sh
 # Apple Silicon, macOS 15+
-gem install --local ./fuz-0.5.1-arm64-darwin.gem
+gem install --local ./fuz-0.5.2-arm64-darwin.gem
 
 # Linux x86-64, glibc 2.36+
-gem install --local ./fuz-0.5.1-x86_64-linux-gnu.gem
+gem install --local ./fuz-0.5.2-x86_64-linux-gnu.gem
 ```
 
 Once Fuz is on RubyGems, just run `gem install fuz`.
