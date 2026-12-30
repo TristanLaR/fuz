@@ -4,6 +4,9 @@ Fuz is a Ruby linter and formatter. It runs as one native
 Blood executable. It reads Ruby source and RuboCop project settings directly.
 No Ruby installation is needed to use the executable.
 
+[How RuboCop and Sweep find the same bug](HOW_IT_WORKS.md) follows one
+line of Ruby through both linters and explains where Sweep saves time.
+
 For a private trial, follow the [alpha guide](ALPHA.md). Keep RuboCop as
 the required CI check while comparing reports on your own project.
 
