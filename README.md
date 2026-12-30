@@ -7,7 +7,7 @@ executable is written in Blood and runs without a Ruby installation.
 [How RuboCop and Fuz find the same bug](HOW_IT_WORKS.md) follows one
 line of Ruby through both linters and explains where Fuz saves time.
 
-**Fuz 0.1.0.alpha.1** is packaged for invited testers as a
+**Fuz 0.1.0.alpha.2** is packaged for invited testers as a
 standalone archive or local gem. Follow the [installation guide](ALPHA.md)
 for Apple Silicon Macs and x86-64 Linux. See the [release notes](RELEASE_NOTES.md)
 and [private evaluation terms](LICENSE). Keep RuboCop as the required CI
@@ -192,11 +192,15 @@ or background process.
 
 ## Runtime
 
-Keep all production logic in Blood, including Ruby parsing, configuration,
-rules, fixes, formatting and diagnostics. Ship a single native process
-using the Blood runtime and platform system libraries. It must work without
-a VM, subprocess, daemon, foreign parser or Ruby launcher. The gem installs
-the same native executable at `libexec/fuz`.
+Fuz implements Ruby parsing, configuration, rules, fixes, formatting and
+diagnostics in Blood. The standalone executable uses the Blood runtime
+and platform system libraries. It runs as one process without a VM,
+subprocess, daemon, foreign parser or launcher.
+
+The gem carries the same executable at `libexec/fuz`. An [installation
+hook](lib/rubygems_plugin.rb) can link the `fuz` command directly to it.
+When RubyGems or Bundler needs to select a version, the [gem launcher](exe/fuz)
+uses `exec` to replace its Ruby process with the selected native binary.
 
 [Mainspring](mainspring/parser.blood) is the reusable Ruby syntax layer.
 `fuz.mainspring.parse_ruby(source)` returns
@@ -270,11 +274,11 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-out=dist/fuz-0.1.0.alpha.1
+out=dist/fuz-0.1.0.alpha.2
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
-  "Darwin arm64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.1-arm64-darwin.gem" ;;
-  "Linux x86_64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.1-x86_64-linux-gnu.gem" ;;
+  "Darwin arm64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.2-arm64-darwin.gem" ;;
+  "Linux x86_64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.2-x86_64-linux-gnu.gem" ;;
 esac
 ```
 
@@ -284,10 +288,12 @@ smoke test once on the shared executable. It refuses to overwrite a
 different build with the same name. The installation test uses temporary
 RubyGems and Bundler directories and runs entirely offline.
 
-The [RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
-expects Ruby scripts. Fuz leaves that list empty. Follow the
-[local gem instructions](ALPHA.md#option-2-install-the-local-gem) to select
-the native command on your PATH or run the pinned executable directly in CI.
+For a packaging-only revision, reuse a trusted, previously tested binary
+with `ruby script/package_alpha.rb --from-gem PREVIOUS.gem "$out"`.
+Keep the matching checksum beside the source gem. The script verifies the
+package, platform and engine release, then checks the bytes in both new
+packages without rerunning the engine. Run `ruby tests/gem_launcher.rb`
+to exercise upgrades and version selection with tiny offline fixtures.
 
 The package version adds a prerelease suffix to the engine version. Keep
 the version, date and evaluation terms in sync before preparing a new

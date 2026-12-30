@@ -1,4 +1,4 @@
-# Fuz 0.1.0.alpha.1
+# Fuz 0.1.0.alpha.2
 
 December 30, 2026 · Private evaluation release by Tristan La Rusic
 
@@ -19,9 +19,15 @@ a difference. Please keep the packages within your invited evaluation team.
 
 ## Distribution
 
-The standalone archive and local gem for each platform contain the same
-native binary. `fuz --version` prints `fuz 0.1.0`. The package version adds
-`.alpha.1` to identify this private distribution. There is no Ruby launcher.
+This update changes installation only. The standalone archive and local
+gem contain the same native executable as alpha.1 on each platform.
+`fuz --version` prints `fuz 0.1.0`.
+
+The gem now installs a `fuz` command and supports `bundle exec fuz`.
+On a fresh, supported RubyGems install the command links directly to the
+binary. Older installers, disabled plugins and multiple versions can use
+the standard Ruby launcher. It hands control to the same binary. The
+standalone archive remains Ruby-free.
 
 The Mac package targets Apple Silicon on macOS 15 or later. It has an ad
 hoc signature and has not been notarized. The Linux package targets x86-64

@@ -4,7 +4,7 @@
 # from the actual executable (which may differ from the build host).
 Gem::Specification.new do |spec|
   spec.name = "fuz"
-  spec.version = "0.1.0.alpha.1"
+  spec.version = "0.1.0.alpha.2"
   spec.date = "2026-12-30"
   spec.platform = Gem::Platform::CURRENT
   spec.required_ruby_version = ">= 2.6"
@@ -17,20 +17,18 @@ Gem::Specification.new do |spec|
   # This alpha is for offline use only. Restrict accidental registry pushes.
   spec.metadata["allowed_push_host"] = "https://private.invalid"
 
-  # RubyGems generates Ruby wrappers for spec.executables. Keep the binary
-  # directly executable, including when Bundler pins the package in CI.
+  # RubyGems and Bundler always have a conventional executable to load.
+  # The optional installer hook can bypass it for unambiguous installs.
+  spec.bindir = "exe"
+  spec.executables = ["fuz"]
+  spec.metadata["fuz_native"] = "libexec/fuz"
   spec.files = %w[
-    libexec/fuz
+    exe/fuz lib/rubygems_plugin.rb libexec/fuz
     LICENSE ALPHA.md RELEASE_NOTES.md
     RUBOCOP-LICENSE.txt RUBOCOP-PLUGIN-LICENSES.txt
     licenses/README.md
     licenses/blood/LICENSE licenses/blood/THIRD-PARTY-NOTICES.md licenses/blood/UNICODE-LICENSE.txt
     licenses/ruby/BSDL licenses/ruby/COPYING licenses/ruby/LEGAL
   ]
-  spec.post_install_message = <<~MESSAGE
-    Fuz private alpha. To use the native executable for this shell session, run
-      fuz_dir="$(gem contents fuz --version #{spec.version} --show-install-dir)" &&
-        export PATH="$fuz_dir/libexec:$PATH"
-    For a Bundler project, run "$(bundle info fuz --path)/libexec/fuz" check .
-  MESSAGE
+  spec.post_install_message = "Fuz private alpha. Run `fuz check .` or `bundle exec fuz check .`."
 end

@@ -1,8 +1,8 @@
 # Fuz private alpha
 
-Choose **one** package for your machine. The archive is the simplest
-way to try Fuz. The local gem is useful if you pin tools with Bundler.
-Both contain the same executable. No registry account is needed.
+Choose **one** package for your machine. The local gem installs the
+`fuz` command and works with Bundler. The archive needs no Ruby
+installation. Both contain the same executable. No registry account is needed.
 
 This build is for [private evaluation](LICENSE). See the
 [release notes](RELEASE_NOTES.md) for features and known differences.
@@ -16,7 +16,7 @@ and its matching `.sha256` file. Keep that shell open for the next step.
 **Apple Silicon, macOS 15 or later**
 
 ```sh
-pkg=fuz-0.1.0.alpha.1-arm64-darwin
+pkg=fuz-0.1.0.alpha.2-arm64-darwin
 ```
 
 The executable has an ad hoc signature and has not been notarized. If
@@ -26,7 +26,7 @@ a trusted local checkout. Keep system protections enabled.
 **Linux x86-64, glibc 2.36 or later**
 
 ```sh
-pkg=fuz-0.1.0.alpha.1-x86_64-linux-gnu
+pkg=fuz-0.1.0.alpha.2-x86_64-linux-gnu
 ```
 
 The Linux build uses packed relative relocations, which require
@@ -48,8 +48,7 @@ shasum -a 256 -c "$pkg.tar.gz.sha256" &&
 
 You can move the extracted directory anywhere. To use `fuz` as a command
 for the current session, run `export PATH="$(dirname "$fuz"):$PATH"`.
-The examples below use the full path so another command or alias named
-`fuz` cannot take precedence.
+Check `command -v fuz` to see which copy your shell will use.
 
 ## Option 2. Install the local gem
 
@@ -60,15 +59,28 @@ on RubyGems.org.
 ```sh
 shasum -a 256 -c "$pkg.gem.sha256" &&
   gem install --local --no-document "./$pkg.gem" &&
-  fuz_dir="$(gem contents fuz --version 0.1.0.alpha.1 --show-install-dir)" &&
+  fuz --version
+```
+
+Run `fuz check .` like any other gem command. Version output is
+`fuz 0.1.0`, the native engine version.
+
+A fresh install on supported RubyGems links the command directly to the
+native executable. If the plugin doesn't run, or several versions supply
+the command, RubyGems can use its normal launcher. Ruby starts once per
+command and hands control to Fuz. Either way, the checks are identical.
+
+If your shell says `command not found`, check `gem environment` for the
+executable directory. The installer doesn't change your shell profile.
+If `$HOME/.local/bin` is already on your PATH and has no command named
+`fuz`, you can add `--bindir "$HOME/.local/bin"` to the install command.
+You can also run this version directly without changing your PATH.
+
+```sh
+fuz_dir="$(gem contents fuz --version 0.1.0.alpha.2 --show-install-dir)" &&
   fuz="$fuz_dir/libexec/fuz" &&
   "$fuz" --version
 ```
-
-Run `export PATH="$fuz_dir/libexec:$PATH"` to use `fuz` in this shell.
-The gem contains no Ruby wrapper. Once installed, the binary runs
-without Ruby, Bundler, a server or network access. Both options print
-`fuz 0.1.0`, the native engine version for package `0.1.0.alpha.1`.
 
 ### Bundler and CI
 
@@ -77,7 +89,7 @@ runner. Put the matching `.gem` file in `vendor/cache/` and add this
 line to the evaluation project's Gemfile.
 
 ```ruby
-gem "fuz", "0.1.0.alpha.1", require: false
+gem "fuz", "0.1.0.alpha.2", require: false
 ```
 
 With the project's other dependencies already cached, run these commands
@@ -85,18 +97,28 @@ from the project root. Keep the private package out of public repositories,
 caches and logs. Use the archive instead if you want to avoid Gemfile edits.
 
 ```sh
-bundle install --local &&
-  fuz_dir="$(bundle info fuz --path)" &&
+bundle install --local && bundle exec fuz --version
+bundle exec fuz check .
+```
+
+For repeated checks, you can resolve the pinned executable once and skip
+Bundler startup on each run.
+
+```sh
+fuz_dir="$(bundle info fuz --path)" &&
   fuz="$fuz_dir/libexec/fuz" &&
   "$fuz" --version
 ```
 
 ## Check your project
 
+Use `bundle exec fuz` in place of `fuz` for Bundler, or `"$fuz"` if you
+saved the full path to the executable above.
+
 ```sh
 cd /path/to/ruby-project
-"$fuz" check --no-cache --only Lint/DuplicateHashKey lib
-"$fuz" check --no-cache .
+fuz check --no-cache --only Lint/DuplicateHashKey lib
+fuz check --no-cache .
 ```
 
 Exit 0 means the check completed with no findings at the failure threshold.
@@ -114,7 +136,7 @@ Bundler and RuboCop, these commands keep the reports outside the repository.
 reports=$(mktemp -d)
 fuz_exit=0
 rubocop_exit=0
-"$fuz" rubocop --cache false --format json . > "$reports/fuz.json" || fuz_exit=$?
+fuz rubocop --cache false --format json . > "$reports/fuz.json" || fuz_exit=$?
 bundle exec rubocop --cache false --format json . > "$reports/rubocop.json" || rubocop_exit=$?
 printf 'Fuz exit %s, RuboCop exit %s, reports in %s\n' "$fuz_exit" "$rubocop_exit" "$reports"
 ```
@@ -126,7 +148,7 @@ tools differently, and some fixes are marked unsafe in Fuz.
 
 Custom Ruby cops, dynamically executed configuration and Ruby formatter
 classes require RuboCop. Keep automatic correction off for this trial.
-To measure a normal cached run, repeat `"$fuz" check .` in the same
+To measure a normal cached run, repeat `fuz check .` in the same
 directory without `--no-cache`.
 
 For a discrepancy, record the archive name, OS, command, exit status,
@@ -144,6 +166,6 @@ a hand-edited file. Earlier archives keep their original names and guides.
 To end the trial, remove the optional CI step, any trial Gemfile and
 lockfile changes, the private package files and the extracted directory.
 For a gem installed with `gem install`, run
-`gem uninstall fuz --version 0.1.0.alpha.1` in that same Ruby environment.
-Close the shell to undo the temporary PATH change. No service needs to
-be stopped.
+`gem uninstall fuz --version 0.1.0.alpha.2 --executables` in that same
+Ruby environment. If you supplied `--bindir` when installing, supply that
+directory again when uninstalling. No service needs to be stopped.

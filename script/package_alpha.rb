@@ -9,6 +9,7 @@ require "tmpdir"
 require "zlib"
 
 ROOT = File.expand_path("..", __dir__)
+GEM_ONLY = %w[exe/fuz lib/rubygems_plugin.rb].freeze
 
 def capture(*cmd)
   output, status = Open3.capture2(*cmd)
@@ -23,6 +24,27 @@ def platform_for(binary)
   when /\AELF 64-bit .* ARM aarch64,.*interpreter \S*\/ld-linux-aarch64\.so\.1/ then "aarch64-linux-gnu"
   else abort "Unrecognized or unsupported Fuz executable platform"
   end
+end
+
+# A packaging-only revision can reuse an already tested private gem, even
+# on another host. Check its identity and extract just the native payload.
+def reuse_binary(package, spec, dir)
+  path = File.realpath(package)
+  digest = Digest::SHA256.file(path).hexdigest
+  abort "Incorrect source gem checksum" unless File.binread("#{path}.sha256") == "#{digest}  #{File.basename(path)}\n"
+  gem = Gem::Package.new(path)
+  gem.verify
+  source = gem.spec
+  abort "Expected an earlier private alpha of the same engine" unless source.name == spec.name &&
+    source.license == spec.license &&
+    source.file_name == File.basename(path) && source.version.prerelease? && source.version < spec.version &&
+    source.version.release == spec.version.release && source.metadata["allowed_push_host"] == "https://private.invalid"
+
+  gem.extract_files(dir, "libexec/fuz")
+  binary = File.join(dir, "libexec/fuz")
+  abort "Invalid source binary" unless File.file?(binary) && !File.symlink?(binary) &&
+    File.executable?(binary) && platform_for(binary) == source.platform.to_s
+  binary
 end
 
 def write_archive(path, name, files)
@@ -45,11 +67,10 @@ def build_gem(dir, spec, files)
   stage = File.join(dir, "stage")
   Dir.mkdir(stage)
   Dir.chdir(stage) do
-    files.each do |base, data|
-      dest = base == "fuz" ? "libexec/fuz" : base
+    files.each do |dest, data|
       FileUtils.mkdir_p(File.dirname(dest))
       File.binwrite(dest, data)
-      File.chmod(base == "fuz" ? 0o755 : 0o644, dest)
+      File.chmod(%w[libexec/fuz exe/fuz].include?(dest) ? 0o755 : 0o644, dest)
     end
     Gem::Package.build(spec, false, true, File.join(dir, spec.file_name))
   end
@@ -64,23 +85,26 @@ def verify_files(dir, expected)
   end
 end
 
-def verify_packages(dir, spec, files, archive)
+def verify_packages(dir, spec, files, archive, standalone, reuse:)
   system("tar", "-xzf", archive, "-C", dir, exception: true)
   extracted = File.join(dir, spec.full_name)
-  verify_files(extracted, files)
+  verify_files(extracted, standalone)
   exe = File.join(extracted, "fuz")
   abort "Archive lost the executable bit" unless File.executable?(exe)
-  system("codesign", "--verify", "--strict", exe, exception: true) if spec.platform.os == "darwin"
+  system("codesign", "--verify", "--strict", exe, exception: true) if spec.platform.os == "darwin" && !reuse
 
   gem = Gem::Package.new(File.join(dir, spec.file_name))
   gem.verify
   abort "Incorrect gem identity" unless gem.spec.full_name == spec.full_name
   unpacked = File.join(dir, "unpacked")
   gem.extract_files(unpacked)
-  verify_files(unpacked, files.transform_keys { |name| name == "fuz" ? "libexec/fuz" : name })
-  abort "Gem lost the executable bit" unless File.executable?(File.join(unpacked, "libexec/fuz"))
+  verify_files(unpacked, files)
+  %w[libexec/fuz exe/fuz].each do |command|
+    abort "Gem lost the executable bit for #{command}" unless File.executable?(File.join(unpacked, command))
+  end
 
-  # Both artifacts carry identical bytes. Run the native smoke test once.
+  # The byte-for-byte comparison above covers previously tested binaries.
+  return if reuse
   system({ "FUZ_BIN" => exe }, RbConfig.ruby, File.join(ROOT, "tests/standalone.rb"), exception: true)
 end
 
@@ -105,30 +129,37 @@ def save_packages(out, artifacts)
   paths.each { |path| puts File.join(out, File.basename(path)) }
 end
 
-abort "Usage: ruby script/package_alpha.rb [OUTPUT_DIR]" if ARGV.size > 1
-binary = File.realpath(ENV.fetch("FUZ_BIN", File.join(ROOT, "fuz")))
+usage = "Usage: ruby script/package_alpha.rb [--from-gem PREVIOUS.gem] [OUTPUT_DIR]"
+if ARGV.first == "--from-gem"
+  ARGV.shift
+  source = ARGV.shift
+  abort usage unless source&.end_with?(".gem")
+end
+abort usage if ARGV.size > 1 || ARGV.first&.start_with?("-")
+abort "Choose --from-gem or FUZ_BIN" if source && ENV.key?("FUZ_BIN")
 out = File.expand_path(ARGV.first || File.join(ROOT, "dist"))
 spec = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")) or abort "Invalid Fuz gemspec"
-spec.platform = platform_for(binary)
 abort "Expected a private prerelease" unless spec.version.prerelease? &&
   spec.metadata["allowed_push_host"] == "https://private.invalid"
-unless capture(binary, "--version") == "fuz #{spec.version.release}"
-  abort "Fuz executable does not match the gem release"
-end
 
 ENV["SOURCE_DATE_EPOCH"] = spec.date.to_i.to_s
-files = spec.files.to_h do |path|
-  if path == "libexec/fuz"
-    ["fuz", File.binread(binary)]
-  else
-    [path, File.binread(File.join(ROOT, path))]
-  end
-end
 FileUtils.mkdir_p(out)
 Dir.mktmpdir(".fuz-package-", out) do |dir|
+  if source
+    binary = reuse_binary(source, spec, File.join(dir, "source"))
+  else
+    binary = File.realpath(ENV.fetch("FUZ_BIN", File.join(ROOT, "fuz")))
+    abort "Fuz executable does not match the gem release" unless capture(binary, "--version") == "fuz #{spec.version.release}"
+  end
+  spec.platform = platform_for(binary)
+  files = spec.files.to_h do |path|
+    [path, File.binread(path == "libexec/fuz" ? binary : File.join(ROOT, path))]
+  end
+  standalone = files.reject { |path, _| GEM_ONLY.include?(path) }
+  standalone["fuz"] = standalone.delete("libexec/fuz")
   archive = File.join(dir, "#{spec.full_name}.tar.gz")
-  write_archive(archive, spec.full_name, files)
+  write_archive(archive, spec.full_name, standalone)
   build_gem(dir, spec, files)
-  verify_packages(dir, spec, files, archive)
+  verify_packages(dir, spec, files, archive, standalone, reuse: !source.nil?)
   save_packages(out, [archive, File.join(dir, spec.file_name)])
 end

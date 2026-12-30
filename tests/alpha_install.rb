@@ -7,20 +7,20 @@ require "open3"
 require "rubygems/package"
 require "tmpdir"
 
-def run(env, *command)
+def run(env, *command, expected: 0)
   stdout, stderr, result = Open3.capture3(env, *command)
-  abort "#{command.join(' ')} failed\n#{stdout}#{stderr}" unless result.success?
-  stdout.strip
+  unless result.exitstatus == expected
+    abort "#{command.join(' ')} expected exit #{expected}, got #{result.inspect}\n#{stdout}#{stderr}"
+  end
+  stdout
 end
 
-def check_install(dir, root, spec, original)
+def check_install(dir, root, original)
   path = File.realpath(File.join(dir, "libexec", "fuz"))
   abort "Installed outside the sandbox" unless path.start_with?(File.realpath(root) + "/")
   abort "Installed executable changed" unless File.executable?(path) && FileUtils.compare_file(path, original)
   abort "Missing evaluation terms" unless File.file?(File.join(dir, "LICENSE"))
-  # Exercise the documented PATH without access to a Ruby executable.
-  version = run({ "PATH" => File.dirname(path) }, "fuz", "--version")
-  abort "Unexpected native version" unless version == "fuz #{spec.version.release}"
+  path
 end
 
 abort "Usage: ruby tests/alpha_install.rb FILE.gem" unless ARGV.size == 1
@@ -34,7 +34,8 @@ abort "Unexpected gem" unless spec.name == "fuz" && spec.file_name == File.basen
 abort "Missing private release safeguards" unless spec.license == "LicenseRef-LICENSE" &&
   spec.metadata["allowed_push_host"] == "https://private.invalid"
 abort "Unexpected runtime code" unless spec.runtime_dependencies.empty? &&
-  spec.executables.empty? && spec.extensions.empty? && spec.files.grep(/\.rb$/).empty?
+  spec.bindir == "exe" && spec.executables == ["fuz"] && spec.extensions.empty? &&
+  (%w[exe/fuz libexec/fuz] - spec.files).empty? && spec.files.grep(/\.rb$/) == ["lib/rubygems_plugin.rb"]
 
 Dir.mktmpdir("fuz-install-") do |tmp|
   Dir.chdir(tmp) do
@@ -45,9 +46,15 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     )
     gem = [RbConfig.ruby, "-S", "gem"]
     run(env, *gem, "install", "--local", "--no-document", "--norc", package)
-    installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir")
-    check_install(installed, gems, spec, original)
-    abort "Unexpected wrapper" if File.exist?(File.join(gems, "bin", "fuz"))
+    installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
+    native = check_install(installed, gems, original)
+    link = File.join(gems, "bin", "fuz")
+    abort "Expected a symlink" unless File.symlink?(link)
+    target = File.expand_path(File.readlink(link), File.dirname(link))
+    abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
+    version = run(env.merge("PATH" => File.dirname(link)), "fuz", "--version")
+    abort "Unexpected native version" unless version.strip == "fuz #{spec.version.release}"
+    abort "Launcher version mismatch" unless run(env, RbConfig.ruby, File.join(installed, "exe", "fuz"), "--version") == version
     puts "Local RubyGems installation passed (#{spec.full_name})"
 
     # A separate install from vendor/cache proves Bundler can resolve the
@@ -63,8 +70,17 @@ Dir.mktmpdir("fuz-install-") do |tmp|
                     "BUNDLE_PATH" => bundle_dir, "BUNDLE_DISABLE_SHARED_GEMS" => "true")
     bundle = [RbConfig.ruby, "-S", "bundle"]
     run(env, *bundle, "install", "--local")
-    installed = run(env, *bundle, "info", "fuz", "--path")
-    check_install(installed, bundle_dir, spec, original)
+    installed = run(env, *bundle, "info", "fuz", "--path").strip
+    native = check_install(installed, bundle_dir, original)
+    bundled = [*bundle, "exec", "fuz"]
+    abort "Bundler version mismatch" unless run(env, *bundled, "--version") == version
+    file = "app settings.rb"
+    args = ["check", "--no-cache", "--only", "Lint/DuplicateHashKey", "--format", "json", file]
+    ["{ timeout: 5 }\n", "{ timeout: 5, timeout: 30 }\n", "{ timeout: 5, timeout:\n"].each_with_index do |source, status|
+      File.write(file, source)
+      direct = run(env, native, *args, expected: status)
+      abort "Bundler output mismatch for #{source.inspect}" unless run(env, *bundled, *args, expected: status) == direct
+    end
     puts "Offline Bundler installation passed (#{spec.full_name})"
   end
 end
