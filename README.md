@@ -7,7 +7,7 @@ executable is written in Blood and runs without a Ruby installation.
 [How RuboCop and Fuz find the same bug](HOW_IT_WORKS.md) follows one
 line of Ruby through both linters and explains where Fuz saves time.
 
-**Fuz 0.1.0.alpha.3** is available as a local gem or standalone archive
+**Fuz 0.5.0 is an alpha.** Choose a local gem or standalone archive
 for Apple Silicon Macs on macOS 15+ and x86-64 Linux with glibc 2.36+.
 See the [installation guide](ALPHA.md) and [release notes](RELEASE_NOTES.md).
 Keep RuboCop as the required CI check while comparing reports.
@@ -22,18 +22,17 @@ builds, their regression tests and remaining design work.
 ## Install
 
 For a local package, [choose your platform and verify the download](ALPHA.md#choose-your-platform).
-Once this prerelease is on RubyGems.org, you can install it with Ruby 2.6+
+Once Fuz is on RubyGems.org, you can install it with Ruby 2.6+
 and run a read-only check from your project directory.
 
 ```sh
-gem install fuz --version 0.1.0.alpha.3
+gem install fuz
 fuz check .
 ```
 
 Use `bundle exec fuz` for a [Gemfile install](ALPHA.md#bundler-and-ci)
 or `./fuz` from the extracted directory or a [source build](#develop).
-The package version includes the alpha suffix. `fuz --version` reports
-the engine version, `fuz 0.1.0`.
+For this release, `fuz --version` prints `fuz 0.5.0`.
 
 ## Check a file
 
@@ -283,7 +282,7 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-release=fuz-0.1.0.alpha.3
+release=fuz-0.5.0
 out="dist/$release"
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
@@ -298,12 +297,11 @@ smoke test once on the shared executable. It refuses to overwrite a
 different build with the same name. The installation test uses temporary
 RubyGems and Bundler directories and runs entirely offline.
 
-For a packaging-only revision, reuse a trusted, previously tested binary
-with `ruby script/package_alpha.rb --from-gem PREVIOUS.gem "$out"`.
-Keep the matching checksum beside the source gem. The script verifies the
-package, platform and engine release, then checks the bytes in both new
-packages without rerunning the engine. Run `ruby tests/gem_launcher.rb`
-to exercise upgrades and version selection with tiny offline fixtures.
+When the engine version changes, build a fresh executable on each target.
+The optional `--from-gem PREVIOUS.gem` flag accepts a trusted, checksummed
+alpha gem only when its engine already has the requested version.
+Run `ruby tests/gem_launcher.rb` to exercise upgrades and version selection
+with tiny offline fixtures.
 
 The [release checklist](RELEASING.md) covers staging the two platforms
 and their checksums together. Packaging runs locally and never uploads,

@@ -9,6 +9,7 @@ require "tmpdir"
 
 class FuzCliTest < Minitest::Test
   BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+  FUZ_VERSION = Gem::Specification.load(File.expand_path("../fuz.gemspec", __dir__)).version.to_s
   COP = "Lint/DuplicateHashKey"
   SAMPLE = "{ timeout: 5, timeout: 30 }\n"
   CORPUS = File.expand_path("../benchmarks/duplicate_hash_key", __dir__)
@@ -49,8 +50,8 @@ class FuzCliTest < Minitest::Test
     help = invoke(0, "--help").first
     assert_includes help, "Fuz — native Ruby linter and formatter"
     assert_includes help, "Usage: fuz check"
-    assert_equal "fuz 0.1.0\n", invoke(0, "--version").first
-    assert_match(/\Afuz 0\.1\.0 \(native Blood,/, invoke(0, "--verbose-version").first)
+    assert_equal "fuz #{FUZ_VERSION}\n", invoke(0, "--version").first
+    assert_match(/\Afuz #{Regexp.escape(FUZ_VERSION)} \(native Blood,/, invoke(0, "--verbose-version").first)
   end
 
   def test_human_output

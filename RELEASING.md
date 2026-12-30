@@ -6,22 +6,25 @@ directory. Older directories may contain packages with different terms.
 
 ## Stage the files
 
-1. Set the prerelease version and date in [fuz.gemspec](fuz.gemspec).
-   Update the [README](README.md), [install guide](ALPHA.md) and
-   [release notes](RELEASE_NOTES.md). Keep the MIT license and
-   [third-party notices](licenses/README.md) with both distributions.
+1. Set the same numeric version in [fuz.gemspec](fuz.gemspec),
+   [package.blood](package.blood) and `FUZ_VERSION` in
+   [arguments.blood](arguments.blood). Update the gem date, version tests,
+   this checklist, [README](README.md), [install guide](ALPHA.md) and
+   [release notes](RELEASE_NOTES.md). The numeric version lets
+   `gem install fuz` resolve the gem without a prerelease flag. Label the
+   alpha in the docs. Include the MIT license and [third-party notices](licenses/README.md)
+   in both distributions.
 2. [Package each platform](README.md#package-an-alpha) into the same
-   version directory. For changes to packaging alone, use `--from-gem`
-   with a trusted earlier build and its checksum. This copies only the
-   executable. A checksum stored beside a gem detects corruption but
-   cannot establish who supplied it.
+   version directory. A version bump requires a native build for each
+   platform. For packaging changes alone, `--from-gem` can reuse an
+   earlier alpha gem with the same engine version and a trusted checksum.
 3. From the repository root, assemble the four checksums once both
    platforms are present. Stop if any checksum is missing or fails.
 
 ```sh
 (
   set -eu
-  release=fuz-0.1.0.alpha.3
+  release=fuz-0.5.0
   cd "dist/$release"
   sums=$(cat "$release-arm64-darwin.gem.sha256" \
              "$release-arm64-darwin.tar.gz.sha256" \
@@ -48,14 +51,14 @@ Wait for the maintainer's approval before doing any of the following.
   [successful upload](https://guides.rubygems.org/publishing/) claims the
   name. The configured push host restricts the destination only.
 - Publish the two platform gems from the selected version directory,
-  `fuz-0.1.0.alpha.3-arm64-darwin.gem` and
-  `fuz-0.1.0.alpha.3-x86_64-linux-gnu.gem`. Both use the same prerelease
-  version. Check that both platforms are listed before announcing it.
+  `fuz-0.5.0-arm64-darwin.gem` and
+  `fuz-0.5.0-x86_64-linux-gnu.gem`. Check that both platforms are
+  listed before announcing the release.
 - Decide who can see the repository. The gem links to the source and
   release notes on GitHub. A private repository limits access to those
   links and its releases. Review the repository and history before any
   visibility change.
-- For GitHub, tag the chosen commit as `v0.1.0.alpha.3` and mark its release
+- For GitHub, tag the chosen commit as `v0.5.0` and mark its release
   as a prerelease. Use [the notes](RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.

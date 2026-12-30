@@ -1,9 +1,10 @@
-# Fuz 0.1.0.alpha.3
+# Fuz 0.5.0 (alpha)
 
 Fuz is an MIT-licensed Ruby linter and formatter by Tristan La Rusic.
 It reads your Ruby files and RuboCop configuration in one native process.
-This alpha updates the license and packaging. The engine is unchanged
-from alpha.2 and reports `fuz 0.1.0`.
+This alpha is intended for trying Fuz alongside RuboCop. The command
+line, editor integrations and machine-readable reports all use version
+`0.5.0`.
 
 ## Get started
 
@@ -21,7 +22,7 @@ instructions, the MIT license and third-party notices.
 Once the gem is on RubyGems.org, use the following commands in a Ruby project.
 
 ```sh
-gem install fuz --version 0.1.0.alpha.3
+gem install fuz
 fuz check .
 ```
 

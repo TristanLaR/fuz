@@ -4,14 +4,14 @@
 # from the actual executable (which may differ from the build host).
 Gem::Specification.new do |spec|
   spec.name = "fuz"
-  spec.version = "0.1.0.alpha.3"
+  spec.version = "0.5.0"
   spec.date = "2026-12-30"
   spec.platform = Gem::Platform::CURRENT
   spec.required_ruby_version = ">= 2.6"
   spec.authors = ["Tristan La Rusic"]
   spec.summary = "A native Ruby linter and formatter"
   spec.description = "Fuz checks and formats Ruby code using your RuboCop configuration. " \
-                     "The gem includes a native executable for the command line, editors and CI."
+                     "This alpha includes a native executable for the command line, editors and CI."
   spec.homepage = "https://github.com/TristanLaR/fuz"
   spec.license = "MIT"
   spec.metadata["allowed_push_host"] = "https://rubygems.org"

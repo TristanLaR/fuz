@@ -39,7 +39,7 @@ else
   Gem::Platform.match(spec.platform)
 end
 abort "Unexpected gem" unless spec.name == "fuz" && spec.file_name == File.basename(package) &&
-  spec.version.prerelease? && platform_matches
+  !spec.version.prerelease? && platform_matches
 abort "Unexpected release metadata" unless spec.licenses == ["MIT"] &&
   spec.metadata["allowed_push_host"] == "https://rubygems.org" &&
   spec.metadata["fuz_native"] == "libexec/fuz" && spec.metadata["source_code_uri"] == spec.homepage
@@ -55,7 +55,10 @@ Dir.mktmpdir("fuz-install-") do |tmp|
       "RUBYOPT" => nil, "BUNDLE_IGNORE_CONFIG" => "1", "BUNDLE_DISABLE_VERSION_CHECK" => "true"
     )
     gem = [RbConfig.ruby, "-S", "gem"]
-    run(env, *gem, "install", "--local", "--no-document", "--norc", package)
+    # Use just this platform in the offline directory. Exercise the same
+    # unversioned gem name a user supplies to `gem install fuz`.
+    FileUtils.cp(package, spec.file_name)
+    run(env, *gem, "install", "--local", "--no-document", "--norc", "fuz")
     installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
     native = check_install(installed, gems, original)
     link = File.join(gems, "bin", "fuz")
@@ -68,12 +71,12 @@ Dir.mktmpdir("fuz-install-") do |tmp|
       abort "Expected the RubyGems launcher" if File.symlink?(link)
       version = run(env, link, "--version")
     end
-    abort "Unexpected native version" unless version.strip == "fuz #{spec.version.release}"
+    abort "Unexpected native version" unless version.strip == "fuz #{spec.version}"
     abort "Launcher version mismatch" unless run(env, RbConfig.ruby, File.join(installed, "exe", "fuz"), "--version") == version
     puts "Local RubyGems installation passed (#{spec.full_name})"
 
     # A separate install from vendor/cache proves Bundler can resolve the
-    # prerelease even if Fuz is absent from the user's installed gems.
+    # pinned version even if Fuz is absent from the user's installed gems.
     FileUtils.mkdir_p("vendor/cache")
     FileUtils.cp(package, "vendor/cache")
     File.write("Gemfile", <<~GEMFILE)

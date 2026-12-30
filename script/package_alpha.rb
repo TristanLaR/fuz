@@ -38,7 +38,7 @@ def reuse_binary(package, spec, dir)
   source = gem.spec
   abort "Expected an earlier Fuz alpha of the same engine" unless source.name == spec.name &&
     source.file_name == File.basename(path) && source.version < spec.version &&
-    source.version.to_s.start_with?("#{spec.version.release}.alpha.") && source.files.include?("libexec/fuz")
+    source.version.to_s.start_with?("#{spec.version}.alpha.") && source.files.include?("libexec/fuz")
 
   gem.extract_files(dir, "libexec/fuz")
   binary = File.join(dir, "libexec/fuz")
@@ -140,9 +140,13 @@ abort usage if ARGV.size > 1 || ARGV.first&.start_with?("-")
 abort "Choose --from-gem or FUZ_BIN" if source && ENV.key?("FUZ_BIN")
 out = File.expand_path(ARGV.first || File.join(ROOT, "dist"))
 spec = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")) or abort "Invalid Fuz gemspec"
-abort "Expected an MIT-licensed Fuz prerelease for RubyGems.org" unless spec.name == "fuz" &&
-  spec.version.prerelease? && spec.licenses == ["MIT"] &&
+# Alpha is the development stage. A numeric version makes plain gem install
+# eligible to resolve this release without an explicit prerelease opt-in.
+abort "Expected an MIT-licensed Fuz release for RubyGems.org" unless spec.name == "fuz" &&
+  !spec.version.prerelease? && spec.licenses == ["MIT"] &&
   spec.metadata["allowed_push_host"] == "https://rubygems.org"
+manifest = File.read(File.join(ROOT, "package.blood"))
+abort "Blood and gem versions differ" unless manifest[/^\s*version:\s*"([^"]+)"/, 1] == spec.version.to_s
 
 ENV["SOURCE_DATE_EPOCH"] = spec.date.to_i.to_s
 FileUtils.mkdir_p(out)
@@ -151,7 +155,7 @@ Dir.mktmpdir(".fuz-package-", out) do |dir|
     binary = reuse_binary(source, spec, File.join(dir, "source"))
   else
     binary = File.realpath(ENV.fetch("FUZ_BIN", File.join(ROOT, "fuz")))
-    abort "Fuz executable does not match the gem release" unless capture(binary, "--version") == "fuz #{spec.version.release}"
+    abort "Fuz executable does not match the gem release" unless capture(binary, "--version") == "fuz #{spec.version}"
   end
   spec.platform = platform_for(binary)
   files = spec.files.to_h do |path|

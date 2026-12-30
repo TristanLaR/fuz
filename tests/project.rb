@@ -339,14 +339,14 @@ class FuzCliTest
   def test_ci_and_rule_metadata
     project_config
     report = JSON.parse(invoke(1, "rubocop", "-f", "json", "edit.rb").first)
-    assert_equal ["fuz", "0.1.0"], report.fetch("metadata").values_at("ruby_engine", "fuz_version")
+    assert_equal ["fuz", FUZ_VERSION], report.fetch("metadata").values_at("ruby_engine", "fuz_version")
     github = invoke(1, "check", "-f", "github", "edit.rb").first
     assert_includes github, "::error file=edit.rb,line=1,col=15::#{COP}:"
     junit = REXML::Document.new(invoke(1, "check", "-f", "junit", "edit.rb").first)
     assert_equal "testsuites", junit.root.name
     assert REXML::XPath.first(junit, "//failure")
     sarif = JSON.parse(invoke(1, "check", "-f", "sarif", "edit.rb").first)
-    assert_equal ["Fuz", "0.1.0", "0.1.0"], sarif.dig("runs", 0, "tool", "driver").values_at("name", "version", "semanticVersion")
+    assert_equal ["Fuz", FUZ_VERSION, FUZ_VERSION], sarif.dig("runs", 0, "tool", "driver").values_at("name", "version", "semanticVersion")
     assert_equal COP, sarif.dig("runs", 0, "results", 0, "ruleId")
     assert_equal 15, sarif.dig("runs", 0, "results", 0, "locations", 0, "physicalLocation", "region", "startColumn")
     info = JSON.parse(invoke(0, "rule", COP, "-f", "json").first).fetch("rules").first
