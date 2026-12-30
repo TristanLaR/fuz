@@ -53,6 +53,23 @@ Each invocation must populate a new, empty result cache. The filesystem
 stays warm. Use an even `RUNS` to balance which tool starts first. Memory
 uses four additional runs on macOS with the [sampler below](#project-timing-and-memory).
 
+### Project configurations
+
+To check the repositories' own settings, prepare the [pinned reference
+gems](#full-rule-benchmarks) and run this separate, untimed comparison.
+
+```sh
+work=$(mktemp -d)
+ruby benchmarks/compatibility/project_configs.rb --fetch "$work/archives"
+FUZ_BIN="$PWD/fuz" ruby benchmarks/compatibility/project_configs.rb "$work/archives"
+```
+
+The [manifest](compatibility/project_configs.json) lists the allowed policy
+files and their digests. Each supported project is checked twice, once
+with its original files and once with an added file that must trigger a
+finding. Unsupported configurations must produce the expected explicit
+error. Those cases contribute no matching files or speed claims.
+
 ## Project timing and memory
 
 The [resource benchmark](compatibility/resource_bench.rb) runs the same

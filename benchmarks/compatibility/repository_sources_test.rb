@@ -25,7 +25,7 @@ class RepositorySourcesTest < Minitest::Test
     end
   end
 
-  def fixture(*names, prefix: "app", pax: nil, mode: 0o644)
+  def fixture(*names, prefix: "app", pax: nil, mode: 0o644, configs: {})
     Dir.mktmpdir do |tmp|
       archive = File.join(tmp, "repo.tar.gz")
       dir = File.join(tmp, "out")
@@ -46,10 +46,23 @@ class RepositorySourcesTest < Minitest::Test
           end
         end
       end
-      paths = RepositorySources.extract(archive, dir, prefix: prefix)
+      paths = RepositorySources.extract(archive, dir, prefix:, configs:)
       yield paths, dir if block_given?
       paths
     end
+  end
+
+  def test_only_pinned_configurations_are_materialized_separately_from_the_sources
+    configs = { ".rubocop.yml" => Digest::SHA256.hexdigest("a\xFF\n".b) }
+    names = %w[repo/app/source.rb repo/.rubocop.yml repo/app/.rubocop.yml]
+    fixture(*names, configs:) do |paths, dir|
+      assert_equal ["app/source.rb"], paths
+      assert_equal "a\xFF\n".b, File.binread(File.join(dir, ".rubocop.yml"))
+      refute File.exist?(File.join(dir, "app/.rubocop.yml"))
+    end
+    assert_raises(RuntimeError) { fixture(names.first, configs:) }
+    assert_raises(RuntimeError) { fixture(*names, names[1], configs:) }
+    assert_raises(RuntimeError) { fixture(*names, configs: { ".rubocop.yml" => "0" * 64 }) }
   end
 
   def test_keeps_executable_bit_without_importing_arbitrary_permissions

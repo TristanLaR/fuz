@@ -60,11 +60,12 @@ module RepositorySources
     path
   end
 
-  def extract(archive, dir, prefix:)
+  def extract(archive, dir, prefix:, configs: {})
     validate(prefix)
     raise "Expected an empty destination" unless Dir.empty?(dir)
 
     paths = []
+    required = configs.keys
     root = extended = nil
     Zlib::GzipReader.open(archive) do |gzip|
       Gem::Package::TarReader.new(gzip).each do |entry|
@@ -80,6 +81,19 @@ module RepositorySources
         top, path = name.split("/", 2)
         root ||= top
         raise "Expected one archive root" unless top == root && path
+        # A RuboCop configuration can load Ruby code. Only materialize the
+        # exact, reviewed policy files listed in the caller's manifest.
+        if configs.key?(path)
+          raise "Oversized configuration #{path}" if entry.size > 1_048_576
+          bytes = entry.read
+          raise "Changed configuration #{path}" unless Digest::SHA256.hexdigest(bytes) == configs.fetch(path)
+
+          target = File.join(dir, path)
+          FileUtils.mkdir_p(File.dirname(target))
+          File.open(target, "wbx", 0o600) { |file| file.write(bytes) }
+          required.delete(path)
+          next
+        end
         next unless path.start_with?("#{prefix}/") && path.end_with?(".rb")
 
         target = File.join(dir, path)
@@ -93,6 +107,7 @@ module RepositorySources
         raise "Duplicate repository path #{path.inspect}"
       end
     end
+    raise "Missing configurations: #{required.join(', ')}" unless required.empty?
     raise "No Ruby sources under #{prefix}" if paths.empty?
 
     paths.sort
@@ -106,33 +121,38 @@ module RepositorySources
     Digest::SHA256.hexdigest(JSON.generate(entries))
   end
 
-  def install(archives, name, dir, pins: PINS)
+  def install(archives, name, dir, pins: PINS, configs: {})
     pin = pins.fetch(name)
-    paths = extract(File.join(archives, "#{name}.tar.gz"), dir, prefix: pin.fetch("directory"))
+    paths = extract(File.join(archives, "#{name}.tar.gz"), dir, prefix: pin.fetch("directory"), configs:)
     unless paths.length == pin.fetch("files") && source_digest(dir, paths) == pin.fetch("source_sha256")
       raise "Unexpected sources for #{name} at #{pin.fetch('commit')}"
     end
     paths
+  end
+
+  def fetch(path, url)
+    return if File.file?(path)
+
+    FileUtils.mkdir_p(File.dirname(path))
+    warn "Fetching #{url}"
+    File.open(path, "wbx") do |file|
+      system("curl", "-q", "-fsSL", "--proto", "=https", "--retry", "2", url, out: file, exception: true)
+    rescue StandardError
+      File.delete(path)
+      raise
+    end
+  end
+
+  def download(dir, pins)
+    pins.each do |name, pin|
+      fetch(File.join(dir, "#{name}.tar.gz"),
+            "https://codeload.github.com/#{pin.fetch('repository')}/tar.gz/#{pin.fetch('commit')}")
+    end
   end
 end
 
 if $PROGRAM_NAME == __FILE__
   pins = ARGV.delete("--large") ? RepositorySources::LARGE : RepositorySources::PINS
   abort "Usage: ruby repository_sources.rb [--large] ARCHIVE_DIR" unless ARGV.size == 1
-
-  dir = ARGV.first
-  FileUtils.mkdir_p(dir)
-  pins.each do |name, pin|
-    path = File.join(dir, "#{name}.tar.gz")
-    next if File.file?(path)
-
-    url = "https://codeload.github.com/#{pin.fetch('repository')}/tar.gz/#{pin.fetch('commit')}"
-    warn "Fetching #{url}"
-    File.open(path, "wbx") do |file|
-      system("curl", "-fsS", "--retry", "2", url, out: file, exception: true)
-    rescue StandardError
-      File.delete(path)
-      raise
-    end
-  end
+  RepositorySources.download(ARGV.first, pins)
 end
