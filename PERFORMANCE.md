@@ -2,6 +2,8 @@
 
 The [latest default run](benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
 
+The [development performance review](PERFORMANCE_REVIEW.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
+
 ## Fresh CI run with default rules
 
 The project contains RuboCop and Rack sources plus one editable probe, totaling 128,200 lines. Of 394 enabled rules, 382 applied to these paths and 141 produced findings. Both Sweep builds produced identical JSON for each revision. The reference comparison checks paths, rule, severity, message, positions, length and whether a correction is available.

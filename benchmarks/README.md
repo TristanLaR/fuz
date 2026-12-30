@@ -115,6 +115,31 @@ BASE_SWEEP_BIN="$shared/sweep" SWEEP_BIN="$PWD/sweep" RUNS=30 \
   ./benchmarks/compatibility/full_bench population > /tmp/sweep-population.json
 ```
 
+### Where a rule spends CPU time
+
+The [macOS instruction counter](compatibility/instruction_scaling.rb) compares two existing release binaries. It uses `/usr/bin/time -l` to count retired instructions and peak footprint for a fresh process, including JSON output. It runs serially without a result cache. Give it two different paths.
+
+```sh
+BASE_SWEEP_BIN=/path/to/before SWEEP_BIN=/path/to/after \
+  SHAPES=branch,service SIZES=400,800 RUNS=2 \
+  ./benchmarks/compatibility/full_bench instructions
+```
+
+For the four-rule experiment, set `ONLY=Lint/NumericOperationWithConstantResult,Style/ZeroLengthPredicate,Lint/SuppressedExceptionInNumberConversion,Style/RedundantParentheses` on that command. Omit `ONLY` for the default policy with pending cops disabled. The shapes `mixed`, `branch` and `service` repeat a method. Each unit of `interpolation` adds two statements containing two interpolations each.
+
+The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Sweep JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
+
+### Linux profile-guided optimization
+
+The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use Blood 0.0.19, Clang with the profile runtime and a matching `llvm-profdata`. Prepare two independent Ruby source directories, each with a `.rubocop.yml` specifying the target Ruby version and the pending rule policy. The runner rejects warnings on stderr, partial reports, syntax errors and identical files shared between the directories. It requires a new output directory.
+
+```sh
+BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \
+  ruby benchmarks/compatibility/build_pgo.rb /path/to/training /path/to/evaluation /path/to/new-output
+```
+
+This builds a release, an instrumented binary and a profile-guided binary. It trains on the first directory and checks for byte-identical reports on the second. It keeps `release` and `pgo` in the requested output directory and removes the temporary profile files. It doesn't change the default build. See the [performance review](../PERFORMANCE_REVIEW.md) for the exact workloads and limitations.
+
 ### Independent project checks
 
 The [review driver](compatibility/review_corpus.rb) reads Ruby files from an installed Homebrew tree. It copies source into temporary directories and supplies its own Ruby 3.4 configuration. The original sample includes seven vendored gems, library code and specs. `--holdout` selects separate nested files. `--metrics` sets seven complexity and length limits to zero to expose the calculated values. These checks run without timing. A changed file count stops the run. Compare the source digests when counts agree.
