@@ -1,10 +1,10 @@
 # RuboCop compatibility
 
-Sweep targets **RuboCop 1.93.0**. The December 29, 2026 development builds cover 613 core cops and 424 cops from [nine pinned extensions](benchmarks/compatibility/plugins/README.md). Sweep runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Sweep targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](benchmarks/compatibility/plugins/README.md). Sweep runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
-The [release recheck](benchmarks/results/2026-12-29-verified-examples.json) records **37,066 of 37,066** comparable diagnostic inputs and **14,363 of 14,365** comparable correction inputs matching RuboCop. It includes the executable digest and the fixture names of every exception. The exceptions are unchanged from the [earlier run](benchmarks/results/2026-12-29-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
+The [release recheck](benchmarks/results/2026-12-30-verified-examples.json) records **37,066 of 37,066** comparable diagnostic inputs and **14,363 of 14,365** comparable correction inputs matching RuboCop. It includes the executable digest and the fixture names of every exception. The exceptions are unchanged from the [earlier run](benchmarks/results/2026-12-29-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
 
 The comparison uses the actual pinned gems as the reference. For each input it checks the rule name, message, severity and source range, including cases where the correct result is no finding. For corrections it compares the final bytes and remaining finding count. It uses `--fix` when RuboCop classifies all the edits as safe and `-A` otherwise.
 
@@ -23,20 +23,22 @@ The spec probes still report a failing overall status. RuboCop rejected 10 core 
 
 ## New project checks
 
-The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `65888d6`. The samples now serve as regression tests.
+Sweep matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
+
+The [engineering review](REVIEW.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `a2937a9`. The samples now serve as regression tests.
 
 | Ruby 3.4 default policy | Files | RuboCop findings | First missing / extra | First differing files | Final missing / extra |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Review sample](benchmarks/results/2026-12-29-review.json) | 662 | 39,700 | 246 / 234 | 96 | 0 / 0 |
-| [Additional nested files](benchmarks/results/2026-12-29-nested.json) | 1,259 | 55,298 | 28 / 28 | 10 | 0 / 0 |
+| [Review sample](benchmarks/results/2026-12-30-review.json) | 662 | 39,700 | 246 / 234 | 96 | 0 / 0 |
+| [Additional nested files](benchmarks/results/2026-12-30-nested.json) | 1,259 | 55,298 | 28 / 28 | 10 | 0 / 0 |
 
 Equal counts on the nested files initially hid 28 wrong results. One valid spec with `it %Q(description) do` accounted for 26 missing findings. Other cases included alignment in heredoc interpolations, forwarding via `super` and a delegated method alias on a continuation line.
 
-On the recheck, all 94,998 findings matched by file, rule, severity, message, exact range, length and correctability, including duplicate reports. No scan was incomplete. A [separate test](benchmarks/results/2026-12-29-metrics.json) set seven metrics limits to zero and matched 39,097 reports on the 662 review files. This checks scores in messages and does not add unique files. See [reproduction instructions](benchmarks/README.md#independent-project-checks).
+On the recheck, all 94,998 findings matched by file, rule, severity, message, exact range, length and correctability, including duplicate reports. No scan was incomplete. A [separate test](benchmarks/results/2026-12-30-metrics.json) set seven metrics limits to zero and matched 39,097 reports on the 662 review files. This checks scores in messages and does not add unique files. See [reproduction instructions](benchmarks/README.md#independent-project-checks).
 
 The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
 
-The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. All 42 groups in that suite matched, including the individual edits in RuboCop JSON.
+The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. [All 42 groups](benchmarks/results/2026-12-30-supplemental.json) in that suite matched, including the individual edits in RuboCop JSON.
 
 The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
 
@@ -52,7 +54,7 @@ The [corpus driver](benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target w
 | The same dependencies with Rails enabled | 507 | 10,050 | 9,771 | 11,101 |
 | Extension sources | 551 | 410 | 171 | 217 |
 
-A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `65888d6`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
+A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `a2937a9`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
 
 ### Ruby 3.4.3 standard library
 
@@ -73,7 +75,7 @@ The 3,153 files in the first three projects and the standard library also matche
 
 ## Syntax, configuration and integrations
 
-The [parser results](benchmarks/results/2026-12-29-syntax.json) collect the `summary` objects from the five syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
+The [parser results](benchmarks/results/2026-12-30-syntax.json) collect the `summary` objects from the five syntax comparisons below, including the names of mismatched inputs, with the executable and input digests.
 
 - The [mutation matrix](benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
 - [Syntax checks](benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
