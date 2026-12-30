@@ -1,0 +1,210 @@
+# frozen_string_literal: true
+
+# Corrections rewrite the user's only copy of a file. These tests check what
+# must survive a write, and what must be refused.
+require "fileutils"
+require "minitest/autorun"
+require "open3"
+require "tmpdir"
+
+class FuzFileWritesTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+  CONFIG = "AllCops:\n  NewCops: disable\n  SuggestExtensions: false\n"
+  SOURCE = "puts 1  \n"
+  FORMATTED = "puts 1\n"
+  FIX = %w[check --fix --only Layout/TrailingWhitespace].freeze
+
+  def setup
+    @dir = File.realpath(Dir.mktmpdir("fuz-file-writes-"))
+    File.write(path(".rubocop.yml"), CONFIG)
+  end
+
+  def teardown
+    FileUtils.remove_entry(@dir)
+  end
+
+  def path(name)
+    File.join(@dir, name)
+  end
+
+  def write(name, source = SOURCE, mode: 0o644)
+    File.binwrite(path(name), source)
+    File.chmod(mode, path(name))
+  end
+
+  def fuz(*args, status: 0, **options)
+    out, process = Open3.popen2e(BINARY, *args, "--no-cache", chdir: @dir, umask: 0o022, **options) do |stdin, io, wait|
+      stdin.close
+      reader = Thread.new { io.read }
+      unless wait.join(15)
+        Process.kill("KILL", wait.pid)
+        flunk "Writer did not finish within 15 seconds"
+      end
+      [reader.value, wait.value]
+    end
+    assert_equal status, process.exitstatus, "#{process.inspect}\n#{out}"
+    assert_empty Dir.glob("**/.*blood-tmp*", base: @dir), "A recovery copy was left behind"
+    out
+  end
+
+  def assert_source(expected, name)
+    assert_equal expected.b, File.binread(path(name)), name
+  end
+
+  def test_hard_links_stay_connected
+    [%w[fmt], FIX].each do |command|
+      write("one.rb")
+      FileUtils.rm_f(path("other.txt"))
+      File.link(path("one.rb"), path("other.txt"))
+      fuz(*command, "one.rb")
+      assert File.identical?(path("one.rb"), path("other.txt")), command.inspect
+      assert_source FORMATTED, "other.txt"
+    end
+  end
+
+  def test_one_file_under_several_names_is_written_once
+    FileUtils.mkdir(path("lib"))
+    write("lib/one.rb")
+    File.link(path("lib/one.rb"), path("lib/two.rb"))
+    File.symlink("lib", path("alias"))
+    fuz("fmt", "lib/one.rb", "lib/two.rb", "alias/one.rb")
+    assert File.identical?(path("lib/one.rb"), path("lib/two.rb"))
+    assert_source FORMATTED, "lib/one.rb"
+  end
+
+  def test_permissions_wider_than_the_umask_are_kept
+    modes = [0o600, 0o640, 0o664, 0o666, 0o777]
+    modes.each { |mode| write("m#{mode}.rb", mode: mode) }
+    fuz("fmt", ".")
+    modes.each do |mode|
+      assert_source FORMATTED, "m#{mode}.rb"
+      assert_equal mode, File.stat(path("m#{mode}.rb")).mode & 0o7777
+    end
+  end
+
+  def test_group_is_kept
+    write("one.rb")
+    group = (Process.groups - [File.stat(path("one.rb")).gid]).find do |gid|
+      File.chown(nil, gid, path("one.rb"))
+    rescue SystemCallError
+      false
+    end
+    skip "needs a second group" unless group
+    fuz("fmt", "one.rb")
+    assert_source FORMATTED, "one.rb"
+    assert_equal group, File.stat(path("one.rb")).gid
+  end
+
+  def test_extended_attributes_are_kept
+    skip "needs xattr" unless RUBY_PLATFORM.include?("darwin")
+    write("one.rb")
+    assert system("xattr", "-w", "fuz.test", "kept", path("one.rb"))
+    assert system("chmod", "+a", "everyone allow read", path("one.rb"))
+    fuz("fmt", "one.rb")
+    assert_source FORMATTED, "one.rb"
+    assert_equal "kept\n", IO.popen(["xattr", "-p", "fuz.test", path("one.rb")], &:read)
+    assert_includes IO.popen(["ls", "-le", path("one.rb")], &:read), "everyone allow read"
+  end
+
+  def test_script_permission_keeps_hard_links
+    script = "#!/usr/bin/env ruby\nputs 1\n"
+    write("one.rb", script)
+    File.link(path("one.rb"), path("other.txt"))
+    fuz("check", "--fix", "--only", "Lint/ScriptPermission", "one.rb")
+    assert File.identical?(path("one.rb"), path("other.txt"))
+    assert_source script, "one.rb"
+    assert_equal 0o755, File.stat(path("one.rb")).mode & 0o7777
+  end
+
+  def test_refused_targets_do_not_change
+    write("target.txt")
+    File.symlink("target.txt", path("link.rb"))
+    write("locked.rb", mode: 0o444)
+    write("special.rb", mode: 0o4755)
+    File.mkfifo(path("pipe.rb"))
+    %w[link.rb locked.rb special.rb pipe.rb].each { |name| fuz("fmt", name, status: 2) }
+    assert_source SOURCE, "target.txt"
+    assert_equal "target.txt", File.readlink(path("link.rb"))
+    assert_source SOURCE, "locked.rb"
+    assert_source SOURCE, "special.rb"
+    assert_equal 0o4755, File.stat(path("special.rb")).mode & 0o7777
+    assert File.pipe?(path("pipe.rb"))
+  end
+
+  def test_a_refused_target_withholds_earlier_and_later_edits
+    write("a.rb")
+    write("z.rb")
+    [0o444, 0o4755].each do |mode|
+      write("b.rb", mode: mode)
+      fuz(*FIX, "a.rb", "b.rb", "z.rb", status: 2)
+      %w[a b z].each { |file| assert_source SOURCE, "#{file}.rb" }
+      File.chmod(0o644, path("b.rb"))
+    end
+  end
+
+  def test_respects_another_process_holding_a_lock
+    write("a.rb")
+    write("b.rb")
+    File.open(path("b.rb"), "r+") do |io|
+      assert io.flock(File::LOCK_EX | File::LOCK_NB)
+      out = fuz(*FIX, "a.rb", "b.rb", status: 2)
+      assert_includes out, "b.rb"
+      %w[a b].each { |file| assert_source SOURCE, "#{file}.rb" }
+    end
+  end
+
+  def test_conflicting_edits_through_aliases_are_refused
+    write(".rubocop.yml", CONFIG + <<~YAML)
+      Style/StringLiterals:
+        Enabled: true
+        Exclude: ['other.rb']
+    YAML
+    write("one.rb", "puts \"ok\"  \n")
+    File.link(path("one.rb"), path("other.rb"))
+    out = fuz("check", "--fix", "--only", "Layout/TrailingWhitespace,Style/StringLiterals",
+              "one.rb", "other.rb", status: 2)
+    assert_includes out, "conflicting"
+    assert_source "puts \"ok\"  \n", "one.rb"
+    assert File.identical?(path("one.rb"), path("other.rb"))
+  end
+
+  def test_unreadable_encoding_withholds_the_whole_batch
+    broken = "puts 1  \n__END__\n\xFF\n".b
+    write("broken.rb", broken)
+    write("good.rb")
+    fuz("fmt", "good.rb", "broken.rb", status: 2)
+    assert_source broken, "broken.rb"
+    assert_source SOURCE, "good.rb"
+  end
+
+  def test_encoded_bytes_survive
+    {
+      "bom.rb" => ["\xEF\xBB\xBFputs 1  \n", "\xEF\xBB\xBFputs 1\n"],
+      "latin.rb" => ["# encoding: iso-8859-1\n\nputs \"\xE9\"  \n", "# encoding: iso-8859-1\n\nputs \"\xE9\"\n"],
+      "data.rb" => ["puts 1  \n__END__\n\x00\xC3\xA9 x  \r\n", "puts 1\n__END__\n\x00\xC3\xA9 x  \r\n"]
+    }.each do |name, (before, after)|
+      write(name, before.b)
+      File.link(path(name), path("#{name}.txt"))
+      fuz("fmt", name)
+      assert_source after, "#{name}.txt"
+    end
+  end
+
+  # A full disk or quota stops a write part way. A file size limit does the
+  # same thing for a correction that makes the file longer.
+  def test_failed_write_restores_the_original
+    source = "a=1\n" * 250
+    write("one.rb", source)
+    write("earlier.rb", "a=1\n")
+    write("later.rb", "a=2\n")
+    previous = trap("XFSZ", "IGNORE")
+    out = fuz("check", "--fix", "--only", "Layout/SpaceAroundOperators",
+              "earlier.rb", "one.rb", "later.rb", status: 2, rlimit_fsize: 1024)
+    assert_match(/cannot write one\.rb/, out)
+    assert_source source, "one.rb"
+    assert_source "a=1\n", "earlier.rb"
+    assert_source "a=2\n", "later.rb"
+  ensure
+    trap("XFSZ", previous || "DEFAULT")
+  end
+end
