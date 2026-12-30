@@ -62,6 +62,7 @@ module ParserHarness
 
   def compare(expected, actual, mode)
     return ["run_error"] unless actual
+    return ["unsupported"] if actual.any? { |o| o["cop_name"] == "UnsupportedSyntax" }
     return ["false_clean"] if expected.any? && actual.empty?
     return ["false_rejection"] if expected.empty? && actual.any?
     return [] if mode == :check
@@ -93,7 +94,7 @@ module ParserHarness
     end
   end
 
-  def run(suites, versions: ["3.4"], individual: false, guard: nil)
+  def run(suites, **options)
     sources = {}
     suites.each do |suite|
       JSON.parse(File.read(File.join(__dir__, "#{suite}_cases.json"))).each do |name, source|
@@ -101,6 +102,10 @@ module ParserHarness
         sources["#{name}.rb"] = suite == "version" ? "#{source}\n" : source
       end
     end
+    run_sources(sources, **options)
+  end
+
+  def run_sources(sources, versions: ["3.4"], individual: false, guard: nil)
     batches = []
     rows = Dir.mktmpdir("fuz-parser") do |dir|
       Dir.chdir(dir) do
