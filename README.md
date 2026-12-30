@@ -4,6 +4,9 @@ Fuz is a Ruby linter and formatter. It runs as one native
 Blood executable. It reads Ruby source and RuboCop project settings directly.
 No Ruby installation is needed to use the executable.
 
+For a private trial, follow the [alpha guide](ALPHA.md). Keep RuboCop as
+the required CI check while comparing reports on your own project.
+
 For a terminal or CI job, use the command-line interface (CLI), starting
 with `sweep check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
 to check unsaved text or request changes.
@@ -231,6 +234,7 @@ need the reference gems.
 
 ```sh
 ruby tests/cli.rb
+ruby tests/standalone.rb
 ruby tests/mcp_changed.rb
 ruby tests/multibyte.rb
 ruby tests/cache.rb
@@ -244,6 +248,15 @@ ruby benchmarks/compatibility/mixed_project_test.rb
 When adding or renaming a rule group, regenerate
 [the dispatcher](rules/groups.blood) with
 `ruby benchmarks/compatibility/register.rb` before rebuilding.
+
+## Package a private alpha
+
+After testing a release build, run `ruby script/package_alpha.rb` on the
+target system. It reads `./sweep` or `SWEEP_BIN`, packages the executable,
+the [tester guide](ALPHA.md) and the license notices, and tests a fresh
+extraction. The resulting archive and SHA-256 file stay in `dist/` unless
+you provide a different output directory. Ruby is only used for packaging
+and testing. This command neither publishes the build nor notarizes it.
 
 ## Benchmarks
 

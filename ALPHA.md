@@ -1,0 +1,71 @@
+# Sweep private alpha
+
+Start with a read-only check of a project you know. Keep your existing
+RuboCop job required in CI. Use Sweep's results to find disagreements in
+file selection, findings and timing.
+
+## Run the binary
+
+The Mac build needs Apple Silicon and macOS 15 or later. It has an ad hoc
+signature and has not been notarized. If macOS blocks the download, use
+a local build from a trusted checkout or ask the maintainer for a signed
+build. Do not disable system protections.
+
+Keep the archive and its matching `.sha256` file together. From their
+directory, substitute your archive name in the first command. Stop if
+the checksum fails.
+
+```sh
+archive='sweep-<version>-alpha-<platform>-<build>.tar.gz'
+shasum -a 256 -c "$archive.sha256" &&
+  tar -xzf "$archive" &&
+  cd "${archive%.tar.gz}" &&
+  ./sweep --version
+```
+
+Only the `sweep` executable is needed to check a project. It runs without
+Ruby, Bundler, a server, or network access. From the extracted directory,
+store its absolute path before changing directories.
+
+```sh
+sweep="$PWD/sweep"
+cd /path/to/ruby-project
+"$sweep" check --no-cache --only Lint/DuplicateHashKey lib
+"$sweep" check --no-cache .
+```
+
+Exit 0 means the check completed with no findings at the failure threshold.
+Exit 1 means findings reached that threshold. **Exit 2 means incomplete or
+failed.** Check stderr and the report before trusting the result. Neither
+of these commands rewrites source files.
+
+## Compare with RuboCop
+
+Sweep targets RuboCop 1.93.0. Use the same checkout, working directory,
+configuration and paths for both tools. If the project already uses
+Bundler and RuboCop, these commands keep the reports outside the repository.
+
+```sh
+reports=$(mktemp -d)
+sweep_exit=0
+rubocop_exit=0
+"$sweep" rubocop --cache false --format json . > "$reports/sweep.json" || sweep_exit=$?
+bundle exec rubocop --cache false --format json . > "$reports/rubocop.json" || rubocop_exit=$?
+printf 'Sweep exit %s, RuboCop exit %s, reports in %s\n' "$sweep_exit" "$rubocop_exit" "$reports"
+```
+
+Each command can exit 1 when it reports findings. In CI, collect each
+exit code independently. Compare the inspected paths first, then the rule,
+message, severity and location of each offense. The reports identify the
+tools differently, and some fixes are marked unsafe in Sweep.
+
+Custom Ruby cops, dynamically executed configuration and Ruby formatter
+classes require RuboCop. Keep automatic correction off for this trial.
+To measure a normal cached run, repeat `"$sweep" check .` in the same
+directory without `--no-cache`.
+
+For a discrepancy, record the archive name, OS, command, exit status,
+RuboCop version and smallest example that reproduces it. Remove secrets,
+private paths and unrelated source before sharing anything. To stop the
+trial, remove the optional CI step and the extracted directory. No service
+needs to be stopped.
