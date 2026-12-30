@@ -429,6 +429,62 @@ priv fn sic_regexp_match_predicate(ctx: RuleContext, model: SicModel, seg: SicSe
     false
 }
 
+// The parser knows where a postfix predicate ends. Tokens alone cannot tell
+// a keyword used as a method name, or ::Name opening the next statement.
+priv fn sic_modifier_node_span(ctx: RuleContext, model: SicModel, pos: u64) -> (u64, u64) {
+    let at = sic_start_byte(ctx, model, pos)
+    for site in ctx.syntax.conditions {
+        if site.keyword.start != at { continue }
+        if site.modified is .Some(body) { return (body.start, site.predicate.end) }
+    }
+    sic_modifier_span(ctx, model, pos)
+}
+
+// Parentheses around the whole branch form a sequence node, even for one statement.
+priv fn sic_parenthesized_body(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    if seg.body_start >= seg.body_end || sic_mtext(ctx, model, seg.body_start) != "(" { return false }
+    sic_match_close(ctx, model.sig, seg.body_start) + 1 == seg.body_end
+}
+
+// A block conditional that carries its own postfix condition, such as `end unless b`.
+priv fn sic_modified_block(ctx: RuleContext, start: u64, end: u64) -> bool {
+    for site in ctx.syntax.conditions {
+        if site.modified is .Some(body) && body.start == start && body.end == end { return true }
+    }
+    false
+}
+
+// A postfix condition cannot leave an endless definition's body without
+// changing which part of the definition it applies to.
+priv fn sic_endless_definition(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for site in ctx.syntax.definitions { if site.endless && site.span == span { return true } }
+    false
+}
+
+// The node range of a modifier that no longer fits on its line.
+priv fn sic_long_modifier(ctx: RuleContext, model: SicModel, pos: u64) -> Option<(u64, u64)> {
+    let kw = sic_mtext(ctx, model, pos)
+    if kw != "if" && kw != "unless" { return .None }
+    let span = sic_modifier_node_span(ctx, model, pos)
+    if span.0 >= span.1 || ctx.source[span.0..span.1].contains("\n")
+        || sic_expr_has_top_token(ctx, model, sic_modifier_body_start(ctx, model, pos), pos, ";")
+        || sic_statement_follows_on_line(ctx, model, span)
+        || sic_endless_definition(ctx, fuz.mainspring.Span { start: span.0, end: sic_end_byte(ctx, model, pos - 1) }) { return .None }
+    let stop = pos + 1
+    while stop < model.sig.len() && sic_start_byte(ctx, model, stop) < span.1 { stop += 1 }
+    if sic_unsafe_defined(ctx, model, span.0, pos + 1, stop) || sic_matches_pattern(ctx, model, pos + 1, stop) { return .None }
+    .Some(span)
+}
+
+// Expanding the outer of two nested modifiers already rewrites the inner one.
+priv fn sic_inside_long_modifier(ctx: RuleContext, model: SicModel, pos: u64, span: (u64, u64)) -> bool {
+    for other in model.modifiers {
+        if other == pos || model.lines[other] != model.lines[pos] { continue }
+        if sic_long_modifier(ctx, model, other) is .Some(outer) && outer.0 <= span.0 && outer.1 >= span.1 { return true }
+    }
+    false
+}
+
 // Two modifiers sharing a collection line can both be too long. Expanding
 // just one rewrites the other's indentation and can invalidate its edit.
 priv fn sic_modifier_shares_collection(ctx: RuleContext, model: SicModel, pos: u64) -> bool {
@@ -476,7 +532,7 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
         if kind is .If | .Unless {
             let b = model.blocks[i]
             if b.close != SIC_NONE {
-                let direct = sic_node_is_direct_statement(ctx, i, model)
+                let direct = sic_node_is_direct_statement(ctx, i, model) || sic_modified_block(ctx, b.span_start, b.span_end)
                 let before = if b.open > 0 { sic_mtext(ctx, model, b.open - 1).to_owned() } else { "" }
                 let after = if b.close + 1 < model.sig.len() { sic_mtext(ctx, model, b.close + 1).to_owned() } else { "" }
                 let grouped = before == "(" && after == ")" && (b.open < 2
@@ -510,13 +566,16 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
                 }
                 let first = segs[0].clone()
                 let stmts = sic_direct_statement_spans(ctx, model, first)
-                let condition = sic_slice(ctx, model, first.cond_start, first.cond_end)
                 let body = sic_segment_body_text(ctx, model, first)
+                let body_span = if first.body_start < first.body_end { fuz.mainspring.Span {
+                    start: sic_start_byte(ctx, model, first.body_start), end: sic_end_byte(ctx, model, first.body_end - 1),
+                } } else { fuz.mainspring.Span { start: 0, end: 0 } }
                 let single = stmts.len() == 1 || (!direct && stmts.is_empty() && !body.contains("\n") && !body.contains(";"))
-                let body_ok = first.body_start < first.body_end && single && !body.starts_with("def ")
-                    && !condition.contains("(?<") && !sic_matches_pattern(ctx, model, first.cond_start, first.cond_end)
+                let body_ok = first.body_start < first.body_end && single
+                    && !sic_endless_definition(ctx, body_span) && !sic_matches_pattern(ctx, model, first.cond_start, first.cond_end)
                     && !body.starts_with("in ") && !sic_unsafe_defined(ctx, model, b.span_start, first.cond_start, first.cond_end)
                     && !has_elsif && !has_else
+                    && !sic_parenthesized_body(ctx, model, first)
                     && !sic_nested_conditional(ctx, model, first.body_start, first.body_end)
                     && !sic_comments_in(ctx, sic_end_byte(ctx, model, first.body_end - 1), b.span_end)
 
@@ -529,7 +588,7 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
                 } else { 0 }
                 let body_has_comment = body_ok
                     && sic_comments_in(ctx, body_start_byte, body_end_byte)
-                let cond_assign = sic_condition_local_assignment(ctx, model, first) ||
+                let cond_assign = !sic_condition_written_locals(ctx, model, first).is_empty() ||
                     sic_regexp_match_predicate(ctx, model, first)
                 let cond_multiline = sic_condition_multiline(ctx, model, first.cond_start, first.cond_end)
                 let last_line_comment = sic_line_text(ctx, model, sic_line_of(model, b.span_end - 1)).contains("#")
@@ -555,29 +614,18 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
         i += 1
     }
     // Modifier forms that became too long.
+    let .Some(cap) = max_len else { return }
     for j in model.modifiers {
-        let kw = sic_mtext(ctx, model, j).to_owned()
-        if kw == "if" || kw == "unless" {
-            let span = sic_modifier_span(ctx, model, j)
-            if max_len is .Some(cap) {
-                if span.0 < span.1 && sic_modifier_line_too_long(ctx, model, model.lines[j], cap)
-                    && !ctx.source[span.0..span.1].contains("\n")
-                    && !sic_expr_has_top_token(ctx, model, sic_modifier_body_start(ctx, model, j), j, ";")
-                    && !sic_statement_follows_on_line(ctx, model, span) {
-                    let cond_end = sic_modifier_cond_end(ctx, model, j)
-                    if sic_unsafe_defined(ctx, model, span.0, j + 1, cond_end + 1)
-                        || sic_matches_pattern(ctx, model, j + 1, cond_end + 1) { continue }
-                    let kw_tok = ctx.syntax.tokens[model.sig[j]]
-                    let msg = "Modifier form of `$kw` makes the line too long."
-                    if sic_modifier_shares_collection(ctx, model, j) {
-                        out.push(Diagnostic.new(code, msg, kw_tok.span.start, kw_tok.span.end))
-                        continue
-                    }
-                    out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source,
-                        sic_modifier_edits(ctx, model, j, span, cap)))
-                }
-            }
+        if !sic_modifier_line_too_long(ctx, model, model.lines[j], cap) { continue }
+        let .Some(span) = sic_long_modifier(ctx, model, j) else { continue }
+        let kw_tok = ctx.syntax.tokens[model.sig[j]]
+        let msg = "Modifier form of `${kw_tok.text}` makes the line too long."
+        if sic_modifier_shares_collection(ctx, model, j) || sic_inside_long_modifier(ctx, model, j, span) {
+            out.push(Diagnostic.new(code, msg, kw_tok.span.start, kw_tok.span.end))
+            continue
         }
+        out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source,
+            sic_modifier_edits(ctx, model, j, span, cap)))
     }
 }
 
@@ -1137,46 +1185,28 @@ priv fn styleconditional_check_identical_conditional_branches(ctx: RuleContext, 
 // Style/GuardClause
 // ---------------------------------------------------------------------------
 
+// A statement that leaves the scope directly or as the right side of a
+// logical operator, such as `value or raise Error`. An exit nested in an
+// argument, assignment, receiver or left side does not guard the branch.
 priv fn sic_guard_clause_statement(ctx: RuleContext, model: SicModel, stmt: fuz.mainspring.Span) -> str {
-    let text = ctx.source[stmt.start..stmt.end].clone()
-    let multiline = sic_line_of(model, stmt.start) != sic_line_of(model, stmt.end - 1)
-    let first_tok = ctx.syntax.token_at(stmt.start)
-    let pos = sic_sig_index_at(ctx, model, stmt.start)
-    if pos != SIC_NONE {
-        // An exit inside a nested case or loop does not guard this branch.
-        if model.open_block[pos] != SIC_NONE { return "" }
-        let j = pos + 1
-        let depth: u64 = 0
-        while j < model.sig.len() && sic_start_byte(ctx, model, j) < stmt.end {
-            // A call's block can contain exits unrelated to the outer expression.
-            let block = model.open_block[j]
-            if block != SIC_NONE && model.blocks[block].close != SIC_NONE {
-                j = model.blocks[block].close + 1
-                continue
-            }
-            let t = sic_mtext(ctx, model, j)
-            if t == "(" || t == "[" || t == "{" { depth += 1 }
-            else if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
-            if depth > 0 { j += 1; continue }
-            if sic_is_modifier_keyword(ctx, model, j) { return "" }
-            let op = sic_mtext(ctx, model, j - 1)
-            let word = sic_mtext(ctx, model, j)
-            if (op == "||" || op == "&&" || op == "and" || op == "or")
-                && (word == "return" || word == "raise" || word == "fail" || word == "next" || word == "break") {
-                return text
-            }
-            j += 1
-        }
+    let exit = stmt
+    for site in ctx.syntax.logical { if site.span == stmt { exit = site.right } }
+    if sic_line_of(model, exit.start) != sic_line_of(model, exit.end - 1) { return "" }
+    for site in ctx.syntax.conditions {
+        if site.modified is .Some(body) && body.start == exit.start && site.predicate.end == exit.end { return "" }
     }
-    if multiline { return "" }
-    if first_tok < ctx.syntax.tokens.len() {
-        let tok = ctx.syntax.tokens[first_tok]
-        let w = tok.text.clone()
-        if w == "raise" || w == "fail" || w == "return" || w == "break" || w == "next" {
-            return text
-        }
+    for site in ctx.syntax.rescue_modifiers {
+        if site.protected.start == exit.start && site.fallback.end == exit.end { return "" }
     }
-    ""
+    let word = ctx.syntax.tokens[ctx.syntax.token_at(exit.start)].text
+    let leaves = match word {
+        "return" | "break" | "next" => true,
+        "raise" | "fail" => for call in ctx.syntax.calls {
+            if call.selector.start == exit.start && call.span == exit && call.block.is_none() { break true }
+        } else { false },
+        _ => false,
+    }
+    if leaves { ctx.source[stmt.start..stmt.end].clone() } else { "" }
 }
 
 // The shared header scanner stops at do. In an if/unless predicate the
@@ -1211,23 +1241,50 @@ priv fn sic_guard_accepted_if(ctx: RuleContext, model: SicModel, block_idx: u64,
     !has_else
 }
 
-priv fn sic_guard_assigned_condition_used(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
-    // Only descendant assignments count. A bare assignment is the condition itself.
-    for q in seg.cond_start..seg.cond_end {
-        if q <= seg.cond_start || sic_mtext(ctx, model, q) != "=" { continue }
-        if q == seg.cond_start + 1 { continue }
-        if seg.body_start >= seg.body_end { continue }
-        let lo = sic_start_byte(ctx, model, seg.body_start)
-        let hi = sic_start_byte(ctx, model, seg.body_end)
-        for token in seg.body_start..seg.body_end {
-            if sic_mtext(ctx, model, token) == sic_mtext(ctx, model, q - 1)
-                && !sic_member_before(ctx, model.sig, token) { return true }
+// Locals written anywhere in a condition, including compound and multiple
+// targets. A captured pattern or regexp name is bound without an assignment.
+priv fn sic_condition_written_locals(ctx: RuleContext, model: SicModel, seg: SicSegment) -> Vec<fuz.mainspring.Span> {
+    let out: Vec<fuz.mainspring.Span> = []
+    if seg.cond_start >= seg.cond_end { return out }
+    let lo = sic_start_byte(ctx, model, seg.cond_start)
+    let hi = sic_end_byte(ctx, model, seg.cond_end - 1)
+    if !ctx.source[lo..hi].contains("=") { return out }
+    for binding in ctx.syntax.locals {
+        for write in binding.writes {
+            if write.start < lo || write.end > hi || ctx.syntax.pattern_bindings.contains(write) { continue }
+            let at = sic_sig_index_at(ctx, model, write.start)
+            if at != SIC_NONE && sic_end_byte(ctx, model, at) == write.end { out.push(write) }
         }
+    }
+    out
+}
+
+// The reference compares names and only looks below the root of each side.
+// A condition that is itself an assignment, or a branch that is itself a
+// variable, does not make the guard depend on the assigned value.
+priv fn sic_guard_assigned_condition_used(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    if seg.body_start >= seg.body_end { return false }
+    let writes = sic_condition_written_locals(ctx, model, seg)
+    if writes.is_empty() { return false }
+    let lo = sic_start_byte(ctx, model, seg.body_start)
+    // Heredoc text sits after the last token of the branch that opens it.
+    let hi = sic_start_byte(ctx, model, seg.body_end)
+    let start = sic_start_byte(ctx, model, seg.cond_start)
+    let root = fuz.mainspring.Span { start: lo, end: sic_end_byte(ctx, model, seg.body_end - 1) }
+    for write in writes {
+        if write.start == start && sic_mtext(ctx, model, seg.cond_start + 1) == "=" { continue }
+        let name = ctx.text(write)
         for binding in ctx.syntax.locals {
-            if binding.name != sic_mtext(ctx, model, q - 1) { continue }
+            if binding.name != name { continue }
             for read in binding.reads {
-                if read.start >= lo && read.end <= hi { return true }
+                if read.start < lo || read.end > hi || read == root { continue }
+                // x += 1 records a read, but its target is only a write node.
+                let target = for site in ctx.syntax.assignments {
+                    if site.target == read { break true }
+                } else { false }
+                if !target { return true }
             }
+            for read in binding.heredoc_reads { if read.at >= lo && read.at < hi { return true } }
         }
     }
     false
@@ -1283,6 +1340,20 @@ priv fn sic_guard_has_heredoc(ctx: RuleContext, model: SicModel, seg: SicSegment
     false
 }
 
+// A lone branch that is a conditional or a parenthesized sequence still
+// benefits from a multiline guard. Conditionals nested deeper do not count.
+priv fn sic_guard_nontrivial_statement(ctx: RuleContext, model: SicModel, stmt: fuz.mainspring.Span) -> bool {
+    if sic_conditional_block_at(ctx, model, stmt) != SIC_NONE { return true }
+    for site in ctx.syntax.groupings { if site.span == stmt { return true } }
+    for site in ctx.syntax.ternaries { if site.span == stmt { return true } }
+    for site in ctx.syntax.conditions {
+        if site.predicate.end != stmt.end { continue }
+        let keyword = ctx.text(site.keyword)
+        if site.modified is .Some(body) && body.start == stmt.start && (keyword == "if" || keyword == "unless") { return true }
+    }
+    false
+}
+
 priv fn sic_emit_guard_offense(ctx: RuleContext, model: SicModel, code: str, block_idx: u64,
                                scope_exiting: str, conditional_kw: str, condition_text: str,
                                guard: str, mut out: Vec<Diagnostic>) {
@@ -1294,10 +1365,12 @@ priv fn sic_emit_guard_offense(ctx: RuleContext, model: SicModel, code: str, blo
     let max_len = sic_max_line_length_opt(ctx)
     let kw_tok = ctx.syntax.tokens[model.sig[b.open]]
     let line = model.lines[b.open]
-    let col = sic_start_byte(ctx, model, b.open) - sic_line_start(model, line)
-    let too_long = if max_len is .Some(cap) { col + example_base.len() > cap } else { false }
-    if too_long && segs.len() == 1 && sic_direct_statement_spans(ctx, model, first).len() == 1
-        && !sic_nested_conditional(ctx, model, first.body_start, first.body_end) { return }
+    let col = std.text.char_count(ctx.source[sic_line_start(model, line)..sic_start_byte(ctx, model, b.open)])
+    let too_long = if max_len is .Some(cap) { col + std.text.char_count(example_base) > cap } else { false }
+    if too_long && segs.len() == 1 {
+        let statements = sic_direct_statement_spans(ctx, model, first)
+        if statements.len() == 1 && !sic_guard_nontrivial_statement(ctx, model, statements[0]) { return }
+    }
     let example = if too_long {
         "$conditional_kw $condition_text; $scope_exiting; end".clone()
     } else { example_base.clone() };

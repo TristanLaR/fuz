@@ -512,24 +512,36 @@ priv fn sr_paren_classify(ctx: RuleContext, index: SrParenIndex,
     if right == "end" && tokens[next].span.start == close_end { return .None }
     let group = fuz.mainspring.Span { start: open_start, end: close_end }
     let standalone = index.statements.contains(group)
+    // A rescue clause accepts grouping around anything it runs directly.
+    if index.rescued.contains(group) { return .None }
     let endless = (index.endless.get_cloned(close_end) ?? open_start) < open_start
     let root = prev == SR_NONE && next == SR_NONE
     let argument = index.arguments.contains(group)
+    // Index brackets pass arguments to a method and do not form an array.
+    let indexed = index.index_arguments.contains(group)
+    // The sole content of another pair of grouping parentheses.
+    let nested = left == "(" && right == ")" && index.sequences.contains(group)
     if sr_paren_top_level_has(ctx, sig, ["do"]) && left == ":" { return .None }
     if sr_paren_top_level_has(ctx, sig, ["in", "=>"]) && !sr_paren_has_top_level_conditional(ctx, sig) {
-        if !standalone { return .None }
+        if !standalone && !index.predicates.contains(group) { return .None }
         if endless { return .None }
         return .Some("a one-line pattern matching")
     }
     if sr_paren_top_level_has(ctx, sig, ["rescue"]) {
         if left == "||=" || left == "&&=" { return .Some("a one-line rescue") }
-        if standalone && (prev != SR_NONE || next != SR_NONE) { return .Some("a one-line rescue") }
+        if index.sequences.contains(group) || (standalone && (prev != SR_NONE || next != SR_NONE)) { return .Some("a one-line rescue") }
         return .None
     }
     if sr_paren_top_level_has(ctx, sig, [";"]) {
         if argument && first.text == "class" && last.text == "end" { return .Some("a method argument") }
-        // An endless method needs the group to keep all statements in its body.
-        if !standalone || endless { return .None }
+        // Only a sequence, method or block body can absorb several statements.
+        // An endless method needs the group to keep them all in its body.
+        let sequence = index.sequences.contains(group)
+        if endless || !(sequence || index.methods.contains(group) || index.blocks.contains(group)) { return .None }
+        let stop = for i in 0..sig.len() { if tokens[sig[i]].text == ";" { break i } } else { sig.len() }
+        if sr_paren_has_top_level_assign_op(ctx, sig[0..stop]) && !index.blocks.contains(group) {
+            return if sequence { .Some("an assignment") } else { .None }
+        }
         if first.kind is .String | .Number | .Symbol { return .Some("a literal") }
         if !(first.kind is .Identifier) { return .None }
         if first.text == "_1" { return .Some("a variable") }
@@ -626,24 +638,8 @@ priv fn sr_paren_classify(ctx: RuleContext, index: SrParenIndex,
     // when the call itself is a condition.
     let eq = sr_paren_assignment_index(ctx, sig)
     if eq != SR_NONE || sr_paren_has_top_level_assign_op(ctx, sig) {
-        if right == "rescue" { return .None }
-        if standalone || (left == "(" && right == ")" && !sr_paren_call_paren(ctx, index, prev)) {
-            // Explicit begin/end owns its statements directly (kwbegin).
-            // Rescue and ensure introduce their own statement sequences.
-            if standalone {
-                for body in ctx.syntax.bodies {
-                    // A sole assignment belongs directly to the method. Multiple
-                    // statements introduce a sequence where the group is redundant.
-                    if body.statements.len() == 1 && ctx.text(body.opener) == "def"
-                        && body.statements[0].span.start == open_start && body.statements[0].span.end == close_end {
-                        return .None
-                    }
-                    if body.next_branch is .Some(_) || ctx.text(body.header) != "begin" { continue }
-                    for st in body.statements {
-                        if st.expression.start == open_start && st.expression.end == close_end { return .None }
-                    }
-                }
-            }
+        if right == "rescue" && !index.sequences.contains(group) { return .None }
+        if index.sequences.contains(group) || (left == "(" && right == ")" && !sr_paren_call_paren(ctx, index, prev)) {
             return .Some("an assignment")
         }
         if !argument || sr_paren_top_level_has(ctx, sig, [",", "and", "or"]) { return .None }
@@ -688,8 +684,8 @@ priv fn sr_paren_classify(ctx: RuleContext, index: SrParenIndex,
         } else { false }
         let condition = (left == "if" || left == "unless" || left == "elsif") && next != SR_NONE && (right == "then" ||
             ctx.source[close_end..tokens[next].span.start].contains("\n"))
-        let element = (left == "[" || left == "=>" || (left == "," && container == "[")) && (right == "," || right == "]" || right == ")" || right == "}")
-        if root || (symbolic && (standalone || same || assigned || condition || element || keyword_arg)) {
+        let element = !indexed && (left == "[" || left == "=>" || (left == "," && container == "[")) && (right == "," || right == "]" || right == ")" || right == "}")
+        if root || (symbolic && (standalone || index.sequences.contains(group) || same || assigned || condition || element || keyword_arg)) {
             return .Some("a logical expression")
         }
         return .None
@@ -698,14 +694,17 @@ priv fn sr_paren_classify(ctx: RuleContext, index: SrParenIndex,
         if root {
             return .Some("a comparison expression")
         }
+        if nested || (left == "[" && right == "]" && !indexed) { return .Some("a method call") }
         return .None
     }
+    // A do block would attach to an outer command without its grouping.
+    if sr_paren_top_level_has(ctx, sig, ["do"]) { return .None }
     // A root expression or the only child of a grouping, flow keyword
     // or array can be unwrapped even for calls with arguments.
     let singular = (standalone && !ctx.syntax.bodies.is_empty() &&
         ctx.syntax.bodies[0].statements.len() == 1 &&
         ctx.syntax.bodies[0].statements[0].span == group) ||
-        (flow && next == SR_NONE) || (left == "[" && right == "]")
+        (flow && next == SR_NONE) || nested || (left == "[" && right == "]" && !indexed)
     if sr_paren_has_top_level_binary_after_first(ctx, sig) {
         if singular {
             return .Some("a method call")
@@ -762,8 +761,16 @@ priv fn sr_paren_classify(ctx: RuleContext, index: SrParenIndex,
             if d2 > 0 { d2 -= 1 }
         } else if d2 == 0 && (text == "." || text == "&.") { mut_has_dot = true }
     }
-    if singular && first.kind is .Identifier && sig.len() > 1 && tokens[sig[1]].kind is .Identifier {
-        return .Some("a method call")
+    if singular && first.kind is .Identifier && sig.len() > 1 {
+        // A command with bare arguments is not a valid array element.
+        if tokens[sig[1]].kind is .Identifier { return if left == "[" { .None } else { .Some("a method call") } }
+        for k in ctx.syntax.selector_at_or_after(first.span.start)..ctx.syntax.calls.len() {
+            let call = ctx.syntax.calls[k]
+            if call.selector.start > last.span.end { break }
+            if left == "[" && !call.arguments.is_empty() && !call.parenthesized { continue }
+            let end = if call.block is .Some(block) { block.end } else { call.span.end }
+            if call.span.start == first.span.start && end == last.span.end { return .Some("a method call") }
+        }
     }
     if mut_has_dot {
         // Removing the group can move a following operator into a command argument.

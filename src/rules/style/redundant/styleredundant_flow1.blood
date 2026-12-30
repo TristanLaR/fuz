@@ -234,8 +234,88 @@ priv fn sr_begin_code_after_end(ctx: RuleContext, end_span: fuz.mainspring.Span,
     !rest.is_empty() && !rest.starts_with("#")
 }
 
+// A leading postfix rescue is a rescue node, just like a rescue clause.
 priv fn sr_begin_has_clauses(ctx: RuleContext, begin_id: u64) -> bool {
-    sr_body_has_clauses(ctx, begin_id)
+    if sr_body_has_clauses(ctx, begin_id) { return true }
+    let statements = ctx.syntax.bodies[begin_id].statements[..]
+    if statements.is_empty() { return false }
+    let first = statements[0].span
+    for site in ctx.syntax.rescue_modifiers {
+        if site.protected.start == first.start && site.fallback.end == first.end { return true }
+    }
+    false
+}
+
+priv fn sr_assignment_operator(text: str) -> bool {
+    match text {
+        "=" | "||=" | "&&=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "|=" | "&=" | "^=" | "<<=" | ">>=" => true,
+        _ => false,
+    }
+}
+
+// receiver.name = value and receiver[key] = value are method calls that
+// take the begin block as an argument. Compound forms remain assignments.
+priv fn sr_setter_assignment(ctx: RuleContext, site: fuz.mainspring.AssignmentSite) -> bool {
+    if site.multiple || ctx.text(site.operator) != "=" { return false }
+    let tokens = ctx.syntax.tokens
+    let name = sr_prev_sig_offset(ctx, site.operator.start) ?? return false
+    if tokens[name].text == "]" { return true }
+    if tokens[name].span.start <= site.target.start { return false }
+    let dot = sr_prev_sig_offset(ctx, tokens[name].span.start) ?? return false
+    tokens[dot].text == "." || (tokens[dot].text == "::" && !std.text.is_ascii_upper(tokens[name].text.byte(0)))
+}
+
+// An array element or a hash value, including a keyword argument. Index
+// brackets pass the block to a method instead.
+priv fn sr_collection_member(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for site in ctx.syntax.collections {
+        if !site.hash && site.span.start < span.start && span.end < site.span.end && site.elements.contains(span) { return true }
+    }
+    for key in ctx.syntax.keys {
+        if key.expression is .Some(value) && value == span { return true }
+    }
+    false
+}
+
+// A statement that needs parentheses when it becomes an assigned value.
+priv fn sr_low_precedence_statement(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for site in ctx.syntax.conditions {
+        if site.modified is .Some(body) && body.start == span.start && site.predicate.end == span.end { return true }
+    }
+    for site in ctx.syntax.logical {
+        if site.span == span { return ctx.text(site.operator) == "and" || ctx.text(site.operator) == "or" }
+    }
+    ctx.source[span.start..span.end].starts_with("not") && ctx.syntax.tokens[ctx.syntax.token_at(span.start)].text == "not"
+}
+
+// RuboCop measures a block between its delimiters, so a call spread over
+// several lines still counts as single-line when its block does.
+priv fn sr_statement_single_line(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for call in ctx.syntax.calls {
+        // A call's own range stops before the attached block.
+        if call.span.start != span.start { continue }
+        if call.block is .Some(block) && block.end == span.end { return !ctx.text(block).contains("\n") }
+    }
+    !ctx.source[span.start..span.end].contains("\n")
+}
+
+// An assigned begin block stays when joining its statement would overflow
+// the line, or would hide a multiline memoization behind parentheses.
+priv fn sr_assigned_begin_allowed(ctx: RuleContext, st: fuz.mainspring.Span, column: u64, memo: bool, low: bool) -> bool {
+    let single = sr_statement_single_line(ctx, st)
+    if memo && low && !single && ctx.flag("Style/MultilineMemoization", "Enabled", !ctx.flag("AllCops", "DisabledByDefault", false)) {
+        return true
+    }
+    let .Some(cap) = sic_max_line_length_opt(ctx) else { return false }
+    if !single { return false }
+    let padding: u64 = 0
+    if low {
+        padding = 2
+        let code = "Layout/SpaceInsideParens"
+        let style = ctx.option(code, "EnforcedStyle", "no_space")
+        if ctx.flag(code, "Enabled", !ctx.flag("AllCops", "DisabledByDefault", false)) && (style == "space" || style == "compact") { padding = 4 }
+    }
+    column + std.text.char_count(ctx.source[st.start..st.end]) + padding > cap
 }
 
 priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
@@ -324,7 +404,7 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         let open_end = b.opener.end
         let replacement = ""
         let edits: Vec<SrEdit> = []
-        if b.statements.len() == 1 && !sr_begin_has_clauses(ctx, begin_id) {
+        if b.statements.len() == 1 && !sr_body_has_clauses(ctx, begin_id) {
             let st = b.statements[0]
             if st.span.end > end_span.start || st.span.start < open_end { continue }
             let tokens = ctx.syntax.tokens
@@ -337,10 +417,11 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
             let default_arg = for def in ctx.syntax.definitions {
                 if def.parameters is .Some(args) && args.start <= full_start && full_end <= args.end { break true }
             } else { false }
-            let assignment = left == "=" || left == "||=" || left == "&&="
+            let assignment = sr_assignment_operator(left)
+            if !mut_flagged && sr_begin_has_clauses(ctx, begin_id) { continue }
             if !mut_flagged && assignment && !default_arg && !prefix.starts_with("def ") {
                 let direct = for site in ctx.syntax.assignments {
-                    if site.value.start == full_start && site.value.end == full_end { break true }
+                    if site.value.start == full_start && site.value.end == full_end { break !sr_setter_assignment(ctx, site) }
                 } else { false }
                 if !direct { continue }
             }
@@ -349,8 +430,7 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
             let ternary = for t in ctx.syntax.ternaries {
                 if t.positive.start == full_start || t.negative.start == full_start { break true }
             } else { false }
-            let sig = sr_sig_tokens_in(ctx, st.span)
-            let low = st.span.end != st.expression.end || sr_paren_top_level_has(ctx, sig, ["and", "or", "not"])
+            let low = sr_low_precedence_statement(ctx, st.span)
             // Endless method bodies are expressions, even when the
             // enclosing body exposes the begin as a standalone statement.
             if value && (!mut_flagged || (prefix.starts_with("def ") && !default_arg)) {
@@ -372,9 +452,10 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                         if call.span.start < full_start && call.span.end >= full_end && call.arguments.len() > 0 { break true }
                     } else { false }
                     let nested = command_parent || default_arg || prefix.starts_with("if ") || prefix.starts_with("when ")
-                        || prefix.contains("(") || prefix.trim().contains(" ") && !prefix.ends_with(" =") && !prefix.ends_with(" ||=")
+                        || prefix.contains("(") || prefix.trim().contains(" ") && !assignment
                     let text = ctx.source[st.span.start..st.span.end].clone()
-                    if assignment && !text.contains("\n") && full_start - line_start + text.len() + (if low { 2 } else { 0 }) > 120 { continue }
+                    let column = std.text.char_count(ctx.source[line_start..full_start])
+                    if assignment && !default_arg && sr_assigned_begin_allowed(ctx, st.span, column, left == "||=", low) { continue }
                     if low || (command && nested) { replacement = "($text)" } else { replacement = text }
                     let comments = ctx.source[open_end..st.span.start]
                     if comments.contains(";") && !comments.contains("#") {
@@ -402,7 +483,7 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                     open_end = st.span.end
                 }
                 mut_flagged = true
-            } else if !mut_flagged && !low && (ternary || left == "[" || ((left == "if" || left == "unless") && ctx.text(st.span).starts_with("begin")) || (modifier && prefix.is_empty())) {
+            } else if !mut_flagged && !low && (ternary || sr_collection_member(ctx, fuz.mainspring.Span { start: full_start, end: full_end }) || ((left == "if" || left == "unless") && ctx.text(st.span).starts_with("begin")) || (modifier && prefix.is_empty())) {
                 mut_flagged = true
             }
             if after && end_start != st.span.end {
