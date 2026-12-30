@@ -51,6 +51,37 @@ class FuzFileWritesTest < Minitest::Test
     assert_equal expected.b, File.binread(path(name)), name
   end
 
+  def test_init_does_not_leave_a_truncated_configuration
+    File.unlink(path(".rubocop.yml"))
+    previous = trap("XFSZ", "IGNORE")
+    fuz("--init", rlimit_fsize: 64, status: 2)
+    refute File.exist?(path(".rubocop.yml"))
+  ensure
+    trap("XFSZ", previous || "DEFAULT")
+  end
+
+  def test_todo_and_its_parent_are_one_batch
+    write("example.rb")
+    File.chmod(0o444, path(".rubocop.yml"))
+    fuz("--auto-gen-config", "--only", "Layout/TrailingWhitespace", "example.rb", status: 2)
+    assert_source CONFIG, ".rubocop.yml"
+    refute File.exist?(path(".rubocop_todo.yml"))
+  end
+
+  def test_failed_parent_update_removes_only_the_new_todo
+    # The new TODO fits the quota. Adding inherit_from to the parent does not.
+    parent = CONFIG + "# " + "x" * (1020 - CONFIG.bytesize) + "\n"
+    write(".rubocop.yml", parent)
+    write("example.rb")
+    previous = trap("XFSZ", "IGNORE")
+    out = fuz("--auto-gen-config", "--only", "Layout/TrailingWhitespace", "example.rb", rlimit_fsize: 1024, status: 2)
+    assert_includes out, "cannot write"
+    assert_source parent, ".rubocop.yml"
+    refute File.exist?(path(".rubocop_todo.yml"))
+  ensure
+    trap("XFSZ", previous || "DEFAULT")
+  end
+
   def test_hard_links_stay_connected
     [%w[fmt], FIX].each do |command|
       write("one.rb")
