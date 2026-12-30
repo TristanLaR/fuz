@@ -3,6 +3,30 @@
 require "timeout"
 
 class FuzCliTest
+  def test_rubocop_mode_does_not_report_chmod_as_a_source_edit
+    project_config("Lint/ScriptPermission:\n  Enabled: true\n")
+    source = "#!/usr/bin/env ruby\nputs 1\n"
+    write("script.rb", source)
+    path = File.join(@dir, "script.rb")
+    File.chmod(0o644, path)
+    args = %w[--only Lint/ScriptPermission --format json]
+    %w[--display-only-correctable --display-only-safe-correctable].each do |flag|
+      result = JSON.parse(invoke(0, *args, flag, "script.rb").first)
+      assert_equal 0, result.fetch("summary").fetch("offense_count")
+    end
+    [[], ["-a"]].each do |flags|
+      assert_equal 0o644, File.stat(path).mode & 0o777
+      result = JSON.parse(invoke(1, *args, *flags, "script.rb").first)
+      rows = result.fetch("files").first.fetch("offenses")
+      assert_equal 1, rows.size
+      assert_equal "Lint/ScriptPermission", rows.first.fetch("cop_name")
+      assert_equal false, rows.first.fetch("correctable")
+      assert_equal false, rows.first.fetch("corrected")
+    end
+    assert_equal 0o755, File.stat(path).mode & 0o777
+    assert_equal source, File.binread(path)
+  end
+
   def test_script_permission_is_a_projected_correction
     write("script.rb", "#!/usr/bin/env ruby\nputs 1\n")
     path = File.join(@dir, "script.rb")
