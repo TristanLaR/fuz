@@ -57,6 +57,30 @@ class FuzCliTest
     end
   end
 
+  def test_inherited_exclusions_merge_after_normalizing_the_parent_name
+    files = %w[legacy.rb vendor.rb example.rb]
+    files.each { |file| write(file, "p :ok  \n") }
+    code = "Layout/TrailingWhitespace"
+    %w[TrailingWhitespace Style/TrailingWhitespace Layout/TrailingWhitespace].each do |parent|
+      write("base.yml", "#{parent}:\n  Enabled: true\n  Exclude: ['legacy.rb']\n")
+      [code, "Style/TrailingWhitespace"].each do |child|
+        project_config(<<~YAML)
+          inherit_from: base.yml
+          inherit_mode:
+            merge: [Exclude]
+          #{child}:
+            Enabled: true
+            Exclude: ['vendor.rb']
+        YAML
+        out, err = invoke(1, "rubocop", "--cache", "false", "-f", "json", *files)
+        results = JSON.parse(out).fetch("files")
+        assert_equal(child == code ? %w[example.rb] : %w[legacy.rb example.rb],
+                     results.filter_map { |file| file.fetch("path") if file.fetch("offenses").any? })
+        assert_equal [parent, child].count { |name| name != code }, err.scan("Warning:").length
+      end
+    end
+  end
+
   def test_unrecoverable_configuration_cannot_write_even_when_another_cop_can_fix
     write("edit.rb", "x = 1  \n")
     ["Imaginary/Unknown:\n  Enabled: true\n", "Style/IfUnlessModifier:\n  Enabled: banana\n",
