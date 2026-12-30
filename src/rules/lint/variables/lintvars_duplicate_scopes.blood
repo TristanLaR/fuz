@@ -7,6 +7,9 @@ namespace fuz
 priv struct LintvarsDupIndex {
     // Call that owns a block, by the byte offset of the block's opener.
     owners: Map<u64, u64>
+    // Openers of blocks that read `_1` or `it` as a parameter. RuboCop gives
+    // them their own node types and looks straight through them.
+    implicit: Set<u64>
     // Sorted, disjoint ranges governed by a modifier condition or a ternary.
     conditional: Vec<fuz.mainspring.Span>
 }
@@ -27,8 +30,13 @@ priv enum LintvarsDupTarget {
 
 priv fn lintvars_dup_index(ctx: RuleContext) -> LintvarsDupIndex {
     let owners: Map<u64, u64> = Map.new()
-    for i in 0..ctx.syntax.calls.len() {
-        if ctx.syntax.calls[i].block is .Some(block) { owners.insert(block.start, i) }
+    let implicit: Set<u64> = Set.new()
+    for body in ctx.syntax.bodies {
+        if body.block_call is .Some(call) { owners.insert(body.opener.start, call) }
+        else if !body.lambda { continue }
+        let scope = ctx.syntax.scopes[body.scope]
+        let it = scope.names.get_cloned("it") is .Some(id) && ctx.syntax.locals[id].kind is .Implicit
+        if scope.numbered_parameters || it { let _ = implicit.insert(body.opener.start) }
     }
     let ranges: Vec<fuz.mainspring.Span> = []
     for site in ctx.syntax.conditions {
@@ -45,7 +53,7 @@ priv fn lintvars_dup_index(ctx: RuleContext) -> LintvarsDupIndex {
             conditional[last - 1].end = std.num.max(conditional[last - 1].end, range.end)
         } else { conditional.push(range) }
     }
-    LintvarsDupIndex { owners, conditional }
+    LintvarsDupIndex { owners, implicit, conditional }
 }
 
 priv fn lintvars_dup_conditional(ctx: RuleContext, scan: LintvarsScan, index: LintvarsDupIndex, pos: u64) -> bool {
@@ -64,10 +72,47 @@ priv fn lintvars_dup_conditional(ctx: RuleContext, scan: LintvarsScan, index: Li
     low < index.conditional.len() && index.conditional[low].start <= at
 }
 
+// One operand, as opposed to an expression that merely ends in a constant.
+priv fn lintvars_dup_operand(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    if ctx.syntax.single_token(span).is_some() || ctx.syntax.site_for_expression(span).is_some() { return true }
+    for group in ctx.syntax.groupings { if group.span == span { return true } }
+    false
+}
+
+// The name of a constant. A namespace that is not itself a constant, as in
+// `self::A`, has no name of its own but keeps its separator.
 priv fn lintvars_dup_constant(ctx: RuleContext, span: fuz.mainspring.Span) -> Option<str> {
-    if !ctx.syntax.constant_path(span) { return .None }
-    let name = ctx.text(span).trim().clone()
-    .Some(if name.starts_with("::") { name[2..].clone() } else { name })
+    if ctx.syntax.constant_path(span) {
+        let name = ctx.text(span).trim().clone()
+        return .Some(if name.starts_with("::") { name[2..].clone() } else { name })
+    }
+    let tokens = ctx.syntax.tokens
+    let name = ""
+    let segment: Option<str> = .None
+    let outer = span
+    let i = ctx.syntax.token_at(span.end)
+    while i > 0 && tokens[i - 1].span.start >= span.start {
+        i -= 1
+        let token = tokens[i]
+        if token.kind is .Comment | .Whitespace | .Newline { continue }
+        if segment is .Some(part) {
+            // Any other separator makes this segment a method call.
+            if token.text != "::" { break }
+            name = "::$part$name"
+            segment = .None
+        } else {
+            outer.end = token.span.end
+            if !ctx.syntax.constant_path(token.span) { break }
+            segment = .Some(token.text.clone())
+        }
+    }
+    // `foo ::A` passes a constant to a method.
+    if name.is_empty() || ctx.syntax.call_for(span).is_some() || !lintvars_dup_operand(ctx, outer) { return .None }
+    .Some(name)
+}
+
+priv fn lintvars_dup_implicit(ctx: RuleContext, scan: LintvarsScan, index: LintvarsDupIndex, block: u64) -> bool {
+    index.implicit.contains(ctx.syntax.tokens[scan.sig[scan.blocks[block].open]].span.start)
 }
 
 priv fn lintvars_dup_owner(ctx: RuleContext, scan: LintvarsScan, index: LintvarsDupIndex, block: u64) -> Option<u64> {
@@ -79,7 +124,8 @@ priv fn lintvars_dup_owner(ctx: RuleContext, scan: LintvarsScan, index: Lintvars
 priv fn lintvars_dup_constructor(ctx: RuleContext, call: fuz.mainspring.CallSite) -> Option<str> {
     if ctx.text(call.selector) != "new" { return .None }
     let .Some(receiver) = call.receiver else { return .None }
-    let .Some(name) = lintvars_dup_constant(ctx, receiver) else { return .None }
+    if !ctx.syntax.constant_path(receiver) { return .None }
+    let name = ctx.text(receiver)
     for kind in ["Class", "Module"] {
         if name == kind || name.ends_with("::$kind") { return .Some(kind.clone()) }
     }
@@ -108,7 +154,8 @@ priv fn lintvars_dup_module(
 ) -> Option<str> {
     let b = scan.blocks[block]
     if b.kind is .Class | .Module {
-        return lintvars_dup_constant(ctx, fuz.mainspring.Span { start: b.name_start, end: b.name_end })
+        let .Some(name) = lintvars_dup_subject(ctx, scan, block) else { return .None }
+        return lintvars_dup_constant(ctx, name)
     }
     if !(b.kind is .DoBlock | .BraceBlock) { return .None }
     let .Some(owner) = lintvars_dup_owner(ctx, scan, index, block) else { return .None }
@@ -150,7 +197,7 @@ priv fn lintvars_dup_path(ctx: RuleContext, scan: LintvarsScan, index: LintvarsD
                 let .Some(name) = lintvars_dup_constant(ctx, subject) else { return .None }
                 part = "#<Class:$name>"
             }
-        } else if b.kind is .DoBlock | .BraceBlock {
+        } else if b.kind is .DoBlock | .BraceBlock && !lintvars_dup_implicit(ctx, scan, index, bi) {
             let .Some(owner) = lintvars_dup_owner(ctx, scan, index, bi) else { return .None }
             let call = ctx.syntax.calls[owner]
             if ctx.text(call.selector) == "class_eval" {
@@ -259,7 +306,10 @@ priv fn lintvars_dup_anonymous(
     ctx: RuleContext, scan: LintvarsScan, index: LintvarsDupIndex, pos: u64
 ) -> Option<LintvarsDupScope> {
     let bi = lintvars_enclosing(scan, pos)
-    while bi != 0 && !(scan.blocks[bi].kind is .DoBlock | .BraceBlock) { bi = scan.blocks[bi].parent }
+    while bi != 0 {
+        if scan.blocks[bi].kind is .DoBlock | .BraceBlock && !lintvars_dup_implicit(ctx, scan, index, bi) { break }
+        bi = scan.blocks[bi].parent
+    }
     if bi == 0 { return .None }
     let .Some(owner) = lintvars_dup_owner(ctx, scan, index, bi) else { return .None }
     let call = ctx.syntax.calls[owner]
@@ -328,15 +378,17 @@ priv fn lintvars_dup_constant_scope(
     let bi = lintvars_enclosing(scan, pos)
     while bi != 0 {
         if lintvars_dup_module(ctx, scan, index, bi) is .Some(path) {
-            let parts: Vec<str> = []
-            for part in path.split("::") { parts.push(part.clone()) }
-            while !parts.is_empty() {
-                if parts[parts.len() - 1] == wanted {
-                    let outer = lintvars_dup_enclosing(ctx, scan, index, scan.blocks[bi].parent)
-                    let name = lintvars_dup_qualify(outer, lintvars_join_path(parts, ""))
-                    return .Some(LintvarsDupScope { prefix: "$name." })
-                }
-                parts.truncate(parts.len() - 1)
+            // Slice through the nearest matching name, preserving a leading ::.
+            let start: u64 = 0
+            let end: u64 = 0
+            for part in path.split("::") {
+                if part == wanted { end = start + part.len() }
+                start += part.len() + 2
+            }
+            if end > 0 {
+                let outer = lintvars_dup_enclosing(ctx, scan, index, scan.blocks[bi].parent)
+                let owner = path[..end].clone()
+                return .Some(LintvarsDupScope { prefix: "${lintvars_dup_qualify(outer, owner)}." })
             }
         }
         bi = scan.blocks[bi].parent
