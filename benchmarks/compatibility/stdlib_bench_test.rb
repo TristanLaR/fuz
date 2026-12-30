@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-# From benchmarks/ with the pinned bundle installed and Sweep built:
+# From benchmarks/ with the pinned bundle installed and Fuz built:
 # bundle exec ruby compatibility/stdlib_bench_test.rb
-ENV["SWEEP_BIN"] ||= File.expand_path("../../sweep", __dir__)
+ENV["FUZ_BIN"] ||= File.expand_path("../../fuz", __dir__)
 require_relative "full_bench"
 
 Dir.mktmpdir do |tmp|
@@ -22,7 +22,7 @@ Dir.mktmpdir do |tmp|
       report = FullBench.new(root, "stdlib").run(true)
       scope = report.fetch(:scope)
       raise "Unexpected verification report" unless report.values_at(:runs, :mode) == [0, "stdlib"] && scope[:match]
-      raise "Missing output hash" unless report.fetch(:sweep_outputs).fetch(0).fetch(:sha256).size == 64
+      raise "Missing output hash" unless report.fetch(:fuz_outputs).fetch(0).fetch(:sha256).size == 64
       raise "Manifest differs" unless scope.fetch(:files) == 2
       probe = File.binread(File.join(root, "project", "probe.rb"))
       raise "Incorrect byte or line count" unless scope.values_at(:bytes, :lines) ==

@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # The pinned native NitroCop JSON format only carries the start position.
-# Compare its entire shared diagnostic against RuboCop. Sweep can additionally
+# Compare its entire shared diagnostic against RuboCop. Fuz can additionally
 # be held to the exact end position, length, severity, and correctability.
 module FullDiagnostics
   module_function

@@ -11,8 +11,16 @@ class FullReportTest < Minitest::Test
   def test_reproduces_paired_and_unpaired_measurements
     assert_includes FullReport.new(report).table, "| Unchanged | 8.50 / 10.41 | 8.92 / 10.96 | 969.91 / 983.46 |"
     table = FullReport.new(report("core-full")).table
-    assert_includes table, "| 20 rounds | Sweep | RuboCop |"
+    assert_includes table, "| 20 rounds | Fuz | RuboCop |"
     assert_includes table, "| Empty cache | 2,043.58 / 2,658.74 | 17,777.04 / 23,705.81 |"
+  end
+
+  def test_current_and_archived_reports_are_checked_the_same_way
+    archived = report
+    current = JSON.parse(JSON.generate(archived).gsub("sweep", "fuz"))
+    assert_equal FullReport.new(archived).table, FullReport.new(current).table
+    current["scenarios"]["empty_cache"]["sweep"] = current["scenarios"]["empty_cache"].delete("fuz")
+    assert_raises(RuntimeError) { FullReport.new(current).table }
   end
 
   def test_checks_revision_hashes_even_without_a_second_release

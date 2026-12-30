@@ -6,14 +6,14 @@ require "minitest/autorun"
 require "open3"
 require "tmpdir"
 
-class SweepMultibyteTest < Minitest::Test
-  BINARY = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+class FuzMultibyteTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
   COP = "Lint/DuplicateHashKey"
   LAYOUT = %w[--only Layout/SpaceAfterComma,Layout/TrailingWhitespace].freeze
 
   def setup
-    @dir = Dir.mktmpdir("sweep-multibyte-")
-    @exe = File.join(@dir, "sweep")
+    @dir = Dir.mktmpdir("fuz-multibyte-")
+    @exe = File.join(@dir, "fuz")
     FileUtils.cp(BINARY, @exe)
   end
 
@@ -24,7 +24,7 @@ class SweepMultibyteTest < Minitest::Test
   def invoke(expected, *args, input: "")
     out, err, status = Open3.capture3({ "PATH" => "" }, @exe, *args, chdir: @dir,
                                       unsetenv_others: true, stdin_data: input, binmode: true)
-    assert_equal expected, status.exitstatus, "sweep #{args.inspect}\n#{out}\n#{err}"
+    assert_equal expected, status.exitstatus, "fuz #{args.inspect}\n#{out}\n#{err}"
     out
   end
 

@@ -13,11 +13,11 @@ class VerifyExamplesTest < Minitest::Test
       "fixes" => { "summary" => { "applicable_fixtures" => 1, "buckets" => { "match" => 1 } } } }
   end
 
-  def test_totals_treat_bad_sweep_output_and_unsupported_as_comparable
+  def test_totals_treat_bad_fuz_output_and_unsupported_as_comparable
     document = report
     row = document["results"].first
     document["results"] += [
-      row.merge("bucket" => "invalid", "reason" => "invalid Sweep report"),
+      row.merge("bucket" => "invalid", "reason" => "invalid Fuz report"),
       row.merge("bucket" => "invalid", "reason" => "oracle fixture invalid (parser failed)"),
       row.merge("bucket" => "rejected"), row.merge("bucket" => "unsupported")
     ]

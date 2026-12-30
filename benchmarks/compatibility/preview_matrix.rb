@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Run with the benchmark bundle and SWEEP_BIN set.
+# Run with the benchmark bundle and FUZ_BIN set.
 require "json"
 require "open3"
 require "rubocop"
@@ -8,7 +8,7 @@ require "tmpdir"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: preview_matrix.rb" unless ARGV.empty?
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 SPACE = "Layout/TrailingWhitespace"
 PENDING = "Lint/EmptyBlock"
@@ -70,17 +70,17 @@ ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
 failures = {}
 cases = {}
 CASES.each do |name, (args, source, config)|
-  Dir.mktmpdir("sweep-preview-") do |tmp|
+  Dir.mktmpdir("fuz-preview-") do |tmp|
     dir = File.realpath(tmp)
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = dir }
     File.write("#{dir}/app.rb", source)
     File.write("#{dir}/.rubocop.yml", "AllCops:\n" + config.map { |k, v| "  #{k}: #{v}\n" }.join) if config
     reference = run(REFERENCE, args, dir)
-    sweep = run(SWEEP, args, dir)
-    cases[name] = [reference[:exit], sweep[:exit], reference.dig(:summary, "offense_count")]
-    diff = (reference.keys | sweep.keys).reject { |key| reference[key] == sweep[key] }
+    fuz = run(FUZ, args, dir)
+    cases[name] = [reference[:exit], fuz[:exit], reference.dig(:summary, "offense_count")]
+    diff = (reference.keys | fuz.keys).reject { |key| reference[key] == fuz[key] }
     diff << :invalid_reference unless [0, 1].include?(reference[:exit]) && reference[:files]&.size == 1
-    failures[name] = { diff:, reference:, sweep: } unless diff.empty?
+    failures[name] = { diff:, reference:, fuz: } unless diff.empty?
   end
 end
 summary = { total: CASES.size, passed: CASES.size - failures.size, failed: failures.size }

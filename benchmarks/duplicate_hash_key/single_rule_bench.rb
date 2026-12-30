@@ -26,8 +26,8 @@ module DuplicateHashKey
     }
   end
 
-  def self.measure(file, sweep, rounds)
-    project(file, sweep, rounds.first.first) do |path, tools, run|
+  def self.measure(file, fuz, rounds)
+    project(file, fuz, rounds.first.first) do |path, tools, run|
       samples = tools.to_h { |name| [name, []] }
       rounds.each_with_index do |(source, expected), round|
         File.binwrite(path, source) if round.positive? && source != rounds[round - 1].first
@@ -40,10 +40,10 @@ module DuplicateHashKey
     end
   end
 
-  def self.benchmark(sweep, runs, cases, edit_probe)
+  def self.benchmark(fuz, runs, cases, edit_probe)
     started = Time.now.utc.iso8601
     warn "Checking all reference fixtures before timing"
-    checks = parity(sweep)
+    checks = parity(fuz)
     excluded = checks.filter_map { |file, check| [file, check["excluded"]] if check["excluded"] }.to_h
     eligible = checks.keys - excluded.keys
     cases ||= eligible
@@ -57,13 +57,13 @@ module DuplicateHashKey
       warn "Checking #{runs + 1} changed versions in fresh projects"
       scenarios["edit_probe.rb"] = (0..runs).map do |revision|
         source, expected = edit(revision)
-        check("edit_probe.rb", sweep, source, expected)
+        check("edit_probe.rb", fuz, source, expected)
         [source, expected]
       end
     end
     abort "No cases to measure" if scenarios.empty?
 
-    report = metadata(sweep).merge(
+    report = metadata(fuz).merge(
       "started_utc" => started,
       "machine" => RUBY_PLATFORM.include?("darwin") ? IO.popen(%w[sysctl -n machdep.cpu.brand_string], &:read).strip : RUBY_PLATFORM,
       "runs" => runs, "warmups" => 1,
@@ -76,7 +76,7 @@ module DuplicateHashKey
       report["scenarios"][file] = {
         "files" => 1, "findings" => rounds.first.last.fetch("ranges").size,
         "source_sha256" => Digest::SHA256.hexdigest(rounds.map(&:first).uniq.join("\0")),
-        "tools" => measure(file, sweep, rounds)
+        "tools" => measure(file, fuz, rounds)
       }
     end
     report["finished_utc"] = Time.now.utc.iso8601
@@ -87,7 +87,7 @@ end
 options = { edit_probe: true, cases: %w[second_timeout.rb clean.rb], runs: Integer(ENV.fetch("RUNS", "20")) }
 OptionParser.new do |opts|
   opts.banner = "Usage: bench [--runs N] [--cases FILES] [--no-edit-probe] [--output NEW_FILE]"
-  opts.on("--sweep-bin PATH", "Executable (defaults to SWEEP_BIN or ./sweep)") { |s| options[:sweep_bin] = s }
+  opts.on("--fuz-bin PATH", "Executable (defaults to FUZ_BIN or ./fuz)") { |s| options[:fuz_bin] = s }
   opts.on("--cases LIST", "Comma-separated fixture names or all") { |list| options[:cases] = list == "all" ? nil : list.split(",") }
   opts.on("--no-edit-probe", "Omit changed-file rounds") { options[:edit_probe] = false }
   opts.on("--runs N", Integer, "Timed rounds per scenario") { |n| options[:runs] = n }
@@ -98,8 +98,8 @@ abort "RUNS must be positive" unless options[:runs].positive?
 output = options[:output]
 abort "Refusing to overwrite #{output}" if output && (File.exist?(output) || File.symlink?(output))
 
-sweep = DuplicateHashKey.binary(options)
-report = DuplicateHashKey.benchmark(sweep, options[:runs], options[:cases], options[:edit_probe])
+fuz = DuplicateHashKey.binary(options)
+report = DuplicateHashKey.benchmark(fuz, options[:runs], options[:cases], options[:edit_probe])
 json = JSON.pretty_generate(report)
 if output
   File.open(output, File::WRONLY | File::CREAT | File::EXCL, 0o644) { |f| f.puts json }

@@ -3,7 +3,7 @@
 require "rexml/document"
 require "yaml"
 
-class SweepCliTest
+class FuzCliTest
   UNUSED = "Lint/RedundantCopDisableDirective"
 
   def project_config(extra = "")
@@ -139,7 +139,7 @@ class SweepCliTest
     second, log = invoke(1, *args)
     assert_includes log, "Cache hit"
     assert_equal first, second
-    files = Dir.glob(File.join(@dir, "cache/sweep/v1/*.json"))
+    files = Dir.glob(File.join(@dir, "cache/fuz/v1/*.json"))
     assert_equal 1, files.size
     original = File.binread(files.first)
     File.binwrite(files.first, original.sub("Duplicated", "Corrupted"))
@@ -151,7 +151,7 @@ class SweepCliTest
     assert_includes invoke(0, *args).last, "Cache hit"
     write("edit.rb", SAMPLE)
     assert_includes invoke(1, *args).last, "Cache miss"
-    assert_equal files, Dir.glob(File.join(@dir, "cache/sweep/v1/*.json"))
+    assert_equal files, Dir.glob(File.join(@dir, "cache/fuz/v1/*.json"))
     project_config("#{UNUSED}:\n  Enabled: true\n")
     assert_includes invoke(1, *args).last, "Cache miss"
     other = args.map { |v| v == COP ? UNUSED : v }
@@ -160,9 +160,9 @@ class SweepCliTest
     assert_empty invoke(1, *args, "--fix", "--dry-run").last
     write("edit.rb", "def broken(\n")
     2.times { assert_includes invoke(2, *args).last, "Cache miss" }
-    write("cache/sweep/v1/results-999999.json", "{}")
+    write("cache/fuz/v1/results-999999.json", "{}")
     invoke(0, "clean", "--cache-root", "cache")
-    assert_equal ["results-999999.json"], Dir.children(File.join(@dir, "cache/sweep/v1"))
+    assert_equal ["results-999999.json"], Dir.children(File.join(@dir, "cache/fuz/v1"))
     assert_equal "def broken(\n", File.binread(File.join(@dir, "edit.rb"))
   end
 
@@ -186,9 +186,9 @@ class SweepCliTest
   end
 
   def test_cache_preserves_colliding_files_and_foreign_contents
-    root = File.join(@dir, "cache/sweep/v1")
+    root = File.join(@dir, "cache/fuz/v1")
     FileUtils.mkdir_p(root)
-    write("cache/sweep/v1/results-0.json", "user data")
+    write("cache/fuz/v1/results-0.json", "user data")
     File.symlink(File.join(@dir, "edit.rb"), File.join(root, "results-1.json"))
     write(".rubocop.yml", "AllCops:\n  MaxFilesInCache: 8\n")
     paths = 6.times.map do |i|
@@ -338,12 +338,15 @@ class SweepCliTest
 
   def test_ci_and_rule_metadata
     project_config
+    report = JSON.parse(invoke(1, "rubocop", "-f", "json", "edit.rb").first)
+    assert_equal ["fuz", "0.1.0"], report.fetch("metadata").values_at("ruby_engine", "fuz_version")
     github = invoke(1, "check", "-f", "github", "edit.rb").first
     assert_includes github, "::error file=edit.rb,line=1,col=15::#{COP}:"
     junit = REXML::Document.new(invoke(1, "check", "-f", "junit", "edit.rb").first)
     assert_equal "testsuites", junit.root.name
     assert REXML::XPath.first(junit, "//failure")
     sarif = JSON.parse(invoke(1, "check", "-f", "sarif", "edit.rb").first)
+    assert_equal ["Fuz", "0.1.0", "0.1.0"], sarif.dig("runs", 0, "tool", "driver").values_at("name", "version", "semanticVersion")
     assert_equal COP, sarif.dig("runs", 0, "results", 0, "ruleId")
     assert_equal 15, sarif.dig("runs", 0, "results", 0, "locations", 0, "physicalLocation", "region", "startColumn")
     info = JSON.parse(invoke(0, "rule", COP, "-f", "json").first).fetch("rules").first

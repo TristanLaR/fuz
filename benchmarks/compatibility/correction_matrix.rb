@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-# Source benchmarks/duplicate_hash_key/_env.sh, export SWEEP_BIN, then run
+# Source benchmarks/duplicate_hash_key/_env.sh, export FUZ_BIN, then run
 # bundle exec ruby benchmarks/compatibility/correction_matrix.rb > report.json
 require_relative "corpus"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-abort "Set SWEEP_BIN" unless SWEEP
+abort "Set FUZ_BIN" unless FUZ
 
 module CorrectionMatrix
   DEFAULT = {
@@ -80,7 +80,7 @@ module CorrectionMatrix
 
   def self.run(group, flag)
     sources, selection, config = GROUPS.fetch(group)
-    Dir.mktmpdir("sweep-correction-") do |root|
+    Dir.mktmpdir("fuz-correction-") do |root|
       base = File.join(File.realpath(root), "input")
       Dir.mkdir(base)
       File.write(File.join(base, ".rubocop.yml"), RealCorpus::CONFIG + config)
@@ -92,7 +92,7 @@ module CorrectionMatrix
       end
       paths = Dir.glob("*.rb", base: base).sort
       common = ["--format", "json", "--cache", "false", *selection]
-      commands = [%w[bundle exec rubocop --no-server --no-parallel] + common, [SWEEP, "rubocop", *common]]
+      commands = [%w[bundle exec rubocop --no-server --no-parallel] + common, [FUZ, "rubocop", *common]]
       # run! verifies exit codes against uncorrected rows. Matching multisets
       # therefore imply matching statuses on both correction and recheck.
       RealCorpus.autocorrect(base, paths, commands, flag, paths.size * 100, nil)

@@ -15,7 +15,7 @@ module Probes
   class CompareError < StandardError; end
   class StaleOracleError < CompareError; end
 
-  # Compare one standalone Sweep process per fixture against the normalized
+  # Compare one standalone Fuz process per fixture against the normalized
   # oracle. Unsupported and invalid responses are deliberately separate
   # buckets and are never counted as matches.
   class Compare
@@ -25,9 +25,9 @@ module Probes
     CHECK_BUCKETS = (BUCKETS + %w[rejected]).freeze
     VERIFIED = %w[match rejected].freeze
     ENV_KEYS = %w[PATH TMPDIR LANG LC_ALL LC_CTYPE].freeze
-    CONFIG_PREFIX = ".sweep-config-"
+    CONFIG_PREFIX = ".fuz-config-"
 
-    attr_reader :results, :fix_results, :sweep_bin, :oracle_path
+    attr_reader :results, :fix_results, :fuz_bin, :oracle_path
 
     def self.canonicalize(value)
       case value
@@ -43,7 +43,7 @@ module Probes
     # Rebuild exactly the isolated config used by Oracle: the same AllCops
     # defaults, documented AllCops header overrides, cop settings, and target
     # Ruby version. A fixture whose oracle record fell back to defaults must
-    # not pass its rejected header settings to Sweep.
+    # not pass its rejected header settings to Fuz.
     def self.config_document(fixture, record)
       fallback = record["config_fallback"] == true
       # JSON loses Ruby symbol keys. The statically extracted spec has the
@@ -85,8 +85,8 @@ module Probes
       relative
     end
 
-    def self.check_command(sweep_bin, cop, fixture_path, config_rel: nil, fix_flag: nil)
-      command = [sweep_bin, "check"]
+    def self.check_command(fuz_bin, cop, fixture_path, config_rel: nil, fix_flag: nil)
+      command = [fuz_bin, "check"]
       command.push("--config", config_rel) if config_rel
       command.push(fix_flag) if fix_flag
       command.push("--only", cop, "--format", "json", fixture_path)
@@ -347,7 +347,7 @@ module Probes
       unless parsed["ok"]
         return base.merge(
           "bucket" => "invalid",
-          "reason" => parsed["error"] || "invalid Sweep report",
+          "reason" => parsed["error"] || "invalid Fuz report",
           "expected_count" => Array(fixture_record["offenses"]).size,
           "actual_count" => Array(parsed["diagnostics"]).size,
           "diagnostics" => parsed["diagnostics"]
@@ -456,7 +456,7 @@ module Probes
       unless parsed["ok"]
         return base.merge(
           "bucket" => "invalid",
-          "reason" => parsed["error"] || "invalid Sweep fix report",
+          "reason" => parsed["error"] || "invalid Fuz fix report",
           "diagnostics" => parsed["diagnostics"]
         )
       end
@@ -500,7 +500,7 @@ module Probes
       result
     end
 
-    def initialize(corpus:, oracle_doc:, sweep_bin:, only: [], dept: [], max_samples: 10, jobs: 1,
+    def initialize(corpus:, oracle_doc:, fuz_bin:, only: [], dept: [], max_samples: 10, jobs: 1,
                    oracle_path: nil, use_config: true, check_fixes: false)
       @corpus = corpus
       @oracle = oracle_doc
@@ -510,7 +510,7 @@ module Probes
       @jobs = Integer(jobs)
       raise CompareError, "--jobs must be positive" unless @jobs.positive?
 
-      @sweep_bin = validate_sweep_bin(sweep_bin)
+      @fuz_bin = validate_fuz_bin(fuz_bin)
       @oracle_path = oracle_path
       @use_config = use_config ? true : false
       @check_fixes = check_fixes ? true : false
@@ -671,17 +671,17 @@ module Probes
 
     private
 
-    def validate_sweep_bin(path_or_nil)
-      env_bin = ENV["SWEEP_BIN"]
+    def validate_fuz_bin(path_or_nil)
+      env_bin = ENV["FUZ_BIN"]
       env_bin = nil if env_bin.to_s.empty?
-      path = path_or_nil || env_bin || File.expand_path("../../../sweep", Paths::PROBES_DIR)
+      path = path_or_nil || env_bin || File.expand_path("../../../fuz", Paths::PROBES_DIR)
       expanded = File.expand_path(path)
       unless File.file?(expanded) && File.executable?(expanded)
-        raise CompareError, "Sweep executable not found or not executable: #{expanded} (use --sweep-bin or SWEEP_BIN)"
+        raise CompareError, "Fuz executable not found or not executable: #{expanded} (use --fuz-bin or FUZ_BIN)"
       end
       File.realpath(expanded)
     rescue Errno::ENOENT
-      raise CompareError, "Sweep executable not found: #{path}"
+      raise CompareError, "Fuz executable not found: #{path}"
     end
 
     def prepare!
@@ -723,7 +723,7 @@ module Probes
 
     def build_environment
       env = ENV.to_h.slice(*ENV_KEYS)
-      home = File.join(Paths::GENERATED_DIR, "sweep-home")
+      home = File.join(Paths::GENERATED_DIR, "fuz-home")
       env["HOME"] = home
       env["XDG_CONFIG_HOME"] = File.join(home, "config")
       env["XDG_CACHE_HOME"] = File.join(home, "cache")
@@ -733,13 +733,13 @@ module Probes
 
     def run_one(fixture, record)
       config_rel = @use_config ? @config_rel_by_fixture.fetch(fixture.id) : nil
-      command = self.class.check_command(@sweep_bin, record.fetch("cop"), record.fetch("path"), config_rel: config_rel)
+      command = self.class.check_command(@fuz_bin, record.fetch("cop"), record.fetch("path"), config_rel: config_rel)
       begin
         stdout, stderr, status = Open3.capture3(
           @env, *command, chdir: Paths::GENERATED_DIR, unsetenv_others: true
         )
       rescue Errno::ENOENT => e
-        parsed = { "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [], "error" => "cannot execute Sweep: #{e.message}" }
+        parsed = { "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [], "error" => "cannot execute Fuz: #{e.message}" }
         row = self.class.classify(record.merge("id" => fixture.id), parsed)
         row["config"] = config_rel if config_rel
         return row
@@ -842,7 +842,7 @@ module Probes
                              .relative_path_from(Pathname.new(work_root)).to_s
                    end
       command = self.class.check_command(
-        @sweep_bin, record.fetch("cop"), copy_rel, config_rel: config_arg, fix_flag: fix_flag
+        @fuz_bin, record.fetch("cop"), copy_rel, config_rel: config_arg, fix_flag: fix_flag
       )
 
       parsed = nil
@@ -859,7 +859,7 @@ module Probes
         rescue Errno::ENOENT => e
           parsed = {
             "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [],
-            "error" => "cannot execute Sweep: #{e.message}"
+            "error" => "cannot execute Fuz: #{e.message}"
           }
         rescue StandardError => e
           parsed = {

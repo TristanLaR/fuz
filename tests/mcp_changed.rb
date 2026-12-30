@@ -2,7 +2,7 @@
 
 require_relative "cli"
 
-class SweepCliTest
+class FuzCliTest
   def changed_call(tool, error: false, **args)
     request = { jsonrpc: "2.0", id: 1, method: "tools/call",
                 params: { name: "rubocop_#{tool}", arguments: args } }

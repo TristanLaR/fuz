@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Run with SWEEP_BIN and GEM_PATH pointing at an isolated mcp 1.15.0 install
+# Run with FUZ_BIN and GEM_PATH pointing at an isolated mcp 1.15.0 install
 # plus benchmarks/vendor/gems and the Ruby distribution's bundled gems.
 require "json"
 require "open3"
@@ -9,7 +9,7 @@ require "tmpdir"
 gem "rubocop", "= 1.93.0"
 gem "mcp", "= 1.15.0"
 oracle = [RbConfig.ruby, "-e", 'gem "mcp", "= 1.15.0"; gem "rubocop", "= 1.93.0"; require "rubocop"; exit RuboCop::CLI.new.run(ARGV)', "--"]
-sweep = [File.realpath(ENV.fetch("SWEEP_BIN"))]
+fuz = [File.realpath(ENV.fetch("FUZ_BIN"))]
 source = "x = {a: 1, a: 2}\ny = {b: 1, b: 2}\n"
 cases = {
   missing_tool: [:absent, {}],
@@ -47,8 +47,8 @@ requests << cases.map do |id, (tool, args)|
                 params: { name: "rubocop_#{tool}", arguments: args }) + "\n"
 end.join
 
-expected, actual = [oracle, sweep].map do |command|
-  Dir.mktmpdir("sweep-mcp") do |dir|
+expected, actual = [oracle, fuz].map do |command|
+  Dir.mktmpdir("fuz-mcp") do |dir|
     File.write("#{dir}/.rubocop.yml", <<~YAML)
       AllCops:
         DisabledByDefault: true
@@ -77,6 +77,6 @@ expected, actual = [oracle, sweep].map do |command|
   end
 end
 failures = expected.keys.reject { |id| expected[id] == actual[id] }
-failures.each { |id| warn "#{id} reference=#{expected[id].inspect} sweep=#{actual[id].inspect}" }
+failures.each { |id| warn "#{id} reference=#{expected[id].inspect} fuz=#{actual[id].inspect}" }
 puts "MCP: #{expected.size - failures.size}/#{expected.size} matched"
 exit 1 unless failures.empty?

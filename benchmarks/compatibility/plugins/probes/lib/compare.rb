@@ -93,23 +93,23 @@ module PluginProbes
 
     private
 
-    def validate_sweep_bin(path_or_nil)
-      env_bin = ENV["SWEEP_BIN"]
+    def validate_fuz_bin(path_or_nil)
+      env_bin = ENV["FUZ_BIN"]
       env_bin = nil if env_bin.to_s.empty?
-      path = path_or_nil || env_bin || File.join(Paths::REPO_ROOT, "sweep")
+      path = path_or_nil || env_bin || File.join(Paths::REPO_ROOT, "fuz")
       expanded = File.expand_path(path)
       unless File.file?(expanded) && File.executable?(expanded)
         raise Probes::CompareError,
-              "Sweep executable not found or not executable: #{expanded} (use --sweep-bin or SWEEP_BIN)"
+              "Fuz executable not found or not executable: #{expanded} (use --fuz-bin or FUZ_BIN)"
       end
       File.realpath(expanded)
     rescue Errno::ENOENT
-      raise Probes::CompareError, "Sweep executable not found: #{path}"
+      raise Probes::CompareError, "Fuz executable not found: #{path}"
     end
 
     def build_environment
       env = ENV.to_h.slice(*Probes::Compare::ENV_KEYS)
-      home = File.join(Paths::GENERATED_DIR, "sweep-home")
+      home = File.join(Paths::GENERATED_DIR, "fuz-home")
       env["HOME"] = home
       env["XDG_CONFIG_HOME"] = File.join(home, "config")
       env["XDG_CACHE_HOME"] = File.join(home, "cache")
@@ -119,14 +119,14 @@ module PluginProbes
 
     def run_one(fixture, record)
       config_rel = @use_config ? @config_rel_by_fixture.fetch(fixture.id) : nil
-      command = self.class.check_command(@sweep_bin, record.fetch("cop"), record.fetch("path"), config_rel: config_rel)
+      command = self.class.check_command(@fuz_bin, record.fetch("cop"), record.fetch("path"), config_rel: config_rel)
       begin
         stdout, stderr, status = Open3.capture3(
           @env, *command, chdir: Paths::GENERATED_DIR, unsetenv_others: true
         )
       rescue Errno::ENOENT => e
         parsed = { "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [],
-                   "error" => "cannot execute Sweep: #{e.message}" }
+                   "error" => "cannot execute Fuz: #{e.message}" }
         row = self.class.classify(record.merge("id" => fixture.id), parsed)
         row["config"] = config_rel if config_rel
         return row
@@ -230,7 +230,7 @@ module PluginProbes
                              .relative_path_from(Pathname.new(work_root)).to_s
                    end
       command = self.class.check_command(
-        @sweep_bin, record.fetch("cop"), copy_rel, config_rel: config_arg, fix_flag: fix_flag
+        @fuz_bin, record.fetch("cop"), copy_rel, config_rel: config_arg, fix_flag: fix_flag
       )
 
       parsed = nil
@@ -247,7 +247,7 @@ module PluginProbes
         rescue Errno::ENOENT => e
           parsed = {
             "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [],
-            "error" => "cannot execute Sweep: #{e.message}"
+            "error" => "cannot execute Fuz: #{e.message}"
           }
         rescue StandardError => e
           parsed = {

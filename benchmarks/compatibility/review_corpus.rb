@@ -76,8 +76,8 @@ module ReviewCorpus
     matched = gold.group_by { |row| row[1] }
     actual = rows.group_by { |row| row[1] }
     changed = paths.count { |path| matched[path].to_a.tally != actual[path].to_a.tally }
-    diff[:by_cop].delete_if { |_, v| v[:reference] == v[:matched] && v[:sweep] == v[:matched] }
-    diff.slice(:matched, :missing, :extra, :sweep, :by_cop).merge(
+    diff[:by_cop].delete_if { |_, v| v[:reference] == v[:matched] && v[:fuz] == v[:matched] }
+    diff.slice(:matched, :missing, :extra, :fuz, :by_cop).merge(
       differing_files: changed, incomplete_runs: failures.size, errors: failures.flat_map { |x| x[:errors] }
     )
   end
@@ -94,7 +94,7 @@ module ReviewCorpus
     }
     selected.each do |name, (src, patterns, size)|
       warn "Comparing #{size} #{name} files"
-      result[:groups][name] = Dir.mktmpdir("sweep-review-") do |dir|
+      result[:groups][name] = Dir.mktmpdir("fuz-review-") do |dir|
         dir = File.realpath(dir)
         paths, manifest = install(src, patterns, size, dir, config)
         gold = RealCorpus.run!(dir, %w[bundle exec rubocop --no-server --cache false --format json .], paths)
@@ -104,7 +104,7 @@ module ReviewCorpus
     end
     raise "Binaries changed during review" unless identity.call == result.fetch(:binaries)
     result[:totals] = binaries.keys.to_h do |key|
-      sums = %i[files reference matched missing extra sweep differing_files incomplete_runs].to_h do |field|
+      sums = %i[files reference matched missing extra fuz differing_files incomplete_runs].to_h do |field|
         [field, result[:groups].values.sum { |g| g[field] || g[:scans].fetch(key).fetch(field) }]
       end
       [key, sums]
@@ -116,10 +116,10 @@ end
 if $PROGRAM_NAME == __FILE__
   holdout = ARGV.delete("--holdout")
   metrics = ARGV.delete("--metrics")
-  abort "Usage: review_corpus.rb [--holdout] [--metrics] /path/to/Library/Homebrew" unless ARGV.size == 1 && defined?(SWEEP)
+  abort "Usage: review_corpus.rb [--holdout] [--metrics] /path/to/Library/Homebrew" unless ARGV.size == 1 && defined?(FUZ)
   bins = {}
-  bins[:base] = File.realpath(ENV["BASE_SWEEP_BIN"]) if ENV["BASE_SWEEP_BIN"]
-  bins[:candidate] = SWEEP
+  bins[:base] = File.realpath(ENV["BASE_FUZ_BIN"]) if ENV["BASE_FUZ_BIN"]
+  bins[:candidate] = FUZ
   report = ReviewCorpus.run(File.realpath(ARGV.first), bins, holdout: holdout, metrics: metrics)
   puts JSON.pretty_generate(report)
   scan = report.dig(:totals, :candidate)

@@ -6,22 +6,22 @@ require "json"
 require "open3"
 require "tmpdir"
 
-binary = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+binary = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
 cop = "Lint/DuplicateHashKey"
 sample = "{ timeout: 5, timeout: 30 }\n"
 partial = "{ timeout: 5, timeout:\n"
 
-Dir.mktmpdir("sweep-") do |tmp|
+Dir.mktmpdir("fuz-") do |tmp|
   dir = File.join(tmp, "standalone check")
   Dir.mkdir(dir)
-  exe = File.join(dir, "sweep")
+  exe = File.join(dir, "fuz")
   FileUtils.cp(binary, exe)
   env = { "PATH" => File.join(tmp, "empty") }
   Dir.mkdir(env.fetch("PATH"))
   run = lambda do |expected, *args|
     out, err, status = Open3.capture3(env, exe, *args, chdir: dir, unsetenv_others: true)
     unless status.exitstatus == expected && err.empty?
-      raise "sweep #{args.inspect} expected exit #{expected}, got #{status.inspect}\n#{out}#{err}"
+      raise "fuz #{args.inspect} expected exit #{expected}, got #{status.inspect}\n#{out}#{err}"
     end
     out
   end

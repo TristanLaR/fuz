@@ -36,9 +36,9 @@ class FullDiagnosticsTest < Minitest::Test
   end
 
   def test_normalizes_only_optional_name_and_path_prefixes_and_zero_based_columns
-    sweep = report
-    sweep["files"].first["offenses"].first["message"] = "#{COP}: #{MESSAGE}"
-    assert compare(:sweep, sweep)[:match]
+    fuz = report
+    fuz["files"].first["offenses"].first["message"] = "#{COP}: #{MESSAGE}"
+    assert compare(:fuz, fuz)[:match]
     assert compare(:nitrocop, native)[:match]
     shifted = native
     shifted["offenses"].first["column"] += 1
@@ -52,12 +52,12 @@ class FullDiagnosticsTest < Minitest::Test
     %w[last_line last_column length].each do |field|
       candidate = report
       candidate["files"].first["offenses"].first["location"][field] += 1
-      refute compare(:sweep, candidate)[:match], field
+      refute compare(:fuz, candidate)[:match], field
     end
     { "severity" => "weak", "correctable" => true }.each do |field, value|
       candidate = report
       candidate["files"].first["offenses"].first[field] = value
-      refute compare(:sweep, candidate)[:match], field
+      refute compare(:fuz, candidate)[:match], field
     end
   end
 
@@ -72,12 +72,12 @@ class FullDiagnosticsTest < Minitest::Test
   end
 
   def test_rejects_skips_incomplete_scans_inconsistent_manifests_and_statuses
-    assert_raises(RuntimeError) { validate(:sweep, report.merge("complete" => false)) }
-    assert_raises(RuntimeError) { validate(:sweep, report, 0) }
-    assert_raises(RuntimeError) { validate(:sweep, report, 2) }
+    assert_raises(RuntimeError) { validate(:fuz, report.merge("complete" => false)) }
+    assert_raises(RuntimeError) { validate(:fuz, report, 0) }
+    assert_raises(RuntimeError) { validate(:fuz, report, 2) }
     bad_file = report
     bad_file["files"].last["path"] = "other.rb"
-    assert_raises(RuntimeError) { validate(:sweep, bad_file) }
+    assert_raises(RuntimeError) { validate(:fuz, bad_file) }
     bad_count = report
     bad_count["summary"]["offense_count"] = 0
     assert_raises(RuntimeError) { validate(:rubocop, bad_count) }
@@ -93,7 +93,7 @@ require "tmpdir"
 require_relative "measurement"
 
 class MeasurementTest < Minitest::Test
-  def test_full_sweep_comparison_includes_bytes_ignored_by_the_rubocop_schema
+  def test_full_fuz_comparison_includes_bytes_ignored_by_the_rubocop_schema
     outputs = {}
     Measurement.check_output!(outputs, 0, "pré")
     Measurement.check_output!(outputs, 0, "pré")
@@ -105,7 +105,7 @@ class MeasurementTest < Minitest::Test
   end
 
   def test_every_order_runs_once_in_a_six_round_comparison
-    names = %i[rubocop sweep nitrocop]
+    names = %i[rubocop fuz nitrocop]
     assert_equal names.permutation.to_a, (1..6).map { |round| Measurement.order(names, round) }
     assert_equal names, Measurement.order(names, 0)
     assert_equal names, Measurement.order(names, 7)

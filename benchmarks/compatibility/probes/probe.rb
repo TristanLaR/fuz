@@ -13,7 +13,7 @@ require "json"
 require "optparse"
 if ARGV.first == "specs" && $PROGRAM_NAME == __FILE__
   ARGV.shift
-  ENV["SWEEP_PROBE_SPEC_ARCHIVE"] = ARGV.shift || ""
+  ENV["FUZ_PROBE_SPEC_ARCHIVE"] = ARGV.shift || ""
 end
 require_relative "lib/corpus"
 require_relative "lib/spec_corpus" if Probes::Paths::SPEC_ARCHIVE
@@ -31,8 +31,8 @@ module Probes
 
       Commands:
         overview   Show corpus coverage and per-department/per-cop fixture counts.
-        oracle     Generate the compact ignored oracle with pinned RuboCop (no Sweep needed).
-        compare    Run SWEEP_BIN check [--config YAML] --only COP --format json FILE for selected fixtures.
+        oracle     Generate the compact ignored oracle with pinned RuboCop (no Fuz needed).
+        compare    Run FUZ_BIN check [--config YAML] --only COP --format json FILE for selected fixtures.
         selftest   Check corpus extraction, contract parsing, and bucket classification.
 
       Run `probe COMMAND --help` for command options.
@@ -146,23 +146,23 @@ module Probes
 
     def run_compare(argv)
       opts = {
-        sweep_bin: nil, only: [], dept: [], oracle: nil, json: false,
+        fuz_bin: nil, only: [], dept: [], oracle: nil, json: false,
         results: nil, max_samples: 10, jobs: 1, no_build: false, progress: true,
         use_config: true, check_fixes: false
       }
       parser = OptionParser.new do |o|
-        o.banner = "Usage: probe compare [--sweep-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH] " \
+        o.banner = "Usage: probe compare [--fuz-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH] " \
                    "[--json] [--results PATH] [--max-samples N] [--jobs N] [--no-config] " \
                    "[--check-fixes] [--no-build] [--no-progress]"
-        o.on("--sweep-bin PATH", "Sweep executable (defaults to SWEEP_BIN or ./sweep)") { |value| opts[:sweep_bin] = value }
+        o.on("--fuz-bin PATH", "Fuz executable (defaults to FUZ_BIN or ./fuz)") { |value| opts[:fuz_bin] = value }
         o.on("--only LIST", "Comma-separated cop or department names (repeatable)") { |value| opts[:only] << value }
         o.on("--dept LIST", "Comma-separated department names (repeatable)") { |value| opts[:dept] << value }
         o.on("--oracle PATH", "Oracle path (default: .generated/oracle.json)") { |value| opts[:oracle] = value }
         o.on("--json", "Print machine-readable summary JSON") { opts[:json] = true }
         o.on("--results PATH", "Write full per-fixture results JSON to PATH") { |value| opts[:results] = value }
         o.on("--max-samples N", Integer, "Samples to include/show (default: 10)") { |value| opts[:max_samples] = value }
-        o.on("--jobs N", Integer, "Concurrent Sweep processes (default: 1)") { |value| opts[:jobs] = value }
-        o.on("--no-config", "Do not pass generated per-fixture config to Sweep (legacy optionless comparison)") do
+        o.on("--jobs N", Integer, "Concurrent Fuz processes (default: 1)") { |value| opts[:jobs] = value }
+        o.on("--no-config", "Do not pass generated per-fixture config to Fuz (legacy optionless comparison)") do
           opts[:use_config] = false
         end
         o.on("--check-fixes", "Also compare --fix/-A autocorrection on disposable copies") { opts[:check_fixes] = true }
@@ -183,7 +183,7 @@ module Probes
         no_build: opts[:no_build], progress: opts[:progress]
       )
       compare = Compare.new(
-        corpus: corpus, oracle_doc: oracle_doc, sweep_bin: opts[:sweep_bin],
+        corpus: corpus, oracle_doc: oracle_doc, fuz_bin: opts[:fuz_bin],
         only: opts[:only], dept: opts[:dept], max_samples: opts[:max_samples],
         jobs: opts[:jobs], oracle_path: oracle_path,
         use_config: opts[:use_config], check_fixes: opts[:check_fixes]
@@ -196,7 +196,7 @@ module Probes
         "schema" => 1,
         "rubocop_version" => oracle_doc["rubocop_version"],
         "target_ruby" => oracle_doc["target_ruby"],
-        "sweep_bin" => compare.sweep_bin,
+        "fuz_bin" => compare.fuz_bin,
         "config_mode" => compare.config_mode,
         "overall_pass" => overall_pass,
         "selection" => { "only" => opts[:only], "dept" => opts[:dept] },
@@ -254,7 +254,7 @@ module Probes
         raise CompareError, "#{stale_reason}; run `./probe oracle` or omit --no-build"
       end
 
-      warn "probe: #{stale_reason}; building full oracle at #{relative_path(oracle_path)} (no Sweep required)"
+      warn "probe: #{stale_reason}; building full oracle at #{relative_path(oracle_path)} (no Fuz required)"
       Oracle.build(
         corpus: corpus, fixtures: corpus.fixtures, output: oracle_path,
         filters: nil, progress: progress
@@ -287,8 +287,8 @@ module Probes
 
     def print_compare_human(report, _fixture_count)
       summary = report["summary"]
-      puts "Sweep differential probe — RuboCop #{report['rubocop_version']} (TargetRubyVersion #{report['target_ruby']})"
-      puts "Oracle: #{report['oracle']['path']} | Sweep: #{report['sweep_bin']}"
+      puts "Fuz differential probe — RuboCop #{report['rubocop_version']} (TargetRubyVersion #{report['target_ruby']})"
+      puts "Oracle: #{report['oracle']['path']} | Fuz: #{report['fuz_bin']}"
       config_text = if report["config_mode"] == "optionless"
                       "optionless legacy (no --config)"
                     else
@@ -307,7 +307,7 @@ module Probes
            "unsupported=#{buckets['unsupported']} invalid=#{buckets['invalid']} rejected=#{buckets['rejected']}"
       puts "Result: #{summary['pass'] ? 'PASS' : 'NOT A PASS'} | verified cops: " \
            "#{summary['cops_fully_matched']}/#{summary['cops']} | expected offenses: #{summary['expected_offenses']} | " \
-           "Sweep diagnostics: #{summary['actual_offenses']}"
+           "Fuz diagnostics: #{summary['actual_offenses']}"
       puts "Departments:"
       summary["by_department"].each do |department, row|
         puts format("  %-12s fixtures=%4d match=%4d mismatch=%4d unsupported=%4d invalid=%4d rejected=%4d",

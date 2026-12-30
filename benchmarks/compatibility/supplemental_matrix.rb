@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Source benchmarks/duplicate_hash_key/_env.sh and export SWEEP_BIN before
+# Source benchmarks/duplicate_hash_key/_env.sh and export FUZ_BIN before
 # running bundle exec ruby benchmarks/compatibility/supplemental_matrix.rb.
 require "json"
 require "open3"
@@ -10,7 +10,7 @@ require_relative "interpolation_cases"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: supplemental_matrix.rb" unless ARGV.empty?
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 
 MANIFESTS = %w[Gemfile Gemfile.lock gems.rb gems.locked other.rb].to_h { |path| [path, ""] }.freeze
@@ -156,7 +156,7 @@ end
 end
 
 groups.each do |name, cop, sources, setting, version|
-  Dir.mktmpdir("sweep-supplemental-") do |tmp|
+  Dir.mktmpdir("fuz-supplemental-") do |tmp|
     dir = File.realpath(tmp)
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = dir }
     config = "AllCops:\n  NewCops: enable\n  TargetRubyVersion: #{version || '3.4'}\n"
@@ -174,16 +174,16 @@ groups.each do |name, cop, sources, setting, version|
       key = "#{name}#{mode}"
       args = ["--only", cop, mode].compact
       reference = run(REFERENCE, dir, sources, args)
-      sweep = run(SWEEP, dir, sources, args)
-      cases[key] = [reference[:exit], sweep[:exit], reference.dig(:summary, "offense_count")]
-      diff = (reference.keys | sweep.keys).reject { |field| reference[field] == sweep[field] }
+      fuz = run(FUZ, dir, sources, args)
+      cases[key] = [reference[:exit], fuz[:exit], reference.dig(:summary, "offense_count")]
+      diff = (reference.keys | fuz.keys).reject { |field| reference[field] == fuz[field] }
       valid = [0, 1].include?(reference[:exit]) && reference[:files]&.size == sources.size
       if valid && cop != "Lint/Syntax"
         findings = reference.fetch(:files).flat_map { |file| file.fetch("offenses") }
         valid = findings.all? { |offense| offense.fetch("cop_name") == cop }
       end
       diff << :invalid_reference unless valid
-      failures[key] = { diff:, reference:, sweep: } unless diff.empty?
+      failures[key] = { diff:, reference:, fuz: } unless diff.empty?
     end
   end
 end

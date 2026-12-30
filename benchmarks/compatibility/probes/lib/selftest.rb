@@ -136,20 +136,20 @@ module Probes
           first_yaml = File.binread(path)
           mtime = File.mtime(path).to_f
           second = Compare.write_config(fixture, record, generated_dir: dir)
-          first.start_with?("fixtures/.sweep-config-") && first == second &&
+          first.start_with?("fixtures/.fuz-config-") && first == second &&
             File.binread(File.join(dir, second)) == first_yaml &&
             File.mtime(File.join(dir, second)).to_f == mtime
         end
       end
       check.call("optionless check command preserves legacy argv") do
-        Compare.check_command("/bin/sweep", "Lint/DuplicateHashKey", "fixtures/x/sample.rb") ==
-          ["/bin/sweep", "check", "--only", "Lint/DuplicateHashKey", "--format", "json", "fixtures/x/sample.rb"]
+        Compare.check_command("/bin/fuz", "Lint/DuplicateHashKey", "fixtures/x/sample.rb") ==
+          ["/bin/fuz", "check", "--only", "Lint/DuplicateHashKey", "--format", "json", "fixtures/x/sample.rb"]
       end
       check.call("configured fix command adds --config and --fix/-A") do
         Compare.check_command(
-          "/bin/sweep", "Style/StringLiterals", "fixtures/x/sample.rb",
-          config_rel: "fixtures/.sweep-config-abc.yml", fix_flag: "-A"
-        ) == ["/bin/sweep", "check", "--config", "fixtures/.sweep-config-abc.yml", "-A",
+          "/bin/fuz", "Style/StringLiterals", "fixtures/x/sample.rb",
+          config_rel: "fixtures/.fuz-config-abc.yml", fix_flag: "-A"
+        ) == ["/bin/fuz", "check", "--config", "fixtures/.fuz-config-abc.yml", "-A",
               "--only", "Style/StringLiterals", "--format", "json", "fixtures/x/sample.rb"]
       end
 
@@ -219,7 +219,7 @@ module Probes
         classified = Compare.classify(record.merge("cop" => "Lint/UnreachableCode"), parsed)
         classified["bucket"] == "unsupported"
       end
-      check.call("invalid Sweep output is a distinct invalid bucket") do
+      check.call("invalid Fuz output is a distinct invalid bucket") do
         parsed = { "ok" => false, "status" => 2, "stderr" => "", "diagnostics" => [], "error" => "invalid JSON" }
         Compare.classify(record, parsed)["bucket"] == "invalid"
       end

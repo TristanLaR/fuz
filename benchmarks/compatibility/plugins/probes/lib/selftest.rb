@@ -139,7 +139,7 @@ module PluginProbes
           mtime = File.mtime(path).to_f
           second = PluginCompare.write_config(fixture, record, generated_dir: dir)
           parsed = YAML.safe_load(first_yaml, aliases: true)
-          first.start_with?("fixtures/.sweep-config-") && first == second &&
+          first.start_with?("fixtures/.fuz-config-") && first == second &&
             File.binread(File.join(dir, second)) == first_yaml &&
             File.mtime(File.join(dir, second)).to_f == mtime &&
             parsed["plugins"] == ["rubocop-rspec_rails"] &&
@@ -238,12 +238,12 @@ module PluginProbes
         row = PluginCompare.classify(selftest_record, parsed)
         row["bucket"] == "unsupported" && row["bucket"] != "match"
       end
-      check.call("invalid Sweep output and invalid oracle fixture are invalid buckets") do
+      check.call("invalid Fuz output and invalid oracle fixture are invalid buckets") do
         parsed_bad = { "ok" => false, "status" => 2, "stderr" => "", "diagnostics" => [], "error" => "invalid JSON" }
-        invalid_sweep = PluginCompare.classify(selftest_record, parsed_bad)["bucket"] == "invalid"
+        invalid_fuz = PluginCompare.classify(selftest_record, parsed_bad)["bucket"] == "invalid"
         bad_record = selftest_record.merge("valid" => false, "parse_errors" => [{ "message" => "unexpected end" }])
         invalid_oracle = PluginCompare.classify(bad_record, parsed_match)["bucket"] == "invalid"
-        invalid_sweep && invalid_oracle
+        invalid_fuz && invalid_oracle
       end
       check.call("correction edits and safe flags are retained in expected diagnostics") do
         rows = PluginCompare.normalize_expected_offenses(selftest_record)

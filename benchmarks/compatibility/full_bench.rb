@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From benchmarks/ with the frozen development bundle and SWEEP_BIN set:
+# From benchmarks/ with the frozen development bundle and FUZ_BIN set:
 # RUNS=20 bundle exec ruby compatibility/full_bench.rb all
 # --verify compares the reports without collecting any timings.
 ENV["RUNS"] ||= "20"
@@ -14,7 +14,7 @@ class FullBench
   CASES = %w[empty_cache unchanged edit_one disabled_cache].freeze
   MODES = %w[all plugins mixed default stdlib gitlab shared matched].freeze
 
-  def initialize(root, mode, single: false, compare_sweep: false)
+  def initialize(root, mode, single: false, compare_fuz: false)
     @root = root
     @cache_files = {}
     @writes = {}
@@ -48,7 +48,7 @@ class FullBench
     elsif @paths.size != (single ? 1 : 1010)
       raise "Unexpected manifest"
     end
-    @commands = { rubocop: %w[bundle exec rubocop --no-server], sweep: [SWEEP, "check"] }
+    @commands = { rubocop: %w[bundle exec rubocop --no-server], fuz: [FUZ, "check"] }
     @env = { "BUNDLE_GEMFILE" => GEMFILE, "RUBOCOP_OPTS" => nil, "RUBOCOP_CACHE_ROOT" => nil,
              "RUBOCOP_TARGET_RUBY_VERSION" => nil, "XDG_CACHE_HOME" => root }
     @extensions = %w[plugins mixed].include?(mode)
@@ -73,11 +73,11 @@ class FullBench
     raise "Expected 613 core cops" unless @core.size == 613
     @three_way = %w[shared matched].include?(mode)
     @outputs = {} unless @three_way
-    if compare_sweep
-      raise "Select a RuboCop workload for --compare-sweep" if @three_way
+    if compare_fuz
+      raise "Select a RuboCop workload for --compare-fuz" if @three_way
 
-      @base = File.realpath(ENV.fetch("BASE_SWEEP_BIN"))
-      @commands[:sweep_before] = [@base, "check"]
+      @base = File.realpath(ENV.fetch("BASE_FUZ_BIN"))
+      @commands[:fuz_before] = [@base, "check"]
     end
     return unless @three_way
 
@@ -170,10 +170,10 @@ class FullBench
       passes << { selected: @selected&.size, counts: results.transform_values(&:size),
                   versus_rubocop: comparisons }
       @match = comparisons.values.all? { |diff| diff[:match] }
-      break unless @mode == "matched" && !@match && comparisons[:sweep][:match]
+      break unless @mode == "matched" && !@match && comparisons[:fuz][:match]
 
       # Select whole rules using the reference and NitroCop only. Never remove
-      # findings, files, or a rule to hide a difference in Sweep.
+      # findings, files, or a rule to hide a difference in Fuz.
       diff = comparisons.fetch(:nitrocop)
       removed = diff[:missing][:by_rule].keys | diff[:extra][:by_rule].keys
       remaining = @selected - removed
@@ -273,9 +273,9 @@ class FullBench
       events = hits.map { |f| "Cache hit: #{f}" } + misses.map { |f| "Cache miss: #{f}" }
       actual = err.lines(chomp: true)
       unless actual.sort == events.sort
-        raise "Unexpected Sweep cache trace (#{kind}): #{(actual - events).take(3)}, missing #{(events - actual).take(3)}"
+        raise "Unexpected Fuz cache trace (#{kind}): #{(actual - events).take(3)}, missing #{(events - actual).take(3)}"
       end
-      files = Dir.glob("sweep/v1/results-*.json", base: env.fetch("XDG_CACHE_HOME"))
+      files = Dir.glob("fuz/v1/results-*.json", base: env.fetch("XDG_CACHE_HOME"))
       traces[kind] = { hits: hits.size, misses: misses.size, cache_files: files.size,
                        bytes: files.sum { |path| File.size(File.join(env.fetch("XDG_CACHE_HOME"), path)) } }
     end
@@ -310,7 +310,7 @@ class FullBench
     # before timing and are independent of its per-project result index.
     mask = case tool
            when :rubocop then "*/rubocop_cache/*/*/*"
-           when :sweep, :sweep_before then "sweep/v1/results-*.json"
+           when :fuz, :fuz_before then "fuz/v1/results-*.json"
            when :nitrocop then "nitrocop/*.index"
            else raise "Unexpected tool #{tool}"
            end
@@ -330,7 +330,7 @@ class FullBench
     expected = kind == "edit_one" ? 1 : 0
     raise "#{kind}: #{tool} changed #{writes} result files, expected #{expected}" unless writes == expected
     raise "Expected a new RuboCop result path" if tool == :rubocop && count != before.size + expected
-    raise "Sweep pack count changed on edit" if %i[sweep sweep_before].include?(tool) && count != before.size
+    raise "Fuz pack count changed on edit" if %i[fuz fuz_before].include?(tool) && count != before.size
 
     (@writes[kind][tool] ||= []) << writes if round.positive?
   end
@@ -380,8 +380,8 @@ class FullBench
                logical_cpus: Etc.nprocessors, machine: Etc.uname.slice(:sysname, :release, :machine),
                target_ruby: "3.4",
                versions: gems.to_h { |n| [n, Gem.loaded_specs.fetch(n).version.to_s] },
-               sweep_sha256: Digest::SHA256.file(SWEEP).hexdigest,
-               **(@base ? { base_sweep_sha256: Digest::SHA256.file(@base).hexdigest } : {}),
+               fuz_sha256: Digest::SHA256.file(FUZ).hexdigest,
+               **(@base ? { base_fuz_sha256: Digest::SHA256.file(@base).hexdigest } : {}),
                lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest,
                runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
                measurement_sha256: Digest::SHA256.file(File.join(__dir__, "measurement.rb")).hexdigest,
@@ -414,8 +414,8 @@ class FullBench
         { revision: revision, probe_findings: rows.size, diagnostic_sha256: digest(rows) }
       end
       report[:rubocop_parallel_validation] = verify_rubocop_parallelism
-      report[:sweep_cache_validation] = verify_cache(:sweep)
-      report[:base_sweep_cache_validation] = verify_cache(:sweep_before) if @base
+      report[:fuz_cache_validation] = verify_cache(:fuz)
+      report[:base_fuz_cache_validation] = verify_cache(:fuz_before) if @base
       report[:nitrocop_cache_validation] = verify_nitrocop_cache if @three_way
       report[:runs] = REPS
       report[:warmups] = 1
@@ -429,11 +429,11 @@ class FullBench
       report[:result_cache_writes] = @writes.reject { |_, writes| writes.empty? }
       report[:load_averages] = @loads
     end
-    if @base && report[:base_sweep_sha256] != Digest::SHA256.file(@base).hexdigest
-      raise "Base Sweep binary changed"
+    if @base && report[:base_fuz_sha256] != Digest::SHA256.file(@base).hexdigest
+      raise "Base Fuz binary changed"
     end
-    report[:sweep_outputs] = @outputs if @outputs
-    raise "Sweep binary changed" unless report[:sweep_sha256] == Digest::SHA256.file(SWEEP).hexdigest
+    report[:fuz_outputs] = @outputs if @outputs
+    raise "Fuz binary changed" unless report[:fuz_sha256] == Digest::SHA256.file(FUZ).hexdigest
     report.merge(finished_utc: Time.now.utc.iso8601)
   end
 end
@@ -441,14 +441,14 @@ end
 if $PROGRAM_NAME == __FILE__
   verify = ARGV.delete("--verify")
   single = ARGV.delete("--single")
-  compare_sweep = ARGV.delete("--compare-sweep")
-  abort "Set BASE_SWEEP_BIN for --compare-sweep" if compare_sweep && !ENV["BASE_SWEEP_BIN"]
+  compare_fuz = ARGV.delete("--compare-fuz")
+  abort "Set BASE_FUZ_BIN for --compare-fuz" if compare_fuz && !ENV["BASE_FUZ_BIN"]
   mode = ARGV.shift
-  abort "Usage: full_bench.rb #{FullBench::MODES.join('|')} [--verify] [--single] [--compare-sweep]" unless
-    FullBench::MODES.include?(mode) && ARGV.empty? && defined?(SWEEP)
+  abort "Usage: full_bench.rb #{FullBench::MODES.join('|')} [--verify] [--single] [--compare-fuz]" unless
+    FullBench::MODES.include?(mode) && ARGV.empty? && defined?(FUZ)
   Bundler.with_unbundled_env do
-    Dir.mktmpdir("sweep-benchmark-") do |root|
-      report = FullBench.new(File.realpath(root), mode, single: single, compare_sweep: compare_sweep).run(verify)
+    Dir.mktmpdir("fuz-benchmark-") do |root|
+      report = FullBench.new(File.realpath(root), mode, single: single, compare_fuz: compare_fuz).run(verify)
       puts JSON.pretty_generate(report)
       exit 1 unless report.dig(:scope, :match)
     end

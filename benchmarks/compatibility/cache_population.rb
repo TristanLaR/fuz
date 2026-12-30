@@ -213,8 +213,8 @@ module CachePopulation
   end
 
   def main
-    abort "Set BASE_SWEEP_BIN and SWEEP_BIN" unless ENV["BASE_SWEEP_BIN"] && ENV["SWEEP_BIN"]
-    binaries = { base: File.realpath(ENV.fetch("BASE_SWEEP_BIN")), candidate: SWEEP }
+    abort "Set BASE_FUZ_BIN and FUZ_BIN" unless ENV["BASE_FUZ_BIN"] && ENV["FUZ_BIN"]
+    binaries = { base: File.realpath(ENV.fetch("BASE_FUZ_BIN")), candidate: FUZ }
     timed = Integer(ENV.fetch("TIMED_FILES", "50"))
     population = Integer(ENV.fetch("POPULATION_FILES", "10000"))
     abort "TIMED_FILES must be at least 2" if timed < 2
@@ -231,7 +231,7 @@ module CachePopulation
       lock_sha256: Digest::SHA256.file("#{GEMFILE}.lock").hexdigest
     }
     Bundler.with_unbundled_env do
-      Dir.mktmpdir("sweep-population-") do |tmp|
+      Dir.mktmpdir("fuz-population-") do |tmp|
         report.merge!(Suite.new(File.realpath(tmp), binaries, timed, population).run)
       end
     end

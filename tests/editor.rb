@@ -2,7 +2,7 @@
 
 require "timeout"
 
-class SweepCliTest
+class FuzCliTest
   def test_script_permission_is_a_projected_correction
     write("script.rb", "#!/usr/bin/env ruby\nputs 1\n")
     path = File.join(@dir, "script.rb")

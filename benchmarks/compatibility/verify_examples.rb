@@ -23,7 +23,7 @@ module VerifyExamples
     raise "Unknown probe result" unless (actual.keys - BUCKETS).empty?
     raise "Inconsistent probe counts" unless actual == summary.fetch("buckets").reject { |_, v| v.zero? }
 
-    # An invalid Sweep report must still count against the comparison.
+    # An invalid Fuz report must still count against the comparison.
     # Exclude a case only when the probe explicitly blames the reference.
     counts = TOTALS.to_h { |key| [key, actual.fetch(key, 0)] }
     counts["invalid_reference"] = rows.count { |row| invalid_reference?(row) }
@@ -82,7 +82,7 @@ module VerifyExamples
       path = File.join(destination, "#{name}.json")
       command = [File.expand_path("#{folder}/probe", __dir__)]
       command.push("specs", options.fetch(archive)) if archive
-      command.push("compare", "--sweep-bin", binary, "--check-fixes", "--no-progress",
+      command.push("compare", "--fuz-bin", binary, "--check-fixes", "--no-progress",
                    "--jobs", options.fetch(:jobs).to_s, "--results", path)
       command << "--no-build" if options[:no_build]
       system(*command, chdir: File.dirname(command.first), out: File.join(destination, "#{name}.log"))
@@ -91,7 +91,7 @@ module VerifyExamples
 
       report = JSON.parse(File.binread(path))
       raise "Inconsistent probe exit status" unless report.fetch("overall_pass") == status.zero?
-      raise "Executable changed" unless File.identical?(binary, report.fetch("sweep_bin")) &&
+      raise "Executable changed" unless File.identical?(binary, report.fetch("fuz_bin")) &&
                                         Digest::SHA256.file(binary).hexdigest == digest
 
       settings = %w[rubocop_version target_ruby config_mode].to_h { |key| [key, report.fetch(key)] }
@@ -101,16 +101,16 @@ module VerifyExamples
       [name, summarize(report)]
     end
     passed = runs.values.all? { |run| run.fetch("exceptions").empty? }
-    metadata.merge("sweep_sha256" => digest, "all_matched" => passed, "totals" => aggregate(runs), "runs" => runs)
+    metadata.merge("fuz_sha256" => digest, "all_matched" => passed, "totals" => aggregate(runs), "runs" => runs)
   end
 
   def main(argv)
-    options = { jobs: 2, binary: ENV.fetch("SWEEP_BIN", File.expand_path("../../sweep", __dir__)) }
+    options = { jobs: 2, binary: ENV.fetch("FUZ_BIN", File.expand_path("../../fuz", __dir__)) }
     parser = OptionParser.new do |o|
       o.banner = "Usage: ruby verify_examples.rb --core-specs ARCHIVE --plugin-specs DIRECTORY [options]"
       o.on("--core-specs PATH") { |v| options[:core] = File.realpath(v) }
       o.on("--plugin-specs DIR") { |v| options[:plugins] = File.realpath(v) }
-      o.on("--sweep-bin FILE") { |v| options[:binary] = v }
+      o.on("--fuz-bin FILE") { |v| options[:binary] = v }
       o.on("--jobs N", Integer) { |v| options[:jobs] = v }
       o.on("--no-build", "Require prepared reference data") { options[:no_build] = true }
       o.on("--results-dir DIR", "Keep detailed reports in a new directory") { |v| options[:dir] = File.expand_path(v) }
@@ -123,7 +123,7 @@ module VerifyExamples
                Dir.mkdir(options[:dir])
                compare(options, options[:dir])
              else
-               Dir.mktmpdir("sweep-verification-") { |dir| compare(options, dir) }
+               Dir.mktmpdir("fuz-verification-") { |dir| compare(options, dir) }
              end
     puts JSON.pretty_generate(result)
     result.fetch("all_matched") ? 0 : 1

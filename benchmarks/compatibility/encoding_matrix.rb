@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Source benchmarks/duplicate_hash_key/_env.sh with HERE set to its directory.
-# SWEEP_BIN=/absolute/path/sweep bundle exec ruby benchmarks/compatibility/encoding_matrix.rb > report.json
+# FUZ_BIN=/absolute/path/fuz bundle exec ruby benchmarks/compatibility/encoding_matrix.rb > report.json
 require "json"
 require "open3"
 require "tmpdir"
@@ -10,7 +10,7 @@ require "rubocop"
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 
 module EncodingMatrix
-  SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop", "--no-cache"].freeze
+  FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop", "--no-cache"].freeze
   REFERENCE = [RbConfig.ruby, Gem.bin_path("rubocop", "rubocop", "1.93.0"),
                "--no-server", "--no-parallel", "--cache", "false"].freeze
   COPS = "Lint/Syntax,Layout/SpaceAfterComma,Layout/TrailingWhitespace,Layout/TrailingEmptyLines"
@@ -62,11 +62,11 @@ module EncodingMatrix
   def compare(name, flag)
     source = CASES.fetch(name)
     ref, expected = run(REFERENCE, source, flag)
-    sweep, actual = run(SWEEP, source, flag)
-    differences = (ref.keys | sweep.keys).reject { |key| key == :stderr || ref[key] == sweep[key] }
+    fuz, actual = run(FUZ, source, flag)
+    differences = (ref.keys | fuz.keys).reject { |key| key == :stderr || ref[key] == fuz[key] }
     risks = []
-    risks << :false_clean if sweep[:exit] == 0 && ref[:exit] != 0
-    risks << :unreported if !sweep[:files] || sweep[:files].size != 1
+    risks << :false_clean if fuz[:exit] == 0 && ref[:exit] != 0
+    risks << :unreported if !fuz[:files] || fuz[:files].size != 1
     if actual != source
       risks << :write_on_check unless flag
       risks << :write_on_reference_error if ![0, 1].include?(ref[:exit])
@@ -75,12 +75,12 @@ module EncodingMatrix
       risks << :changed_data if data && !actual.end_with?(data)
       risks << :unexpected_write if expected == source
     end
-    { name:, mode: flag || "check", differences:, risks:, input_hex: source.unpack1("H*"), ref:, sweep: }
+    { name:, mode: flag || "check", differences:, risks:, input_hex: source.unpack1("H*"), ref:, fuz: }
   end
 end
 
 ENV.delete("RUBOCOP_OPTS")
-rows = Dir.mktmpdir("sweep-encoding-") do |dir|
+rows = Dir.mktmpdir("fuz-encoding-") do |dir|
   Dir.chdir(dir) do
     # RuboCop 1.93.0 has no --isolated. Give both tools the same standalone config.
     File.write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")

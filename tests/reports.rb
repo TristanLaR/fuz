@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-class SweepCliTest
+class FuzCliTest
   def read_output(path)
     File.binread(File.join(@dir, path)).force_encoding("UTF-8")
   end

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Export SWEEP_BIN and make Rubydex available on RUBYLIB (e.g. an unpacked gem's lib).
+# Export FUZ_BIN and make Rubydex available on RUBYLIB (e.g. an unpacked gem's lib).
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/index_matrix.rb)
 require "json"
 require "open3"
@@ -9,7 +9,7 @@ require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 REFERENCE = [RbConfig.ruby, Gem.bin_path("rubocop", "rubocop")].freeze
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 COPS = %w[Lint/NameTypo Lint/DeprecatedReference Lint/ArgumentMismatch Lint/SuperArgumentMismatch].freeze
 CONFIG = <<~YAML + COPS.map { |cop| "#{cop}:\n  Enabled: true\n" }.join
   AllCops:
@@ -136,7 +136,7 @@ end
 
 failures = 0
 { all: PROBES, selected: PROBES, valid: VALID }.each do |group, cases|
-  Dir.mktmpdir("sweep-index") do |dir|
+  Dir.mktmpdir("fuz-index") do |dir|
     Dir.chdir(dir) do
       File.write(".rubocop.yml", CONFIG)
       sources = DEFINITIONS.merge(cases)
@@ -146,12 +146,12 @@ failures = 0
       found = targets.flat_map { |path| expected.fetch(path) }.map { |o| o.fetch("cop_name") }
       abort "Reference index inactive for #{COPS - found}" if group == :all && !(COPS - found).empty?
       abort "Unexpected reference offenses #{expected}" if group == :valid && found.any?
-      actual = run(SWEEP, targets)
+      actual = run(FUZ, targets)
       expected.each do |key, value|
         next if value == actual.fetch(key)
 
         failures += 1
-        warn "#{group} #{key}\n  RuboCop #{value.inspect}\n  Sweep   #{actual.fetch(key).inspect}"
+        warn "#{group} #{key}\n  RuboCop #{value.inspect}\n  Fuz   #{actual.fetch(key).inspect}"
       end
     end
   end

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Run via the benchmark bundle with SWEEP_BIN set. Globs reach both CLIs literally.
+# Run via the benchmark bundle with FUZ_BIN set. Globs reach both CLIs literally.
 require "fileutils"
 require "json"
 require "open3"
@@ -10,7 +10,7 @@ require "tmpdir"
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: discovery_matrix.rb" unless ARGV.empty?
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 FILES = %w[main.rb lib/app.rb lib/generated/model.rb lib/jobs/run.rb lib/jobs/build.task
            lib/app.task spec/app_spec.rb vendor/cache/gem.rb Rakefile scripts/setup].to_h do |path|
   [path, (path == "scripts/setup" ? "#!/usr/bin/env ruby\n" : "") + "puts 1  \n"]
@@ -116,7 +116,7 @@ end
 ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
 failures = {}
 CASES.each do |name, (files, cwd, flags)|
-  Dir.mktmpdir("sweep-discovery-") do |tmp|
+  Dir.mktmpdir("fuz-discovery-") do |tmp|
     home = File.realpath(tmp)
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = home }
     root = File.join(home, "project")
@@ -126,11 +126,11 @@ CASES.each do |name, (files, cwd, flags)|
       File.binwrite(file, contents)
     end
     args = flags.map { |arg| arg.gsub("$ROOT", root) }
-    reference, sweep = [REFERENCE, SWEEP].map { |cmd| run(cmd, args, File.join(root, cwd), root) }
+    reference, fuz = [REFERENCE, FUZ].map { |cmd| run(cmd, args, File.join(root, cwd), root) }
     valid = flags.include?("--list-target-files") ? [0] : [0, 1]
-    next if reference == sweep && valid.include?(reference[:exit])
+    next if reference == fuz && valid.include?(reference[:exit])
 
-    failures[name] = { cwd:, flags:, reference:, sweep: }
+    failures[name] = { cwd:, flags:, reference:, fuz: }
   end
 end
 summary = { total: CASES.size, passed: CASES.size - failures.size, failed: failures.size }

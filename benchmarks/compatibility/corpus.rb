@@ -121,7 +121,7 @@ module RealCorpus
     expected = gold.tally
     observed = actual.tally
     matched = expected.sum { |key, n| [n, observed.fetch(key, 0)].min }
-    counts = Hash.new { |h, k| h[k] = { reference: 0, sweep: 0, matched: 0 } }
+    counts = Hash.new { |h, k| h[k] = { reference: 0, fuz: 0, matched: 0 } }
     missing = []
     extra = []
     (expected.keys | observed.keys).each do |key|
@@ -129,13 +129,13 @@ module RealCorpus
       seen = observed.fetch(key, 0)
       row = counts[key.first]
       row[:reference] += n
-      row[:sweep] += seen
+      row[:fuz] += seen
       row[:matched] += [n, seen].min
       missing << key if n > seen && missing.length < samples
       extra << key if seen > n && extra.length < samples
     end
     {
-      equal: expected == observed, reference: gold.size, sweep: actual.size, matched: matched,
+      equal: expected == observed, reference: gold.size, fuz: actual.size, matched: matched,
       missing: gold.size - matched, extra: actual.size - matched,
       by_cop: counts.sort.to_h, missing_examples: missing, extra_examples: extra
     }
@@ -157,16 +157,16 @@ module RealCorpus
     context = lines.map do |side|
       side[start..index + 2].map { |line| line.force_encoding("UTF-8").scrub }
     end
-    example.merge(first_line: index + 1, context_start: start + 1, reference: context.first, sweep: context.last)
+    example.merge(first_line: index + 1, context_start: start + 1, reference: context.first, fuz: context.last)
   end
 
   def compare_sources(base, reference, native, paths, samples)
-    counts = { reference_changed: 0, sweep_changed: 0, different: 0, bytes: 0, modes: 0 }
+    counts = { reference_changed: 0, fuz_changed: 0, different: 0, bytes: 0, modes: 0 }
     examples = []
     paths.each do |path|
       original, left, right = [base, reference, native].map { |dir| source(dir, path) }
       counts[:reference_changed] += 1 unless original == left
-      counts[:sweep_changed] += 1 unless original == right
+      counts[:fuz_changed] += 1 unless original == right
       next if left == right
 
       counts[:different] += 1
@@ -179,7 +179,7 @@ module RealCorpus
 
   # Development-only. Each command edits its own copy, never the installed sources.
   def autocorrect(base, paths, commands, flag, samples, save)
-    dirs = %w[reference sweep].map do |name|
+    dirs = %w[reference fuz].map do |name|
       dir = File.join(File.dirname(base), name)
       FileUtils.cp_r(base, dir, preserve: true)
       dir
@@ -204,7 +204,7 @@ module RealCorpus
   end
 
   def main(argv)
-    sweep = ENV.fetch("SWEEP_BIN", File.expand_path("../../sweep", __dir__))
+    fuz = ENV.fetch("FUZ_BIN", File.expand_path("../../fuz", __dir__))
     only = nil
     samples = 10
     eight = false
@@ -214,8 +214,8 @@ module RealCorpus
     flags = []
     save = nil
     options = OptionParser.new do |parser|
-      parser.banner = "Usage: benchmarks/compatibility/corpus [--sweep-bin PATH] [--extra | --stdlib] [--eight | [--enable-pending-cops] [--preview] [--only COP,...]]"
-      parser.on("--sweep-bin PATH") { |v| sweep = v }
+      parser.banner = "Usage: benchmarks/compatibility/corpus [--fuz-bin PATH] [--extra | --stdlib] [--eight | [--enable-pending-cops] [--preview] [--only COP,...]]"
+      parser.on("--fuz-bin PATH") { |v| fuz = v }
       parser.on("--only COPS", "Full cop names, comma-separated") { |v| only = v }
       parser.on("--extra", "Use nine additional libraries from the pinned bundle") { extra = true }
       parser.on("--stdlib", "Use the running Ruby's standard library") { stdlib = true }
@@ -233,10 +233,10 @@ module RealCorpus
     raise RuntimeError, options.to_s if extra && stdlib
     raise RuntimeError, options.to_s if flags.size > 1 || (save && flags.empty?)
     raise RuntimeError, "Results path already exists" if save && (File.exist?(save) || File.symlink?(save))
-    sweep = File.realpath(sweep)
+    fuz = File.realpath(fuz)
     only = RULES.join(",") if eight
     selection = only ? ["--only", only] : []
-    Dir.mktmpdir("sweep-comparison-") do |root|
+    Dir.mktmpdir("fuz-comparison-") do |root|
       path = File.join(File.realpath(root), "baseline")
       Dir.mkdir(path)
       if extra || stdlib
@@ -251,7 +251,7 @@ module RealCorpus
       common = ["--format", "json", "--cache", "false", *selection]
       common << "--enable-pending-cops" if pending
       common << "--preview" if preview
-      commands = [%w[bundle exec rubocop --no-server --no-parallel] + common, [sweep, "rubocop", *common]]
+      commands = [%w[bundle exec rubocop --no-server --no-parallel] + common, [fuz, "rubocop", *common]]
       result = if flags.empty?
                  compare(*commands.map { |cmd| run!(path, [*cmd, "."], paths) }, samples)
                else

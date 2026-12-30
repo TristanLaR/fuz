@@ -22,7 +22,7 @@ class InstructionScalingTest < Minitest::Test
 
   def test_rejects_partial_output_or_wrong_file_list
     [clean.merge(complete: false), clean.merge(skipped: { total: 1 }), clean.merge(files: [])].each do |doc|
-      assert_raises(RuntimeError) { InstructionScaling.inspect_files(:sweep, probe(doc), Dir.pwd, ["sample.rb"]) }
+      assert_raises(RuntimeError) { InstructionScaling.inspect_files(:fuz, probe(doc), Dir.pwd, ["sample.rb"]) }
     end
   end
 

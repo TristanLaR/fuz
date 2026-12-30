@@ -61,14 +61,14 @@ module DependencyCorpus
     [paths, report]
   end
 
-  def run(root, sweep, rails, samples, reuse, flag = nil, results = nil, options: [])
+  def run(root, fuz, rails, samples, reuse, flag = nil, results = nil, options: [])
     dir = File.join(root, "project")
     sources = GEMS.to_h { |name| [name, PluginCorpus.pinned(name)] }
     PluginCorpus.pinned("rubocop-rails") if rails
     rubocop = File.join(PluginCorpus.pinned("rubocop"), "exe/rubocop")
     common = %w[--format json --cache false] + options
     commands = [[RbConfig.ruby, "-rbundler/setup", rubocop, "--no-server", "--no-parallel", *common],
-                [sweep, "rubocop", *common]]
+                [fuz, "rubocop", *common]]
     if flag
       paths = install(dir, sources, rails)
       report = PluginCorpus.autocorrect(dir, paths, commands, flag, samples, results)
@@ -105,7 +105,7 @@ module DependencyCorpus
   end
 
   def main(argv)
-    sweep = ENV.fetch("SWEEP_BIN", File.join(PluginCorpus::Paths::REPO_ROOT, "sweep"))
+    fuz = ENV.fetch("FUZ_BIN", File.join(PluginCorpus::Paths::REPO_ROOT, "fuz"))
     save = reuse = results = nil
     flags = []
     options = []
@@ -122,7 +122,7 @@ module DependencyCorpus
       opts.on("--preview", "Enable the preview rules in both tools") { options << "--preview" }
       opts.on("--enable-pending-cops", "Enable pending cops in both tools") { options << "--enable-pending-cops" }
       opts.on("--samples N", Integer) { |v| samples = v }
-      opts.on("--sweep-bin PATH") { |v| sweep = v }
+      opts.on("--fuz-bin PATH") { |v| fuz = v }
     end
     parser.parse!(argv)
     options = options.uniq.sort
@@ -132,12 +132,12 @@ module DependencyCorpus
     check_destination(save || results) if save || results
 
     require "bundler/setup"
-    sweep = File.realpath(sweep)
+    fuz = File.realpath(fuz)
     Dir.mkdir(save, 0o700) if save
-    return run(File.realpath(save || reuse), sweep, rails, samples, !!reuse, options: options) if save || reuse
+    return run(File.realpath(save || reuse), fuz, rails, samples, !!reuse, options: options) if save || reuse
 
-    Dir.mktmpdir("sweep-dependencies-") do |tmp|
-      run(File.realpath(tmp), sweep, rails, samples, false, flags.first, results, options: options)
+    Dir.mktmpdir("fuz-dependencies-") do |tmp|
+      run(File.realpath(tmp), fuz, rails, samples, false, flags.first, results, options: options)
     end
   rescue StandardError, LoadError => e
     puts JSON.pretty_generate(equal: false, error: e.message)

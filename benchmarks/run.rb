@@ -17,7 +17,7 @@ RULES = %w[
 ].freeze
 SOURCES = %w[rubocop rack].to_h { |name| [name, Gem.loaded_specs.fetch(name).full_gem_path] }
 # Keep the original comparison reproducible without loading a third engine
-# for the standard Sweep and RuboCop runs.
+# for the standard Fuz and RuboCop runs.
 def nitrocop_executable
   require "nitrocop"
   Nitrocop.executable or abort "No NitroCop binary for this platform"
@@ -26,7 +26,7 @@ end
 GEMFILE = File.expand_path("Gemfile", __dir__)
 REPS = Integer(ENV.fetch("RUNS", "5"))
 abort "RUNS must be positive" unless REPS.positive?
-SWEEP = File.realpath(ENV["SWEEP_BIN"]) if ENV["SWEEP_BIN"]
+FUZ = File.realpath(ENV["FUZ_BIN"]) if ENV["FUZ_BIN"]
 
 def install_corpus(dir, single:)
   unless single
@@ -111,7 +111,7 @@ def tools
     commands["nitrocop_gem"] = %w[bundle exec nitrocop]
     commands["nitrocop_native"] = [nitrocop_executable]
   end
-  commands["sweep_native"] = [SWEEP, "check"] if defined?(SWEEP)
+  commands["fuz_native"] = [FUZ, "check"] if defined?(FUZ)
   commands
 end
 
@@ -152,7 +152,7 @@ def scenario(kind)
   commands = tools
   commands.delete("rubocop_server") if cold
   observations = commands.keys.to_h { |k| [k, []] }
-  Dir.mktmpdir("sweep-") do |tmp|
+  Dir.mktmpdir("fuz-") do |tmp|
     root = File.realpath(tmp)
     dir = File.join(root, "project")
     Dir.mkdir(dir)
@@ -225,7 +225,7 @@ if $PROGRAM_NAME == __FILE__
     runner_sha256: Digest::SHA256.file(__FILE__).hexdigest,
     scenarios: {}
   }
-  report[:sweep_sha256] = Digest::SHA256.file(SWEEP).hexdigest if defined?(SWEEP)
+  report[:fuz_sha256] = Digest::SHA256.file(FUZ).hexdigest if defined?(FUZ)
   Bundler.with_unbundled_env do
     %w[one_file edit_one unchanged empty_cache].each { |kind| report[:scenarios][kind] = scenario(kind) }
   end

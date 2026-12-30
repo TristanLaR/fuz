@@ -7,7 +7,7 @@ require "rubocop"
 
 module ParserHarness
   abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-  SWEEP = File.realpath(ENV.fetch("SWEEP_BIN"))
+  FUZ = File.realpath(ENV.fetch("FUZ_BIN"))
   REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--",
                "--no-parallel", "--cache", "false"].freeze
   ONLY = %w[--only Lint/Syntax].freeze
@@ -18,7 +18,7 @@ module ParserHarness
   module_function
 
   def invoke(paths, mode)
-    command = mode == :reference ? [*REFERENCE, *ONLY] : [SWEEP, *MODES.fetch(mode)]
+    command = mode == :reference ? [*REFERENCE, *ONLY] : [FUZ, *MODES.fetch(mode)]
     format = mode == :check ? "rubocop" : "json"
     out, err, status = Open3.capture3({ "RUBOCOP_OPTS" => nil, "HOME" => Dir.pwd },
                                       *command, "--format", format, "--config", ".rubocop.yml", *paths)
@@ -88,7 +88,7 @@ module ParserHarness
         failures = runs.select { |run| run[:failures].any? && run[:paths] == [path] }
                        .flat_map { |run| run[:failures].map { |failure| "#{run[:mode]}_#{failure}" } }
         { version:, name: path.delete_suffix(".rb"), source: sources.fetch(path), reference: expected,
-          sweep: actual[:syntax], lint_syntax: actual[:lint], **actual.except(:syntax, :lint), differences:, failures: }
+          fuz: actual[:syntax], lint_syntax: actual[:lint], **actual.except(:syntax, :lint), differences:, failures: }
       end
     end
   end
@@ -102,7 +102,7 @@ module ParserHarness
       end
     end
     batches = []
-    rows = Dir.mktmpdir("sweep-parser") do |dir|
+    rows = Dir.mktmpdir("fuz-parser") do |dir|
       Dir.chdir(dir) do
         sources.each { |path, source| File.binwrite(path, source) }
         versions.flat_map { |version| measure(version, sources, individual, batches) }

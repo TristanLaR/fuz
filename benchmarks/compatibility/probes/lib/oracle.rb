@@ -100,7 +100,7 @@ module Probes
       started = Time.now.utc
       total = selected_fixtures.size
       # Some messages include paths relative to the process working directory.
-      # Use the same root as the standalone Sweep checks, independent of where
+      # Use the same root as the standalone Fuz checks, independent of where
       # the user invoked the probe. RuboCop caches its working directory.
       Dir.chdir(working_directory) do
         RuboCop::PathUtil.reset_pwd

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the repository root with SWEEP_BIN exported:
+# From the repository root with FUZ_BIN exported:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/directive_matrix.rb)
 require "json"
 require "open3"
@@ -9,7 +9,7 @@ require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 EVAL = "Security/Eval"
 SPACE = "Layout/TrailingWhitespace"
 COPS = [EVAL, SPACE, "Lint/CopDirectiveSyntax", "Lint/MissingCopEnableDirective",
@@ -59,7 +59,7 @@ def run(command, flags, cases)
 end
 
 failures = 0
-Dir.mktmpdir("sweep-directives") do |dir|
+Dir.mktmpdir("fuz-directives") do |dir|
   Dir.chdir(dir) do
     config = +"AllCops:\n  DisabledByDefault: true\n  DisplayCopNames: false\n  UseCache: false\n  SuggestExtensions: false\n"
     COPS.each { |cop| config << "#{cop}:\n  Enabled: true\n" }
@@ -67,12 +67,12 @@ Dir.mktmpdir("sweep-directives") do |dir|
     [[[], CASES], [%w[--display-suppressed], CASES], [%w[-a], CASES],
      [%w[-a --disable-uncorrectable], ANNOTATE]].each do |flags, cases|
       expected = run(REFERENCE, flags, cases)
-      actual = run(SWEEP, flags, cases)
+      actual = run(FUZ, flags, cases)
       expected.each do |key, value|
         next if value == actual.fetch(key)
 
         failures += 1
-        warn "#{flags.join(' ')} #{key}\n  RuboCop #{value.inspect}\n  Sweep   #{actual.fetch(key).inspect}"
+        warn "#{flags.join(' ')} #{key}\n  RuboCop #{value.inspect}\n  Fuz   #{actual.fetch(key).inspect}"
       end
     end
   end

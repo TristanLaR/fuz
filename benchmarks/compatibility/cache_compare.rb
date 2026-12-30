@@ -6,8 +6,8 @@ ENV["RUNS"] ||= "20"
 require_relative "../run"
 require_relative "measurement"
 
-abort "Set BASE_SWEEP_BIN and SWEEP_BIN" unless ENV["BASE_SWEEP_BIN"] && defined?(SWEEP)
-BINARIES = { base: File.realpath(ENV.fetch("BASE_SWEEP_BIN")), candidate: SWEEP }.freeze
+abort "Set BASE_FUZ_BIN and FUZ_BIN" unless ENV["BASE_FUZ_BIN"] && defined?(FUZ)
+BINARIES = { base: File.realpath(ENV.fetch("BASE_FUZ_BIN")), candidate: FUZ }.freeze
 BASELINE = JSON.parse(File.binread(File.expand_path("../baseline.json", __dir__)))
 EXPECTED = BASELINE.fetch("scenarios").fetch("empty_cache")
 abort "Different rule list" unless RULES == BASELINE.fetch("rules")
@@ -88,7 +88,7 @@ report = {
   **EXPECTED.slice("files", "findings", "finding_digest")
 }
 Bundler.with_unbundled_env do
-  Dir.mktmpdir("sweep-compare-") do |tmp|
+  Dir.mktmpdir("fuz-compare-") do |tmp|
     root = File.realpath(tmp)
     project = File.join(root, "project")
     Dir.mkdir(project)

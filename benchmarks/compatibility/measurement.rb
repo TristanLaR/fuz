@@ -27,13 +27,13 @@ module Measurement
     orders.fetch((round - 1) % orders.length)
   end
 
-  # The RuboCop comparison omits Sweep-specific edit payloads. Match the
+  # The RuboCop comparison omits Fuz-specific edit payloads. Match the
   # entire output too, across both releases and all cache states for each
   # source revision. Hashing runs after the timer stops.
   def check_output!(outputs, revision, raw)
     stamp = { bytes: raw.bytesize, sha256: Digest::SHA256.hexdigest(raw) }
     outputs[revision] ||= stamp
-    raise "Sweep JSON changed at revision #{revision}" unless outputs.fetch(revision) == stamp
+    raise "Fuz JSON changed at revision #{revision}" unless outputs.fetch(revision) == stamp
   end
 
   def fingerprints(paths)

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the checkout root with SWEEP_BIN exported:
+# From the checkout root with FUZ_BIN exported:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/todo_matrix.rb)
 # Only synthetic projects are inspected. Never feed arbitrary TODO headers to
 # --regenerate-todo, since RuboCop parses the embedded command as CLI options.
@@ -12,7 +12,7 @@ require "yaml"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 CONFIG = ".rubocop.yml"
 TODO = ".rubocop_todo.yml"
@@ -140,7 +140,7 @@ cases = {
   "no-todo" => [REPORT, {}]
 }
 # RuboCop can truncate handwritten files. Keep these destructive reference
-# behaviors separate and visible even when Sweep deliberately refuses them.
+# behaviors separate and visible even when Fuz deliberately refuses them.
 safety = {
   "incomplete" => [GENERATE, { config: line_config, files: { "long.rb" => long, "bad.rb" => "def broken(\n" } }],
   "modified" => [REGEN, dependency.merge(generate_first: true, modify: true)],
@@ -151,26 +151,26 @@ safety = {
 
 $stdout.sync = true
 differences = 0
-Dir.mktmpdir("sweep-todo-") do |dir|
+Dir.mktmpdir("fuz-todo-") do |dir|
   Dir.chdir(dir) do
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME TMPDIR].each { |key| ENV[key] = Dir.pwd }
     ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
     { parity: cases, safety: safety }.each do |group, scenarios|
       scenarios.each do |name, (args, setup)|
         if group == :safety
-          actual = result(SWEEP, args, **setup)
+          actual = result(FUZ, args, **setup)
           raise "Unsafe #{name}: #{actual.inspect}" unless actual[:exit] == 2 && actual[:unchanged].all?
 
           puts "safety/#{name} PASS protected configuration"
           next
         end
         expected = result(REFERENCE, args, **setup)
-        actual = result(SWEEP, args, **setup)
+        actual = result(FUZ, args, **setup)
         keys = expected.keys.select { |key| expected[key] != actual[key] }
         puts "#{group}/#{name} #{keys.empty? ? 'PASS' : 'DIFF'} #{args.join(' ')}"
         differences += 1 unless keys.empty?
         keys.each do |key|
-          puts "  #{key} RuboCop=#{expected[key].inspect} Sweep=#{actual[key].inspect}"
+          puts "  #{key} RuboCop=#{expected[key].inspect} Fuz=#{actual[key].inspect}"
         end
       end
     end

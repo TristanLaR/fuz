@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# SWEEP_BIN=/absolute/path/to/sweep ruby selection_matrix.rb
+# FUZ_BIN=/absolute/path/to/fuz ruby selection_matrix.rb
 # Pass fixtures to the linters as files. Never load them.
 require "fileutils"
 require "json"
@@ -8,7 +8,7 @@ require "open3"
 require "tmpdir"
 require "yaml"
 
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 ruby = RUBY_VERSION.to_f >= 3.4 ? RbConfig.ruby : "/opt/homebrew/opt/ruby/bin/ruby"
 ENV.delete_if { |key, _| key.start_with?("BUNDLE_", "RUBOCOP") || key == "RUBYOPT" }
 vendor = File.expand_path("../../vendor", __dir__)
@@ -114,7 +114,7 @@ end
 
 errors = Hash.new(0)
 CASES.each do |label, files, args, hidden|
-  Dir.mktmpdir("sweep-selection-") do |dir|
+  Dir.mktmpdir("fuz-selection-") do |dir|
     root = File.join(File.realpath(dir), hidden ? ".hidden" : "visible", "project")
     FileUtils.mkdir_p(root)
     Dir.chdir(root) do
@@ -130,14 +130,14 @@ CASES.each do |label, files, args, hidden|
           cops = expected.last.flat_map { |_, rows| rows.map(&:first) }
           raise "Expected both plugins, got #{cops.inspect}" unless cops.sort == ["Performance/ReverseEach", FOCUS]
         end
-        category = "Sweep error"
-        actual = scan(SWEEP, args)
+        category = "Fuz error"
+        actual = scan(FUZ, args)
         next if expected == actual
 
         category = "mismatch"
-        raise "reference #{expected.inspect}\n  sweep #{actual.inspect}"
+        raise "reference #{expected.inspect}\n  fuz #{actual.inspect}"
       rescue StandardError => e
-        category = "unsupported" if category == "Sweep error" && e.message.match?(/unsupported/i)
+        category = "unsupported" if category == "Fuz error" && e.message.match?(/unsupported/i)
         errors[category] += 1
         warn "#{label} (#{args.join(' ')}) #{category}: #{e.message}"
       end

@@ -99,7 +99,7 @@ module PluginCorpus
     expected = gold.tally
     observed = actual.tally
     matched = expected.sum { |key, n| [n, observed.fetch(key, 0)].min }
-    counts = Hash.new { |h, k| h[k] = { reference: 0, sweep: 0, matched: 0 } }
+    counts = Hash.new { |h, k| h[k] = { reference: 0, fuz: 0, matched: 0 } }
     missing = []
     extra = []
     (expected.keys | observed.keys).each do |key|
@@ -107,26 +107,26 @@ module PluginCorpus
       seen = observed.fetch(key, 0)
       row = counts[key.first]
       row[:reference] += n
-      row[:sweep] += seen
+      row[:fuz] += seen
       row[:matched] += [n, seen].min
       missing << key if n > seen && missing.length < samples
       extra << key if seen > n && extra.length < samples
     end
     {
-      equal: expected == observed, reference: gold.size, sweep: actual.size, matched: matched,
+      equal: expected == observed, reference: gold.size, fuz: actual.size, matched: matched,
       missing: gold.size - matched, extra: actual.size - matched,
       by_cop: counts.sort.to_h, missing_examples: missing, extra_examples: extra
     }
   end
 
   def main(argv)
-    sweep = ENV.fetch("SWEEP_BIN", File.join(Paths::REPO_ROOT, "sweep"))
+    fuz = ENV.fetch("FUZ_BIN", File.join(Paths::REPO_ROOT, "fuz"))
     flags = []
     save = nil
     only = nil
     parser = OptionParser.new do |opts|
-      opts.banner = "Usage: benchmarks/compatibility/plugins/corpus [--sweep-bin PATH] [--only COP,...]"
-      opts.on("--sweep-bin PATH") { |v| sweep = v }
+      opts.banner = "Usage: benchmarks/compatibility/plugins/corpus [--fuz-bin PATH] [--only COP,...]"
+      opts.on("--fuz-bin PATH") { |v| fuz = v }
       opts.on("--autocorrect", "Compare safe corrections and recheck both trees") { flags << "--autocorrect" }
       opts.on("--autocorrect-all", "Include unsafe corrections") { flags << "--autocorrect-all" }
       opts.on("--save-results PATH", "Copy corrected trees to a new directory") { |v| save = v }
@@ -141,17 +141,17 @@ module PluginCorpus
       raise "Refusing to save results inside vendored gems"
     end
     require "bundler/setup"
-    sweep = File.realpath(sweep)
+    fuz = File.realpath(fuz)
     rubocop = File.join(pinned("rubocop"), "exe/rubocop")
     common = ["--format", "json", "--cache", "false"]
     common.push("--only", only) if only
-    Dir.mktmpdir("sweep-plugins-") do |tmp|
+    Dir.mktmpdir("fuz-plugins-") do |tmp|
       dir = File.join(File.realpath(tmp), "baseline")
       Dir.mkdir(dir)
       paths = install(dir)
       File.write(File.join(dir, ".rubocop.yml"), CONFIG)
       commands = [[RbConfig.ruby, "-rbundler/setup", rubocop, "--no-server", "--no-parallel", *common],
-                  [sweep, "rubocop", *common]]
+                  [fuz, "rubocop", *common]]
       report = if flags.empty?
                  compare(*commands.map { |cmd| scan(dir, [*cmd, "."], paths) }, 10)
                else

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Export SWEEP_BIN, then run from the repository root:
+# Export FUZ_BIN, then run from the repository root:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/output_matrix.rb)
 require "fileutils"
 require "json"
@@ -10,7 +10,7 @@ require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 reference = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"]
-sweep = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"]
+fuz = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"]
 CONFIG = <<~YAML
   AllCops:
     NewCops: disable
@@ -104,17 +104,17 @@ cases = {
   "invalid-level" => %w[-f files -o first.txt --fail-level bogus bad.rb]
 }
 failures = []
-Dir.mktmpdir("sweep-output-") do |dir|
+Dir.mktmpdir("fuz-output-") do |dir|
   Dir.chdir(dir) do
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME TMPDIR].each { |key| ENV[key] = Dir.pwd }
     ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
     cases.each do |name, args|
       ref = run(reference, args)
-      actual = run(sweep, args)
+      actual = run(fuz, args)
       next if ref == actual && [0, 1, 2].include?(ref[:exit])
 
       keys = (ref.keys | actual.keys).select { |key| key == :exit || ref.slice(key) != actual.slice(key) }
-      failures << { name: name, args: args, rubocop: ref.slice(*keys), sweep: actual.slice(*keys) }
+      failures << { name: name, args: args, rubocop: ref.slice(*keys), fuz: actual.slice(*keys) }
     end
   end
 end

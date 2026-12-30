@@ -13,7 +13,7 @@ require "json"
 require "optparse"
 if ARGV.first == "specs" && $PROGRAM_NAME == __FILE__
   ARGV.shift
-  ENV["SWEEP_PLUGIN_SPEC_ARCHIVES"] = File.expand_path(ARGV.shift || "")
+  ENV["FUZ_PLUGIN_SPEC_ARCHIVES"] = File.expand_path(ARGV.shift || "")
 end
 require_relative "../../probes/probe"
 require_relative "lib/paths"
@@ -37,7 +37,7 @@ module PluginProbes
       Commands:
         overview   Show plugin/cop/fixture coverage from docs @example blocks.
         oracle     Generate the compact ignored plugin oracle with pinned RuboCop.
-        compare    Run SWEEP_BIN check [--config YAML] --only COP --format json FILE for fixtures.
+        compare    Run FUZ_BIN check [--config YAML] --only COP --format json FILE for fixtures.
         selftest   Check extraction, lockfile pins, config isolation, and buckets (--live for RuboCop).
 
       Run `probe COMMAND --help` for command options.
@@ -152,23 +152,23 @@ module PluginProbes
 
     def run_compare(argv)
       opts = {
-        sweep_bin: nil, only: [], dept: [], oracle: nil, json: false,
+        fuz_bin: nil, only: [], dept: [], oracle: nil, json: false,
         results: nil, max_samples: 10, jobs: 1, no_build: false, progress: true,
         use_config: true, check_fixes: false
       }
       parser = OptionParser.new do |o|
-        o.banner = "Usage: probe compare [--sweep-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH] " \
+        o.banner = "Usage: probe compare [--fuz-bin PATH] [--only COPS] [--dept DEPTS] [--oracle PATH] " \
                    "[--json] [--results PATH] [--max-samples N] [--jobs N] [--no-config] " \
                    "[--check-fixes] [--no-build] [--no-progress]"
-        o.on("--sweep-bin PATH", "Sweep executable (defaults to SWEEP_BIN or ./sweep)") { |value| opts[:sweep_bin] = value }
+        o.on("--fuz-bin PATH", "Fuz executable (defaults to FUZ_BIN or ./fuz)") { |value| opts[:fuz_bin] = value }
         o.on("--only LIST", "Comma-separated plugin cop or department names (repeatable)") { |value| opts[:only] << value }
         o.on("--dept LIST", "Comma-separated plugin department names (repeatable)") { |value| opts[:dept] << value }
         o.on("--oracle PATH", "Oracle path (default: .generated/oracle.json)") { |value| opts[:oracle] = value }
         o.on("--json", "Print machine-readable summary JSON") { opts[:json] = true }
         o.on("--results PATH", "Write full per-fixture results JSON to PATH") { |value| opts[:results] = value }
         o.on("--max-samples N", Integer, "Samples to include/show (default: 10)") { |value| opts[:max_samples] = value }
-        o.on("--jobs N", Integer, "Concurrent Sweep processes (default: 1)") { |value| opts[:jobs] = value }
-        o.on("--no-config", "Do not pass generated per-fixture config to Sweep") do
+        o.on("--jobs N", Integer, "Concurrent Fuz processes (default: 1)") { |value| opts[:jobs] = value }
+        o.on("--no-config", "Do not pass generated per-fixture config to Fuz") do
           opts[:use_config] = false
         end
         o.on("--check-fixes", "Also compare --fix/-A autocorrection on disposable copies") { opts[:check_fixes] = true }
@@ -189,7 +189,7 @@ module PluginProbes
         no_build: opts[:no_build], progress: opts[:progress]
       )
       compare = PluginCompare.new(
-        corpus: corpus, oracle_doc: oracle_doc, sweep_bin: opts[:sweep_bin],
+        corpus: corpus, oracle_doc: oracle_doc, fuz_bin: opts[:fuz_bin],
         only: opts[:only], dept: opts[:dept], max_samples: opts[:max_samples],
         jobs: opts[:jobs], oracle_path: oracle_path,
         use_config: opts[:use_config], check_fixes: opts[:check_fixes]
@@ -202,7 +202,7 @@ module PluginProbes
         "schema" => 1,
         "rubocop_version" => oracle_doc["rubocop_version"],
         "target_ruby" => oracle_doc["target_ruby"],
-        "sweep_bin" => compare.sweep_bin,
+        "fuz_bin" => compare.fuz_bin,
         "config_mode" => compare.config_mode,
         "overall_pass" => overall_pass,
         "selection" => { "only" => opts[:only], "dept" => opts[:dept] },
@@ -261,7 +261,7 @@ module PluginProbes
         raise Probes::CompareError, "#{stale_reason}; run `./probe oracle` or omit --no-build"
       end
 
-      warn "plugin-probe: #{stale_reason}; building full plugin oracle at #{relative_path(oracle_path)} (no Sweep required)"
+      warn "plugin-probe: #{stale_reason}; building full plugin oracle at #{relative_path(oracle_path)} (no Fuz required)"
       PluginOracle.build(
         corpus: corpus, fixtures: corpus.fixtures, output: oracle_path,
         filters: nil, progress: progress

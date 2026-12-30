@@ -16,7 +16,7 @@ module Probes
     VENDOR_DIR = File.join(BENCH_DIR, "vendor")
     GEM_ROOT = File.join(VENDOR_DIR, "gems", "gems", "rubocop-1.93.0")
     DEFAULT_CONFIG_PATH = File.join(GEM_ROOT, "config", "default.yml")
-    SPEC_ARCHIVE = ENV["SWEEP_PROBE_SPEC_ARCHIVE"]
+    SPEC_ARCHIVE = ENV["FUZ_PROBE_SPEC_ARCHIVE"]
     GENERATED_DIR = File.join(PROBES_DIR, SPEC_ARCHIVE ? ".generated/specs" : ".generated")
     FIXTURES_DIR = File.join(GENERATED_DIR, "fixtures")
     ORACLE_PATH = File.join(GENERATED_DIR, "oracle.json")
@@ -50,7 +50,7 @@ module Probes
 
   # Build the deterministic fixture corpus directly from the installed gem's
   # @example documentation plus hand-written cases. This path does not load
-  # RuboCop and never invokes Sweep.
+  # RuboCop and never invokes Fuz.
   class Corpus
     MARKER_RE = /\A\s*#\s*(also\s+good|good|okay|ok|accepted|acceptable|correct|bad)\b(.*)\z/i.freeze
     EXAMPLE_RE = /\A\s*#\s*@example\b(.*)\z/.freeze

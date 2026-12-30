@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the repository root with SWEEP_BIN exported and benchmark gems installed:
+# From the repository root with FUZ_BIN exported and benchmark gems installed:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/config_matrix.rb) > results.json
 # Only fixed local fixtures are accepted. Never evaluate user-supplied YAML or ERB.
 require "json"
@@ -11,7 +11,7 @@ require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: config_matrix.rb" unless ARGV.empty?
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 COP = "Layout/TrailingWhitespace"
 BASE = "AllCops:\n  NewCops: disable\n  DisabledByDefault: true\n  SuggestExtensions: false\n  UseCache: false\n"
@@ -136,7 +136,7 @@ end
 
 ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
 results = CASES.map do |spec|
-  Dir.mktmpdir("sweep-config-") do |tmp|
+  Dir.mktmpdir("fuz-config-") do |tmp|
     root = File.realpath(tmp)
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = root }
     project = File.join(root, "project")
@@ -146,11 +146,11 @@ results = CASES.map do |spec|
       File.binwrite(file, contents.gsub("$PROJECT", project))
     end
     reference = run(REFERENCE, spec, root)
-    sweep = run(SWEEP, spec, root)
-    diff = reference.keys.select { |key| reference[key] != sweep[key] }
+    fuz = run(FUZ, spec, root)
+    diff = reference.keys.select { |key| reference[key] != fuz[key] }
     diff << :invalid_reference unless [0, 1].include?(reference[:exit])
     warn "#{spec[:name]}  #{diff.join(', ')}" unless diff.empty?
-    spec.merge(reference:, sweep:, diff:)
+    spec.merge(reference:, fuz:, diff:)
   end
 end
 failures = results.reject { |row| row[:diff].empty? }.map { |row| row[:name] }

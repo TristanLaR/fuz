@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-class SweepCliTest
+class FuzCliTest
   def test_merged_correction_reports_deduplicate_suppressed_offenses_by_exact_position
     project_config(%w[Style/FrozenStringLiteralComment Layout/EmptyLineAfterMagicComment
                       Layout/SpaceAfterComma Lint/RedundantCopDisableDirective
@@ -139,7 +139,7 @@ class SweepCliTest
   end
 end
 
-class SweepCliTest
+class FuzCliTest
   def test_rubocop_optional_listing_arguments_and_option_errors
     project_config
     assert_equal invoke(0, "--show-docs-url", COP),

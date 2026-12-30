@@ -6,7 +6,7 @@ require "open3"
 require "tmpdir"
 
 abort "Expected Ruby 3.4.3" unless RUBY_VERSION == "3.4.3"
-BINARY = File.realpath(ENV.fetch("SWEEP_BIN", "./sweep"))
+BINARY = File.realpath(ENV.fetch("FUZ_BIN", "./fuz"))
 ENCODINGS = %w[
   Windows-31J Shift_JIS EUC-JP eucJP-ms CP51932 EUC-JIS-2004
   GB2312 GBK GB18030 Big5 Big5-HKSCS CP950 CP951 Big5-UAO
@@ -52,7 +52,7 @@ end
 
 $stdout.sync = true
 counts = {}
-Dir.mktmpdir("sweep-repertoire-") do |directory|
+Dir.mktmpdir("fuz-repertoire-") do |directory|
   Dir.chdir(directory) do
     ENCODINGS.each do |name|
       encoding = Encoding.find(name)

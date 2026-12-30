@@ -27,13 +27,13 @@ Dir.mktmpdir do |root|
   raise unless File.stat(file).mode & 0o7777 == 0o451
   File.chmod(0o751, file)
 
-  # Stand in for Sweep with a second RuboCop invocation on the fixture only.
+  # Stand in for Fuz with a second RuboCop invocation on the fixture only.
   driver = File.join(root, "driver")
   File.write(driver, "#!/bin/sh\nshift\necho \"$@\" >> \"$0.log\"\nexec bundle exec rubocop --no-server --no-parallel \"$@\"\n")
   File.chmod(0o700, driver)
   script = 'RbConfig::CONFIG["rubylibdir"] = ARGV.shift; exit RealCorpus.main(ARGV)'
   command = [RbConfig.ruby, "-r", File.expand_path("corpus", __dir__), "-e", script, "--",
-             library, "--stdlib", "--sweep-bin", driver]
+             library, "--stdlib", "--fuz-bin", driver]
   _, err, status = Open3.capture3(*command, "--extra")
   raise unless status.exitstatus == 2 && err.include?("Usage:")
   [%w[--eight], %w[--only Layout/TrailingWhitespace --autocorrect-all]].each do |args|
@@ -94,7 +94,7 @@ Dir.mktmpdir do |root|
   raise unless report[:equal] && report[:corrected][:matched] == 1 && report[:recheck][:matched].zero?
   raise unless File.read(file) == original
 
-  left, right = %w[reference sweep].map { |name| File.join(save, name) }
+  left, right = %w[reference fuz].map { |name| File.join(save, name) }
   check = ->(limit) { RealCorpus.compare_sources(base, left, right, ["one.rb"], limit) }
   changed = File.join(right, "one.rb")
   File.chmod(0o755, changed)

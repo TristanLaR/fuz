@@ -7,14 +7,18 @@ require "json"
 class FullReport
   SCENARIOS = { "empty_cache" => "Empty cache", "unchanged" => "Unchanged",
                 "edit_one" => "One file edited", "disabled_cache" => "Cache disabled" }.freeze
-  LABELS = { "sweep" => "Sweep", "sweep_before" => "Earlier Sweep", "rubocop" => "RuboCop" }.freeze
-
   def initialize(report)
     @data = report
     @scope = report.fetch("scope")
     @runs = report.fetch("runs")
-    @tools = LABELS.keys
-    @tools.delete("sweep_before") unless report.key?("base_sweep_sha256")
+    # Read archived runs using their original schema. A report must use
+    # the same tool identifiers for counts, timings, digests and cache data.
+    @native = report.key?("sweep_cache_validation") ? "sweep" : "fuz"
+    @before = "#{@native}_before"
+    @labels = { @native => "Fuz" }
+    @labels[@before] = "Earlier Fuz" if report.key?("base_#{@native}_sha256")
+    @labels["rubocop"] = "RuboCop"
+    @tools = @labels.keys
   end
 
   def table
@@ -27,7 +31,7 @@ class FullReport
     scenarios = @data.fetch("scenarios")
     raise "Unexpected scenarios" unless scenarios.keys.sort == SCENARIOS.keys.sort
 
-    rows = [["#{@runs} rounds", *LABELS.values_at(*@tools)], ["---", *Array.new(@tools.size, "---:")]]
+    rows = [["#{@runs} rounds", *@labels.values], ["---", *Array.new(@tools.size, "---:")]]
     SCENARIOS.each do |key, label|
       values = scenarios.fetch(key)
       raise "Different tools in #{key}" unless values.keys.sort == @tools.sort
@@ -61,11 +65,11 @@ class FullReport
 
     digests = revisions.map { |r| r.fetch("diagnostic_sha256") }
     verify_digests(digests, "Stale reference after edit")
-    return unless @tools.include?("sweep_before") || @data.key?("sweep_outputs")
+    return unless @tools.include?(@before) || @data.key?("#{@native}_outputs")
 
-    outputs = @data.fetch("sweep_outputs")
+    outputs = @data.fetch("#{@native}_outputs")
     hashes = [0, *expected].map { |revision| outputs.fetch(revision.to_s).fetch("sha256") }
-    verify_digests(hashes, "Repeated Sweep output across revisions")
+    verify_digests(hashes, "Repeated Fuz output across revisions")
   end
 
   def verify_digests(hashes, message)
@@ -88,8 +92,8 @@ class FullReport
   def verify_cache
     files = @scope.fetch("files")
     expected = { "rubocop" => files }
-    traces = { "sweep" => "sweep_cache_validation" }
-    traces["sweep_before"] = "base_sweep_cache_validation" if @tools.include?("sweep_before")
+    traces = { @native => "#{@native}_cache_validation" }
+    traces[@before] = "base_#{@native}_cache_validation" if @tools.include?(@before)
     traces.each do |tool, trace|
       count = @data.fetch(trace).fetch("cold").fetch("cache_files")
       raise "Missing cache files for #{tool}" unless count.is_a?(Integer) && count.between?(1, files)
@@ -102,7 +106,7 @@ class FullReport
         raise "Unexpected #{name} cache files" unless actual.fetch("cache_files") == expected.fetch(tool)
       end
     end
-    # RuboCop adds one result per revision, including the warmup. Sweep
+    # RuboCop adds one result per revision, including the warmup. Fuz
     # replaces a file in place. Neither should write when caching is off.
     counts = @data.fetch("result_cache_files")
     { "empty_cache" => expected, "unchanged" => expected,

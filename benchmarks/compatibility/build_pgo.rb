@@ -10,7 +10,7 @@ require "rbconfig"
 require "tmpdir"
 require_relative "full_diagnostics"
 
-module SweepPGO
+module FuzPGO
   module_function
 
   def inspect_project(binary, project, env = {})
@@ -21,7 +21,7 @@ module SweepPGO
     paths = JSON.parse(out).fetch("files").map { |f| FullDiagnostics.path(f.fetch("path")) }
     raise "Empty or duplicate file list" if paths.empty? || paths.uniq.size != paths.size
 
-    rows = FullDiagnostics.validate(:sweep, out, status.exitstatus, paths.sort)
+    rows = FullDiagnostics.validate(:fuz, out, status.exitstatus, paths.sort)
     raise "Syntax error in project" if rows.any? { |row| row.first == "Lint/Syntax" }
 
     { stdout_sha256: Digest::SHA256.hexdigest(out), files: paths.size, offenses: rows.size,
@@ -34,7 +34,7 @@ module SweepPGO
   end
 
   def run(train, held_out, output)
-    raise "Run from the Sweep package root" unless File.file?("package.blood") && File.file?("engine.blood")
+    raise "Run from the Fuz package root" unless File.file?("package.blood") && File.file?("engine.blood")
     raise "Use distinct training and evaluation directories" if File.identical?(train, held_out)
     raise "Output already exists" if File.exist?(output) || File.symlink?(output)
 
@@ -50,7 +50,7 @@ module SweepPGO
     training = inspect_project(release, train)
     raise "Training overlaps evaluation files" unless (training[:inputs] & reference[:inputs]).empty?
 
-    Dir.mktmpdir("sweep-pgo-") do |tmp|
+    Dir.mktmpdir("fuz-pgo-") do |tmp|
       gen = File.join(tmp, "instrumented")
       raw = File.join(tmp, "train.profraw")
       data = File.join(tmp, "train.profdata")
@@ -64,7 +64,7 @@ module SweepPGO
     raise "PGO changed the evaluation report" unless inspect_project(pgo, held_out) == reference
 
     [release, pgo].each do |binary|
-      system({ "SWEEP_BIN" => binary }, RbConfig.ruby, "tests/standalone.rb", out: $stderr, exception: true)
+      system({ "FUZ_BIN" => binary }, RbConfig.ruby, "tests/standalone.rb", out: $stderr, exception: true)
     end
     puts JSON.pretty_generate(training: training.except(:inputs), evaluation: reference.except(:inputs),
                               release_sha256: Digest::SHA256.file(release).hexdigest,
@@ -74,5 +74,5 @@ end
 
 if $PROGRAM_NAME == __FILE__
   abort "Usage: ruby #{$PROGRAM_NAME} TRAIN_DIR HELD_OUT_DIR NEW_OUTPUT_DIR" unless ARGV.size == 3
-  SweepPGO.run(File.realpath(ARGV[0]), File.realpath(ARGV[1]), File.expand_path(ARGV[2]))
+  FuzPGO.run(File.realpath(ARGV[0]), File.realpath(ARGV[1]), File.expand_path(ARGV[2]))
 end

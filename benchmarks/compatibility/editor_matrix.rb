@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# With the benchmark bundle and SWEEP_BIN set, run bundle exec ruby benchmarks/compatibility/editor_matrix.rb
+# With the benchmark bundle and FUZ_BIN set, run bundle exec ruby benchmarks/compatibility/editor_matrix.rb
 # stdout is JSON. Exit 0 for parity, 1 for differences, 2 for session failures.
 require "json"
 require "open3"
@@ -11,7 +11,7 @@ require "rubocop"
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 COMMANDS = {
   reference: [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"],
-  sweep: [File.realpath(ENV.fetch("SWEEP_BIN"))]
+  fuz: [File.realpath(ENV.fetch("FUZ_BIN"))]
 }.freeze
 DISK = "puts :saved\n"
 CONFIG = <<~YAML
@@ -149,7 +149,7 @@ report = {}
       end
     end
   end
-  row[:differences] = (row[:reference].keys | row[:sweep].keys).reject { |key| row[:reference][key] == row[:sweep][key] }
+  row[:differences] = (row[:reference].keys | row[:fuz].keys).reject { |key| row[:reference][key] == row[:fuz][key] }
   status = 1 if status.zero? && row[:differences].any?
 end
 puts JSON.pretty_generate(report)

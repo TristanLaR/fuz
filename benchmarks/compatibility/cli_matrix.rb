@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the repository root, with SWEEP_BIN exported:
+# From the repository root, with FUZ_BIN exported:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/cli_matrix.rb)
 # Append --extended for the full suite. Exit 1 for scenario differences,
 # 2 for usage errors. Flag inventory is informational.
@@ -11,7 +11,7 @@ require "tmpdir"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-SWEEP = File.realpath(ENV.fetch("SWEEP_BIN"))
+FUZ = File.realpath(ENV.fetch("FUZ_BIN"))
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 STOP = "--matrix-invalid-option"
 COP = "Layout/TrailingWhitespace"
@@ -61,7 +61,7 @@ def probe(flag, canonical)
   value = VALUES[canonical]
   value = COP if %w[--only --except --show-cops --show-docs-url --explain].include?(canonical)
   # The first parse error wins. Stop before dispatch, even for listing modes.
-  code, out, err = invoke(SWEEP, "rubocop", flag, *Array(value), STOP)
+  code, out, err = invoke(FUZ, "rubocop", flag, *Array(value), STOP)
   return "yes" if code.zero? && %w[--version --verbose-version --help].include?(canonical) && !out.empty?
   err = out if err.empty?
   return "yes" if code == 2 && err.include?("invalid option: #{STOP}")
@@ -100,17 +100,17 @@ ensure
 end
 
 differences = 0
-Dir.mktmpdir("sweep-cli-") do |dir|
+Dir.mktmpdir("fuz-cli-") do |dir|
   Dir.chdir(dir) do
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME TMPDIR].each { |key| ENV[key] = Dir.pwd }
     ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
     FILES.each { |path, contents| File.binwrite(path, contents) }
     flags = inventory
-    help = invoke(SWEEP, "--help")[1]
+    help = invoke(FUZ, "--help")[1]
     shown = help.scan(/(?<![\w-])--?(?:\[no-\])?[a-zA-Z][\w-]*/).flat_map { |s| expand(s) }.uniq
     puts "flag\thelp\tparser"
     flags.each { |flag, name| puts [flag, shown.include?(flag) ? "yes" : "no", probe(flag, name)].join("\t") }
-    puts "Sweep-only help: #{(shown - flags.keys).join(' ')}"
+    puts "Fuz-only help: #{(shown - flags.keys).join(' ')}"
 
     cases = [
       %w[sample.rb], %w[--disable-all-cops sample.rb], %w[--lint sample.rb],
@@ -190,7 +190,7 @@ Dir.mktmpdir("sweep-cli-") do |dir|
 
     scenarios.each do |args, settings|
       ref = result(REFERENCE, args, **settings)
-      actual = result([SWEEP, "rubocop"], args, **settings)
+      actual = result([FUZ, "rubocop"], args, **settings)
       puts "#{ref == actual ? 'same' : 'diff'} #{args.join(' ')} #{settings.inspect} (exit #{ref[:exit]}/#{actual[:exit]})"
       next if ref == actual
 
@@ -199,14 +199,14 @@ Dir.mktmpdir("sweep-cli-") do |dir|
       if ref[:stdout].is_a?(Hash) && actual[:stdout].is_a?(Hash) &&
          !ref[:stdout].key?("complete") && actual[:stdout].key?("complete") &&
          ref == actual.merge(stdout: actual[:stdout].except("complete"))
-        puts "  Sweep alone emitted stdout.complete=#{actual[:stdout].fetch('complete').inspect}"
+        puts "  Fuz alone emitted stdout.complete=#{actual[:stdout].fetch('complete').inspect}"
         next
       end
 
       ref.each do |key, value|
         next if value == actual[key]
 
-        puts "  RuboCop #{key} #{value.inspect}\n  Sweep   #{key} #{actual[key].inspect}"
+        puts "  RuboCop #{key} #{value.inspect}\n  Fuz   #{key} #{actual[key].inspect}"
       end
     end
     puts "#{scenarios.size} scenarios, #{scenarios.size - differences} matched, #{differences} differed"

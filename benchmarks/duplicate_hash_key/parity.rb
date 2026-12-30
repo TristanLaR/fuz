@@ -5,15 +5,15 @@ require_relative "cases"
 
 options = {}
 OptionParser.new do |opts|
-  opts.banner = "Usage: parity [--json] [--reference-only | --sweep-bin PATH]"
+  opts.banner = "Usage: parity [--json] [--reference-only | --fuz-bin PATH]"
   opts.on("--json", "Include normalized tool output for each fixture") { options[:json] = true }
-  opts.on("--reference-only", "Skip Sweep and check the pinned reference") { options[:reference_only] = true }
-  opts.on("--sweep-bin PATH", "Sweep executable (defaults to SWEEP_BIN or ./sweep)") { |s| options[:sweep_bin] = s }
+  opts.on("--reference-only", "Skip Fuz and check the pinned reference") { options[:reference_only] = true }
+  opts.on("--fuz-bin PATH", "Fuz executable (defaults to FUZ_BIN or ./fuz)") { |s| options[:fuz_bin] = s }
 end.parse!
 abort "Unexpected arguments #{ARGV.inspect}" unless ARGV.empty?
 
-sweep = DuplicateHashKey.binary(options)
-checks = DuplicateHashKey.parity(sweep)
+fuz = DuplicateHashKey.binary(options)
+checks = DuplicateHashKey.parity(fuz)
 valid = DuplicateHashKey::FIXTURES.values.reject { |f| f.key?("syntax_ranges") }
 eligible = checks.count { |_, result| !result.key?("excluded") }
 summary = {
@@ -23,7 +23,7 @@ summary = {
   "malformed" => checks.size - valid.size, "timed_eligible" => eligible
 }
 if options[:json]
-  puts JSON.pretty_generate(DuplicateHashKey.metadata(sweep).merge("summary" => summary, "fixtures" => checks))
+  puts JSON.pretty_generate(DuplicateHashKey.metadata(fuz).merge("summary" => summary, "fixtures" => checks))
 else
   puts "Verified #{checks.size} fixtures with #{checks.values.first.fetch("tools").keys.join(", ")}"
   puts "#{valid.size} valid, #{summary['findings']} findings, #{summary['clean']} clean, #{summary['malformed']} malformed"

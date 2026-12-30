@@ -9,8 +9,8 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 
-class SweepSafeFixesTest < Minitest::Test
-  BINARY = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+class FuzSafeFixesTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
   ASSIGNMENT = "Lint/UselessAssignment"
   METHOD_ARGUMENT = "Lint/UnusedMethodArgument"
   BLOCK_ARGUMENT = "Lint/UnusedBlockArgument"
@@ -22,7 +22,7 @@ class SweepSafeFixesTest < Minitest::Test
   MUST = "module T\n  def self.must(value) = value\nend\n"
 
   def setup
-    @dir = File.realpath(Dir.mktmpdir("sweep-safe-fixes-"))
+    @dir = File.realpath(Dir.mktmpdir("fuz-safe-fixes-"))
     @path = File.join(@dir, "sample.rb")
     File.write(File.join(@dir, ".rubocop.yml"), CONFIG)
   end

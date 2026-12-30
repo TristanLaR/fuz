@@ -55,7 +55,7 @@ class PluginCorpusTest < Minitest::Test
     report = PluginCorpus.compare(rows * 3, rows, 1)
     assert_equal 2, report[:missing]
     assert_equal 1, report[:missing_examples].size
-    assert_equal({ reference: 3, sweep: 1, matched: 1 }, report[:by_cop]["Rails/Example"])
+    assert_equal({ reference: 3, fuz: 1, matched: 1 }, report[:by_cop]["Rails/Example"])
   end
 
   def test_correction_status_and_report
@@ -82,14 +82,14 @@ class PluginCorpusTest < Minitest::Test
         if ARGV.include?("--autocorrect-all")
           abort unless File.read("example.rb") == "original"
           File.write("example.rb", side)
-          File.chmod(0755, "example.rb") if side == "sweep"
+          File.chmod(0755, "example.rb") if side == "fuz"
         else
           abort unless File.read("example.rb") == side
         end
         puts JSON.generate(files: [{ path: "example.rb", offenses: [] }],
                            summary: { inspected_file_count: 1, offense_count: 0 })
       CODE
-      commands = %w[reference sweep].map { |side| [RbConfig.ruby, "-e", script, side] }
+      commands = %w[reference fuz].map { |side| [RbConfig.ruby, "-e", script, side] }
       report = PluginCorpus.autocorrect(base, ["example.rb"], commands, "--autocorrect-all", 1, nil)
       assert_equal "original", File.read(file)
       assert report[:recheck][:equal]
@@ -101,12 +101,12 @@ class PluginCorpusTest < Minitest::Test
 
   def test_permissions_alone_can_fail_the_comparison
     Dir.mktmpdir do |dir|
-      dirs = %w[base reference sweep].map do |name|
+      dirs = %w[base reference fuz].map do |name|
         path = File.join(dir, name)
         Dir.mkdir(path)
         file = File.join(path, "sample.rb")
         File.binwrite(file, "sample\r\n")
-        File.chmod(name == "sweep" ? 0o644 : 0o755, file)
+        File.chmod(name == "fuz" ? 0o644 : 0o755, file)
         path
       end
       report = PluginCorpus.compare_sources(*dirs, ["sample.rb"], 1)

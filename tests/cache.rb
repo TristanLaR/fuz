@@ -6,13 +6,13 @@ require "minitest/autorun"
 require "open3"
 require "tmpdir"
 
-class SweepCacheTest < Minitest::Test
-  BINARY = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+class FuzCacheTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
   SOURCE = "{ a: 1, a: 2 }  \n"
   CONFIG = "AllCops:\n  DisabledByDefault: true\nLint/DuplicateHashKey:\n  Enabled: true\n"
 
   def setup
-    @dir = File.realpath(Dir.mktmpdir("sweep-cache-"))
+    @dir = File.realpath(Dir.mktmpdir("fuz-cache-"))
     @root = File.join(@dir, "cache")
     @lib = File.join(@dir, "lib")
     Dir.mkdir(@lib)
@@ -232,7 +232,7 @@ class SweepCacheTest < Minitest::Test
     FileUtils.cp(known, backup)
     original = File.binread(backup)
     foreign = JSON.generate("personal" => true, "entries" => [
-                              { "version" => "sweep-v1", "route" => "?" * 64, "key" => "?" * 64,
+                              { "version" => "fuz-v1", "route" => "?" * 64, "key" => "?" * 64,
                                 "checksum" => "?" * 64, "diagnostics" => [] }
                             ])
     preserved = { backup => original }

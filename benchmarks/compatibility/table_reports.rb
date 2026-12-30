@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
-# From the repository root, export SWEEP_BIN and run:
+# From the repository root, export FUZ_BIN and run:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/table_reports.rb)
 require "open3"
 require "tmpdir"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-sweep = File.realpath(ENV.fetch("SWEEP_BIN"))
+fuz = File.realpath(ENV.fetch("FUZ_BIN"))
 reference = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"]
 
 def report(command, args, sources)
@@ -43,7 +43,7 @@ Dir.mktmpdir do |dir|
       flags = ["-f", format, "--cache", "false"]
       options = [*flags, "--only", cops, *args]
       expected = report(reference, options, sources)
-      actual = report([sweep, "rubocop"], options, sources)
+      actual = report([fuz, "rubocop"], options, sources)
       valid = args.include?("--display-only-failed") ? [2] : [0, 1]
       next if expected == actual && valid.include?(expected.first)
 

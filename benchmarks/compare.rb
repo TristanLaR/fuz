@@ -5,7 +5,7 @@ require "json"
 
 abort "Usage: ruby compare.rb BEFORE.json AFTER.json [tool]" unless (2..3).cover?(ARGV.length)
 before, after = ARGV.first(2).map { |file| JSON.parse(File.read(file)) }
-tool = ARGV[2] || "sweep_native"
+tool = ARGV[2] || "fuz_native"
 fields = %w[ruby logical_cpus machine rules target_ruby lock_sha256 runner_sha256 runs warmups]
 changed = fields.select { |field| before.fetch(field) != after.fetch(field) }
 abort "Non-comparable runs. Changed: #{changed.join(', ')}" unless changed.empty?
@@ -18,7 +18,11 @@ a.each_key do |scenario|
   %w[files findings finding_digest].each do |key|
     abort "#{scenario} changed #{key}. Check compatibility first." if old_case.fetch(key) != new_case.fetch(key)
   end
-  stats = [old_case, new_case].map { |entry| entry.fetch("tools")[tool] }
+  stats = [old_case, new_case].map do |entry|
+    tools = entry.fetch("tools")
+    key = !ARGV[2] && !tools.key?(tool) ? "sweep_native" : tool
+    tools[key]
+  end
   next if stats.none? && tool == "rubocop_server" && scenario == "empty_cache"
   abort "#{tool} missing for #{scenario}. Compare the same tool in both runs." unless stats.all?
 

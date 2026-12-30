@@ -7,15 +7,15 @@ require "minitest/autorun"
 require "open3"
 require "tmpdir"
 
-class SweepCliTest < Minitest::Test
-  BINARY = File.realpath(ENV.fetch("SWEEP_BIN", File.expand_path("../sweep", __dir__)))
+class FuzCliTest < Minitest::Test
+  BINARY = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
   COP = "Lint/DuplicateHashKey"
   SAMPLE = "{ timeout: 5, timeout: 30 }\n"
   CORPUS = File.expand_path("../benchmarks/duplicate_hash_key", __dir__)
 
   def setup
-    @dir = Dir.mktmpdir("sweep-standalone-")
-    @exe = File.join(@dir, "sweep")
+    @dir = Dir.mktmpdir("fuz-standalone-")
+    @exe = File.join(@dir, "fuz")
     FileUtils.cp(BINARY, @exe)
     write("edit.rb", SAMPLE)
   end
@@ -31,7 +31,7 @@ class SweepCliTest < Minitest::Test
   def invoke(expected, *args, input: "")
     out, err, status = Open3.capture3({ "PATH" => "" }, @exe, *args,
                                       chdir: @dir, unsetenv_others: true, stdin_data: input)
-    assert_equal expected, status.exitstatus, "sweep #{args.inspect} (#{status.inspect})\n#{out}\n#{err}"
+    assert_equal expected, status.exitstatus, "fuz #{args.inspect} (#{status.inspect})\n#{out}\n#{err}"
     [out, err]
   end
 
@@ -46,8 +46,11 @@ class SweepCliTest < Minitest::Test
   end
 
   def test_help_and_version
-    assert_includes invoke(0, "--help").first, "check"
-    assert_equal "sweep 0.1.0\n", invoke(0, "--version").first
+    help = invoke(0, "--help").first
+    assert_includes help, "Fuz — native Ruby linter and formatter"
+    assert_includes help, "Usage: fuz check"
+    assert_equal "fuz 0.1.0\n", invoke(0, "--version").first
+    assert_match(/\Afuz 0\.1\.0 \(native Blood,/, invoke(0, "--verbose-version").first)
   end
 
   def test_human_output
@@ -291,7 +294,7 @@ class SweepCliTest < Minitest::Test
     invoke(2, "fmt", "--unknown", "edit.rb")
     assert_equal false, JSON.parse(invoke(2, "fmt", "--format=json", "--unknown", "edit.rb").first).fetch("complete")
     assert_equal source, File.binread(File.join(@dir, "edit.rb"))
-    assert_equal %w[edit.rb sweep], Dir.children(@dir).sort
+    assert_equal %w[edit.rb fuz], Dir.children(@dir).sort
   end
 end
 

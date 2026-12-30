@@ -95,12 +95,12 @@ module InstructionScaling
   def compare(commands, dir, path, gold, runs)
     expected = gold.tally
     reports = commands.map do |label, cmd|
-      rows, digest, status = inspect_files(:sweep, cmd, dir, [path])
+      rows, digest, status = inspect_files(:fuz, cmd, dir, [path])
       raise "#{label} differs from RuboCop on #{path}" unless rows.tally == expected
 
       [digest, status]
     end
-    raise "Sweep reports differ on #{path}" unless reports.uniq.size == 1
+    raise "Fuz reports differ on #{path}" unless reports.uniq.size == 1
 
     digest, status = reports.first
     samples = commands.keys.to_h { |label| [label, []] }
@@ -127,7 +127,7 @@ module InstructionScaling
     reference = [RbConfig.ruby, "-rrubocop", "-e",
                  'abort unless RuboCop::Version::STRING == "1.93.0"; exit RuboCop::CLI.new.run(ARGV)',
                  "--", "--no-server", *flags]
-    Dir.mktmpdir("sweep-instructions-") do |dir|
+    Dir.mktmpdir("fuz-instructions-") do |dir|
       File.write(File.join(dir, ".rubocop.yml"), CONFIG)
       paths = shapes.product(sizes).map do |shape, size|
         path = "src/#{shape}/#{size}.rb"
@@ -149,7 +149,7 @@ end
 
 if $PROGRAM_NAME == __FILE__
   abort "Requires macOS /usr/bin/time -l" unless RUBY_PLATFORM.include?("darwin")
-  files = { before: ENV.fetch("BASE_SWEEP_BIN"), after: ENV.fetch("SWEEP_BIN") }.transform_values { |p| File.realpath(p) }
+  files = { before: ENV.fetch("BASE_FUZ_BIN"), after: ENV.fetch("FUZ_BIN") }.transform_values { |p| File.realpath(p) }
   shapes = ENV.fetch("SHAPES", "mixed").split(",")
   sizes = ENV.fetch("SIZES", "100,200,400").split(",").map { |n| Integer(n) }
   puts JSON.pretty_generate(InstructionScaling.run(files, shapes, sizes, Integer(ENV.fetch("RUNS", "2")), ENV.fetch("ONLY", "")))

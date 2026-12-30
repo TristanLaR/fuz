@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From repo root with SWEEP_BIN exported and benchmark gems installed:
+# From repo root with FUZ_BIN exported and benchmark gems installed:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/protocol_matrix.rb)
 # Exit 0 for parity, 1 for differences, 2 for a broken session.
 require "json"
@@ -12,9 +12,9 @@ require "rubocop"
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 COMMANDS = {
   reference: [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"],
-  sweep: [File.realpath(ENV.fetch("SWEEP_BIN"))]
+  fuz: [File.realpath(ENV.fetch("FUZ_BIN"))]
 }.freeze
-ROOT = File.realpath(Dir.mktmpdir("sweep-protocol-"))
+ROOT = File.realpath(Dir.mktmpdir("fuz-protocol-"))
 puts "Evidence in #{ROOT}"
 
 class Session
@@ -156,7 +156,7 @@ def difference(a, b, path = "$")
     i = (0...[a.size, b.size].max).find { |n| a.fetch(n, :absent) != b.fetch(n, :absent) }
     return difference(a.fetch(i, :absent), b.fetch(i, :absent), "#{path}[#{i}]")
   end
-  "#{path} reference=#{a.inspect[0, 100]} sweep=#{b.inspect[0, 100]}"
+  "#{path} reference=#{a.inspect[0, 100]} fuz=#{b.inspect[0, 100]}"
 end
 
 status = 0
@@ -166,7 +166,7 @@ status = 0
     puts "SKIP MCP (pinned bundle lacks optional mcp gem)"
     next
   end
-  actual = Session.new(:sweep, protocol).run
+  actual = Session.new(:fuz, protocol).run
   failures = expected.keys.select { |key| expected[key] != actual.fetch(key) }
   puts "#{protocol}: #{failures.size}/#{expected.size} checks differ"
   puts "  matched #{(expected.keys - failures).join(', ')}"

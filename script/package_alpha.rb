@@ -16,7 +16,7 @@ def capture(*cmd)
 end
 
 root = File.expand_path("..", __dir__)
-binary = File.realpath(ENV.fetch("SWEEP_BIN", File.join(root, "sweep")))
+binary = File.realpath(ENV.fetch("FUZ_BIN", File.join(root, "fuz")))
 abort "Usage: ruby script/package_alpha.rb [OUTPUT_DIR]" if ARGV.size > 1
 out = File.expand_path(ARGV.first || File.join(root, "dist"))
 
@@ -28,23 +28,23 @@ platform = case capture("file", "-b", binary)
            when /\AELF 64-bit .* ARM aarch64,/ then "linux-arm64"
            else abort "Unrecognized executable platform"
            end
-version = capture(binary, "--version")[/\Asweep (\d+\.\d+\.\d+)\z/, 1] or abort "Unexpected Sweep version"
-files = { "sweep" => File.binread(binary) }
+version = capture(binary, "--version")[/\Afuz (\d+\.\d+\.\d+)\z/, 1] or abort "Unexpected Fuz version"
+files = { "fuz" => File.binread(binary) }
 %w[ALPHA.md RUBOCOP-LICENSE.txt RUBOCOP-PLUGIN-LICENSES.txt].each do |name|
   files[name] = File.binread(File.join(root, name))
 end
 build = Digest::SHA256.hexdigest(files.values.map { |data| Digest::SHA256.digest(data) }.join)[0, 12]
-name = "sweep-#{version}-alpha-#{platform}-#{build}"
+name = "fuz-#{version}-alpha-#{platform}-#{build}"
 archive = "#{name}.tar.gz"
 
-Dir.mktmpdir("sweep-package-") do |dir|
+Dir.mktmpdir("fuz-package-") do |dir|
   path = File.join(dir, archive)
   Zlib::GzipWriter.open(path) do |gzip|
     gzip.mtime = 0
     Gem::Package::TarWriter.new(gzip) do |tar|
       tar.mkdir(name, 0o755)
       files.each do |base, data|
-        mode = base == "sweep" ? 0o755 : 0o644
+        mode = base == "fuz" ? 0o755 : 0o644
         tar.add_file_simple("#{name}/#{base}", mode, data.bytesize) { |io| io.write(data) }
       end
     end
@@ -56,9 +56,9 @@ Dir.mktmpdir("sweep-package-") do |dir|
   files.each do |base, data|
     abort "Archive changed #{base}" unless File.binread(File.join(extracted, base)) == data
   end
-  exe = File.join(extracted, "sweep")
+  exe = File.join(extracted, "fuz")
   system("codesign", "--verify", "--strict", exe, exception: true) if platform == "macos-arm64"
-  system({ "SWEEP_BIN" => exe }, RbConfig.ruby, File.join(root, "tests/standalone.rb"), exception: true)
+  system({ "FUZ_BIN" => exe }, RbConfig.ruby, File.join(root, "tests/standalone.rb"), exception: true)
 
   checksum = "#{Digest::SHA256.file(path).hexdigest}  #{archive}\n"
   File.write("#{path}.sha256", checksum)

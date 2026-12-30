@@ -655,7 +655,7 @@ module MixedProject
         gem "factory_bot_rails"
       end
     RUBY
-    "sweep.gemspec" => <<~'RUBY',
+    "fuz.gemspec" => <<~'RUBY',
       Gem::Specification.new do |spec|
         spec.name = "bookshop"
         spec.version = "0.1.0"

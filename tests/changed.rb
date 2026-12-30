@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 # Git is a development-only fixture builder and reference. invoke runs the
-# standalone Sweep binary with an empty environment and an empty PATH.
-class SweepCliTest
+# standalone Fuz binary with an empty environment and an empty PATH.
+class FuzCliTest
   def fixture_git(*args)
     env = { "GIT_CONFIG_NOSYSTEM" => "1", "GIT_CONFIG_GLOBAL" => File::NULL, "HOME" => @dir,
             "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil, "GIT_OBJECT_DIRECTORY" => nil }

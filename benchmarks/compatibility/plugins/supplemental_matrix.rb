@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
-# SWEEP_BIN=/absolute/path/to/sweep ruby supplemental_matrix.rb
+# FUZ_BIN=/absolute/path/to/fuz ruby supplemental_matrix.rb
 # Pass fixtures to the linters as files. Never load them.
 require "fileutils"
 require "json"
 require "open3"
 require "tmpdir"
 
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 ruby = RUBY_VERSION.to_f >= 3.4 ? RbConfig.ruby : "/opt/homebrew/opt/ruby/bin/ruby"
 ENV.delete_if { |key, _| key.start_with?("BUNDLE_", "RUBOCOP") || key == "RUBYOPT" }
 vendor = File.expand_path("../../vendor", __dir__)
@@ -66,7 +66,7 @@ end
 failures = 0
 checks = 0
 CASES.each do |cop, path, source, options, positive|
-  Dir.mktmpdir("sweep-supplemental-") do |dir|
+  Dir.mktmpdir("fuz-supplemental-") do |dir|
     Dir.chdir(File.realpath(dir)) do
       %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = Dir.pwd }
       FileUtils.mkdir_p(File.dirname(path))
@@ -88,10 +88,10 @@ CASES.each do |cop, path, source, options, positive|
         begin
           expected = run(REFERENCE, cop, path, source, fix)
           raise "Invalid reference #{expected.inspect}" unless expected[1].length == (positive ? 1 : 0)
-          actual = run(SWEEP, cop, path, source, fix)
+          actual = run(FUZ, cop, path, source, fix)
           next if actual == expected
 
-          raise "reference #{expected.inspect}\n  sweep #{actual.inspect}"
+          raise "reference #{expected.inspect}\n  fuz #{actual.inspect}"
         rescue StandardError => e
           failures += 1
           warn "#{label}: #{e.message}"

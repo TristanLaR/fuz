@@ -17,16 +17,16 @@ module PluginCorpus
     context = lines.map do |side|
       side[start..index + 2].map { |line| line.force_encoding("UTF-8").scrub }
     end
-    example.merge(first_line: index + 1, context_start: start + 1, reference: context.first, sweep: context.last)
+    example.merge(first_line: index + 1, context_start: start + 1, reference: context.first, fuz: context.last)
   end
 
   def compare_sources(base, reference, native, paths, samples)
-    counts = { reference_changed: 0, sweep_changed: 0, different: 0, bytes: 0, modes: 0 }
+    counts = { reference_changed: 0, fuz_changed: 0, different: 0, bytes: 0, modes: 0 }
     examples = []
     paths.each do |path|
       original, left, right = [base, reference, native].map { |dir| source(dir, path) }
       counts[:reference_changed] += 1 unless original == left
-      counts[:sweep_changed] += 1 unless original == right
+      counts[:fuz_changed] += 1 unless original == right
       next if left == right
 
       counts[:different] += 1
@@ -39,7 +39,7 @@ module PluginCorpus
 
   # Development-only. Each command edits its own copy, never the installed gems.
   def autocorrect(base, paths, commands, flag, samples, save)
-    dirs = %w[reference sweep].map do |name|
+    dirs = %w[reference fuz].map do |name|
       dir = File.join(File.dirname(base), name)
       FileUtils.cp_r(base, dir, preserve: true)
       dir

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the repository root, export SWEEP_BIN and run:
+# From the repository root, export FUZ_BIN and run:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/ci_reports.rb)
 require "json"
 require "open3"
@@ -8,7 +8,7 @@ require "tmpdir"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-sweep = File.realpath(ENV.fetch("SWEEP_BIN"))
+fuz = File.realpath(ENV.fetch("FUZ_BIN"))
 reference = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"]
 
 def reports(command, args)
@@ -48,7 +48,7 @@ Dir.mktmpdir do |dir|
     ]
     cases.each do |args|
       expected = reports(reference, args)
-      actual = reports([sweep], args)
+      actual = reports([fuz], args)
       next if expected == actual
 
       failures += 1

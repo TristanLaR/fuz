@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Development only. Run with the benchmark bundle and SWEEP_BIN set.
+# Development only. Run with the benchmark bundle and FUZ_BIN set.
 require_relative "parser_harness"
 require "ripper"
 
@@ -156,18 +156,18 @@ rescue RuntimeError, JSON::ParserError, KeyError, TypeError => error
   paths.each_slice((paths.size + 1) / 2).flat_map { |part| collect(part, mode, batches).to_a }.to_h
 end
 
-def classify(reference, sweep)
-  return "run_error" unless reference && sweep
-  return "unsupported" if sweep.any? { |o| o["cop_name"] == "UnsupportedSyntax" }
-  return "false_clean" if reference.any? && sweep.empty?
-  return "false_rejection" if reference.empty? && sweep.any?
+def classify(reference, fuz)
+  return "run_error" unless reference && fuz
+  return "unsupported" if fuz.any? { |o| o["cop_name"] == "UnsupportedSyntax" }
+  return "false_clean" if reference.any? && fuz.empty?
+  return "false_rejection" if reference.empty? && fuz.any?
 
-  reference == sweep ? "exact" : "diagnostic_difference"
+  reference == fuz ? "exact" : "diagnostic_difference"
 end
 
 rows = documents
 batches = []
-Dir.mktmpdir("sweep-mutations") do |dir|
+Dir.mktmpdir("fuz-mutations") do |dir|
   Dir.chdir(dir) do
     File.write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
     rows.each { |path, row| File.binwrite(path, row.fetch(:source)) }
@@ -176,10 +176,10 @@ Dir.mktmpdir("sweep-mutations") do |dir|
       actual = collect(paths, :syntax, batches)
       paths.each do |path|
         reference = expected.fetch(path)
-        sweep = actual.fetch(path)
+        fuz = actual.fetch(path)
         # Preserve every offense in report order, primary first.
-        rows.fetch(path).merge!(reference:, sweep:, result: classify(reference, sweep),
-                                differences: reference ? ParserHarness.compare(reference, sweep, :syntax) : ["run_error"])
+        rows.fetch(path).merge!(reference:, fuz:, result: classify(reference, fuz),
+                                differences: reference ? ParserHarness.compare(reference, fuz, :syntax) : ["run_error"])
       end
     end
   end

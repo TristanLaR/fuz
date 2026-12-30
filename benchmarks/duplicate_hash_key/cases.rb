@@ -45,37 +45,37 @@ module DuplicateHashKey
   def self.binary(options)
     return if options[:reference_only]
 
-    path = File.realpath(options[:sweep_bin] || ENV.fetch("SWEEP_BIN", File.expand_path("../../sweep", __dir__)))
+    path = File.realpath(options[:fuz_bin] || ENV.fetch("FUZ_BIN", File.expand_path("../../fuz", __dir__)))
     abort "Expected an executable file at #{path}" unless File.file?(path) && File.executable?(path)
     path
   rescue Errno::ENOENT
-    abort "Build Sweep with blood build --release -o sweep or provide SWEEP_BIN"
+    abort "Build Fuz with blood build --release -o fuz or provide FUZ_BIN"
   end
 
-  def self.commands(file, sweep)
+  def self.commands(file, fuz)
     args = ["--config", ".rubocop.yml", "--format", "json", "--only", RULE, "./#{file}"]
     {
       "rubocop" => %w[bundle exec rubocop --no-server] + args,
       "nitrocop_native" => ([NATIVE] + args if WITH_NITROCOP),
-      "sweep_native" => sweep && [sweep, "check", "./#{file}", "--only", RULE, "--format", "json"]
+      "fuz_native" => fuz && [fuz, "check", "./#{file}", "--only", RULE, "--format", "json"]
     }.compact
   end
 
-  def self.metadata(sweep)
+  def self.metadata(fuz)
     versions = (%w[bundler rubocop-ast] + REFERENCE_GEMS).to_h { |name| [name, Gem.loaded_specs.fetch(name).version.to_s] }
-    argv = commands("{file}", sweep)
+    argv = commands("{file}", fuz)
     argv["nitrocop_native"][0] = "{nitrocop_native}" if WITH_NITROCOP
-    if sweep
-      argv["sweep_native"][0] = "{sweep_native}"
-      version, error, status = Open3.capture3(sweep, "--version")
-      raise "Invalid Sweep version output" unless status.success? && error.empty? && !version.empty?
+    if fuz
+      argv["fuz_native"][0] = "{fuz_native}"
+      version, error, status = Open3.capture3(fuz, "--version")
+      raise "Invalid Fuz version output" unless status.success? && error.empty? && !version.empty?
 
-      versions["sweep"] = version.strip
+      versions["fuz"] = version.strip
     end
     {
       "rule" => RULE, "config" => CONFIG, "commands" => argv,
       "ruby" => RUBY_DESCRIPTION, "versions" => versions,
-      "sweep_sha256" => sweep && Digest::SHA256.file(sweep).hexdigest,
+      "fuz_sha256" => fuz && Digest::SHA256.file(fuz).hexdigest,
       "lock_sha256" => Digest::SHA256.file(File.join(__dir__, "../Gemfile.lock")).hexdigest,
       "reference_sha256" => Digest::SHA256.file(File.join(__dir__, "reference.json")).hexdigest
     }.compact
@@ -83,7 +83,7 @@ module DuplicateHashKey
 
   def self.environment(root, tool)
     keys = %w[PATH TMPDIR LANG LC_ALL LC_CTYPE]
-    unless tool == "sweep_native"
+    unless tool == "fuz_native"
       keys += %w[GEM_HOME GEM_PATH BUNDLE_GEMFILE BUNDLE_USER_HOME BUNDLE_APP_CONFIG BUNDLE_FROZEN BUNDLE_DISABLE_VERSION_CHECK]
     end
     env = ENV.to_h.slice(*keys)
@@ -132,7 +132,7 @@ module DuplicateHashKey
     end
   end
 
-  def self.sweep_ranges(doc, file, syntax)
+  def self.fuz_ranges(doc, file, syntax)
     raise "Unexpected path" unless doc.fetch("file") == "./#{file}"
     raise "Unexpected completion flag" unless doc.fetch("complete") == !syntax
 
@@ -161,8 +161,8 @@ module DuplicateHashKey
       wanted = expected["nitrocop"] ? [] : wanted.map { |range| range.first(2) }
       expected_status = wanted.empty? ? 0 : 1
       ranges = nitrocop_starts(doc, file)
-    when "sweep_native"
-      ranges = sweep_ranges(doc, file, syntax)
+    when "fuz_native"
+      ranges = fuz_ranges(doc, file, syntax)
       # A single actionable error is enough on malformed input. Record the
       # error range without claiming RuboCop parser-error parity.
       if syntax
@@ -179,8 +179,8 @@ module DuplicateHashKey
 
   # Each project has a single source path and a private cache per tool.
   # Source changes, manifest discovery and validation are outside the timer.
-  def self.project(file, sweep, initial_source)
-    Dir.mktmpdir("sweep-dhk-") do |tmp|
+  def self.project(file, fuz, initial_source)
+    Dir.mktmpdir("fuz-dhk-") do |tmp|
       # RuboCop rejects cache paths through symlinks, including /var on macOS.
       root = File.realpath(tmp)
       dir = File.join(root, "project")
@@ -188,7 +188,7 @@ module DuplicateHashKey
       File.write(File.join(dir, ".rubocop.yml"), CONFIG)
       path = File.join(dir, file)
       File.binwrite(path, initial_source)
-      argv = commands(file, sweep)
+      argv = commands(file, fuz)
       envs = argv.keys.to_h { |tool| [tool, environment(root, tool)] }
       opts = { chdir: dir, unsetenv_others: true }
       if WITH_NITROCOP
@@ -212,8 +212,8 @@ module DuplicateHashKey
     end
   end
 
-  def self.check(file, sweep, source, expected)
-    project(file, sweep, source) do |_, tools, run|
+  def self.check(file, fuz, source, expected)
+    project(file, fuz, source) do |_, tools, run|
       results = tools.to_h { |tool| [tool, run.call(tool, expected).first] }
       excluded = WITH_NITROCOP ? expected["nitrocop"] : ("malformed" if expected.key?("syntax_ranges"))
       { "sha256" => Digest::SHA256.hexdigest(source), "tools" => results,
@@ -221,10 +221,10 @@ module DuplicateHashKey
     end
   end
 
-  def self.parity(sweep)
+  def self.parity(fuz)
     verify_setup!
     FIXTURES.to_h do |file, expected|
-      [file, check(file, sweep, File.binread(File.join(CORPUS, file)), expected)]
+      [file, check(file, fuz, File.binread(File.join(CORPUS, file)), expected)]
     end
   end
 end

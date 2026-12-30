@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# From the repository root with SWEEP_BIN exported:
+# From the repository root with FUZ_BIN exported:
 # (HERE=$PWD/benchmarks/duplicate_hash_key; . "$HERE/_env.sh"; bundle exec ruby benchmarks/compatibility/command_matrix.rb)
 # Exit 1 on differences. Each failure includes both exits and just the differing channels.
 require "fileutils"
@@ -10,7 +10,7 @@ require "tmpdir"
 require "rubocop"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 SPACE = "Layout/TrailingWhitespace"
 KEY = "Lint/DuplicateHashKey"
@@ -125,7 +125,7 @@ cases = {
 }
 inputs = { "clean-over-dirty" => "puts 42\n", "buffer-syntax" => "def broken(\n" }
 failures = []
-Dir.mktmpdir("sweep-command-") do |dir|
+Dir.mktmpdir("fuz-command-") do |dir|
   Dir.chdir(dir) do
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME TMPDIR].each { |key| ENV[key] = Dir.pwd }
     ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
@@ -133,11 +133,11 @@ Dir.mktmpdir("sweep-command-") do |dir|
       args = flags.intersect?(%w[-L --list-target-files --form]) ? flags : ["-f", "simple", *flags]
       input = inputs.fetch(name, BUFFER)
       ref = run(REFERENCE, args, input)
-      actual = run(SWEEP, args, input)
+      actual = run(FUZ, args, input)
       next if ref == actual && [0, 1, 2].include?(ref[:exit])
 
       keys = (ref.keys | actual.keys).select { |key| key == :exit || ref.slice(key) != actual.slice(key) }
-      failures << { name: name, args: args, rubocop: ref.slice(*keys), sweep: actual.slice(*keys) }
+      failures << { name: name, args: args, rubocop: ref.slice(*keys), fuz: actual.slice(*keys) }
     end
   end
 end

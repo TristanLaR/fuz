@@ -19,7 +19,7 @@ module PluginProbes
     CORE_GEM_PATH = File.join(CORE_GEMS_ROOT, "gems", "rubocop-1.93.0")
     CORE_DEFAULT_CONFIG = File.join(CORE_GEM_PATH, "config", "default.yml")
     LOCKFILE = File.join(PLUGIN_DIR, "Gemfile.lock")
-    SPEC_ARCHIVES = ENV["SWEEP_PLUGIN_SPEC_ARCHIVES"]
+    SPEC_ARCHIVES = ENV["FUZ_PLUGIN_SPEC_ARCHIVES"]
     GENERATED_DIR = File.join(PROBES_DIR, SPEC_ARCHIVES ? ".generated/specs" : ".generated")
     FIXTURES_DIR = File.join(GENERATED_DIR, "fixtures")
     ORACLE_PATH = File.join(GENERATED_DIR, "oracle.json")

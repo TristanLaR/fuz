@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-class SweepCliTest
+class FuzCliTest
   def test_parallel_scans_preserve_order_policy_and_output_limits
     project_config
     FileUtils.mkdir_p(File.join(@dir, "warn"))

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Run with the benchmark bundle and SWEEP_BIN set. Only trusted local fixtures.
+# Run with the benchmark bundle and FUZ_BIN set. Only trusted local fixtures.
 require "fileutils"
 require "json"
 require "open3"
@@ -9,7 +9,7 @@ require "tmpdir"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: config_combinations.rb" unless ARGV.empty?
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN")), "rubocop"].freeze
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop"].freeze
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 SPACE = "Layout/TrailingWhitespace"
 SEMI = "Style/Semicolon"
@@ -114,13 +114,13 @@ def differences(left, right, path = [])
   if left.is_a?(Array) && right.is_a?(Array) && left.size == right.size
     return left.each_index.flat_map { |i| differences(left[i], right[i], path + [i]) }
   end
-  [{ path:, reference: left, sweep: right }]
+  [{ path:, reference: left, fuz: right }]
 end
 
 ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
 failures = {}
 CASES.each do |name, (files, args)|
-  Dir.mktmpdir("sweep-combinations-") do |tmp|
+  Dir.mktmpdir("fuz-combinations-") do |tmp|
     root = File.realpath(tmp)
     %w[HOME XDG_CONFIG_HOME XDG_CACHE_HOME].each { |key| ENV[key] = root }
     project = File.join(root, "project")
@@ -130,8 +130,8 @@ CASES.each do |name, (files, args)|
       File.binwrite(file, contents.gsub("$PROJECT", project))
     end
     reference = run(REFERENCE, args, project)
-    sweep = run(SWEEP, args, project)
-    diff = differences(reference, sweep)
+    fuz = run(FUZ, args, project)
+    diff = differences(reference, fuz)
     if reference.key?(:invalid_output) || ![0, 1].include?(reference[:exit])
       diff << { invalid_reference: reference }
     end

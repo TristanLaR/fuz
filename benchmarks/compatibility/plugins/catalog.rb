@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # In the locked development bundle, ask RuboCop to load the nine explicitly
-# pinned plugins. Neither the gems nor this script ship inside Sweep.
+# pinned plugins. Neither the gems nor this script ship inside Fuz.
 require_relative "../catalog"
 require "tmpdir"
 require "yaml"
@@ -87,7 +87,7 @@ language = lambda do |section, prefix|
 end
 language.call(config.fetch("RSpec").fetch("Language"), "Language")
 out = <<~BLOOD
-  namespace sweep
+  namespace fuz
 
   // Generated from the development-only bundle by benchmarks/compatibility/plugins/catalog.rb.
   // See RUBOCOP-PLUGIN-LICENSES.txt for upstream notices.

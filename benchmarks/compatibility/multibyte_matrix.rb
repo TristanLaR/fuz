@@ -9,7 +9,7 @@ require "rubocop"
 
 abort "Expected Ruby 3.4.3 and RuboCop 1.93.0" unless RUBY_VERSION == "3.4.3" && RuboCop::Version::STRING == "1.93.0"
 ENV.delete("RUBOCOP_OPTS")
-SWEEP = [File.realpath(ENV.fetch("SWEEP_BIN", "./sweep")), "rubocop", "--no-cache"]
+FUZ = [File.realpath(ENV.fetch("FUZ_BIN", "./fuz")), "rubocop", "--no-cache"]
 REFERENCE = [RbConfig.ruby, Gem.bin_path("rubocop", "rubocop", "1.93.0"),
              "--no-server", "--no-parallel", "--cache", "false"]
 COPS = "Lint/Syntax,Lint/DuplicateHashKey,Layout/TrailingWhitespace"
@@ -58,33 +58,33 @@ invalid["gb_hole.rb"] = "# encoding: GB18030\n# \x84\x31\xa5\x30".b
 invalid["euc_incomplete.rb"] = "# encoding: EUC-JP\n# \x8f\xb0".b
 diffs = []
 batches = {}
-Dir.mktmpdir("sweep-multibyte-") do |dir|
+Dir.mktmpdir("fuz-multibyte-") do |dir|
   Dir.chdir(dir) do
     File.write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
     { valid:, malformed: invalid }.each do |group, sources|
       sources.each { |path, bytes| File.binwrite(path, bytes) }
       ref_exit, ref = run(REFERENCE, sources.keys)
-      sweep_exit, actual = run(SWEEP, sources.keys)
-      batches[group] = { files: sources.size, reference_exit: ref_exit, sweep_exit: sweep_exit,
+      fuz_exit, actual = run(FUZ, sources.keys)
+      batches[group] = { files: sources.size, reference_exit: ref_exit, fuz_exit: fuz_exit,
                          reference_cops: ref.values.flatten.map { |o| o["cop_name"] }.tally }
-      if ref_exit != sweep_exit || ![0, 1].include?(ref_exit)
-        diffs << { group:, mode: "exit", ref_exit:, sweep_exit: }
+      if ref_exit != fuz_exit || ![0, 1].include?(ref_exit)
+        diffs << { group:, mode: "exit", ref_exit:, fuz_exit: }
       end
       sources.each do |path, bytes|
         unless ref[path] && ref[path] == actual[path]
-          diffs << { path:, mode: "diagnostics", reference: ref[path], sweep: actual[path] }
+          diffs << { path:, mode: "diagnostics", reference: ref[path], fuz: actual[path] }
         end
         diffs << { path:, mode: "check_write" } unless File.binread(path) == bytes
       end
     end
 
-    # Sweep validates the entire input before committing any file in a
+    # Fuz validates the entire input before committing any file in a
     # correction batch. Even a bad byte in DATA must block the whole write.
     inputs = valid.merge(with_data)
     %w[-a -A].each do |flag|
       mixed = inputs.merge(invalid)
       mixed.each { |path, bytes| File.binwrite(path, bytes) }
-      blocked_exit, reports = run(SWEEP, mixed.keys, flag)
+      blocked_exit, reports = run(FUZ, mixed.keys, flag)
       diffs << { mode: flag, blocked_exit: } unless blocked_exit == 2
       mixed.each do |path, bytes|
         diffs << { path:, mode: flag, issue: "partial_write" } unless File.binread(path) == bytes
@@ -97,7 +97,7 @@ Dir.mktmpdir("sweep-multibyte-") do |dir|
       inputs.each { |path, bytes| File.binwrite(path, bytes) }
       previous = {}
       2.times do |pass|
-        code, files = run(SWEEP, inputs.keys, flag)
+        code, files = run(FUZ, inputs.keys, flag)
         diffs << { mode: flag, pass:, exit: code } unless code == 1
         inputs.each do |path, bytes|
           expected = bytes.sub(/  \n/, "\n")

@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-# Run under benchmarks/duplicate_hash_key/_env.sh with the Sweep binary as argv[0].
+# Run under benchmarks/duplicate_hash_key/_env.sh with the Fuz binary as argv[0].
 # SHOW_ONLY=1 skips list reports when testing a partial registry build.
 require 'open3'
 require 'tmpdir'
 require 'yaml'
 
-sweep = File.expand_path(ARGV.fetch(0))
+fuz = File.expand_path(ARGV.fetch(0))
 cases = {
   defaults: '',
   selected: '',
@@ -40,7 +40,7 @@ Dir.mktmpdir do |dir|
           args << (name == :selected ? 'Style/StringLiterals,Layout/LineLength' : 'Layout/Line*')
         end
         reports += 1
-        expected, actual = [['bundle', 'exec', 'rubocop'], [sweep, 'rubocop']].map do |cmd|
+        expected, actual = [['bundle', 'exec', 'rubocop'], [fuz, 'rubocop']].map do |cmd|
           output, err, status = Open3.capture3(*cmd, *args)
           abort err unless status.success?
           output

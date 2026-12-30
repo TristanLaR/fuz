@@ -60,7 +60,7 @@ class DependencyCorpusTest < Minitest::Test
     refute_equal original, digest.call
   end
 
-  def test_reuse_rejects_different_rule_selection_before_running_sweep
+  def test_reuse_rejects_different_rule_selection_before_running_fuz
     paths = install
     cache = File.join(@root, "reference.json")
     saved = { paths: paths, digest: DependencyCorpus.fingerprint(@project, paths), rails: false, rows: [] }
@@ -116,6 +116,6 @@ class DependencyCorpusTest < Minitest::Test
     assert_equal paths.last, report.dig(:sources, :examples, 0, :path)
     assert_equal ["x\n", 0o755], PluginCorpus.source(@project, paths.last)
     assert_equal ["gold", 0o755], PluginCorpus.source(File.join(saved, "reference"), paths.last)
-    assert_equal ["native", 0o644], PluginCorpus.source(File.join(saved, "sweep"), paths.last)
+    assert_equal ["native", 0o644], PluginCorpus.source(File.join(saved, "fuz"), paths.last)
   end
 end

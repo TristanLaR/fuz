@@ -10,7 +10,7 @@ require "tmpdir"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 abort "Usage: match_safety.rb" unless ARGV.empty?
-BINARY = File.realpath(ENV.fetch("SWEEP_BIN"))
+BINARY = File.realpath(ENV.fetch("FUZ_BIN"))
 COP = "Lint/UselessAssignment"
 REFERENCE = [RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"].freeze
 
@@ -68,34 +68,34 @@ def observed(dir, original, code)
 end
 
 ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
-Dir.mktmpdir("sweep-match-safety-") do |dir|
+Dir.mktmpdir("fuz-match-safety-") do |dir|
   File.write(File.join(dir, ".rubocop.yml"), "AllCops:\n  NewCops: enable\n  TargetRubyVersion: 3.4\n")
   inputs = examples
-  sweep = [BINARY, "rubocop"]
+  fuz = [BINARY, "rubocop"]
   expected, unmodified = run(dir, inputs, REFERENCE)
-  actual, checked = run(dir, inputs, sweep)
+  actual, checked = run(dir, inputs, fuz)
   raise "Check rewrote files" unless checked == inputs && unmodified == inputs
   raise "Diagnostic mismatch" unless expected == actual
   _, reference = run(dir, inputs, REFERENCE, "-a")
   _, reference_all = run(dir, inputs, REFERENCE, "-A")
-  _, safe = run(dir, inputs, sweep, "-a")
-  _, aggressive = run(dir, inputs, sweep, "-A")
-  _, again = run(dir, safe, sweep, "-a")
+  _, safe = run(dir, inputs, fuz, "-a")
+  _, aggressive = run(dir, inputs, fuz, "-A")
+  _, again = run(dir, safe, fuz, "-a")
   raise "Safe correction was not idempotent" unless again == safe
 
   outcomes = inputs.to_h do |path, code|
     before = observed(dir, code, code)
     raise "Invalid example: #{path}" unless before.first.zero?
     [path, { reference_changed: observed(dir, code, reference.fetch(path)) != before,
-             sweep_changed: observed(dir, code, safe.fetch(path)) != before,
+             fuz_changed: observed(dir, code, safe.fetch(path)) != before,
              identical_safe_edit: safe.fetch(path) == reference.fetch(path) }]
   end
-  result = { rubocop: RuboCop::Version::STRING, ruby: RUBY_VERSION, sweep_sha256: Digest::SHA256.file(BINARY).hexdigest,
+  result = { rubocop: RuboCop::Version::STRING, ruby: RUBY_VERSION, fuz_sha256: Digest::SHA256.file(BINARY).hexdigest,
              cases: inputs.size, changed_by_rubocop: outcomes.count { |_, o| o[:reference_changed] },
-             changed_by_sweep: outcomes.count { |_, o| o[:sweep_changed] },
+             changed_by_fuz: outcomes.count { |_, o| o[:fuz_changed] },
              matching_safe_edits: outcomes.count { |_, o| o[:identical_safe_edit] },
              aggressive_matches_reference: aggressive == reference_all }
   puts JSON.pretty_generate(result.merge(outcomes: outcomes))
   warn result.inspect
-  exit 1 unless result[:changed_by_sweep].zero? && result[:aggressive_matches_reference]
+  exit 1 unless result[:changed_by_fuz].zero? && result[:aggressive_matches_reference]
 end

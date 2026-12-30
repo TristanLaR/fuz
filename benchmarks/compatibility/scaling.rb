@@ -73,7 +73,7 @@ module MethodScaling
     raise "Use increasing method counts" unless sizes.all?(&:positive?) && sizes == sizes.sort.uniq
     env = { "BUNDLE_GEMFILE" => GEMFILE, "RUBOCOP_OPTS" => nil,
             "RUBOCOP_CACHE_ROOT" => nil, "RUBOCOP_TARGET_RUBY_VERSION" => nil }
-    Dir.mktmpdir("sweep-scaling-") do |dir|
+    Dir.mktmpdir("fuz-scaling-") do |dir|
       dir = File.realpath(dir)
       File.write(File.join(dir, ".rubocop.yml"), CONFIG)
       %i[short multiline].to_h do |shape|
@@ -84,8 +84,8 @@ module MethodScaling
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "Set BASE_SWEEP_BIN and SWEEP_BIN" unless ENV["BASE_SWEEP_BIN"] && defined?(SWEEP)
-  binaries = { base: File.realpath(ENV.fetch("BASE_SWEEP_BIN")), candidate: SWEEP }
+  abort "Set BASE_FUZ_BIN and FUZ_BIN" unless ENV["BASE_FUZ_BIN"] && defined?(FUZ)
+  binaries = { base: File.realpath(ENV.fetch("BASE_FUZ_BIN")), candidate: FUZ }
   identity = -> { binaries.transform_values { |path| Digest::SHA256.file(path).hexdigest } }
   report = {
     started_utc: Time.now.utc.iso8601, rule: MethodScaling::RULE, cache: false, runs: REPS, warmups: 1,
