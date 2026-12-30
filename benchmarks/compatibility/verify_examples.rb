@@ -57,7 +57,8 @@ module VerifyExamples
         next if result.fetch("bucket") == "match"
 
         bucket = invalid_reference?(result) ? "invalid_reference" : result.fetch("bucket")
-        result.slice("cop", "fixture", "fix_flag").merge("kind" => kind, "bucket" => bucket)
+        result.slice("cop", "fixture", "fix_flag", "source_preserved", "unsafe_recheck")
+              .merge("kind" => kind, "bucket" => bucket)
       end
     end
     summary

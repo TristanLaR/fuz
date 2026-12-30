@@ -816,10 +816,26 @@ module Probes
       @fix_results.sort_by! { |result| [result.fetch("cop"), result.fetch("fixture")] }
     end
 
+    def fix_fixture_dir
+      Paths::GENERATED_DIR
+    end
+
     def run_fix_one(fixture, record, run_root, expected)
-      fix_flag = record.dig("fix", "safe") == true ? "--fix" : "-A"
+      flag = record.dig("fix", "safe") == true ? "--fix" : "-A"
+      result = compare_fix_copy(fixture, record, run_root, expected, flag)
+      # A conservative safe fix still counts as a mismatch. On a separate
+      # disposable copy check whether the requested rewrite requires opt-in.
+      if flag == "--fix" && result.fetch("bucket") == "mismatch"
+        retry_result = compare_fix_copy(fixture, record, run_root, expected, "-A")
+        result["source_preserved"] = result.fetch("actual_sha256") == record.fetch("sha256")
+        result["unsafe_recheck"] = retry_result.fetch("bucket")
+      end
+      result
+    end
+
+    def compare_fix_copy(fixture, record, run_root, expected, fix_flag)
       config_rel = @use_config ? @config_rel_by_fixture.fetch(fixture.id) : nil
-      original_abs = fixture.abs_path
+      original_abs = fixture.abs_path(fix_fixture_dir)
       original_bytes = File.binread(original_abs)
       unless Digest::SHA256.hexdigest(original_bytes) == record["sha256"]
         parsed = {
@@ -838,7 +854,7 @@ module Probes
       FileUtils.mkdir_p(File.dirname(copy_abs))
       File.binwrite(copy_abs, original_bytes)
       config_arg = if config_rel
-                     Pathname.new(File.join(Paths::GENERATED_DIR, config_rel))
+                     Pathname.new(File.join(fix_fixture_dir, config_rel))
                              .relative_path_from(Pathname.new(work_root)).to_s
                    end
       command = self.class.check_command(

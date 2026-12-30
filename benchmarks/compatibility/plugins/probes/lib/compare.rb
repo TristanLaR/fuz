@@ -204,82 +204,8 @@ module PluginProbes
       @fix_results.sort_by! { |result| [result.fetch("cop"), result.fetch("fixture")] }
     end
 
-    def run_fix_one(fixture, record, run_root, expected)
-      fix_flag = record.dig("fix", "safe") == true ? "--fix" : "-A"
-      config_rel = @use_config ? @config_rel_by_fixture.fetch(fixture.id) : nil
-      original_abs = fixture.abs_path(Paths::GENERATED_DIR)
-      original_bytes = File.binread(original_abs)
-      unless Digest::SHA256.hexdigest(original_bytes) == record["sha256"]
-        parsed = {
-          "ok" => false, "status" => nil, "stderr" => "", "diagnostics" => [],
-          "error" => "original fixture bytes do not match oracle digest"
-        }
-        return self.class.classify_fix(
-          record.merge("id" => fixture.id), parsed, expected: expected, actual_sha256: nil,
-          fix_flag: fix_flag, config_path: config_rel
-        )
-      end
-
-      work_root = File.join(run_root, fixture.id)
-      copy_rel = fixture.path
-      copy_abs = File.join(work_root, copy_rel)
-      FileUtils.mkdir_p(File.dirname(copy_abs))
-      File.binwrite(copy_abs, original_bytes)
-      config_arg = if config_rel
-                     Pathname.new(File.join(Paths::GENERATED_DIR, config_rel))
-                             .relative_path_from(Pathname.new(work_root)).to_s
-                   end
-      command = self.class.check_command(
-        @fuz_bin, record.fetch("cop"), copy_rel, config_rel: config_arg, fix_flag: fix_flag
-      )
-
-      parsed = nil
-      actual_sha = nil
-      fixed_source = nil
-      begin
-        begin
-          stdout, stderr, status = Open3.capture3(
-            @env, *command, chdir: work_root, unsetenv_others: true
-          )
-          parsed = self.class.parse_contract_report(
-            stdout, stderr, status.exitstatus, copy_rel, work_dir: work_root
-          )
-        rescue Errno::ENOENT => e
-          parsed = {
-            "ok" => false, "status" => nil, "stderr" => e.message, "diagnostics" => [],
-            "error" => "cannot execute Fuz: #{e.message}"
-          }
-        rescue StandardError => e
-          parsed = {
-            "ok" => false, "status" => nil, "stderr" => "", "diagnostics" => [],
-            "error" => "#{e.class}: #{e.message}"
-          }
-        end
-
-        if File.file?(copy_abs)
-          final_bytes = File.binread(copy_abs)
-          actual_sha = Digest::SHA256.hexdigest(final_bytes)
-          fixed_source = self.class.source_excerpt_from(final_bytes)
-        end
-        original_unchanged = File.file?(original_abs) &&
-                             Digest::SHA256.hexdigest(File.binread(original_abs)) == record["sha256"]
-        self.class.classify_fix(
-          record.merge("id" => fixture.id), parsed, expected: expected, actual_sha256: actual_sha,
-          fix_flag: fix_flag, original_unchanged: original_unchanged,
-          fixed_source: fixed_source, config_path: config_rel
-        )
-      ensure
-        FileUtils.rm_rf(work_root)
-      end
-    rescue StandardError => e
-      parsed = {
-        "ok" => false, "status" => nil, "stderr" => "", "diagnostics" => [],
-        "error" => "#{e.class}: #{e.message}"
-      }
-      self.class.classify_fix(
-        record.merge("id" => fixture.id), parsed, expected: expected, actual_sha256: nil,
-        fix_flag: fix_flag, config_path: config_rel
-      )
+    def fix_fixture_dir
+      Paths::GENERATED_DIR
     end
 
     def source_excerpt(relative_path)

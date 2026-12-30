@@ -37,6 +37,20 @@ class VerifyExamplesTest < Minitest::Test
     assert_equal 5, runs["core_specs"]["exceptions"].size
   end
 
+  def test_an_opt_in_correction_cannot_turn_a_safe_mismatch_into_a_match
+    document = report
+    document["fix_results"].first.merge!("bucket" => "mismatch", "fix_flag" => "--fix",
+                                         "source_preserved" => true, "unsafe_recheck" => "match")
+    document["fixes"]["summary"]["buckets"] = { "mismatch" => 1 }
+    summary = VerifyExamples.summarize(document)
+    assert_equal 1, summary.dig("corrections", "mismatch")
+    assert_equal 0, summary.dig("corrections", "match")
+    row = summary.fetch("exceptions").first
+    assert_equal "mismatch", row.fetch("bucket")
+    assert row.fetch("source_preserved")
+    assert_equal "match", row.fetch("unsafe_recheck")
+  end
+
   def test_partial_or_inconsistent_runs_cannot_publish_totals
     assert_raises(RuntimeError) { VerifyExamples.aggregate({}) }
     assert_raises(RuntimeError) { VerifyExamples.summarize(report.merge("results" => [])) }
