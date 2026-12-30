@@ -558,92 +558,8 @@ priv fn lintvars_alias_operand(
     }
 }
 
-priv fn lintvars_in_sclass(scan: LintvarsScan, pos: u64) -> bool {
-    let bi = lintvars_enclosing(scan, pos)
-    let cur = bi
-    while cur != 0 && cur < scan.blocks.len() {
-        let k = scan.blocks[cur].kind
-        if k is .Sclass { return true }
-        if k is .Class || k is .Module || k is .Def || k is .Defs { return false }
-        cur = scan.blocks[cur].parent
-        if cur == std.u64.MAX { break }
-    }
-    false
-}
-
-priv fn lintvars_dup_sep(scan: LintvarsScan, pos: u64) -> str {
-    if lintvars_in_sclass(scan, pos) { "." } else { "#" }
-}
-
 priv fn lintvars_def_at(scan: LintvarsScan, pos: u64) -> u64 {
     if pos < scan.def_at.len() { scan.def_at[pos] } else { std.u64.MAX }
-}
-
-priv fn lintvars_dup_namespace(
-    source: str, tokens: [fuz.mainspring.Token], scan: LintvarsScan,
-    pos: u64, skip_conditions: bool
-) -> Option<str> {
-    let dynamic = ""
-    let identity = ""
-    let anonymous = false
-    let rooted = false
-    let chain: Vec<u64> = []
-    let bi = lintvars_enclosing(scan, pos)
-    while bi != 0 {
-        let b = scan.blocks[bi]
-        let k = b.kind
-        if k is .Sclass && b.open + 2 < scan.sig.len() {
-            let recv = tokens[scan.sig[b.open + 2]].text
-            if lintvars_is_const_name(recv) { dynamic = recv.clone() }
-        }
-        if k is .DoBlock || k is .BraceBlock {
-            let info = lintvars_block_call_info(tokens, scan, bi, source)
-            let recv = lintvars_block_call_receiver(tokens, scan, bi, source)
-            if info.0 == "class_eval" || info.0 == "module_eval" {
-                if lintvars_is_const_name(recv) { dynamic = recv.clone() }
-            } else if info.0 == "new" && (recv == "Class" || recv == "Module") {
-                anonymous = true
-                identity = "@${b.open}|"
-                let q = if info.2 >= 2 { info.2 - 2 } else { 0 }
-                while q > 0 && tokens[scan.sig[q - 1]].kind is .Newline { q -= 1 }
-                if recv == "Module" && q >= 4 && tokens[scan.sig[q - 1]].text == "(" {
-                    let method = tokens[scan.sig[q - 2]]
-                    let sep = tokens[scan.sig[q - 3]]
-                    if method.kind is .Identifier && (sep.text == "." || sep.text == "&." || sep.text == "::") {
-                        let start = lintvars_call_start(tokens, scan, q - 2)
-                        let target = source[start..sep.span.start].trim()
-                        identity = "@$target.${method.text}|"
-                    }
-                }
-                if info.2 >= 4 && tokens[scan.sig[info.2 - 3]].text == "=" {
-                    let lhs = tokens[scan.sig[info.2 - 4]].text
-                    if !lintvars_is_const_name(lhs) { return .None }
-                    identity = ""
-                    dynamic = lhs.clone()
-                    rooted = info.2 >= 5 && tokens[scan.sig[info.2 - 5]].text == "::"
-                }
-            } else if !anonymous { return .None }
-            else if info.0 == "let" { rooted = true }
-        }
-        if skip_conditions && (k is .If || k is .Unless || k is .Case) { return .None }
-        if k is .Class || k is .Module { chain.push(bi) }
-        bi = b.parent
-    }
-    let parts: Vec<str> = []
-    let i = chain.len()
-    while i > 0 {
-        i -= 1
-        lintvars_append_ns(source, tokens, scan.blocks[chain[i]], mut parts)
-    }
-    if !dynamic.is_empty() { parts.push(dynamic) }
-    if parts.is_empty() { parts.push("Object") }
-    if rooted { identity.push("::") }
-    identity.push(lintvars_join_path(parts, ""))
-    .Some(identity)
-}
-
-priv fn lintvars_dup_remove(mut defs_map: Map<str, str>, key: str) {
-    let _ = defs_map.remove(key)
 }
 
 // A fallback implementation may replace a definition once in each kind
@@ -674,31 +590,52 @@ priv fn lintvars_exception_scope(ctx: RuleContext, start: u64) -> str {
     found
 }
 
+priv struct LintvarsDupState {
+    index: LintvarsDupIndex
+    // Line of the definition in force for each scoped method name.
+    lines: Map<str, u64> = Map.new()
+    // Names already replaced once in each kind of exception handler.
+    replaced: Set<str> = Set.new()
+}
+
+// Methods defined while another method runs are compared only with each other.
+priv fn lintvars_dup_key(
+    scan: LintvarsScan, defs: [LintvarsDef], pos: u64, scope: LintvarsDupScope, name: str
+) -> str {
+    let outer = lintvars_enclosing_def(scan, pos)
+    let within = if outer < defs.len() { "${defs[outer].name}." } else { "" }
+    "$within${scope.prefix}$name|${scope.id}"
+}
+
 priv fn lintvars_dup_add(
-    ctx: RuleContext, tokens: [fuz.mainspring.Token], mut defs_map: Map<str, str>,
-    key: str, line: u64, start: u64, end: u64, mut out: Vec<Diagnostic>
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut state: LintvarsDupState,
+    pos: u64, scope: LintvarsDupScope, name: str, start: u64, end: u64, mut out: Vec<Diagnostic>
 ) {
-    if defs_map.contains(key) {
-        let scope = lintvars_exception_scope(ctx, start)
-        if !scope.is_empty() {
-            let handler = "#handler|$scope|$key"
-            if !defs_map.contains(handler) {
-                defs_map.insert(handler, "")
-                defs_map.insert(key.clone(), "$line".clone())
-                return
-            }
-        }
-        let defined = defs_map.lookup(key) ?? ""
-        let mark = key.find("|") ?? key.len()
-        let display = if key.starts_with("@") && mark < key.len() {
-            key[mark + 1..].clone()
-        } else { key.clone() }
-        let msg = "Method `$display` is defined at both ${ctx.file}:${defined} and ${ctx.file}:$line."
-        out.push(Diagnostic.new(LINTVARS_DUPLICATE_METHODS, msg, start, end))
-    } else {
-        defs_map.insert(key.clone(), "$line".clone())
+    let key = lintvars_dup_key(scan, defs, pos, scope, name)
+    let line = scan.sig_lines[pos]
+    let .Some(defined) = state.lines.get_cloned(key) else {
+        state.lines.insert(key, line)
+        return
     }
-    let _ = tokens
+    let handler = lintvars_exception_scope(ctx, start)
+    if !handler.is_empty() && state.replaced.insert("$handler|$key") {
+        state.lines.insert(key, line)
+        return
+    }
+    let msg = "Method `${scope.prefix}$name` is defined at both ${ctx.file}:$defined and ${ctx.file}:$line."
+    out.push(Diagnostic.new(LINTVARS_DUPLICATE_METHODS, msg, start, end))
+}
+
+// Values of the literal names, or None when any argument is something else.
+priv fn lintvars_dup_names(ctx: RuleContext, arguments: [fuz.mainspring.Span], strings: bool) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    for argument in arguments {
+        let .Some(i) = ctx.syntax.single_token(argument) else { return .None }
+        let token = ctx.syntax.tokens[i]
+        if token.dynamic || !(token.kind is .Symbol || (strings && token.kind is .String)) { return .None }
+        names.push(token.value.clone())
+    }
+    .Some(names)
 }
 
 priv fn lintvars_call_symbol_arg(
@@ -725,6 +662,67 @@ priv fn lintvars_modifier_follows(
     false
 }
 
+// delegate :a, :b, to: :target, prefix: true
+priv fn lintvars_dup_delegated(
+    ctx: RuleContext, scan: LintvarsScan, call: fuz.mainspring.CallSite
+) -> Vec<str> {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let first = lintvars_sig_at(ctx, scan, call.arguments[0].start)
+    let args = lintvars_split_args(
+        tokens, scan, first, lintvars_sig_at(ctx, scan, call.arguments[call.arguments.len() - 1].end),
+    )
+    let names: Vec<str> = []
+    if args.len() < 2 || !args[args.len() - 1].hash { return names }
+    let last = args.len() - 1
+    let to_name = ""
+    let to_ok = false
+    let prefix_mode: u64 = 0 // 0 none, 1 true, 2 explicit
+    let prefix_value = ""
+    let inner = args[last]
+    if inner.braced && inner.start < inner.end {
+        inner.start += 1
+        if inner.end > inner.start { inner.end -= 1 }
+    }
+    let pairs = lintvars_raw_segments(tokens, scan, inner.start, inner.end)
+    for pair in pairs {
+        let key = ""
+        let value_sig = std.u64.MAX
+        if lintvars_label_at(tokens, sig, pair.start) {
+            key = tokens[sig[pair.start]].text.clone()
+            if pair.end >= pair.start + 3 {
+                value_sig = pair.start + 2
+            }
+        } else if tokens[sig[pair.start]].kind is .Symbol
+            && pair.end >= pair.start + 3
+            && tokens[sig[pair.start + 1]].text == "=>" {
+            key = tokens[sig[pair.start]].value.clone()
+            value_sig = pair.start + 2
+        }
+        if key == "to" && value_sig != std.u64.MAX {
+            let vt = tokens[sig[value_sig]]
+            if vt.kind is .Symbol || vt.kind is .String {
+                to_name = vt.value.clone()
+                to_ok = true
+            }
+        }
+        if key == "prefix" && value_sig != std.u64.MAX {
+            let vt = tokens[sig[value_sig]]
+            if vt.text == "true" { prefix_mode = 1 }
+            else if vt.kind is .Symbol || vt.kind is .String {
+                prefix_mode = 2
+                prefix_value = vt.value.clone()
+            }
+        }
+    }
+    for arg in args[0..last] {
+        let .Some(name) = lintvars_call_symbol_arg(tokens, sig, arg, true) else { return [] }
+        if !to_ok { return [] }
+        names.push(if prefix_mode == 1 { "${to_name}_$name" } else if prefix_mode == 2 { "${prefix_value}_$name" } else { name })
+    }
+    names
+}
+
 priv fn check_lintvars_duplicate_methods(
     ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
 ) {
@@ -732,309 +730,99 @@ priv fn check_lintvars_duplicate_methods(
     if !ctx.enabled(code) { return }
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
-    let defs_map: Map<str, str> = Map.new()
+    let state = LintvarsDupState { index: lintvars_dup_index(ctx) }
     let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
-    let delegating_methods = ctx.values(code, "DelegatingMethods")
-    let p: u64 = 0
-    while p < sig.len() {
+    let delegating = ctx.values(code, "DelegatingMethods")
+    if delegating.is_empty() { delegating.push("delegate") }
+    for p in 0..sig.len() {
         let tok = tokens[sig[p]]
-        // def / defs
-        if tok.kind is .Keyword && tok.text == "def" && lintvars_keyword_at(tokens, sig, p) {
-            let di = lintvars_def_at(scan, p)
-            if di != std.u64.MAX {
-                let d = defs[di]
-                let skip = false
-                // Modifier after the closing end.
-                if d.block != std.u64.MAX {
-                    let b = scan.blocks[d.block]
-                    if b.close < sig.len() && lintvars_modifier_follows(tokens, scan, b.close + 1) {
-                        skip = true
+        if tok.kind is .Keyword && lintvars_keyword_at(tokens, sig, p) {
+            if tok.text == "def" && lintvars_def_at(scan, p) != std.u64.MAX {
+                if lintvars_dup_conditional(ctx, scan, state.index, p) { continue }
+                let d = defs[lintvars_def_at(scan, p)]
+                let scope: Option<LintvarsDupScope> = match d.receiver_kind {
+                    .None => lintvars_dup_instance_scope(ctx, scan, state.index, p),
+                    .SelfReceiver => lintvars_dup_self_scope(ctx, scan, state.index, p),
+                    .ConstReceiver => lintvars_dup_constant_scope(
+                        ctx, scan, state.index, p, ctx.source[d.receiver_start..d.receiver_end],
+                    ),
+                    .OtherReceiver => .None,
+                }
+                if scope is .Some(found) {
+                    lintvars_dup_add(ctx, scan, defs, mut state, p, found, d.name, d.span_start, d.name_end, mut out)
+                }
+            } else if tok.text == "alias" {
+                if lintvars_alias_operand(tokens, sig, p + 1) is .Some(first)
+                    && lintvars_alias_operand(tokens, sig, first.1) is .Some(second)
+                    && first.0 != second.0 && !first.0.starts_with("$")
+                    && !lintvars_dup_conditional(ctx, scan, state.index, p)
+                    && lintvars_dup_instance_scope(ctx, scan, state.index, p) is .Some(scope) {
+                    let end = tokens[sig[second.1 - 1]].span.end
+                    lintvars_dup_add(ctx, scan, defs, mut state, p, scope, first.0, tok.span.start, end, mut out)
+                }
+            } else if tok.text == "undef" {
+                let .Some(scope) = lintvars_dup_instance_scope(ctx, scan, state.index, p) else { continue }
+                let q = p + 1
+                while lintvars_alias_operand(tokens, sig, q) is .Some(operand) {
+                    let _ = state.lines.remove(lintvars_dup_key(scan, defs, p, scope, operand.0))
+                    q = operand.1
+                    if q >= sig.len() || tokens[sig[q]].text != "," { break }
+                    q += 1
+                    while q < sig.len() && tokens[sig[q]].kind is .Newline { q += 1 }
+                }
+            }
+            continue
+        }
+        if !(tok.kind is .Identifier) { continue }
+        let delegates = active_support && lintvars_list_contains(delegating, tok.text)
+        if !delegates && !(tok.text is "attr" | "attr_reader" | "attr_writer" | "attr_accessor" | "alias_method"
+            | "remove_method" | "undef_method" | "def_delegator" | "def_delegators"
+            | "def_instance_delegator" | "def_instance_delegators") { continue }
+        let .Some(site) = ctx.syntax.call_at_selector(tok.span) else { continue }
+        let call = ctx.syntax.calls[site]
+        if call.receiver.is_some() || call.arguments.is_empty() { continue }
+        // Accessors count even under a condition, and removals always apply.
+        let names: Vec<str> = []
+        let conditional = lintvars_dup_conditional(ctx, scan, state.index, p)
+        match tok.text {
+            "attr" | "attr_reader" | "attr_writer" | "attr_accessor" => {
+                let count = if tok.text == "attr" { 1 } else { call.arguments.len() }
+                let writable = tok.text is "attr_writer" | "attr_accessor"
+                    || (tok.text == "attr" && call.arguments.len() == 2 && ctx.text(call.arguments[1]) == "true")
+                for argument in call.arguments[0..count] {
+                    let found = lintvars_dup_names(ctx, [argument], false) ?? []
+                    for name in found {
+                        if tok.text != "attr_writer" { names.push(name.clone()) }
+                        if writable { names.push("$name=") }
                     }
                 }
-                if !skip {
-                    let ns_opt = lintvars_dup_namespace(
-                        ctx.source, tokens, scan, p, true,
-                    )
-                    if ns_opt is .Some(ns) {
-                        let line = scan.sig_lines[p]
-                        let loc_end = d.name_end
-                        let loc_start = d.span_start
-                        if d.receiver_kind is .SelfReceiver {
-                            let key = "$ns.${d.name}"
-                            lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
-                        } else if d.receiver_kind is .None {
-                            let sep = lintvars_dup_sep(scan, p)
-                            let key = "$ns$sep${d.name}"
-                            lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
-                        } else if d.receiver_kind is .ConstReceiver {
-                            // Resolve the constant receiver against an enclosing class.
-                            let recv = ctx.source[d.receiver_start..d.receiver_end].clone()
-                            recv = recv.trim().clone()
-                            let matched = false
-                            let bi = lintvars_enclosing(scan, p)
-                            while bi != 0 && !matched {
-                                let b = scan.blocks[bi]
-                                if b.kind is .Class || b.kind is .Module {
-                                    let raw = ctx.source[b.name_start..b.name_end].clone()
-                                    let trimmed = raw.trim()
-                                    let short = trimmed.clone()
-                                    if short.starts_with("::") { short = short[2..].clone() }
-                                    let short_name = short.clone()
-                                    let at = short.len()
-                                    while at > 0 {
-                                        at -= 1
-                                        if short.byte(at) == ':' {
-                                            short_name = short[at + 1..].clone()
-                                            break
-                                        }
-                                    }
-                                    let recv_tail = if recv.starts_with("::") {
-                                        recv[2..].clone()
-                                    } else { recv.clone() }
-                                    if recv_tail == short_name || recv_tail == short {
-                                        // Qualified name of this class block.
-                                        let parent_parts = lintvars_namespace_parts(
-                                            ctx.source, tokens, scan, b.parent,
-                                        )
-                                        let own_parts: Vec<str> = []
-                                        lintvars_append_ns(ctx.source, tokens, b, mut own_parts)
-                                        let full: Vec<str> = parent_parts
-                                        // Reapply absolute reset semantics from own path.
-                                        if raw.trim().starts_with("::") { full.clear() }
-                                        for part in own_parts { full.push(part.clone()) }
-                                        let qualified = lintvars_join_path(full, "")
-                                        let key = "$qualified.${d.name}"
-                                        lintvars_dup_add(ctx, tokens, mut defs_map, key, line, loc_start, loc_end, mut out)
-                                        matched = true
-                                    }
-                                }
-                                bi = b.parent
-                            }
-                        }
-                    }
-                }
-                p += 1
+            }
+            "remove_method" | "undef_method" => {
+                let .Some(removed) = lintvars_dup_names(ctx, call.arguments, true) else { continue }
+                let .Some(scope) = lintvars_dup_instance_scope(ctx, scan, state.index, p) else { continue }
+                for name in removed { let _ = state.lines.remove(lintvars_dup_key(scan, defs, p, scope, name)) }
                 continue
             }
-        }
-        // alias keyword
-        if tok.kind is .Keyword && tok.text == "alias" && lintvars_keyword_at(tokens, sig, p) {
-            if lintvars_alias_operand(tokens, sig, p + 1) is .Some(first)
-                && lintvars_alias_operand(tokens, sig, first.1) is .Some(second)
-                && first.0 != second.0 && !lintvars_modifier_follows(tokens, scan, second.1) {
-                if lintvars_dup_namespace(ctx.source, tokens, scan, p, true) is .Some(ns) {
-                    let sep = lintvars_dup_sep(scan, p)
-                    lintvars_dup_add(
-                        ctx, tokens, mut defs_map, "$ns$sep${first.0}", scan.sig_lines[p],
-                        tok.span.start, tokens[sig[second.1 - 1]].span.end, mut out,
-                    )
-                }
+            "alias_method" => {
+                let pair = lintvars_dup_names(ctx, call.arguments, false) ?? []
+                if !conditional && pair.len() == 2 && pair[0] != pair[1] { names.push(pair[0].clone()) }
             }
-            p += 1
-            continue
-        }
-        // undef keyword
-        if tok.kind is .Keyword && tok.text == "undef" && lintvars_keyword_at(tokens, sig, p) {
-            if lintvars_dup_namespace(ctx.source, tokens, scan, p, false) is .Some(ns) {
-                let q = p + 1
-                while q < sig.len() && !(tokens[sig[q]].kind is .Newline) && tokens[sig[q]].text != ";" {
-                    let t = tokens[sig[q]]
-                    if t.kind is .Identifier || t.kind is .Symbol {
-                        let name = if t.kind is .Symbol { t.value.clone() } else { t.text.clone() }
-                        if q + 1 < sig.len() && tokens[sig[q + 1]].text == "="
-                            && tokens[sig[q + 1]].span.start == t.span.end { name.push("=") }
-                        let sep = lintvars_dup_sep(scan, p)
-                        lintvars_dup_remove(mut defs_map, "$ns$sep$name")
-                    }
-                    q += 1
-                }
+            "def_delegator" | "def_instance_delegator" => {
+                // A third argument names the method when it differs from the target's.
+                let found = lintvars_dup_names(ctx, call.arguments, true) ?? []
+                if !conditional && found.len() is 2 | 3 { names.push(found[found.len() - 1].clone()) }
             }
-            p += 1
-            continue
-        }
-        // Bare method-shape calls.
-        if tok.kind is .Identifier && !lintvars_member_before(tokens, sig, p)
-            && !lintvars_label_at(tokens, sig, p) {
-            let name = tok.text
-            let prev_ok = if p > 0 {
-                let prev = tokens[sig[p - 1]]
-                !(prev.kind is .Keyword && (prev.text == "def" || prev.text == "alias"
-                    || prev.text == "undef" || prev.text == "class" || prev.text == "module"))
-            } else { true }
-            if prev_ok && (name == "attr" || name == "attr_reader" || name == "attr_writer"
-                || name == "attr_accessor" || name == "alias_method"
-                || name == "remove_method" || name == "undef_method"
-                || name == "def_delegator" || name == "def_delegators"
-                || name == "def_instance_delegator" || name == "def_instance_delegators"
-                || (active_support && (delegating_methods.is_empty()
-                    && name == "delegate"
-                    || lintvars_list_contains(delegating_methods, name)))) {
-                let parsed = lintvars_call_args(tokens, scan, p)
-                let args = parsed.0
-                let end_byte = parsed.2
-                let line = scan.sig_lines[p]
-                let dup_sep = lintvars_dup_sep(scan, p)
-                let skip = lintvars_modifier_follows(tokens, scan, p + 1)
-                let ns_opt: Option<str> = if skip {
-                    .None
-                } else {
-                    lintvars_dup_namespace(ctx.source, tokens, scan, p, true)
-                }
-                if name == "attr" || name == "attr_reader" || name == "attr_writer"
-                    || name == "attr_accessor" {
-                    if ns_opt is .Some(ns) {
-                        let i: u64 = 0
-                        while i < args.len() {
-                            if lintvars_call_symbol_arg(tokens, sig, args[i], false) is .Some(attr_name) {
-                                let readable = name == "attr" || name == "attr_reader" || name == "attr_accessor"
-                                let writable = name == "attr_writer" || name == "attr_accessor"
-                                    || (name == "attr" && args.len() == 2
-                                        && args[1].end == args[1].start + 1
-                                        && tokens[sig[args[1].start]].text == "true")
-                                if readable {
-                                    lintvars_dup_add(
-                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${attr_name}", line,
-                                        tok.span.start, end_byte, mut out,
-                                    )
-                                }
-                                if writable {
-                                    lintvars_dup_add(
-                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${attr_name}=", line,
-                                        tok.span.start, end_byte, mut out,
-                                    )
-                                }
-                            }
-                            i += 1
-                        }
-                    }
-                } else if name == "alias_method" {
-                    if ns_opt is .Some(ns) && args.len() == 2 {
-                        if lintvars_call_symbol_arg(tokens, sig, args[0], false) is .Some(alias_name)
-                            && lintvars_call_symbol_arg(tokens, sig, args[1], false) is .Some(original) {
-                            if alias_name != original {
-                                lintvars_dup_add(
-                                    ctx, tokens, mut defs_map, "${ns}${dup_sep}${alias_name}", line,
-                                    tok.span.start, end_byte, mut out,
-                                )
-                            }
-                        }
-                    }
-                } else if name == "remove_method" || name == "undef_method" {
-                    let scope = lintvars_regular_scope_at(scan, p)
-                    if scope < scan.blocks.len() && scan.blocks[scope].kind is .Def | .Defs {
-                        p += 1
-                        continue
-                    }
-                    if ns_opt is .Some(ns) {
-                        for arg in args {
-                            if lintvars_call_symbol_arg(tokens, sig, arg, true) is .Some(n) {
-                                lintvars_dup_remove(mut defs_map, "${ns}${dup_sep}${n}")
-                            }
-                        }
-                    }
-                } else if name == "def_delegator" || name == "def_instance_delegator" {
-                    // A third argument can continue after a newline and
-                    // replaces the delegated name with a local alias.
-                    if ns_opt is .Some(ns) && ctx.syntax.call_at_selector(tok.span) is .Some(ci) {
-                        let call = ctx.syntax.calls[ci]
-                        if call.arguments.len() == 2 || call.arguments.len() == 3 {
-                            let method = ""
-                            for span in call.arguments {
-                                let index = ctx.syntax.single_token(span) ?? { method = ""; break }
-                                let arg = tokens[index]
-                                if !(arg.kind is .Symbol | .String) { method = ""; break }
-                                method = arg.value.clone()
-                            }
-                            if !method.is_empty() {
-                                lintvars_dup_add(
-                                    ctx, tokens, mut defs_map, "${ns}${dup_sep}${method}", line,
-                                    tok.span.start, call.span.end, mut out,
-                                )
-                            }
-                        }
-                    }
-                } else if name == "def_delegators" || name == "def_instance_delegators" {
-                    if ns_opt is .Some(ns) && args.len() >= 2 {
-                        let i: u64 = 1
-                        while i < args.len() {
-                            if lintvars_call_symbol_arg(tokens, sig, args[i], true) is .Some(m) {
-                                lintvars_dup_add(
-                                    ctx, tokens, mut defs_map, "${ns}${dup_sep}${m}", line,
-                                    tok.span.start, end_byte, mut out,
-                                )
-                            }
-                            i += 1
-                        }
-                    }
-                } else if active_support && (delegating_methods.is_empty()
-                    && name == "delegate" || lintvars_list_contains(delegating_methods, name)) {
-                    // delegate :a, :b, to: :target, prefix: true
-                    if ns_opt is .Some(ns) && args.len() >= 2 {
-                        let last = args.len() - 1
-                        if args[last].hash {
-                            let to_name = ""
-                            let to_ok = false
-                            let prefix_mode: u64 = 0 // 0 none, 1 true, 2 explicit
-                            let prefix_value = ""
-                            let inner = args[last]
-                            if inner.braced && inner.start < inner.end {
-                                inner.start += 1
-                                if inner.end > inner.start { inner.end -= 1 }
-                            }
-                            let pairs = lintvars_raw_segments(tokens, scan, inner.start, inner.end)
-                            for pair in pairs {
-                                let key = ""
-                                let value_sig = std.u64.MAX
-                                if lintvars_label_at(tokens, sig, pair.start) {
-                                    key = tokens[sig[pair.start]].text.clone()
-                                    if pair.end >= pair.start + 3 {
-                                        value_sig = pair.start + 2
-                                    }
-                                } else if tokens[sig[pair.start]].kind is .Symbol
-                                    && pair.end >= pair.start + 3
-                                    && tokens[sig[pair.start + 1]].text == "=>" {
-                                    key = tokens[sig[pair.start]].value.clone()
-                                    value_sig = pair.start + 2
-                                }
-                                if key == "to" && value_sig != std.u64.MAX {
-                                    let vt = tokens[sig[value_sig]]
-                                    if vt.kind is .Symbol || vt.kind is .String {
-                                        to_name = vt.value.clone()
-                                        to_ok = true
-                                    }
-                                }
-                                if key == "prefix" && value_sig != std.u64.MAX {
-                                    let vt = tokens[sig[value_sig]]
-                                    if vt.text == "true" { prefix_mode = 1 }
-                                    else if vt.kind is .Symbol || vt.kind is .String {
-                                        prefix_mode = 2
-                                        prefix_value = vt.value.clone()
-                                    }
-                                }
-                            }
-                            let i: u64 = 0
-                            while to_ok && i < last {
-                                if lintvars_call_symbol_arg(tokens, sig, args[i], true) is .Some(n) {
-                                    let full_name = if prefix_mode == 1 && !to_name.is_empty() {
-                                        "${to_name}_$n"
-                                    } else if prefix_mode == 2 {
-                                        "${prefix_value}_$n"
-                                    } else {
-                                        n
-                                    }
-                                    lintvars_dup_add(
-                                        ctx, tokens, mut defs_map, "${ns}${dup_sep}${full_name}", line,
-                                        tok.span.start, end_byte, mut out,
-                                    )
-                                }
-                                i += 1
-                            }
-                        }
-                    }
-                }
+            "def_delegators" | "def_instance_delegators" => {
+                let found = lintvars_dup_names(ctx, call.arguments, true) ?? []
+                if !conditional && found.len() > 1 { for name in found[1..] { names.push(name.clone()) } }
             }
+            _ => { if !conditional { names = lintvars_dup_delegated(ctx, scan, call) } }
         }
-        p += 1
+        if names.is_empty() { continue }
+        let .Some(scope) = lintvars_dup_instance_scope(ctx, scan, state.index, p) else { continue }
+        for name in names {
+            lintvars_dup_add(ctx, scan, defs, mut state, p, scope, name, tok.span.start, call.span.end, mut out)
+        }
     }
 }
 
