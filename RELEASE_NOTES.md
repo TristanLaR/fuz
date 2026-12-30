@@ -1,4 +1,4 @@
-# Fuz 0.5.3 (alpha)
+# Fuz 0.5.4 (alpha)
 
 Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
@@ -9,6 +9,12 @@ same 4,318 findings as RuboCop 1.93.0. Median time from startup through
 JSON output was 606 ms versus 12.74 s on an Apple M2 and 398 ms versus
 7.42 s on x86-64 Linux. Each comparison used four runs with empty caches
 and the same default rules.
+
+## Changes in 0.5.4
+
+- Build with Blood 0.0.28. Parser error handling, editor quick fixes and
+  `Rails/WhereExists` were adapted for its ownership checks. This release
+  adds no new features.
 
 ## Changes in 0.5.3
 

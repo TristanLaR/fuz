@@ -2,7 +2,8 @@
 
 ## Build from source
 
-Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19).
+The [package manifest](../package.blood) pins [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28).
+If you already use Blood, run `blood toolchain install 0.0.28` to install it alongside your other versions.
 On macOS with the standalone Command Line Tools wrapper, set the compiler
 before building.
 

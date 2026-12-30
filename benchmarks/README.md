@@ -260,7 +260,7 @@ The driver checks both reports against RuboCop 1.93.0 before sampling each input
 
 ### Linux profile-guided optimization
 
-The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use Blood 0.0.19, Clang with the profile runtime and a matching `llvm-profdata`. Prepare two independent Ruby source directories, each with a `.rubocop.yml` specifying the target Ruby version and the pending rule policy. The runner rejects warnings on stderr, partial reports, syntax errors and identical files shared between the directories. It requires a new output directory.
+The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use the [pinned Blood version](../package.blood), Clang with the profile runtime and a matching `llvm-profdata`. Prepare two independent Ruby source directories, each with a `.rubocop.yml` specifying the target Ruby version and the pending rule policy. The runner rejects warnings on stderr, partial reports, syntax errors and identical files shared between the directories. It requires a new output directory.
 
 ```sh
 BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \

@@ -36,16 +36,16 @@ for files whose contents and settings haven't changed.
 
 ## Install
 
-Once Fuz is on RubyGems, run `gem install fuz`. For the local 0.5.3 alpha,
+Once Fuz is on RubyGems, run `gem install fuz`. For the local 0.5.4 alpha,
 save the gem in `~/Downloads` and run the command for your platform from
 your project directory.
 
 ```sh
 # Apple Silicon, macOS 15+
-gem install --local ~/Downloads/fuz-0.5.3-arm64-darwin.gem
+gem install --local ~/Downloads/fuz-0.5.4-arm64-darwin.gem
 
 # Linux x86-64, glibc 2.36+
-gem install --local ~/Downloads/fuz-0.5.3-x86_64-linux-gnu.gem
+gem install --local ~/Downloads/fuz-0.5.4-x86_64-linux-gnu.gem
 ```
 
 For the fastest startup, use the latest RubyGems with plugins enabled
@@ -53,7 +53,7 @@ For the fastest startup, use the latest RubyGems with plugins enabled
 `fuz` straight at the native binary. Other setups use a Ruby launcher.
 
 You can also put the standalone `fuz` binary on your `PATH` or build it
-from source with Blood 0.0.19.
+from source with Blood 0.0.28.
 
 ```sh
 blood build --release -o fuz

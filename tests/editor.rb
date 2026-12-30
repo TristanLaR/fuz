@@ -105,7 +105,7 @@ class FuzCliTest
       send_message.call("textDocument/formatting", { textDocument: doc, options: { tabSize: 2, insertSpaces: true } }, 2)
       assert_equal buffer.rstrip + "\n", receive.call.dig("result", 0, "newText")
       send_message.call("textDocument/codeAction", { textDocument: doc, range: findings.last["range"],
-        context: { only: ["quickfix"], diagnostics: [findings.last] } }, 3)
+        context: { only: %w[refactor quickfix], diagnostics: [findings.last] } }, 3)
       assert_equal "", receive.call.dig("result", 0, "edit", "changes", uri, 0, "newText")
       change = { textDocument: doc.merge(version: 2), contentChanges: [{ range: duplicate["range"], text: "other" }] }
       send_message.call("textDocument/didChange", change)
@@ -142,6 +142,10 @@ class FuzCliTest
       query = { textDocument: doc, range: finding["range"], context: { diagnostics: [finding] } }
       send_message.call("textDocument/codeAction", query, 3)
       assert_equal actions, receive.call.fetch("result")
+      query[:context][:only] = %w[refactor source.organizeImports]
+      send_message.call("textDocument/codeAction", query, 31)
+      assert_equal [], receive.call.fetch("result")
+      query[:context][:only] = %w[refactor quickfix]
       finding["data"]["code_actions"] = [{ "kind" => "quickfix", "command" => "untrusted" }]
       send_message.call("textDocument/codeAction", query, 30)
       assert_equal actions, receive.call.fetch("result")
