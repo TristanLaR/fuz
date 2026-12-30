@@ -1,0 +1,162 @@
+namespace sweep
+
+// The plain scan that the enclosing indexes replace.
+priv fn smx_index_scan_rejects(ctx: RuleContext, code: str, start: u64, end: u64, clause_end: u64,
+                               check_outer: bool, low_precedence: bool) -> bool {
+    for assignment in ctx.syntax.assignments {
+        if assignment.value.start > start || assignment.value.end < end { continue }
+        let target = ctx.text(assignment.target)
+        if target.contains(".") || target.ends_with("]") { return true }
+    }
+    if check_outer || low_precedence {
+        for call in ctx.syntax.calls {
+            if call.selector.end > start { continue }
+            for arg in call.arguments {
+                if arg.start > start { continue }
+                if low_precedence && arg.end == clause_end && !call.parenthesized { return true }
+                if !check_outer || arg.end < end { continue }
+                let .Some(operator) = call.operator else { return true }
+                if ctx.text(operator) == "&." { continue }
+                if ctx.text(operator) != "." || !ctx.enabled("Lint/SafeNavigationChain") { return true }
+                if smx_nil_methods(ctx, code).contains(ctx.text(call.selector).to_owned()) { return true }
+            }
+        }
+    }
+    if check_outer {
+        if ctx.options.contains("Sweep.InNonDotSend") { return true }
+        for op in ctx.syntax.operators {
+            if op.argument.is_some() && op.span.start <= start && op.span.end >= end { return true }
+        }
+    }
+    false
+}
+
+// Compare every pair of offsets, including pairs that cut through an
+// expression, and return how many the enclosing expressions reject.
+priv fn smx_index_compare(ctx: RuleContext) -> u64 {
+    let code = "Style/SafeNavigation"
+    let index = smx_safe_index()
+    let rejected: u64 = 0
+    for start in 0..=ctx.source.len() {
+        for end in start..=ctx.source.len() {
+            for flags in [(true, false), (false, true), (true, true), (false, false)] {
+                // The left operand can end anywhere up to the candidate's end.
+                let clause_end = if flags.1 { start + (end - start) / 2 } else { end }
+                let expected = smx_index_scan_rejects(ctx, code, start, end, clause_end, flags.0, flags.1)
+                assert smx_enclosing_rejects(ctx, code, mut index, start, end, clause_end, flags.0, flags.1) == expected
+                if expected { rejected += 1 }
+            }
+        }
+        let in_block = false
+        for scope in ctx.syntax.scopes {
+            if scope.kind is .Block && scope.span.start <= start && start < scope.span.end { in_block = true }
+        }
+        assert smx_in_block(ctx, mut index, start) == in_block
+        let endings: Vec<u64> = []
+        for i in 0..ctx.syntax.conditions.len() {
+            let cond = ctx.syntax.conditions[i]
+            if cond.modifier && cond.predicate.end == start { endings.push(i) }
+        }
+        assert smx_modifiers_ending_at(ctx, mut index, start) == endings
+    }
+    rejected
+}
+
+test "stylemeta safe index covers match a scan of partially overlapping ranges" {
+    let seed: u64 = 7
+    for round in 0..40 {
+        let spans: Vec<sweep.mainspring.Span> = []
+        for _ in 0..round {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let start = seed / 65536 % 24
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            // An argument can end before the selector of its call.
+            spans.push(sweep.mainspring.Span { start, end: seed / 65536 % 24 })
+        }
+        let cover = smx_cover(spans.clone())
+        for start in 0..26 {
+            for end in 0..26 {
+                let expected = false
+                for span in spans { if span.start <= start && span.end >= end { expected = true } }
+                assert smx_covers(cover, start, end) == expected
+            }
+        }
+    }
+}
+
+test "stylemeta safe index matches enclosing scans in parsed source" {
+    let sources = [
+        "",
+        "x && x.y\n",
+        "p x && x.y, z\np(x && x.y)\np [x && x.y]\n",
+        "p x and x.y\nq a, b and b.c\nr(a) and a.b\n",
+        "a.b = x && x.y\na[i] = c d { x.y if x }\nlocal = x.y if x\n",
+        "s << (x && x.y)\ns + x.y - z if x\n!x || -y\n",
+        "l.info(x&.y(z), k: v)\nl&.info(x && x.y)\nl.send(x && x.y).to_s(z)\n",
+        "f.(x && x.y)\nf::g(x)\nm[x && x.y] = z\n",
+        "run a do |x|\n  x.y if x\nend\n(a if b if c)\n((d if e) unless g)\n",
+        "f(<<~T, x && x.y)\n  text\nT\nw.v u, x\n",
+    ]
+    let selections: Vec<Vec<str>> = [["Style/SafeNavigation"], ["Style/SafeNavigation", "Lint/SafeNavigationChain"]]
+    let rejected: u64 = 0
+    for source in sources {
+        for codes in selections {
+            let ctx = rule_test_context(source, codes)
+            assert ctx.syntax.issues.is_empty()
+            rejected += smx_index_compare(ctx)
+        }
+    }
+    assert rejected > 0
+}
+
+test "stylemeta safe index follows configured nil methods" {
+    let source = "l.info(x && x.y)\nl.try(x && x.y)\nl.to_s(x && x.y)\n"
+    let counts: Vec<u64> = []
+    let configured: Vec<Vec<str>> = [["present?"], ["info"], []]
+    for allowed in configured {
+        let ctx = rule_test_context(source, ["Style/SafeNavigation", "Lint/SafeNavigationChain"])
+        let _ = ctx.options.insert("Style/SafeNavigation.AllowedMethods", allowed.clone())
+        counts.push(smx_index_compare(ctx))
+    }
+    // Only a configured name can make `info` reject its argument.
+    assert counts[0] == counts[2] && counts[1] > counts[0]
+    let ctx = rule_test_context(source, ["Style/SafeNavigation", "Lint/SafeNavigationChain"])
+    assert smx_index_compare(ctx) > counts[0]
+    let _ = ctx.options.insert("Sweep.InNonDotSend", ["true"])
+    assert smx_index_compare(ctx) > counts[1]
+}
+
+test "stylemeta safe index does not depend on call or argument order" {
+    let source = "aa.bb(cc, dd); ee.ff(gg, hh); ii jj, kk"
+    let ctx = rule_test_context(source, ["Style/SafeNavigation", "Lint/SafeNavigationChain"])
+    let seed: u64 = 11
+    for _ in 0..12 {
+        // Move arguments before, across and past their selectors.
+        for i in 0..ctx.syntax.calls.len() {
+            for k in 0..ctx.syntax.calls[i].arguments.len() {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let start = seed / 65536 % 32
+                ctx.syntax.calls[i].arguments[k] = sweep.mainspring.Span { start, end: start + seed / 1024 % 8 }
+            }
+        }
+        let _ = smx_index_compare(ctx)
+        ctx.syntax.calls.reverse()
+    }
+    // Nested commands share the end of their last argument.
+    let nested = rule_test_context("aa bb cc and dd ee, ff", ["Style/SafeNavigation"])
+    let rejected = smx_index_compare(nested)
+    nested.syntax.calls.reverse()
+    assert rejected > 0 && smx_index_compare(nested) == rejected
+}
+
+test "stylemeta safe index keeps findings and edits across many candidates" {
+    let code = "Style/SafeNavigation"
+    let source = "if a # one\n  a.b\nend\nif c\n  c.d # kept\nend # after\nlog(e && e.f)\ng.h = i.j if i\ng.h = (k && k.l)\nm.n if m\no ? o.q : nil\n(r.s if r)\n[(t.u if t)]\n"
+    let ctx = smt_ctx_for(source, code, [])
+    let out: Vec<Diagnostic> = []
+    check_stylemeta_safe_navigation(ctx, sm_build(ctx), mut out)
+    let found = [source[d.start..d.end].clone() for d in out]
+    assert found == ["m.n if m", "if a # one\n  a.b\nend", "if c\n  c.d # kept\nend", "r.s if r", "t.u if t", "o ? o.q : nil"]
+    let .Some(first) = out[1].edit else { assert false; return }
+    assert "${source[0..first.start]}${first.replacement}${source[first.end..23]}" == "# one\na&.b\nif"
+}

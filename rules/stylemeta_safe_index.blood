@@ -1,0 +1,138 @@
+namespace sweep
+
+// Finds whether any range starts at or before one offset and ends at or after
+// another. Only a range that ends further right than every earlier one can
+// change the answer, so both ends of the retained ranges increase. The ranges
+// may overlap in any way.
+priv struct SmxCover {
+    built: bool = false
+    steps: Vec<sweep.mainspring.Span> = []
+}
+
+priv fn smx_cover(move spans: Vec<sweep.mainspring.Span>) -> SmxCover {
+    spans.sort_by { a, b => a.start.cmp(b.start) }
+    let steps: Vec<sweep.mainspring.Span> = []
+    for span in spans {
+        if steps.is_empty() || span.end > steps[steps.len() - 1].end { steps.push(span) }
+    }
+    SmxCover { built: true, steps }
+}
+
+priv fn smx_covers(cover: SmxCover, start: u64, end: u64) -> bool {
+    let lo: u64 = 0
+    let hi = cover.steps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cover.steps[mid].start <= start { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && cover.steps[lo - 1].end >= end
+}
+
+// Lookups for one Style/SafeNavigation check. Most files have no candidate
+// that needs them, so each is built by its first query.
+priv struct SmxSafeIndex {
+    setters: SmxCover = SmxCover {}
+    sends: SmxCover = SmxCover {}
+    blocks: SmxCover = SmxCover {}
+    // For each end of an argument without parentheses, the first offset at
+    // which both the selector has ended and the argument has started.
+    commands: Map<u64, u64>
+    commands_built: bool = false
+    // Postfix conditions by the end of their predicate, in parser order.
+    modifiers: Map<u64, Vec<u64>>
+    modifiers_built: bool = false
+}
+
+priv fn smx_safe_index() -> SmxSafeIndex { SmxSafeIndex { commands: Map.new(), modifiers: Map.new() } }
+
+// A setter is an enclosing send, including when its value contains a block.
+priv fn smx_in_setter(ctx: RuleContext, mut index: SmxSafeIndex, start: u64, end: u64) -> bool {
+    if !index.setters.built {
+        let values: Vec<sweep.mainspring.Span> = []
+        for assignment in ctx.syntax.assignments {
+            let target = ctx.text(assignment.target)
+            if target.contains(".") || target.ends_with("]") { values.push(assignment.value) }
+        }
+        index.setters = smx_cover(move values)
+    }
+    smx_covers(index.setters, start, end)
+}
+
+// The selector can follow the start of an argument, so an argument encloses
+// an offset only once both have been passed.
+priv fn smx_argument_from(call: sweep.mainspring.CallSite, arg: sweep.mainspring.Span) -> u64 {
+    std.num.max(call.selector.end, arg.start)
+}
+
+// Whether a call cannot take a nullable argument. Safe sends always can, and
+// the chain cop permits plain sends except for the methods nil responds to.
+priv fn smx_send_rejects_nil(ctx: RuleContext, call: sweep.mainspring.CallSite, chain: bool, nil_methods: Vec<str>) -> bool {
+    let .Some(operator) = call.operator else { return true }
+    if ctx.text(operator) == "&." { return false }
+    ctx.text(operator) != "." || !chain || sm_contains(nil_methods, ctx.text(call.selector))
+}
+
+// An enclosing call or binary send (including an append to a string) would
+// receive the newly nullable result.
+priv fn smx_in_send(ctx: RuleContext, code: str, mut index: SmxSafeIndex, start: u64, end: u64) -> bool {
+    if !index.sends.built {
+        let chain = ctx.enabled("Lint/SafeNavigationChain")
+        let nil_methods: Vec<str> = if chain { smx_nil_methods(ctx, code) } else { [] }
+        let spans: Vec<sweep.mainspring.Span> = []
+        for call in ctx.syntax.calls {
+            if call.arguments.is_empty() || !smx_send_rejects_nil(ctx, call, chain, nil_methods) { continue }
+            for arg in call.arguments {
+                spans.push(sweep.mainspring.Span { start: smx_argument_from(call, arg), end: arg.end })
+            }
+        }
+        for op in ctx.syntax.operators {
+            if op.argument.is_some() { spans.push(op.span) }
+        }
+        index.sends = smx_cover(move spans)
+    }
+    smx_covers(index.sends, start, end)
+}
+
+// In `p user and user.name` the entire command is the left operand.
+priv fn smx_in_command(ctx: RuleContext, mut index: SmxSafeIndex, start: u64, end: u64) -> bool {
+    if !index.commands_built {
+        for call in ctx.syntax.calls {
+            if call.parenthesized { continue }
+            for arg in call.arguments {
+                let from = smx_argument_from(call, arg)
+                if index.commands.get_cloned(arg.end) is .Some(first) && first <= from { continue }
+                index.commands.insert(arg.end, from)
+            }
+        }
+        index.commands_built = true
+    }
+    index.commands.get_cloned(end) is .Some(from) && from <= start
+}
+
+// Whether an expression around the candidate forbids a nullable result.
+priv fn smx_enclosing_rejects(ctx: RuleContext, code: str, mut index: SmxSafeIndex, start: u64, end: u64,
+                              clause_end: u64, check_outer: bool, low_precedence: bool) -> bool {
+    if check_outer && ctx.options.contains("Sweep.InNonDotSend") { return true }
+    if smx_in_setter(ctx, mut index, start, end) { return true }
+    if low_precedence && smx_in_command(ctx, mut index, start, clause_end) { return true }
+    check_outer && smx_in_send(ctx, code, mut index, start, end)
+}
+
+priv fn smx_in_block(ctx: RuleContext, mut index: SmxSafeIndex, offset: u64) -> bool {
+    if !index.blocks.built {
+        index.blocks = smx_cover([scope.span for scope in ctx.syntax.scopes if scope.kind is .Block])
+    }
+    smx_covers(index.blocks, offset, offset + 1)
+}
+
+priv fn smx_modifiers_ending_at(ctx: RuleContext, mut index: SmxSafeIndex, end: u64) -> Vec<u64> {
+    if !index.modifiers_built {
+        for i in 0..ctx.syntax.conditions.len() {
+            let cond = ctx.syntax.conditions[i]
+            if !cond.modifier { continue }
+            let _ = index.modifiers.update_or_insert(cond.predicate.end, { => [i] }, { mut found => found.push(i) })
+        }
+        index.modifiers_built = true
+    }
+    index.modifiers.get_cloned(end) ?? []
+}
