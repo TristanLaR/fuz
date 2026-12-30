@@ -59,3 +59,108 @@ def interpolated_collections(kind)
   end
   cases.transform_keys { |name| "#{name}.rb" }
 end
+
+# The pattern that writes a value observed by a later arm is a deliberate
+# safety difference. tests/safe_fixes.rb executes it before and after -a.
+LITERAL_WRITES = {
+  "alias_name" => %q{alias :"æ#{γ = value}" :déjà},
+  "alias_target" => %q{alias current :"#{v = a}"},
+  "alias_order" => %q{alias :"#{v = a}" :"#{v}"},
+  "alias_keyword" => %q{alias end :"#{q = 1}"},
+  "alias_operator" => %q{alias :"#{v = a}" []=},
+  "alias_compound" => %q{v = 3; alias :"#{v += 1}" original},
+  "alias_nested" => %q{alias :"nested#{"hello#{v = a}"}" old},
+  "alias_block" => %q{v = 1; alias :"#{items.map { |v| v = 3 }}" old; p v},
+  "alias_guard" => %q{v = 1; alias :"#{v = a}" old if ok; p v},
+  "alias_read" => %q{v = 1; alias :"#{v = a}" old; p v},
+  "alias_unrelated" => %q{alias :"#{name}" old; p "#{v = a}"},
+  "alias_pattern" => %q{alias :"#{case x; in "#{v = 1}"; 1; end}" old},
+  "undef_names" => %q{undef :"#{v = a}", :"#{z = b}"},
+  "undef_read" => %q{undef :"#{v = a}", :"#{v}"},
+  "undef_mixed" => %q{class Foo; undef a=, :"#{q = 1}", []=; end},
+  "match_guard" => %q{case obj; in "#{v = a}" if v; true; end},
+  "match_siblings" => %q{case obj; in ["#{v = a}", "#{v}"]; true; end},
+  "match_capture" => %q{case x; in /#{v = 1}/ => full; p full; end},
+  "match_pin" => %q{case a; in ^("#{x = get}"); true; end},
+  "match_range" => %q{case a; in "#{tmp = value}"..
+  true
+end},
+  "match_after" => %q{data in "#{v = a}"; p v},
+  "right_hash" => %q{data => {a: "#{v = a}"}},
+  "right_symbol" => %q{data => :"#{v = a}"},
+  "right_alt" => %q{data => "#{v = a}" | "x"},
+  "range_from" => %q{data => "#{v = a}".."z"},
+  "range_to" => %q{data => "a".."#{v = a}"},
+  "beginless" => %q{data in .."#{v = a}"}
+}.to_h { |name, source| ["#{name}.rb", "#{source}\n"] }.freeze
+
+# Use the same expression in both lexical scopes. An embedded write
+# can shadow a parameter before a later expression or statement reads it.
+ARGUMENT_WRITES = begin
+  bodies = {
+    "dead" => %q{"#{arg = get}"},
+    "read-after" => %q{"#{arg = get}"} + "\narg",
+    "read-before" => "p arg\n\"\#{arg = get}\"\narg",
+    "earlier-interpolation" => %q{"#{arg}#{arg = get}"} + "\narg",
+    "separate" => %q{"#{arg = get}"} + "\n" + %q{"#{arg}"},
+    "later-interpolation" => %q{"#{arg = get}#{arg}"},
+    "rebind" => %q{"#{arg = a}#{arg = b}"} + "\narg",
+    "alias" => %q{alias :"#{arg = get}" original} + "\narg",
+    "alias-read" => %q{alias :"#{arg = get}" :"#{arg}"},
+    "undef" => %q{undef :"#{arg = get}"} + "\narg",
+    "multibyte" => %q{"é✨#{arg = get}"} + "\nputs arg",
+    "multiline" => "\"é\#{\n  arg = get(1,\n     2)\n  arg\n}\"",
+    "bare" => "arg = get\narg",
+    "read-direct" => %q{arg = get} + "\n" + %q{"#{arg}"},
+    "read-second" => "\"\#{arg}\"\narg = get\narg",
+    "uses" => %q{"#{arg = run(arg)}"} + "\narg",
+    "conditional" => %q{"#{arg = run if cond}"} + "\narg",
+    "compound" => %q{"#{arg ||= run}"} + "\narg",
+    "shadow_inner" => %q{"#{items.map { |arg| arg = get; arg }}"} + "\narg",
+    "assign_inner" => %q{"#{items.map { arg = get }}"} + "\narg",
+    "shadow_both" => "\"\#{items.map { |arg| arg = get; arg }}\"\narg = 1\narg",
+    "after_default" => %q{"#{arg = 1}"} + "\nputs arg if ok",
+    "inner_literal" => %q{"#{arg = "a#{key}"}"} + "\narg",
+    "adjacent" => %q{"#{arg = get}" "v#{arg}"},
+    "indirect" => %q{"#{arg = get}"} + "\np(**{arg:})",
+    "label" => %q{p("#{arg = get}": some)} + "\narg",
+    "nested" => %q{"a#{"b#{arg = 1}"}"} + "\narg",
+    "nested-read" => %q{"a#{"b#{arg = 1}#{arg}"}"},
+    "opassign" => %q{"#{arg += 1}"} + "\narg",
+    "regex" => %q{/#{arg = get}/} + "\narg",
+    "regexp-after" => %q{/#{arg = get}#{arg}/},
+    "symbol" => %q{:"#{arg = get}"} + "\narg",
+    "words" => %q{%W[#{arg = get} item]} + "\narg",
+    "backticks" => %q{`echo #{arg = get}`} + "\narg",
+    "branch" => "if ok\n  \"\#{arg = get}\"\nend\narg",
+    "implicit" => %q{"#{arg = get}"} + "\nbinding",
+    "super" => %q{"#{arg = get}"} + "\nsuper",
+    "pattern" => %q{data => "#{arg = get}"} + "\narg",
+    "in_guard" => "case data\nin \"\#{arg = get}\" if arg\n  true\nend",
+    "assignment_value" => %q{out = "#{arg = get}"} + "\nputs out, arg",
+    "masgn" => %q{"#{arg, b = call}"} + "\nputs arg,b",
+    "embeddedmasgn" => %q{"#{arg = 1, 2}"} + "\np arg",
+    "hash" => %q{"#{arg = { a: b }}"} + "\narg",
+    "rescue" => %q{"#{begin; run; rescue => arg; p arg; end}"},
+    "write-conditional" => "\"\#{arg = get if ok}\"\narg = 1\narg",
+    "shorthand" => %q{"#{arg = get}"} + "\np({arg:})",
+    "heredoc" => "p <<~TEXT\n  hello \#{arg = get}\nTEXT\narg",
+    "heredoc-args" => "p(<<~TEXT, arg)\n  hello \#{arg = get}\nTEXT",
+    "shadow_across" => "\"\#{items.map { |x| x = get; x }}\"\n\"\#{arg = get}\"\narg",
+    "outerread" => "\"\#{get(arg)}\"\narg = get\narg"
+  }
+  sources = {
+    "params-one" => %q{def f(arg: 1); "#{arg = 1}"; p arg;end},
+    "default" => %q{def f(arg = 1); "#{arg = 1}"; p arg;end},
+    "default-other" => %q{def f(arg, y = "#{arg = get}"); p arg;end},
+    "destructure" => %q{def f((arg, b)); "#{arg = 1}"; p arg;end},
+    "param-destruct_block" => %q{rows.each { |(arg, b)| "#{arg = get}"; p arg }},
+    "nested-block" => %q{items.each { |arg| "#{arg = get}#{arg}" }},
+    "multi-def" => %q{def f(arg, b); "#{arg = 1} #{b = 2}"; p arg, b; end},
+    "method_in_literal" => %q{"#{def f(arg); arg = get; arg; end}"}
+  }
+  { "def" => "def f(arg)", "block" => "items.each do |arg|" }.each do |scope, header|
+    bodies.each { |key, body| sources["#{scope}-#{key}"] = "#{header}\n#{body}\nend" }
+  end
+  sources.to_h { |key, source| ["#{key}.rb", "#{source}\n"] }.freeze
+end
