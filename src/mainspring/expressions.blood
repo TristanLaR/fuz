@@ -133,6 +133,8 @@ priv fn list_value(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIss
 // Only 'and', 'or', a modifier or another message can follow a command.
 priv fn after_command(st: ParseState) -> bool { st.command_end > 0 && st.last_end == st.command_end }
 
+priv fn after_statement_write(st: ParseState) -> bool { st.write_end > 0 && st.last_end == st.write_end }
+
 // With adjacent parentheses, not(x) is itself a primary and can
 // receive a subsequent send. With whitespace, not negates the send.
 priv fn low_not(tokens: [Token], i: u64) -> bool {
@@ -155,6 +157,7 @@ priv fn parse_low(tokens: [Token], mut st: ParseState, command: bool) -> Expr fa
     }
     loop {
         let op = tokens[st.pos]
+        if after_statement_write(st) { break }
         if op.kind is .Keyword && (op.text == "and" || op.text == "or") {
             if left is .Void { fail malformed(op.span, "Void value expression.") }
             let lhs = Span { start: tokens[prefix].span.start, end: st.last_end }
@@ -187,8 +190,9 @@ priv fn parse_low(tokens: [Token], mut st: ParseState, command: bool) -> Expr fa
 priv fn parse_match(
     tokens: [Token], mut st: ParseState, command: bool
 ) -> Expr fails { ParseIssue } {
+    st.operand_at = .Some(st.pos)
     let left = parse_assignment(tokens, mut st, command)?
-    if !command || after_command(st) { return left }
+    if !command || after_command(st) || after_statement_write(st) { return left }
     let result = left
     let token = tokens[st.pos]
     if token.kind is .Keyword && token.text == "in" {
@@ -269,12 +273,22 @@ priv fn assignment_tail(tokens: [Token], mut st: ParseState, command: bool,
             fail missing_assignment(tokens, mut st, op, operation)
         }
         let before_rhs = st.assignments.len()
+        let star = tokens[st.pos].span
+        let whole = st.statement_at == .Some(at)
         let value_list = consume(tokens, mut st, "*")
+        if value_list && !whole && !st.version.at_least(3, 3) { fail malformed(star, "unexpected token *") }
         if value_list {
             skip_lines(tokens, mut st)
             if tokens[st.pos].text == "*" { fail invalid_splat_operand(tokens, mut st, "expected an expression after `*`") }
         }
-        let rhs = parse_assignment(tokens, mut st, command && !value_list)?
+        let commandable = command && !value_list && (whole || st.write_at == .Some(at))
+        if commandable { st.write_at = .Some(st.pos) }
+        let rhs = parse_assignment(tokens, mut st, commandable)?
+        if value_list && !whole {
+            st.related_issues.push(malformed(Span { start: star.start, end: st.last_end },
+                "unexpected multiple assignment; multiple assignment is not allowed in this context"))
+        }
+        let complete = value_list || after_command(st) || after_statement_write(st)
         if rhs is .Void { fail malformed(op, "Void value expression.") }
         let rescue = tokens[st.pos].span
         let protected = Span { start: first, end: st.last_end }
@@ -282,10 +296,11 @@ priv fn assignment_tail(tokens: [Token], mut st: ParseState, command: bool,
             skip_lines(tokens, mut st)
             if operand_boundary(tokens[st.pos]) { fail missing_modifier(tokens, mut st, rescue, "rescue") }
             let fallback = tokens[st.pos].span.start
-            let _ = rescue_expression(tokens, mut st, command, true)?
+            let _ = rescue_expression(tokens, mut st, true, complete)?
             st.rescue_modifiers.push(RescueModifier { protected, keyword: rescue,
                 fallback: Span { start: fallback, end: st.last_end } })
         }
+        if complete { st.write_end = st.last_end }
         if dynamic_constant {
             let illegal = if st.version.at_least(3, 3) { Span { start: open.start, end: st.last_end } } else { target }
             fail malformed(illegal, "dynamic constant assignment")
@@ -476,14 +491,15 @@ priv fn parse_unary(
 ) -> Expr fails { ParseIssue } {
     let prefix = st.pos
     let unary = false
-    // Only a logical negation can precede a command.
-    let negation = true
+    // Only a logical negation can precede a command, and the result is an
+    // expression rather than an argument or the value of an assignment.
+    let negation = tokens[prefix].text != "!" || st.operand_at == .Some(prefix)
     loop {
         let text = tokens[st.pos].text
         if text == "+" || text == "-" || text == "!" || text == "~" {
             if signed_number_receiver(tokens, st.pos, st.version) { break }
             unary = true
-            if text != "!" { negation = false }
+            if text != "!" || st.pos != prefix { negation = false }
             advance(tokens, mut st)
             skip_lines(tokens, mut st)
         } else {
@@ -527,6 +543,8 @@ priv fn parse_operand(
     let result: Expr = .Call
     if tokens[at].text is "yield" | "super" && tokens[at].kind is .Keyword {
         parse_yield_super(tokens, mut st, tokens[at].text == "yield", command)?
+        // Without its own arguments the keyword reads like any other name.
+        if !command && st.last_end == tokens[at].span.end { result = .Method }
     } else {
         result = primary(tokens, mut st)?
     }
@@ -535,7 +553,7 @@ priv fn parse_operand(
     let binding: Option<u64> = if result is .Name { resolve_local(st, tokens[at].text) } else { .None }
     // super and yield are calls recorded while reading the primary,
     // before their argument expressions add more call sites.
-    let existing: Option<u64> = if result is .Call && primary_call < call && (tokens[at].text == "super" || tokens[at].text == "yield") {
+    let existing: Option<u64> = if primary_call < call && (tokens[at].text == "super" || tokens[at].text == "yield") {
         Option.Some(primary_call)
     } else { .None }
     let parsed = parse_suffixes(tokens, mut st, mut result, command, primary_span, existing)?
@@ -628,7 +646,7 @@ priv fn parse_suffixes(
     let commanded = existing.is_some() && after_command(st)
     defer { if commanded { st.command_end = st.last_end } }
     // parse_operand resolves bare names after checking for an explicit call.
-    if (result is .Name | .Method) && !assignment_op(tokens[st.pos].text) {
+    if current.is_none() && (result is .Name | .Method) && !assignment_op(tokens[st.pos].text) {
         current = .Some(record_call(mut st, origin, .Bare, primary_span, .None, .None))
     }
     loop {
@@ -641,7 +659,8 @@ priv fn parse_suffixes(
         }
         // Whitespace before :: starts a rooted command argument for
         // a method, but a resolved local or other value is a receiver.
-        let rooted_argument = command && next.text == "::" && next.span.start > st.last_end &&
+        // Where no command can occur the argument is left unconsumed.
+        let rooted_argument = next.text == "::" && next.span.start > st.last_end &&
             (result is .Method | .Constant || (result is .Name &&
                 !known_local(st, tokens[token_lower_bound(tokens, origin)].text)))
         if next.text == "." || next.text == "&." || (next.text == "::" && !rooted_argument) {
@@ -846,6 +865,15 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
                 let next = tokens[next_significant(tokens, st.pos + 1)]
                 fail malformed(next.span, "${unexpected_token(next)}, expecting end-of-input")
             }
+            // An operand of && or a ternary is an argument, where a jump
+            // takes no values. After 'and' or 'or' it is an expression.
+            if st.allow_jump_expr && !top && st.operand_at != .Some(st.pos) {
+                let next = tokens[next_significant(tokens, st.pos + 1)]
+                if can_start_expression(next) && !no_args_follows(next) {
+                    let (span, unexpected) = argument_lookahead(tokens, next_significant(tokens, st.pos + 1))
+                    fail malformed(span, "$unexpected, expecting end-of-input")
+                }
+            }
             let before = st.related_issues.len()
             if current.text == "return" { parse_return(tokens, mut st)? }
             else if current.text == "next" || current.text == "break" { parse_jump_args(tokens, mut st)? }
@@ -900,6 +928,9 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
         "(" => {
             let saved_do = st.suppress_do
             let enclosing = st.enclosure
+            let negated = if previous_code(tokens, st.pos) is .Some(prior) {
+                tokens[prior].text == "not" && tokens[prior].span.end == current.span.start
+            } else { false }
             st.enclosure = .Group
             st.suppress_do = false
             defer {
@@ -946,6 +977,8 @@ priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue 
             } else {
                 let start = st.pos
                 let before = st.calls.len()
+                // The parentheses of not(x) hold an operand, not statements.
+                if !negated { st.statement_at = .Some(start) }
                 inner = parse_expression_value(tokens, mut st, true)?
                 multiple_assignment = tokens[st.pos].text == ","
                 if !finish_target_list(tokens, mut st, start, before, inner)? {
