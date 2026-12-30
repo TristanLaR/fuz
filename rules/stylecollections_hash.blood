@@ -560,125 +560,44 @@ priv fn sc_segment_is_braced_hash(ctx: RuleContext, m: ScModel, seg: (u64, u64))
     sc_match_pair(ctx, m, from, "{", "}") == to - 1
 }
 
-priv fn sc_segment_looks_like_pair(ctx: RuleContext, m: ScModel, seg: (u64, u64)) -> bool {
-    let from = sc_pos_at_or_after(ctx, m, seg.0)
-    let to = sc_pos_at_or_after(ctx, m, seg.1)
-    if from >= to { return false }
-    let first = ctx.syntax.tokens[m.sig[from]]
-    // label: identifier/keyword/string followed directly by ':' with no gap
-    if from + 1 < to && sc_tok_text(ctx, m, from + 1) == ":" {
-        if first.kind is .Identifier | .Keyword | .String {
-            let colon = ctx.syntax.tokens[m.sig[from + 1]]
-            if colon.span.start == first.span.end { return true }
-        }
-    }
-    // A quoted key can use the same rocket syntax as a symbol.
-    if from + 2 < to && (first.kind is .Symbol | .String) && sc_tok_text(ctx, m, from + 1) == "=>" {
-        // In an array pattern the rocket binds a variable instead.
-        for binding in ctx.syntax.pattern_bindings {
-            if binding.start == sc_tok_start(ctx, m, from + 2) { return false }
-        }
-        return true
-    }
-    false
-}
-
 priv fn sc_check_hash_as_last_array_item(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
     let code = "Style/HashAsLastArrayItem"
     if !ctx.enabled(code) { return }
-    let style = ctx.option(code, "EnforcedStyle", "braces")
-    // Index arguments can look exactly like a trailing implicit hash.
-    let indexes: Set<u64> = Set.new()
-    for call in ctx.syntax.calls {
-        if call.kind is .Index { let _ = indexes.insert(call.selector.start) }
-    }
-    let i: u64 = 0
-    while i < m.sig.len() {
-        if sc_tok_text(ctx, m, i) != "[" || indexes.contains(sc_tok_start(ctx, m, i)) { i += 1; continue }
-        let close = sc_match_pair(ctx, m, i, "[", "]")
-        if close == SC_NONE { i += 1; continue }
-        if close <= i + 1 { i += 1; continue }
-        let segs = sc_split_commas(ctx, m, i + 1, close)
-        if segs.is_empty() { i += 1; continue }
-        // Determine each segment's hash kind: 0 other, 1 implicit, 2 explicit.
-        let kinds: Vec<u8> = []
-        for seg in segs {
-            if sc_segment_is_braced_hash(ctx, m, seg) { kinds.push(2) }
-            else {
-                // Skip if this segment is itself an array literal at top level
-                // (e.g. nested array).
-                let from = sc_pos_at_or_after(ctx, m, seg.0)
-                if from < m.sig.len() && sc_tok_text(ctx, m, from) == "[" && sc_match_pair(ctx, m, from, "[", "]") == sc_pos_at_or_after(ctx, m, seg.1) - 1 {
-                    kinds.push(0)
-                } else if sc_segment_looks_like_pair(ctx, m, seg) { kinds.push(1) }
-                else { kinds.push(0) }
-            }
+    let braces = ctx.option(code, "EnforcedStyle", "braces") != "no_braces"
+    // The parser distinguishes literal arrays from index calls and patterns.
+    // A run of trailing pairs and keyword splats denotes one implicit hash.
+    for array in ctx.syntax.collections {
+        if array.hash || array.elements.is_empty() { continue }
+        let parts = array.elements
+        let first = parts.len() - 1
+        let last = parts[first]
+        if braces {
+            let .Some(index) = array.implicit_hash else { continue }
+            first = parts.len() - ctx.syntax.implicit_hashes[index].entries
+            if ctx.text(parts[first]).starts_with("**") { continue }
+        } else if !sc_segment_is_braced_hash(ctx, m, (last.start, last.end)) { continue }
+        // Two adjacent hashes should stay visually distinct.
+        if first > 0 {
+            let prior = parts[first - 1]
+            if sc_segment_is_braced_hash(ctx, m, (prior.start, prior.end)) { continue }
         }
-        // Trailing implicit hash: all remaining segments after some index are implicit pairs.
-        let suffix_start: u64 = SC_NONE
-        let j = segs.len()
-        while j > 0 {
-            j -= 1
-            if kinds[j] == 1 { suffix_start = j } else { break }
-        }
-        // If there is a braced hash as the last item.
-        let last = segs.len() - 1
-        let braces_style = style != "no_braces"
-        // All items are hashes in expected state -> ignore.
-        if braces_style {
-            let all = true
-            for k in kinds { if k != 2 { all = false } }
-            if all { i += 1; continue }
+        let start = parts[first].start
+        let end = last.end
+        if braces {
+            let indent = ctx.source[sc_find_line_start(ctx.source, start)..start]
+            let space = if ctx.source[start..end].contains("\n") && indent.trim().is_empty() { "\n$indent" } else { "" }
+            let edits: Vec<ScEdit> = [sc_edit(start, start, "{$space"), sc_edit(end, end, "$space}")]
+            out.push(sc_make_diag(ctx, code, "Wrap hash in `{` and `}`.", start, end, edits))
         } else {
-            let all = true
-            for k in kinds { if k != 1 { all = false } }
-            if all { i += 1; continue }
-        }
-        // The item before the last one must not be a hash.
-        if last > 0 && (kinds[last - 1] == 1 || kinds[last - 1] == 2) {
-            if kinds[last - 1] == 2 && kinds[last] == 2 { i += 1; continue }
-            // If preceding is an implicit pair part of same trailing hash, that's fine.
-        }
-        if braces_style {
-            if kinds[last] == 1 {
-                // Hash begins at suffix_start; but if the preceding segment is not a pair,
-                // suffix_start is the first pair. If all segments are pairs suffix_start=0.
-                let s = suffix_start
-                if s != SC_NONE {
-                    let hash_start = segs[s].0
-                    let hash_end = segs[last].1
-                    // Skip if hash starts with splat (kwsplat).
-                    let from = sc_pos_at_or_after(ctx, m, hash_start)
-                    if from < m.sig.len() && sc_tok_text(ctx, m, from) == "**" { i += 1; continue }
-                    let indent = ctx.source[sc_find_line_start(ctx.source, hash_start)..hash_start]
-                    let space = if ctx.source[hash_start..hash_end].contains("\n") && indent.trim().is_empty() { "\n$indent" } else { "" }
-                    let ed: Vec<ScEdit> = [sc_edit(hash_start, hash_start, "{$space"),
-                                           sc_edit(hash_end, hash_end, "$space}")]
-                    let msg = "Wrap hash in `{` and `}`."
-                    let d = sc_make_diag(ctx, code, msg, hash_start, hash_end, ed)
-                    out.push(d)
-                }
+            let from = sc_pos_at_or_after(ctx, m, start)
+            let to = sc_pos_at_or_after(ctx, m, end)
+            if from + 1 >= to || sc_tok_text(ctx, m, from + 1) is "}" | "**" { continue }
+            let edits: Vec<ScEdit> = [sc_edit(start, start + 1, ""), sc_edit(end - 1, end, "")]
+            if to >= 2 && sc_tok_text(ctx, m, to - 2) == "," && sc_tok_text(ctx, m, to) == "," {
+                edits.push(sc_edit(sc_tok_start(ctx, m, to), sc_tok_end(ctx, m, to), ""))
             }
-        } else {
-            if kinds[last] == 2 {
-                let hash_start = segs[last].0
-                let hash_end = segs[last].1
-                let from = sc_pos_at_or_after(ctx, m, hash_start)
-                let to = sc_pos_at_or_after(ctx, m, hash_end)
-                if from + 1 < to && sc_tok_text(ctx, m, from) == "{" && sc_tok_text(ctx, m, from + 1) == "}" {
-                    i += 1; continue
-                }
-                let ed: Vec<ScEdit> = [sc_edit(hash_start, hash_start + 1, ""),
-                                       sc_edit(hash_end - 1, hash_end, "")]
-                if to >= 2 && sc_tok_text(ctx, m, to - 2) == "," && sc_tok_text(ctx, m, to) == "," {
-                    ed.push(sc_edit(sc_tok_start(ctx, m, to), sc_tok_end(ctx, m, to), ""))
-                }
-                let msg = "Omit the braces around the hash."
-                let d = sc_make_diag(ctx, code, msg, hash_start, hash_end, ed)
-                out.push(d)
-            }
+            out.push(sc_make_diag(ctx, code, "Omit the braces around the hash.", start, end, edits))
         }
-        i += 1
     }
 }
 
@@ -803,6 +722,20 @@ priv fn sc_each_param_used(ctx: RuleContext, m: ScModel, b: ScBlock, start: u64,
     sc_body_uses_ident(ctx, m, b.body_from, b.body_to, name)
 }
 
+// Rewriting an iterator can change its behavior if the hash is updated
+// while it is being traversed. Only actual setter calls count as writes.
+priv fn sc_each_mutates_hash(ctx: RuleContext, recv: sweep.mainspring.Span, body: sweep.mainspring.Span) -> bool {
+    let first = ctx.syntax.selector_at_or_after(body.start)
+    for i in first..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if call.selector.start >= body.end { break }
+        if call.index_write().is_none() && ctx.selector(call) != "[]=" { continue }
+        let .Some(receiver) = call.receiver else { continue }
+        if ctx.text(receiver) == ctx.text(sc_base_receiver(ctx, recv)) { return true }
+    }
+    false
+}
+
 priv fn sc_check_hash_each_methods(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
     let code = "Style/HashEachMethods"
     if !ctx.enabled(code) { return }
@@ -831,6 +764,7 @@ priv fn sc_check_hash_each_methods(ctx: RuleContext, m: ScModel, mut out: Vec<Di
                 }
             }
         }
+        if call.block is .Some(body) && sc_each_mutates_hash(ctx, recv, body) { continue }
         if is_kv {
             if call.block is .None && (call.arguments.len() != 1 ||
                 sc_block_pass_name(ctx, call.arguments[0]).is_empty()) { continue }
@@ -845,10 +779,6 @@ priv fn sc_check_hash_each_methods(ctx: RuleContext, m: ScModel, mut out: Vec<Di
                 if item == recv_text || item == recv_chain { allowed_hit = true }
             }
             if allowed_hit { continue }
-            if call.block is .Some(body) {
-                let body_text = ctx.source[body.start..body.end]
-                if body_text.contains("$recv_text[") && body_text.contains("] =") { continue }
-            }
             let prefer = if kv_method == "keys" { "each_key" } else { "each_value" }
             let range_start = inner.selector.start
             let range_end = call.selector.end
