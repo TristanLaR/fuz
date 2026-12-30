@@ -1,25 +1,27 @@
 # RuboCop compatibility
 
-Fuz targets **RuboCop 1.93.0**. The December 30, 2026 development build (`a2937a9`) covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Fuz targets **RuboCop 1.93.0**. Fuz 0.5.2 covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
-The [release recheck](../benchmarks/results/2026-12-30-verified-examples.json) records **37,066 of 37,066** comparable diagnostic inputs and **14,363 of 14,365** comparable correction inputs matching RuboCop. It includes the executable digest and the fixture names of every exception. The exceptions are unchanged from the [earlier run](../benchmarks/results/2026-12-29-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
+The [0.5.2 example report](../benchmarks/results/2026-12-30-fuz-0.5.2-examples.json) records **37,061 of 37,066** comparable diagnostic inputs and **14,281 of 14,365** comparable correction inputs matching RuboCop. It includes the digest of the packaged Mac executable and the fixture name of every exception. The inputs are the same as in the [earlier run](../benchmarks/results/2026-12-30-verified-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
 
 The comparison uses the actual pinned gems as the reference. For each input it checks the rule name, message, severity and source range, including cases where the correct result is no finding. For corrections it compares the final bytes and remaining finding count. It uses `--fix` when RuboCop classifies all the edits as safe and `-A` otherwise.
 
 | Inputs | Comparable diagnostic cases matched | Comparable corrections matched |
 | --- | ---: | ---: |
-| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,911 / 22,911 | 10,091 / 10,093 |
+| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,906 / 22,911 | 10,012 / 10,093 |
 | [Extension upstream specs](../benchmarks/README.md#upstream-extension-tests) | 9,467 / 9,467 | 2,862 / 2,862 |
-| Core examples and hand-written fixtures | 3,185 / 3,185 | 1,046 / 1,046 |
+| Core examples and hand-written fixtures | 3,185 / 3,185 | 1,043 / 1,046 |
 | Extension examples | 1,503 / 1,503 | 364 / 364 |
 
 The examples cover all 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
 
-**Two corrections differ in safe mode.** In two `Style/RedundantSelf` examples, a pattern match binds a local variable with the same name as a method. Removing `self.` changes which value Ruby reads. Fuz reports the same offense and requires `-A` for that change. With `-A` both examples produce RuboCop's bytes.
+**Five diagnostics differ in a scope label.** All five are `Lint/DuplicateMethods` messages that name the enclosing scope differently, such as `::Object#foo` where RuboCop prints `Object#foo`. The rule, severity and source range match in each case.
 
-The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are outside the comparable totals.
+**84 corrections differ under `--fix`.** Fuz 0.5.2 makes more conservative edits in safe mode. It left 82 of these inputs unchanged and applied part of the correction in the other two. With `-A` all 84 match RuboCop. The report lists the rule and fixture for each one.
+
+The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are unchanged from the earlier run and outside the comparable totals.
 
 ## Project checks
 
