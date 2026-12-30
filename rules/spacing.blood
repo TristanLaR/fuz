@@ -28,9 +28,10 @@ priv fn spacing_source_end(ctx: RuleContext) -> u64 {
 }
 
 priv fn spacing_lines(ctx: RuleContext, n: u64) -> SpacingLines {
-    let starts: Vec<u64> = []
-    let ends: Vec<u64> = []
-    let raw_ends: Vec<u64> = []
+    let capacity = ctx.syntax.index.line_starts.len()
+    let starts = Vec.with_capacity<u64>(capacity)
+    let ends = Vec.with_capacity<u64>(capacity)
+    let raw_ends = Vec.with_capacity<u64>(capacity)
     // Layout omits the empty line after a final LF. The caller can also
     // stop at __END__, even though syntax positions include the data.
     let offsets = ctx.syntax.index.line_starts
@@ -75,11 +76,11 @@ priv fn spacing_utf8_width(first: u8) -> u64 {
 }
 
 priv fn spacing_char_count(source: str, start: u64, end: u64) -> u64 {
-    let count: u64 = 0
+    let bytes: [u8] = source
     let i = start
+    let count: u64 = 0
     while i < end {
-        let w = spacing_utf8_width(source.byte(i))
-        i = std.num.min(i + w, end)
+        i += spacing_utf8_width(bytes[i])
         count += 1
     }
     count
@@ -173,6 +174,9 @@ priv struct SpacingTokenIndex {
 priv fn spacing_token_index(ctx: RuleContext, need_lex: bool, need_code: bool) -> SpacingTokenIndex {
     let index = SpacingTokenIndex {}
     if !need_lex && !need_code { return index }
+    let count = ctx.syntax.index.significant.len()
+    if need_lex { index.lex.reserve(count + ctx.syntax.comments.len()) }
+    if need_code { index.code.reserve(count) }
     for i in 0..ctx.syntax.tokens.len() {
         let kind = ctx.syntax.tokens[i].kind
         if kind is .Whitespace | .Newline | .Data | .Other | .Eof { continue }
@@ -1067,18 +1071,31 @@ priv fn spacing_profile_kind(ctx: RuleContext, idx: u64) -> str {
     }
 }
 
-priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
+@derive(Copy, Eq, Hash)
+priv struct SpacingColumnKey {
+    group: u64
+    column: u64
+}
+
+@derive(Eq, Hash)
+priv struct SpacingTypeKey {
+    column: u64
+    kind: str
+}
+
+priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>, candidates: Set<u64>,
                          mut varied: Set<u64>, mut repeated: Set<u64>, mut nearest: Set<u64>) {
-    let rows: Vec<Vec<SpacingCell>> = []
+    let rows = Vec.with_capacity<u64>(lines.starts.len() + 1)
+    let cells = Vec.with_capacity<SpacingCell>(toks.len())
     let columns: Vec<SpacingColumn> = []
     let typed: Vec<SpacingTypedColumn> = []
-    let by_column: Map<str, u64> = Map.new()
-    let by_type: Map<str, u64> = Map.new()
+    let by_column: Map<SpacingColumnKey, u64> = Map.new()
+    let by_type: Map<SpacingTypeKey, u64> = Map.new()
     let stack: Vec<u64> = []
     let neighbors: Map<u64, u64> = Map.new()
     let i: u64 = 0
     for line in 0..lines.starts.len() {
-        rows.push([])
+        rows.push(cells.len())
         let boundary = lines.boundaries.contains(line)
         if boundary { stack = [] }
         let .Some(indent) = spacing_line_indent_col(ctx, lines, line) else {
@@ -1106,13 +1123,16 @@ priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
             let prev = spacing_tok_end(ctx, toks[i - 2])
             if prev < lines.starts[line] || prev > start { continue }
             let gap = start - prev
+            // Every cell can establish variation in a row. Only columns
+            // with an actual spacing candidate need a profile of their own.
+            cells.push(SpacingCell { column: col, gap })
+            if !candidates.contains(col) { continue }
             if neighbors.get_cloned(col) is .Some(other) && spacing_spaces_left_bound(ctx, other) + gap != other {
                 let _ = nearest.insert(start)
                 if !boundary { let _ = nearest.insert(other) }
             }
             neighbors.insert(col, start)
-            rows[line].push(SpacingCell { column: col, gap })
-            let key = "$group:$col"
+            let key = SpacingColumnKey { group, column: col }
             let c = by_column.get_cloned(key) ?? columns.len()
             if c == columns.len() {
                 by_column.insert(key, c)
@@ -1124,8 +1144,7 @@ priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
                 if columns[c].positive != 0 && columns[c].positive != gap { columns[c].mixed_positive = true }
                 columns[c].positive = gap
             }
-            let kind = spacing_profile_kind(ctx, idx)
-            let slot = "$c:$kind"
+            let slot = SpacingTypeKey { column: c, kind: spacing_profile_kind(ctx, idx) }
             let t = by_type.get_cloned(slot) ?? typed.len()
             if t == typed.len() {
                 by_type.insert(slot, t)
@@ -1137,6 +1156,7 @@ priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
         }
         if boundary { stack = []; neighbors = Map.new() }
     }
+    rows.push(cells.len())
     for profile in typed {
         if profile.positions.is_empty() { continue }
         let column = columns[profile.column]
@@ -1146,8 +1166,9 @@ priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
             let seen: Map<u64, u64> = Map.new()
             for line in profile.rows {
                 // Bound work on unusually wide generated lines.
-                for j in 0..std.num.min(rows[line].len(), 256) {
-                    let cell = rows[line][j]
+                let end = std.num.min(rows[line + 1], rows[line] + 256)
+                for j in rows[line]..end {
+                    let cell = cells[j]
                     if seen.get_cloned(cell.column) is .Some(other) && other != cell.gap {
                         mixed = true
                         break
@@ -1235,23 +1256,30 @@ priv fn spacing_check_extra_spacing(ctx: RuleContext, lines: SpacingLines, toks:
     let varied: Set<u64> = Set.new()
     let repeated: Set<u64> = Set.new()
     let nearest: Set<u64> = Set.new()
-    let needs_profile = for j in 1..toks.len() {
-        let prev = spacing_tok_end(ctx, toks[j - 1])
-        let start = spacing_tok_start(ctx, toks[j])
-        if start > prev + 1 && !ignored.contains(prev)
-            && spacing_tok_line(lines, ctx, toks[j]) == spacing_line_index(lines, prev)
-            && !spacing_tok_is_comment(ctx, toks[j])
-            && !spacing_tok_assignment_or_comparison(spacing_tok_text(ctx, toks[j])) {
-            break true
+    let candidates: Set<u64> = Set.new()
+    if allow_alignment {
+        // Advance within a line once, even if many gaps need a column.
+        let cursor: u64 = 0
+        let col: u64 = 0
+        for j in 1..toks.len() {
+            let prev = spacing_tok_end(ctx, toks[j - 1])
+            let start = spacing_tok_start(ctx, toks[j])
+            if start <= prev + 1 || ignored.contains(prev) || spacing_tok_is_comment(ctx, toks[j]) { continue }
+            let line = spacing_tok_line(lines, ctx, toks[j])
+            if prev < lines.starts[line] || spacing_tok_assignment_or_comparison(spacing_tok_text(ctx, toks[j])) { continue }
+            if cursor < lines.starts[line] { cursor = lines.starts[line]; col = 0 }
+            col += spacing_char_count(ctx.source, cursor, start)
+            cursor = start
+            let _ = candidates.insert(col)
         }
-    } else { false }
-    if allow_alignment && needs_profile {
-        spacing_profile(ctx, lines, toks, mut varied, mut repeated, mut nearest)
+    }
+    if !candidates.is_empty() {
+        spacing_profile(ctx, lines, toks, candidates, mut varied, mut repeated, mut nearest)
     }
     // An interpolation opener is a token with no preceding gap, even
     // though the outer lexer represents its entire string as one token.
     let interpolation_columns: Set<str> = Set.new()
-    if allow_alignment && needs_profile {
+    if !candidates.is_empty() {
         for span in ctx.syntax.interpolations {
             if span.start < 2 || ctx.source.byte(span.start - 2) != '#' { continue }
             let line = spacing_line_index(lines, span.start - 2)
@@ -1683,9 +1711,12 @@ priv fn spacing_check_line_length(ctx: RuleContext, lines: SpacingLines, toks: V
         }
         let ls = lines.starts[line_idx]
         let le = lines.ends[line_idx]
-        let line = source[ls..le].clone()
-        let char_len = spacing_char_count(source, ls, le)
+        let line = source[ls..le]
         let indent_diff = spacing_indentation_difference(line, tab_width)
+        // A UTF-8 character uses at least one byte. Only the remaining
+        // rows can exceed the configured character limit.
+        if indent_diff <= max && le - ls <= max - indent_diff { line_idx += 1; continue }
+        let char_len = spacing_char_count(source, ls, le)
         let length = char_len + indent_diff
         if length > max {
             let skip = spacing_allowed_pattern_match(line, patterns)
