@@ -2,17 +2,12 @@
 
 # Source benchmarks/duplicate_hash_key/_env.sh with HERE set to its directory.
 # FUZ_BIN=/absolute/path/fuz bundle exec ruby benchmarks/compatibility/encoding_matrix.rb > report.json
+# --guard exits 0 when every remaining mismatch is listed in KNOWN. The report still includes them.
 require "json"
 require "open3"
 require "tmpdir"
-require "rubocop"
-
-abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 
 module EncodingMatrix
-  FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop", "--no-cache"].freeze
-  REFERENCE = [RbConfig.ruby, Gem.bin_path("rubocop", "rubocop", "1.93.0"),
-               "--no-server", "--no-parallel", "--cache", "false"].freeze
   COPS = "Lint/Syntax,Layout/SpaceAfterComma,Layout/TrailingWhitespace,Layout/TrailingEmptyLines"
   BOM = "\uFEFF"
   TEXT = "p ['café東京🦊e\u0301',2]  \n"
@@ -37,6 +32,26 @@ module EncodingMatrix
     data_crlf: "p [1,2]\r\n__END__\r\nraw  \r\n\r\n",
     data_binary: LINE + "__END__\n\xFF\x00  \n"
   }.transform_values(&:b).freeze
+  WRITES = %w[-a -A].freeze
+  # Exact values of every differing field, by case.
+  KNOWN = {
+    # RuboCop raises and omits the file. Fuz reports it as incomplete.
+    incompatible: {
+      modes: ["check", *WRITES], ref: { complete: true, files: [] },
+      fuz: { complete: false, files: [["sample.rb", [{
+        "severity" => "error", "message" => "Unsupported Ruby source encoding: UTF-16LE.",
+        "cop_name" => "EncodingError", "corrected" => false, "correctable" => false,
+        "location" => { "start_line" => 1, "start_column" => 1, "last_line" => 1, "last_column" => 1,
+                        "length" => 0, "line" => 1, "column" => 1 }
+      }]]] }
+    },
+    # RuboCop writes UTF-8 despite the declaration. Fuz keeps the declared encoding.
+    latin1: { modes: WRITES, ref: { hex: "# coding: ISO-8859-1\np ['caf\u00E9', 2]\n".unpack1("H*") },
+              fuz: { hex: "# coding: ISO-8859-1\np ['caf\xE9', 2]\n".unpack1("H*") } },
+    # RuboCop rewrites line endings after __END__. Fuz keeps those bytes.
+    data_crlf: { modes: WRITES, ref: { hex: "p [1, 2]\n__END__\nraw  \n\n".unpack1("H*") },
+                 fuz: { hex: "p [1, 2]\n__END__\r\nraw  \r\n\r\n".unpack1("H*") } }
+  }.freeze
 
   module_function
 
@@ -65,6 +80,7 @@ module EncodingMatrix
     fuz, actual = run(FUZ, source, flag)
     differences = (ref.keys | fuz.keys).reject { |key| key == :stderr || ref[key] == fuz[key] }
     risks = []
+    risks << :process_failure if [fuz, ref].any? { |r| r[:signal] || ![0, 1, 2].include?(r[:exit]) }
     risks << :false_clean if fuz[:exit] == 0 && ref[:exit] != 0
     risks << :unreported if !fuz[:files] || fuz[:files].size != 1
     if actual != source
@@ -77,16 +93,46 @@ module EncodingMatrix
     end
     { name:, mode: flag || "check", differences:, risks:, input_hex: source.unpack1("H*"), ref:, fuz: }
   end
-end
 
-ENV.delete("RUBOCOP_OPTS")
-rows = Dir.mktmpdir("fuz-encoding-") do |dir|
-  Dir.chdir(dir) do
-    # RuboCop 1.93.0 has no --isolated. Give both tools the same standalone config.
-    File.write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
-    EncodingMatrix::CASES.keys.product([nil, "-a", "-A"]).map { |name, flag| EncodingMatrix.compare(name, flag) }
+  def known?(row)
+    known = KNOWN[row[:name]]
+    return false unless known && row[:risks].empty? && known[:modes].include?(row[:mode])
+
+    code = row[:name] == :incompatible ? 2 : 0
+    %i[ref fuz].all? do |tool|
+      row[tool][:signal].nil? && row[tool][:exit] == code && row[tool].slice(*row[:differences]) == known[tool]
+    end
+  end
+
+  def guard(failures)
+    known, unexpected = failures.partition { |row| known?(row) }
+    warn JSON.generate(guard: { known: known.size, unexpected: unexpected.map { |row| row.slice(:name, :mode, :differences, :risks) } })
+    unexpected.empty?
   end
 end
-failures = rows.reject { |row| row[:differences].empty? && row[:risks].empty? }
-puts JSON.generate(total: rows.size, failures: failures.size, cops: EncodingMatrix::COPS, rows:)
-exit(failures.empty? ? 0 : 1)
+
+if $PROGRAM_NAME == __FILE__
+  guard = ARGV.delete("--guard")
+  abort "Usage: encoding_matrix.rb [--guard]" unless ARGV.empty?
+
+  require "rubocop"
+  abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
+
+  module EncodingMatrix
+    FUZ = [File.realpath(ENV.fetch("FUZ_BIN")), "rubocop", "--no-cache"].freeze
+    REFERENCE = [RbConfig.ruby, Gem.bin_path("rubocop", "rubocop", "1.93.0"),
+                 "--no-server", "--no-parallel", "--cache", "false"].freeze
+  end
+
+  ENV.delete("RUBOCOP_OPTS")
+  rows = Dir.mktmpdir("fuz-encoding-") do |dir|
+    Dir.chdir(dir) do
+      # RuboCop 1.93.0 has no --isolated. Give both tools the same standalone config.
+      File.write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
+      EncodingMatrix::CASES.keys.product([nil, "-a", "-A"]).map { |name, flag| EncodingMatrix.compare(name, flag) }
+    end
+  end
+  failures = rows.reject { |row| row[:differences].empty? && row[:risks].empty? }
+  puts JSON.generate(total: rows.size, failures: failures.size, cops: EncodingMatrix::COPS, rows:)
+  exit(guard ? EncodingMatrix.guard(failures) : failures.empty?)
+end

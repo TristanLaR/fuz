@@ -93,7 +93,7 @@ module ParserHarness
     end
   end
 
-  def run(suites, versions: ["3.4"], individual: false)
+  def run(suites, versions: ["3.4"], individual: false, guard: nil)
     sources = {}
     suites.each do |suite|
       JSON.parse(File.read(File.join(__dir__, "#{suite}_cases.json"))).each do |name, source|
@@ -123,6 +123,9 @@ module ParserHarness
                 mismatch_names: mismatches.map { |r| "#{r[:version]}/#{r[:name]}" } }
     warn summary.except(:mismatch_names).to_json
     puts JSON.pretty_generate(summary:, batches:, rows:)
-    exit 1 if failed.any? || summary[:failed_batches].positive?
+    # An optional version guard may recognize precise diagnostic differences.
+    # A failed process or batch always fails the run, including successful retries.
+    accepted = guard ? guard.call(failed) : failed.empty?
+    exit 1 unless accepted && summary[:failed_batches].zero?
   end
 end

@@ -129,6 +129,8 @@ export FUZ_BIN="$PWD/fuz"
 ruby tests/cli.rb
 ruby tests/cache.rb
 ruby tests/safe_fixes.rb
+ruby tests/parser_stress.rb
+ruby tests/file_writes.rb
 ruby tests/multibyte.rb
 ruby benchmarks/compatibility/encoding_tables.rb --check
 ruby benchmarks/compatibility/multibyte_tables.rb --check
@@ -154,9 +156,16 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   bundle exec ruby benchmarks/compatibility/edit_matrix.rb
   bundle exec ruby benchmarks/compatibility/assignment_matrix.rb
   bundle exec ruby benchmarks/compatibility/mutation_matrix.rb
-  bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended
+  bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended --guard
+  bundle exec ruby benchmarks/compatibility/encoding_matrix.rb --guard
+  bundle exec ruby benchmarks/compatibility/rule_changes.rb
 )
 ```
+
+The two `--guard` checks keep known differences in the report and fail
+on new ones, including changed diagnostic locations or output bytes.
+Omit the flag to require exact agreement. The rule-change test varies
+the configuration between runs and compares both cached and fresh results.
 
 ## Release timings
 

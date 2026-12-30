@@ -36,6 +36,8 @@ ruby tests/mcp_changed.rb
 ruby tests/multibyte.rb
 ruby tests/cache.rb
 ruby tests/safe_fixes.rb
+ruby tests/parser_stress.rb
+ruby tests/file_writes.rb
 ruby benchmarks/compatibility/full_bench_test.rb
 ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/resource_report_test.rb
@@ -44,7 +46,13 @@ ruby benchmarks/compatibility/repository_report_test.rb
 ruby benchmarks/compatibility/cache_population_test.rb
 ruby benchmarks/compatibility/instruction_scaling_test.rb
 ruby benchmarks/compatibility/mixed_project_test.rb
+ruby benchmarks/compatibility/verify_examples_test.rb
+ruby benchmarks/compatibility/version_encoding_matrix_test.rb
 ```
+
+CI runs the Blood suite, standalone checks, offline gem installation and
+CLI tests on macOS and Linux. The Linux job also compares edited Ruby
+and configuration changes with the pinned reference. It never releases files.
 
 ## Source layout
 
@@ -117,6 +125,19 @@ fall back to a Ruby parser or RuboCop at runtime. Unknown extensions,
 unsupported syntax and dynamic configuration that Fuz cannot resolve must
 produce explicit errors. The development-only comparison tools live under
 [benchmarks](../benchmarks/).
+
+## Recovering interrupted writes
+
+The [file writer](../src/cli/source_writes.blood) stages a private copy of
+each original beside the file, locks and rechecks it before writing, and
+restores earlier files if a subsequent write fails. New configs and TODOs
+use exclusive creation. If another process saves a different version,
+Fuz reports the conflict and leaves any needed recovery copy in place.
+
+A power loss or forced kill can bypass rollback. Check your working tree
+and look for hidden sibling files containing `.blood-tmp-` in their names.
+Compare those with the working copies and your VCS before restoring
+anything. Avoid running another formatter on the same files concurrently.
 
 ## Benchmarks
 

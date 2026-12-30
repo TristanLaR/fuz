@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Blood needs Clang 16+ and, for release builds on Linux, the matching
+          # LLD. The Ubuntu image has both, with a new enough glibc to run Fuz.
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            clang: /usr/lib/llvm-18/bin/clang
+            blood_sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - platform: macos-arm64
+            runner: macos-15
+            clang: /usr/bin/clang
+            blood_sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+    env:
+      BLOOD_CC: ${{ matrix.clang }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
+        with:
+          ruby-version: "3.4.13"
+
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: "0.0.19"
+          PLATFORM: ${{ matrix.platform }}
+          SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --output "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$PLATFORM.tar.gz"
+          printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          "$RUNNER_TEMP/blood/blood" --version
+          "$BLOOD_CC" --version
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      # Let Blood find the LLD that matches Clang.
+      - name: Add LLVM to PATH
+        if: runner.os == 'Linux'
+        run: |
+          "$(dirname "$BLOOD_CC")/ld.lld" --version
+          dirname "$BLOOD_CC" >> "$GITHUB_PATH"
+
+      # The build repeats the type check on macOS. Lint does not vary by platform.
+      - name: Check and lint
+        if: runner.os == 'Linux'
+        run: |
+          blood check
+          blood lint
+
+      - name: Blood tests
+        run: blood test
+
+      - name: Release build
+        run: blood build --release -o fuz
+
+      - name: Supported glibc
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -p fuz | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+          echo "Newest required symbol version: $newest (documented minimum: GLIBC_2.36)"
+          printf '%s\n' "$newest" GLIBC_2.36 | sort -VC
+
+      # mcp_changed.rb loads cli.rb, which loads the other command-line suites.
+      - name: Command-line tests
+        run: |
+          ruby tests/mcp_changed.rb
+          ruby tests/multibyte.rb
+          ruby tests/cache.rb
+          ruby tests/safe_fixes.rb
+          ruby tests/parser_stress.rb
+          ruby tests/file_writes.rb
+
+      # Packaging runs standalone.rb on the extracted archive and verifies the
+      # signature on macOS. The packages are discarded with the runner.
+      - name: Package and install offline
+        run: |
+          ruby script/package_alpha.rb "$RUNNER_TEMP/packages"
+          ruby tests/alpha_install.rb "$RUNNER_TEMP"/packages/fuz-*.gem
+          ruby tests/gem_launcher.rb
+
+      - name: Benchmark tool tests
+        if: runner.os == 'Linux'
+        run: |
+          for name in full_bench full_report resource_report repository_sources \
+                      repository_report cache_population instruction_scaling mixed_project \
+                      verify_examples version_encoding_matrix; do
+            ruby "benchmarks/compatibility/${name}_test.rb"
+          done
+
+      - name: Compare parser and configuration changes with RuboCop 1.93.0
+        if: runner.os == 'Linux'
+        env:
+          BUNDLE_GEMFILE: ${{ github.workspace }}/benchmarks/Gemfile
+          BUNDLE_PATH: ${{ runner.temp }}/reference-gems
+          BUNDLE_FROZEN: "true"
+          BUNDLE_WITHOUT: historical
+          FUZ_BIN: ${{ github.workspace }}/fuz
+        run: |
+          bundle install --retry 2
+          for suite in mutation_matrix syntax_matrix edit_matrix; do
+            bundle exec ruby "benchmarks/compatibility/$suite.rb" > "$RUNNER_TEMP/$suite.json"
+          done
+          bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended --guard > "$RUNNER_TEMP/versions.json"
+          bundle exec ruby benchmarks/compatibility/encoding_matrix.rb --guard > "$RUNNER_TEMP/encodings.json"
+          STEPS=10 bundle exec ruby benchmarks/compatibility/rule_changes.rb

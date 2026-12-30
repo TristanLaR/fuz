@@ -97,7 +97,7 @@ Dir.mktmpdir("fuz-launchers-") do |tmp|
     bin = File.join(home, "bin")
     cmd = File.join(bin, "fuz")
     env = ENV.keys.grep(/\ABUNDLE_/).to_h { |key| [key, nil] }.merge(
-      "HOME" => tmp, "GEM_HOME" => home, "GEM_PATH" => home, "GEMRC" => File::NULL,
+      "HOME" => tmp, "XDG_DATA_HOME" => nil, "GEM_HOME" => home, "GEM_PATH" => home, "GEMRC" => File::NULL,
       "PATH" => [bin, ENV.fetch("PATH")].join(File::PATH_SEPARATOR),
       "BUNDLE_IGNORE_CONFIG" => "1", "BUNDLE_DISABLE_VERSION_CHECK" => "true", "RUBYOPT" => nil
     )
