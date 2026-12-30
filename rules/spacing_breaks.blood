@@ -156,6 +156,29 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         }
         out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
     }
+    // The exceptions in a rescue clause form an array without brackets.
+    for header in ctx.syntax.rescue_headers {
+        let items = header.exceptions
+        if items.len() < 2 { continue }
+        let start = items[0].start
+        let line = spacing_line_index(lines, start)
+        let .Some(row) = rows.get_cloned(line) else { continue }
+        if excluded.contains(line) || nested.contains(start) || items[items.len() - 1].end > lines.ends[line] { continue }
+        if out[row].edit.is_some() {
+            let .Some(owner) = owners.get_cloned(line) else { continue }
+            if owner < start { continue }
+        }
+        let limit = spacing_byte_at_char(ctx.source, lines.starts[line], lines.ends[line], max)
+        // A newline right after `rescue` ends the list, so the first
+        // exception always stays beside the keyword.
+        let at = items[1].start
+        for item in items {
+            if item.start > limit { break }
+            if item.start > at { at = item.start }
+        }
+        owners.insert(line, start)
+        out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
+    }
     let interpolations: Map<u64, u64> = Map.new()
     for span in ctx.syntax.interpolations {
         if span.start >= 2 { interpolations.insert(span.start - 2, span.end + 1) }
@@ -256,6 +279,9 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         let inner_blocks: Map<u64, u64> = Map.new()
         spacing_choose_breaks(inner, local, inner_index.code, if max > col { max - col } else { 0 }, 0, mut candidates, mut inner_blocks)
         if candidates[0].edit is .Some(edit) && edit.start == edit.end && edit.replacement == "\n" {
+            // Blocks and semicolons can break inside any parent expression.
+            if nested.contains(span.start) && inner_blocks.get_cloned(0).is_none()
+                && (edit.start == 0 || inner.source.byte(edit.start - 1) != ';') { continue }
             let order = spacing_break_order(span.start, modifiers.get_cloned(line) ?? 0, ctx.source.len())
             if inner_blocks.get_cloned(0).is_some() {
                 blocks.insert(line, order)
@@ -420,8 +446,34 @@ priv fn spacing_split_strings(ctx: RuleContext, lines: SpacingLines, max: u64, r
     }
 }
 
-// A multiline parent with siblings sharing a row still has its own break
-// opportunities. Do not split its children again on a later correction pass.
+// Remember where the earliest multiline parent on a line starts. Such a
+// parent covers the rest of its first line.
+priv fn spacing_open_parent(lines: SpacingLines, start: u64, end: u64, mut opened: Map<u64, u64>) {
+    let line = spacing_line_index(lines, start)
+    if end <= lines.ends[line] { return }
+    if opened.get_cloned(line) is .Some(prior) && prior <= start { return }
+    opened.insert(line, start)
+}
+
+// Record siblings that span lines, noting whether any two share a row.
+priv fn spacing_sibling_rows(lines: SpacingLines, items: [sweep.mainspring.Span],
+                             mut ranges: Map<u64, u64>, mut crowded: Set<u64>) {
+    if items.len() < 2 { return }
+    let first = items[0].start
+    let last = items[items.len() - 1].end
+    if spacing_line_index(lines, first) == spacing_line_index(lines, last) { return }
+    ranges.insert(first, last)
+    for j in 1..items.len() {
+        if spacing_line_index(lines, items[j - 1].end) == spacing_line_index(lines, items[j].start) {
+            let _ = crowded.insert(first)
+            return
+        }
+    }
+}
+
+// Two kinds of parent keep their children intact. One starts on the same
+// line and continues past it. The other spans lines with siblings sharing a
+// row, so it still has its own break opportunities on a later correction pass.
 priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
                               arrays: Vec<u8>, hashes: Vec<u8>) -> Set<u64> {
     let blocked: Set<u64> = Set.new()
@@ -430,10 +482,14 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
     let collections: Set<u64> = Set.new()
     let crowded: Set<u64> = Set.new()
     let ranges: Map<u64, u64> = Map.new()
+    let opened: Map<u64, u64> = Map.new()
+    let lists: Map<u64, u64> = Map.new()
     // An indexed write is a send whose index and value are siblings.
     // A multiline value starting beside its index still has a pending break.
     for site in ctx.syntax.assignments {
+        if site.value_list { lists.insert(site.value.start, site.value.end) }
         if site.multiple || ctx.text(site.operator) != "=" || !ctx.text(site.target).ends_with("]") { continue }
+        spacing_open_parent(lines, site.target.start, site.value.end, mut opened)
         let line = spacing_line_index(lines, site.target.end)
         if site.value.start >= lines.ends[line] || site.value.end <= lines.ends[line] { continue }
         ranges.insert(site.value.start, site.value.end)
@@ -441,19 +497,33 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
     }
     for call in ctx.syntax.calls {
         if call.arguments.len() < 2 { continue }
-        let first = call.arguments[0].start
-        let last = call.arguments[call.arguments.len() - 1].end
-        if spacing_line_index(lines, first) == spacing_line_index(lines, last) { continue }
-        ranges.insert(first, last)
-        for j in 1..call.arguments.len() {
-            if spacing_line_index(lines, call.arguments[j - 1].end) == spacing_line_index(lines, call.arguments[j].start) {
-                let _ = crowded.insert(first)
-                break
-            }
-        }
+        // Ruby super and yield are not calls, so they never hold back a child.
+        if call.receiver.is_none() && (ctx.selector(call) == "super" || ctx.selector(call) == "yield") { continue }
+        spacing_open_parent(lines, call.span.start, call.span.end, mut opened)
+        spacing_sibling_rows(lines, call.arguments, mut ranges, mut crowded)
+    }
+    for header in ctx.syntax.rescue_headers {
+        let items = header.exceptions
+        if items.len() < 2 { continue }
+        spacing_open_parent(lines, items[0].start, items[items.len() - 1].end, mut opened)
+        spacing_sibling_rows(lines, header.exceptions, mut ranges, mut crowded)
     }
     for i in 0..toks.len() {
         let text = spacing_tok_text(ctx, toks[i])
+        let start = spacing_tok_start(ctx, toks[i])
+        // A value list such as x = a, b is an array without brackets.
+        if i > 0 && lists.get_cloned(start) is .Some(end) && end > lines.ends[spacing_line_index(lines, start)] {
+            let close = i
+            while close < toks.len() && spacing_tok_start(ctx, toks[close]) < end { close += 1 }
+            let items: Vec<sweep.mainspring.Span> = []
+            for arg in spacing_param_args(ctx, toks, i - 1, close) {
+                items.push(sweep.mainspring.Span { start: spacing_arg_start(ctx, toks, arg), end: spacing_arg_end(ctx, toks, arg) })
+            }
+            if items.len() > 1 {
+                spacing_open_parent(lines, start, end, mut opened)
+                spacing_sibling_rows(lines, items, mut ranges, mut crowded)
+            }
+        }
         if text == "(" || text == "[" || text == "{" { stack.push(i) }
         else if text == "," && !stack.is_empty() && i + 1 < toks.len() {
             let open = stack[stack.len() - 1]
@@ -468,6 +538,7 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
             if stack.is_empty() { continue }
             let open = stack.pop() ?? 0
             if !collections.contains(open) || open + 1 >= i { continue }
+            spacing_open_parent(lines, spacing_tok_start(ctx, toks[open]), spacing_tok_end(ctx, toks[i]), mut opened)
             let first = spacing_tok_start(ctx, toks[open + 1])
             let last = spacing_tok_end(ctx, toks[i - 1])
             if spacing_line_index(lines, first) != spacing_line_index(lines, last) {
@@ -478,13 +549,26 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
     }
     // Only the nearest breakable parent decides whether siblings share a line.
     let parents: Vec<u64> = []
+    let inherited: Set<u64> = Set.new()
     for idx in toks {
         let at = spacing_tok_start(ctx, idx)
         while !parents.is_empty() && (ranges.get_cloned(parents[parents.len() - 1]) ?? 0) <= at {
             let _ = parents.pop() ?? 0
         }
         if ranges.get_cloned(at).is_some() { parents.push(at) }
-        if !parents.is_empty() && crowded.contains(parents[parents.len() - 1]) { let _ = blocked.insert(at) }
+        if !parents.is_empty() && crowded.contains(parents[parents.len() - 1]) {
+            let _ = inherited.insert(at)
+            let _ = blocked.insert(at)
+        }
+        if opened.get_cloned(spacing_tok_line(lines, ctx, idx)) is .Some(start) && start <= at { let _ = blocked.insert(at) }
+    }
+    // An interpolation inherits the siblings around its string. The string can
+    // start on an earlier line, so compare same-line parents separately.
+    for fragment in ctx.fragments {
+        let at = fragment.span.start
+        let token = ctx.syntax.token_at(at)
+        if token > 0 && inherited.contains(ctx.syntax.tokens[token - 1].span.start) { let _ = blocked.insert(at) }
+        if opened.get_cloned(spacing_line_index(lines, at)) is .Some(start) && start <= at { let _ = blocked.insert(at) }
     }
     blocked
 }
