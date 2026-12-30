@@ -36,4 +36,4 @@ out = <<~BLOOD
   // Each row is one cop in registration order, then its incompatible peers.
   priv const CORRECTOR_ORDER: str = r###"#{rows.join("\n")}"###
 BLOOD
-File.write(File.join(ARGV.fetch(0, File.expand_path("../..", __dir__)), "correction_order.blood"), out)
+File.write(File.join(ARGV.fetch(0, File.expand_path("../../src/corrections", __dir__)), "correction_order.blood"), out)

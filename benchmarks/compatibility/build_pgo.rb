@@ -34,7 +34,7 @@ module FuzPGO
   end
 
   def run(train, held_out, output)
-    raise "Run from the Fuz package root" unless File.file?("package.blood") && File.file?("engine.blood")
+    raise "Run from the Fuz package root" unless File.file?("package.blood") && File.file?("src/engine/engine.blood")
     raise "Use distinct training and evaluation directories" if File.identical?(train, held_out)
     raise "Output already exists" if File.exist?(output) || File.symlink?(output)
 

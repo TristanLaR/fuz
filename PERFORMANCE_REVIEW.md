@@ -12,16 +12,16 @@ For a 10× speedup, the entire lint step would have to finish in 10% of its curr
 
 ## What changed in Blood
 
-Imagine checking whether the braces in `items.map { |item| item.name }` belong to a block. The old hash-syntax check could examine every call in the file for each opening brace. With 800 braces and 800 calls that can mean 640,000 comparisons. The new [hash syntax check](rules/stylecollections_final.blood) records the block openings once. It then looks up each brace in a set. That costs one pass over calls plus one lookup per brace.
+Imagine checking whether the braces in `items.map { |item| item.name }` belong to a block. The old hash-syntax check could examine every call in the file for each opening brace. With 800 braces and 800 calls that can mean 640,000 comparisons. The new [hash syntax check](src/rules/style/collections/stylecollections_final.blood) records the block openings once. It then looks up each brace in a set. That costs one pass over calls plus one lookup per brace.
 
 Other changes follow the same principle.
 
-- [Mainspring](mainspring/sites.blood) finds the first method selector in a source range by binary search. A receiver can begin long before its selector, so rules still compare the whole expression before accepting a match.
-- [Interpolation lookup](mainspring/fragments.blood) starts at the relevant byte offset. [Literal checks](rules/lintstrings_extra.blood) reuse the parsed expression instead of parsing it again. Empty interpolations can have zero length.
-- [Safe navigation](rules/stylemeta_safe_index.blood) builds containment indexes on demand. Among spans that start before a position, only the furthest end can change the answer to “does one cover this expression?” Nested and overlapping spans still work.
-- [Parentheses](rules/styleredundant_paren_index.blood) distinguish method and block parameters, statements, arguments, rescue clauses and endless methods. When parentheses only delimit ordinary calls, the rule can skip building the extra grouping tables.
-- [Numeric operations](rules/lintcalls_simple.blood) test the operator and operands before resolving local names. [Number conversions](rules/lintstrings_calls.blood) look for a plausible conversion before scanning a rescue body. [Length comparisons](rules/stylemeta_ops.blood) consider the opposite operand only when a literal can match.
-- [Project rule selection](project/selection.blood) computes the unconditional rule set once for each configuration. Every file still gets its own options, and path-dependent rules still apply their include and exclude patterns. TODO generation can change the active rules, so it keeps dynamic selection.
+- [Mainspring](src/mainspring/sites.blood) finds the first method selector in a source range by binary search. A receiver can begin long before its selector, so rules still compare the whole expression before accepting a match.
+- [Interpolation lookup](src/mainspring/fragments.blood) starts at the relevant byte offset. [Literal checks](src/rules/lint/strings/lintstrings_extra.blood) reuse the parsed expression instead of parsing it again. Empty interpolations can have zero length.
+- [Safe navigation](src/rules/style/meta/stylemeta_safe_index.blood) builds containment indexes on demand. Among spans that start before a position, only the furthest end can change the answer to “does one cover this expression?” Nested and overlapping spans still work.
+- [Parentheses](src/rules/style/redundant/styleredundant_paren_index.blood) distinguish method and block parameters, statements, arguments, rescue clauses and endless methods. When parentheses only delimit ordinary calls, the rule can skip building the extra grouping tables.
+- [Numeric operations](src/rules/lint/calls/lintcalls_simple.blood) test the operator and operands before resolving local names. [Number conversions](src/rules/lint/strings/lintstrings_calls.blood) look for a plausible conversion before scanning a rescue body. [Length comparisons](src/rules/style/meta/stylemeta_ops.blood) consider the opposite operand only when a literal can match.
+- [Project rule selection](src/project/selection.blood) computes the unconditional rule set once for each configuration. Every file still gets its own options, and path-dependent rules still apply their include and exclude patterns. TODO generation can change the active rules, so it keeps dynamic selection.
 
 ## Mac results by workload
 

@@ -65,4 +65,4 @@ out = <<~BLOOD
   "####
   priv const EXPLAIN_DATA: str = r####"\t#{rows.join("\n\t")}\n\t"####
 BLOOD
-File.write(File.join(ARGV.fetch(0, File.expand_path("../../output", __dir__)), "explain_data.blood"), out)
+File.write(File.join(ARGV.fetch(0, File.expand_path("../../src/output", __dir__)), "explain_data.blood"), out)

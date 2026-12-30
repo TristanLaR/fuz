@@ -210,17 +210,17 @@ hook](lib/rubygems_plugin.rb) can link the `fuz` command directly to it.
 When RubyGems or Bundler needs to select a version, the [gem launcher](exe/fuz)
 uses `exec` to replace its Ruby process with the selected native binary.
 
-[Mainspring](mainspring/parser.blood) is the reusable Ruby syntax layer.
+[Mainspring](src/mainspring/parser.blood) is the reusable Ruby syntax layer.
 `fuz.mainspring.parse_ruby(source)` returns
-[tokens and syntax](mainspring/syntax.blood) with zero-based, end-exclusive
+[tokens and syntax](src/mainspring/syntax.blood) with zero-based, end-exclusive
 byte ranges in the UTF-8 text passed to the parser. The token stream
 preserves whitespace, comments and unparsed input. Fuz owns file
 discovery, rule policy, suppressions and rendering.
 
-[Mainspring's source decoder](mainspring/encoding.blood) reads an encoding
+[Mainspring's source decoder](src/mainspring/encoding.blood) reads an encoding
 comment on the first line, or the second after a shebang. An initial UTF-8
 BOM takes precedence. The CLI accepts UTF-8, US-ASCII, ASCII-8BIT and
-[53 single-byte code pages](mainspring/encoding_tables.blood), plus
+[53 single-byte code pages](src/mainspring/encoding_tables.blood), plus
 [20 multibyte encodings](benchmarks/compatibility/multibyte_tables.rb).
 These include Shift_JIS, Windows-31J, EUC-JP, GBK, GB18030, Big5 and EUC-KR.
 The native decoder accepts only mappings that round-trip without losing
@@ -269,7 +269,7 @@ ruby benchmarks/compatibility/mixed_project_test.rb
 ```
 
 When adding or renaming a rule group, regenerate
-[the dispatcher](rules/groups.blood) with
+[the dispatcher](src/rules/groups.blood) with
 `ruby benchmarks/compatibility/register.rb` before rebuilding.
 
 ## Package an alpha

@@ -4,7 +4,7 @@
 # Pin the source to avoid environment-dependent aliases for locale/filesystem.
 abort "Expected Ruby 3.4.3" unless RUBY_VERSION == "3.4.3"
 
-target = File.expand_path("../../mainspring/encoding_tables.blood", __dir__)
+target = File.expand_path("../../src/mainspring/encoding_tables.blood", __dir__)
 pages = Encoding.list.filter_map do |encoding|
   next unless encoding.ascii_compatible?
   next unless encoding.name.match?(/\A(?:ISO-8859-\d+|Windows-(?:125\d|874)|KOI8-[RU]|IBM\d+|CP8\d\d|mac(?!Japan)\w+|TIS-620)\z/i)

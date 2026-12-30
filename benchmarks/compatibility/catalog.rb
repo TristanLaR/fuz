@@ -28,7 +28,7 @@ def write_defaults(names, config, plugin: false)
     priv const #{kind.upcase}_DEFAULTS: str = r####"#{rows.join("\t")}"####
   BLOOD
   abort "Absolute path left in settings" if out.include?(Dir.pwd) || out.include?(Dir.tmpdir)
-  File.write(File.expand_path("../../rules/#{file}.blood", __dir__), out)
+  File.write(File.expand_path("../../src/rules/#{file}.blood", __dir__), out)
 end
 
 def catalog_rows(names, config, registry)
@@ -96,5 +96,5 @@ if $PROGRAM_NAME == __FILE__
     priv const RUBOCOP_VERSION: str = "1.93.0"
     priv const CORE_CATALOG: str = r###"#{rows.join("\n")}"###
   BLOOD
-  File.write(File.expand_path("../../rules/catalog.blood", __dir__), out)
+  File.write(File.expand_path("../../src/rules/catalog.blood", __dir__), out)
 end

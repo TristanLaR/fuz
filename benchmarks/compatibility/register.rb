@@ -2,8 +2,8 @@
 
 # Keep rule registration static and deterministic. Run after adding or
 # removing a group. A cop has to be explicitly returned by its group.
-root = File.expand_path("../../rules", __dir__)
-sources = Dir.glob(File.join(root, "*.blood")).reject { |p| p.end_with?("groups.blood", "_tests.blood") }
+root = File.expand_path("../../src/rules", __dir__)
+sources = Dir.glob(File.join(root, "**", "*.blood")).reject { |p| p.end_with?("groups.blood", "_tests.blood") }
 text = sources.sort.map { |file| File.read(file) }.join("\n")
 groups = text.scan(/^priv fn ([a-z][a-z0-9_]*)_rules\(\) -> Vec<str>/).flatten.sort
 groups.each do |name|

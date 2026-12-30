@@ -84,13 +84,13 @@ objects that the checks create, including temporary arrays and groups.
 
 ## How Fuz answers the same question
 
-Fuz's parser, [Mainspring](mainspring/parser.blood), records the structure
+Fuz's parser, [Mainspring](src/mainspring/parser.blood), records the structure
 as it parses. It keeps the full token stream, including spaces and comments,
-alongside [separate lists](mainspring/syntax.blood) of calls, definitions,
+alongside [separate lists](src/mainspring/syntax.blood) of calls, definitions,
 assignments, hash keys and other constructs. An assignment check can start
 with the assignments. A spacing check can still examine the original text.
 
-Here are the relevant fields from the [hash key records](mainspring/hashes.blood)
+Here are the relevant fields from the [hash key records](src/mainspring/hashes.blood)
 for our example. The first hash gets ID zero.
 
 | Hash ID | Kind | Value | Byte range | Underlined columns |
@@ -103,7 +103,7 @@ offset. In Ruby, `line.byteslice(24...31)` gives you `"timeout"`, without
 the colon. The terminal counts columns from one. Fuz also accounts for
 multibyte characters when converting byte offsets to columns.
 
-[Fuz's rule](duplicate_hash_key.blood) puts each key's identity into a
+[Fuz's rule](src/rules/lint/duplicate_hash_key.blood) puts each key's identity into a
 set. For these plain symbols, the interesting part is just three values.
 
 ```text
@@ -161,11 +161,11 @@ The outer braces belong to a block. Only the inner braces introduce a
 hash. An earlier Fuz rule could search the list of calls every time it saw
 a `{` to decide whether the brace opened a block. With 800 calls and 800
 opening braces that could take **640,000 comparisons**. Today's
-[hash syntax rule](rules/stylecollections_final.blood) visits the 800 calls
+[hash syntax rule](src/rules/style/collections/stylecollections_final.blood) visits the 800 calls
 once, saves block starts in a set, then makes 800 membership checks.
 The parser already knew where the blocks started.
 
-The same idea applies to [line numbers and token positions](mainspring/source_index.blood).
+The same idea applies to [line numbers and token positions](src/mainspring/source_index.blood).
 Fuz computes them once and shares them among rules. Both builds in the
 next comparison were compiled from Blood. A batch of changes that shared
 this work and narrowed searches cut the empty-cache median by **44%**.
@@ -182,7 +182,7 @@ and **0.55 seconds** to Fuz's. That extra work includes parsing, running
 rules and saving results. Skipping Ruby startup alone can't explain the gap.
 
 **Why did the second row barely move?** When a file's content and settings
-still match the [cache](cache/batch.blood), Fuz can reuse its findings.
+still match the [cache](src/cache/batch.blood), Fuz can reuse its findings.
 Making a skipped rule faster saves nothing. On the one-edit run, Fuz
 reused 1,009 results and checked one file again. It still read every file
 and wrote the full report. Both tools can use multiple CPU cores and both
@@ -191,7 +191,7 @@ cache results.
 Even printing the report can get expensive. Imagine reporting a warning
 near the end of a file, then an edit that starts 20 lines earlier. Counting
 characters from the beginning every time wastes work. Fuz now saves
-[a position every 256 bytes](diagnostic.blood), aligned to a character
+[a position every 256 bytes](src/output/diagnostic.blood), aligned to a character
 boundary. It can resume counting near the edit. In a [separate run with
 all 613 core rules](PERFORMANCE.md#where-the-warm-time-went), both Fuz builds
 hit the cache on every file. The batch of changes including those lookups

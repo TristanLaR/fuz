@@ -78,7 +78,7 @@ The [measurements](benchmarks/results/2026-12-29-core-full-positions.json) cover
 
 The cache already hit on all 1,010 files before the optimization. Generating a 7,836,944-byte JSON report still required converting byte offsets to positions for overlapping findings and edits. Moving backward could rescan the same prefix many times.
 
-[Source position lookups](diagnostic.blood) now save a checkpoint at a character boundary every 256 bytes. [JSON output](output/json.blood) uses the difference between normalized positions to measure multiline ranges, and suppression checks reuse locations computed during annotation. The [position tests](diagnostic_tests.blood) cover multibyte characters, CRLF, overlapping ranges and backward lookups.
+[Source position lookups](src/output/diagnostic.blood) now save a checkpoint at a character boundary every 256 bytes. [JSON output](src/output/json.blood) uses the difference between normalized positions to measure multiline ranges, and suppression checks reuse locations computed during annotation. The [position tests](src/output/diagnostic_tests.blood) cover multibyte characters, CRLF, overlapping ranges and backward lookups.
 
 Both Fuz builds used 64 cache files. An untimed trace showed 1,010 hits for the unchanged project and 1,009 after an edit. Every timed warm check replaced zero cache files, and every one-edit check replaced one. The median time for both workloads fell by about 76%. The builds also differ in parser and rule fixes, so this comparison measures the combined change.
 
@@ -164,7 +164,7 @@ The [paired comparison](benchmarks/results/2026-12-29-cache-paired-positions.jso
 | One file edited | 43.63 / 55.60 | 36.84 / 42.99 | 15.6% |
 | Cache disabled | 88.04 / 168.74 | 87.11 / 151.47 | 1.1% |
 
-The [batch writer](cache/batch.blood) groups records by project and path. It merges results in target order and writes each changed group once. For this corpus the first scan creates 64 cache files instead of 1,010. One-off checks with no chance of reuse still benefit from `--no-cache`. The uncached median changed by about 1%, which is small compared with the spread of the samples.
+The [batch writer](src/cache/batch.blood) groups records by project and path. It merges results in target order and writes each changed group once. For this corpus the first scan creates 64 cache files instead of 1,010. One-off checks with no chance of reuse still benefit from `--no-cache`. The uncached median changed by about 1%, which is small compared with the spread of the samples.
 
 ### Unrelated projects
 

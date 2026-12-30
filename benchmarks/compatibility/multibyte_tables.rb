@@ -139,7 +139,7 @@ output << <<~BLOOD
   priv const GB18030_RANGES: str = "#{ranges.flatten.map { |n| pack_number(n, 4) }.join}"
 BLOOD
 
-target = File.expand_path("../../mainspring/multibyte_tables.blood", __dir__)
+target = File.expand_path("../../src/mainspring/multibyte_tables.blood", __dir__)
 case ARGV
 when []
   File.write(target, output)

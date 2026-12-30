@@ -96,7 +96,7 @@ out = <<~BLOOD
   priv const PLUGIN_CATALOG: str = r###"#{rows.join("\n")}"###
 BLOOD
 abort "Absolute path left in generated catalog" if out.include?(Dir.pwd) || out.include?(Dir.tmpdir)
-File.write(File.join(root, "rules/plugin_catalog.blood"), out)
+File.write(File.join(root, "src/rules/plugin_catalog.blood"), out)
 notices = PLUGINS.values.sort.map do |gem|
   spec = Gem.loaded_specs.fetch(gem)
   license = Dir[File.join(spec.full_gem_path, "*LICENSE*")].first or abort "Missing notice for #{gem}"
