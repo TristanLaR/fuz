@@ -6,7 +6,7 @@ Check just the files you changed or lint the whole project in CI.
 Fuz can drop into existing RuboCop workflows. Its standalone binary
 runs without Ruby, project gems or a background service.
 
-> **Fuz 0.5.0 is in alpha.** Commit your changes or keep a backup before
+> **Fuz 0.5.1 is in alpha.** Commit your changes or keep a backup before
 > applying fixes or formatting files.
 
 ## Benchmarks
@@ -40,10 +40,10 @@ To try the alpha, install the local gem for your platform.
 
 ```sh
 # Apple Silicon, macOS 15+
-gem install --local ./fuz-0.5.0-arm64-darwin.gem
+gem install --local ./fuz-0.5.1-arm64-darwin.gem
 
 # Linux x86-64, glibc 2.36+
-gem install --local ./fuz-0.5.0-x86_64-linux-gnu.gem
+gem install --local ./fuz-0.5.1-x86_64-linux-gnu.gem
 ```
 
 Once Fuz is on RubyGems, just run `gem install fuz`.
