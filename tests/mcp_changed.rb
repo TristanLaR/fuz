@@ -38,6 +38,32 @@ class FuzCliTest
     refute File.exist?(File.join(@dir, "injected.rb"))
   end
 
+  def test_mcp_applies_hard_links_in_one_batch
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/one.rb", "p :one  \n")
+    File.link(File.join(@dir, "lib/one.rb"), File.join(@dir, "lib/two.rb"))
+    result = changed_call("autocorrection", path: "lib", safety: true, apply: true,
+                          only: ["Layout/TrailingWhitespace"])
+    assert_equal 2, result.dig("summary", "corrected_file_count")
+    assert_equal "p :one\n", read_output("lib/two.rb")
+    assert File.identical?(File.join(@dir, "lib/one.rb"), File.join(@dir, "lib/two.rb"))
+  end
+
+  def test_mcp_withholds_other_corrections_on_a_read_only_or_invalid_target
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/a.rb", "p :one  \n")
+    ["p :two  \n", "def incomplete(\n"].each do |source|
+      write("lib/z.rb", source)
+      File.chmod(0o444, File.join(@dir, "lib/z.rb")) if source.start_with?("p ")
+      error = changed_call("autocorrection", path: "lib", safety: true, apply: true,
+                           only: ["Layout/TrailingWhitespace"], error: true)
+      assert_includes error, "lib/z.rb"
+      assert_equal "p :one  \n", read_output("lib/a.rb")
+      assert_equal source, read_output("lib/z.rb")
+      File.chmod(0o644, File.join(@dir, "lib/z.rb"))
+    end
+  end
+
   def test_mcp_changed_autocorrection
     source = "# rubocop:enable #{COP}\n"
     args = { safety: true, only: ["Lint/RedundantCopEnableDirective"], changed: true }

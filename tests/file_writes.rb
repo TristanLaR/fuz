@@ -168,6 +168,49 @@ class FuzFileWritesTest < Minitest::Test
     assert File.identical?(path("one.rb"), path("other.rb"))
   end
 
+  def test_an_unchanged_alias_cannot_be_modified_by_another_target
+    write(".rubocop.yml", CONFIG + <<~YAML)
+      Layout/TrailingWhitespace:
+        Exclude: ['other.rb']
+    YAML
+    write("one.rb")
+    File.link(path("one.rb"), path("other.rb"))
+    %w[one.rb other.rb].permutation.each do |files|
+      out = fuz(*FIX, *files, status: 2)
+      assert_includes out, "conflicting"
+      assert_source SOURCE, "one.rb"
+      assert_source SOURCE, "other.rb"
+    end
+  end
+
+  # Interrupt after the first write to exercise restoration, not just
+  # cancellation during the inspection or backup phase.
+  def test_interrupted_parallel_correction_rolls_back
+    files = Array.new(192) { |i| format("%03d.rb", i) }
+    files.each { |name| write(name) }
+    first = path(files.first)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 20
+    Open3.popen2e(BINARY, *FIX, "--no-cache", ".", chdir: @dir) do |stdin, io, wait|
+      stdin.close
+      output = Thread.new { io.read }
+      begin
+        until File.size(first) == FORMATTED.bytesize
+          flunk "Writer exited before correcting #{first}: #{output.value}" unless wait.alive?
+          flunk "Timed out waiting for first correction" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+          sleep 0.0005
+        end
+        Process.kill("TERM", wait.pid)
+        assert wait.join(15), "Interrupted writer did not stop"
+        assert_equal 2, wait.value.exitstatus, "#{wait.value.inspect}\n#{output.value}"
+        assert_includes output.value.downcase, "interrupted"
+      ensure
+        Process.kill("KILL", wait.pid) if wait.alive?
+      end
+    end
+    files.each { |name| assert_source SOURCE, name }
+    assert_empty Dir.glob(".*blood-tmp*", base: @dir)
+  end
+
   def test_unreadable_encoding_withholds_the_whole_batch
     broken = "puts 1  \n__END__\n\xFF\n".b
     write("broken.rb", broken)
