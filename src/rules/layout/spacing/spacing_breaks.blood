@@ -20,6 +20,7 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
     for i in first..out.len() { rows.insert(spacing_line_index(lines, out[i].start), i) }
     let excluded: Set<u64> = Set.new()
     let packed: Set<u64> = Set.new()
+    let commented: Set<u64> = Set.new()
     let heredocs: Map<u64, u64> = Map.new()
     let previous = ctx.syntax.tokens.len()
     for i in 0..ctx.syntax.tokens.len() {
@@ -45,6 +46,7 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
                 out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
             }
             if token.kind is .String && !excluded.contains(line) { heredocs.insert(line, token.span.start) }
+            if token.kind is .Comment { let _ = commented.insert(line) }
             let _ = excluded.insert(line)
         }
         previous = i
@@ -87,21 +89,6 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         }
         out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
     }
-    // Ruby models indexed writes as []= calls with the value last.
-    for site in ctx.syntax.assignments {
-        let line = spacing_line_index(lines, site.target.start)
-        let .Some(row) = rows.get_cloned(line) else { continue }
-        if excluded.contains(line) || out[row].edit.is_some() || site.multiple
-            || site.value.end > lines.ends[line] || ctx.source[site.operator.start..site.operator.end] != "="
-            || !ctx.source[site.target.start..site.target.end].ends_with("]") { continue }
-        let at = site.value.start
-        out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
-    }
-    let arrays = spacing_bracket_kinds(ctx, toks)
-    let hashes = spacing_brace_kinds(ctx, toks)
-    let nested = spacing_nested_breaks(ctx, lines, toks, arrays, hashes)
-    let keys: Set<u64> = Set.new()
-    for key in ctx.syntax.keys { let _ = keys.insert(key.span.start) }
     let modifiers: Map<u64, u64> = Map.new()
     for body in ctx.syntax.bodies {
         for stmt in body.statements {
@@ -115,32 +102,48 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         }
     }
     let owners: Map<u64, u64> = Map.new()
+    let writes: Map<u64, u64> = Map.new()
+    // Ruby models indexed writes as []= calls with the value last.
+    for site in ctx.syntax.assignments {
+        let line = spacing_line_index(lines, site.target.start)
+        let .Some(row) = rows.get_cloned(line) else { continue }
+        if excluded.contains(line) || out[row].edit.is_some() || site.multiple
+            || site.value.end > lines.ends[line] || ctx.source[site.operator.start..site.operator.end] != "="
+            || !ctx.source[site.target.start..site.target.end].ends_with("]") { continue }
+        let at = site.value.start
+        let order = spacing_break_order(site.target.start, modifiers.get_cloned(line) ?? 0, ctx.source.len())
+        owners.insert(line, order)
+        writes.insert(line, order)
+        out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
+    }
+    let arrays = spacing_bracket_kinds(ctx, toks)
+    let hashes = spacing_brace_kinds(ctx, toks)
+    let nested = spacing_nested_breaks(ctx, lines, toks, arrays, hashes)
+    let keys: Set<u64> = Set.new()
+    for key in ctx.syntax.keys { let _ = keys.insert(key.span.start) }
     for call in ctx.syntax.calls {
         if call.arguments.len() < 2 || call.assignment.is_some() || nested.contains(call.span.start) { continue }
         // Ruby super and yield have their own node types, outside send/csend.
         if call.receiver.is_none() && (ctx.selector(call) == "super" || ctx.selector(call) == "yield") { continue }
         let line = spacing_line_index(lines, call.span.start)
         let .Some(row) = rows.get_cloned(line) else { continue }
-        // An enclosing argument can move with the opener, but no later argument can.
-        if heredocs.get_cloned(line) is .Some(opener) && out[row].edit.is_none() {
-            for arg in call.arguments {
-                if arg.start >= opener || arg.end <= opener { continue }
-                if arg.start == call.arguments[0].start && !call.parenthesized { continue }
-                out[row].edit = .Some(Edit { start: arg.start, end: arg.start, replacement: "\n" })
-                break
-            }
-        }
-        if excluded.contains(line) || call.span.end > lines.ends[line] { continue }
+        // An argument can move with the opener it holds, but no later argument can.
+        let opener: Option<u64> = if commented.contains(line) { .None } else { heredocs.get_cloned(line) }
+        if opener.is_none() && (excluded.contains(line) || call.span.end > lines.ends[line]) { continue }
         // Calls are indexed by selector. For a chain, the last selector is
         // the outermost call and shares its receiver's starting position.
         let order = spacing_break_order(call.span.start, modifiers.get_cloned(line) ?? 0, ctx.source.len())
-        if out[row].edit.is_some() {
-            let .Some(owner) = owners.get_cloned(line) else { continue }
-            if owner < order { continue }
-        }
-        let limit = spacing_byte_at_char(ctx.source, lines.starts[line], lines.ends[line], max)
+        if owners.get_cloned(line) is .Some(owner) {
+            // The write encloses a receiver that starts in the same place.
+            if owner < order || writes.get_cloned(line) == .Some(order) { continue }
+        } else if out[row].edit.is_some() { continue }
         owners.insert(line, order)
-        let at = call.arguments[if call.parenthesized { 0 } else { 1 }].start
+        let limit = spacing_byte_at_char(ctx.source, lines.starts[line], lines.ends[line], max)
+        let first_arg = call.arguments[if call.parenthesized { 0 } else { 1 }]
+        // The first argument cannot carry its own heredoc onto the next row.
+        // The call still keeps its nested calls intact.
+        if opener is .Some(pos) && first_arg.end > pos { out[row].edit = .None; continue }
+        let at = first_arg.start
         // Only a trailing implicit hash exposes each pair as a break point.
         // With a block pass after it, the whole hash is one argument.
         let last = call.arguments[call.arguments.len() - 1]
@@ -148,6 +151,7 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         let in_hash = false
         for arg in call.arguments {
             if arg.start > limit { break }
+            if opener is .Some(pos) && arg.start > pos { break }
             if block_pass && arg.start < last.start {
                 if in_hash { continue }
                 in_hash = keys.contains(arg.start) || ctx.source[arg.start..arg.end].starts_with("**")
@@ -236,6 +240,13 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
             while close < toks.len() && spacing_tok_start(ctx, toks[close]) < end { close += 1 }
         } else { continue }
         let args = spacing_param_args(ctx, toks, first_token, close)
+        if !hash {
+            // Pairs without braces form one hash at the end of an array.
+            for j in 0..args.len() {
+                let pos = spacing_arg_start(ctx, toks, args[j])
+                if keys.contains(pos) || spacing_word_at(ctx.source, pos, "**") { args.truncate(j + 1); break }
+            }
+        }
         if args.len() < 2 { continue }
         let limit = spacing_byte_at_char(ctx.source, lines.starts[line], lines.ends[line], max)
         let at = spacing_arg_start(ctx, toks, args[0])
@@ -296,17 +307,18 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
     }
     for body in ctx.syntax.bodies {
         if (body.block_call.is_none() && !body.lambda) || body.statements.is_empty() { continue }
-        let line = spacing_line_index(lines, body.opener.start)
+        // A one-line block breaks for the row where its receiver starts, so
+        // the break can fall on a later line of a chain than the offense.
+        let start = body.opener.start
+        if body.block_call is .Some(id) { start = ctx.syntax.calls[id].span.start }
+        let line = spacing_line_index(lines, start)
         let .Some(row) = rows.get_cloned(line) else { continue }
         if out[row].edit is .Some(existing) && existing.replacement != "\n" { continue }
         // A trailing comment still permits a break inside a one-line block.
-        if packed.contains(line) || body.closing.end > lines.ends[line] { continue }
-        // The receiver is part of the block expression for single-line checks.
-        if body.block_call is .Some(id) && ctx.syntax.calls[id].span.start < lines.starts[line] { continue }
+        let block_line = spacing_line_index(lines, body.opener.start)
+        if packed.contains(line) || body.closing.end > lines.ends[block_line] { continue }
         // Blocks overwrite earlier candidates in preorder. Nested blocks
         // win, but a chained receiver is visited after its enclosing block.
-        let start = body.opener.start
-        if body.block_call is .Some(id) { start = ctx.syntax.calls[id].span.start }
         let order = spacing_break_order(start, modifiers.get_cloned(line) ?? 0, ctx.source.len())
         if blocks.get_cloned(line) is .Some(previous_order) && previous_order >= order { continue }
         let at = body.opener.end
@@ -320,10 +332,10 @@ priv fn spacing_choose_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
             }
             if !lambda { at = (ctx.source.find_from(head, at) ?? at) + head.len() }
         } else if !head.is_empty() { continue }
-        if heredocs.get_cloned(line) is .Some(opener) && opener < at { continue }
+        if heredocs.get_cloned(block_line) is .Some(opener) && opener < at { continue }
         blocks.insert(line, order)
         // Block breaks wrap the first character after the opener or pipes.
-        out[row].insertion_anchor_length = spacing_byte_at_char(ctx.source, at, lines.ends[line], 1) - at
+        out[row].insertion_anchor_length = spacing_byte_at_char(ctx.source, at, lines.ends[block_line], 1) - at
         out[row].edit = .Some(Edit { start: at, end: at, replacement: "\n" })
     }
 }
@@ -455,13 +467,19 @@ priv fn spacing_open_parent(lines: SpacingLines, start: u64, end: u64, mut opene
     opened.insert(line, start)
 }
 
-// Record siblings that span lines, noting whether any two share a row.
-priv fn spacing_sibling_rows(lines: SpacingLines, items: [fuz.mainspring.Span],
+// Record siblings that span lines, noting whether any two share a row. A
+// single row of siblings below its parent's first line has no pending break,
+// so it also shields its children from an outer parent.
+priv fn spacing_sibling_rows(lines: SpacingLines, parent: u64, items: [fuz.mainspring.Span],
                              mut ranges: Map<u64, u64>, mut crowded: Set<u64>) {
     if items.len() < 2 { return }
     let first = items[0].start
     let last = items[items.len() - 1].end
-    if spacing_line_index(lines, first) == spacing_line_index(lines, last) { return }
+    let row = spacing_line_index(lines, first)
+    if row == spacing_line_index(lines, last) {
+        if spacing_line_index(lines, parent) != row { ranges.insert(first, last) }
+        return
+    }
     ranges.insert(first, last)
     for j in 1..items.len() {
         if spacing_line_index(lines, items[j - 1].end) == spacing_line_index(lines, items[j].start) {
@@ -500,13 +518,13 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
         // Ruby super and yield are not calls, so they never hold back a child.
         if call.receiver.is_none() && (ctx.selector(call) == "super" || ctx.selector(call) == "yield") { continue }
         spacing_open_parent(lines, call.span.start, call.span.end, mut opened)
-        spacing_sibling_rows(lines, call.arguments, mut ranges, mut crowded)
+        spacing_sibling_rows(lines, call.span.start, call.arguments, mut ranges, mut crowded)
     }
     for header in ctx.syntax.rescue_headers {
         let items = header.exceptions
         if items.len() < 2 { continue }
         spacing_open_parent(lines, items[0].start, items[items.len() - 1].end, mut opened)
-        spacing_sibling_rows(lines, header.exceptions, mut ranges, mut crowded)
+        spacing_sibling_rows(lines, items[0].start, items, mut ranges, mut crowded)
     }
     for i in 0..toks.len() {
         let text = spacing_tok_text(ctx, toks[i])
@@ -521,7 +539,7 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
             }
             if items.len() > 1 {
                 spacing_open_parent(lines, start, end, mut opened)
-                spacing_sibling_rows(lines, items, mut ranges, mut crowded)
+                spacing_sibling_rows(lines, start, items, mut ranges, mut crowded)
             }
         }
         if text == "(" || text == "[" || text == "{" { stack.push(i) }
@@ -541,10 +559,11 @@ priv fn spacing_nested_breaks(ctx: RuleContext, lines: SpacingLines, toks: Vec<u
             spacing_open_parent(lines, spacing_tok_start(ctx, toks[open]), spacing_tok_end(ctx, toks[i]), mut opened)
             let first = spacing_tok_start(ctx, toks[open + 1])
             let last = spacing_tok_end(ctx, toks[i - 1])
-            if spacing_line_index(lines, first) != spacing_line_index(lines, last) {
+            let row = spacing_line_index(lines, first)
+            if row != spacing_line_index(lines, last) {
                 ranges.insert(first, last)
                 if packed.contains(open) { let _ = crowded.insert(first) }
-            }
+            } else if spacing_tok_line(lines, ctx, toks[open]) != row { ranges.insert(first, last) }
         }
     }
     // Only the nearest breakable parent decides whether siblings share a line.

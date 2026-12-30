@@ -1002,7 +1002,6 @@ priv fn spacing_aligned_direction(ctx: RuleContext, lines: SpacingLines, toks: V
             if cand.to_u64() >= count { break }
         }
         let ci = cand.to_u64()
-        if lines.boundaries.contains(ci) { break }
         if comments.contains(ci) { continue }
         let ind_opt = spacing_line_indent_col(ctx, lines, ci)
         if ind_opt is .None { continue }
@@ -1322,10 +1321,10 @@ priv fn spacing_check_extra_spacing(ctx: RuleContext, lines: SpacingLines, toks:
             let range_start = t1e
             let range_end = t2s - 1
             let skip = false
-            // A heredoc body intervenes between the opener and trailing
-            // comment in Ruby's lexical token stream.
-            if spacing_tok_is_comment(ctx, t2) && (embedded || allow_before_comments ||
-                (ctx.syntax.tokens[t1].kind is .String && spacing_tok_text(ctx, t1).starts_with("<<"))) { skip = true }
+            // A heredoc body intervenes between the opener and the rest of
+            // its line in Ruby's lexical token stream.
+            if ctx.syntax.tokens[t1].kind is .String && spacing_tok_text(ctx, t1).starts_with("<<") { skip = true }
+            if spacing_tok_is_comment(ctx, t2) && (embedded || allow_before_comments) { skip = true }
             if !skip && allow_alignment {
                 let aligned = if spacing_tok_is_comment(ctx, t2) {
                     aligned_comments.contains(spacing_tok_line(lines, ctx, t2) + 1)
@@ -1512,13 +1511,43 @@ priv fn spacing_indentation_difference(line: str, tab_width: u64) -> u64 {
     i * (tab_width - 1)
 }
 
-priv fn spacing_uri_char(b: u8) -> bool {
-    if std.text.is_ascii_alnum(b) { return true }
-    match b {
-        '-' | '_' | '.' | '~' | ':' | '/' | '?' | '#' | '[' | ']' | '@' | '!' | '$' | '&' | '\''
-        | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '%' => true,
-        _ => false,
+// Each part of a URI permits its own punctuation beside these characters
+// and percent escapes.
+priv fn spacing_uri_run(line: str, start: u64, extra: str) -> u64 {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '%' {
+            if i + 2 >= line.len() || std.num.digit_value(line.byte(i + 1)) >= 16
+                || std.num.digit_value(line.byte(i + 2)) >= 16 { break }
+            i += 3
+            continue
+        }
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' {
+            let k: u64 = 0
+            while k < extra.len() && extra.byte(k) != b { k += 1 }
+            if k == extra.len() { break }
+        }
+        i += 1
     }
+    i
+}
+
+// The host is optional, and one with other characters ends the URI early.
+priv fn spacing_uri_authority(line: str, start: u64) -> u64 {
+    let user = spacing_uri_run(line, start, "_!~*'();:&=+$,")
+    let host = if user < line.len() && line.byte(user) == '@' { user + 1 } else { start }
+    let end = host
+    if host < line.len() && line.byte(host) == '[' {
+        let i = host + 1
+        while i < line.len() && (std.num.digit_value(line.byte(i)) < 16 || line.byte(i) == ':' || line.byte(i) == '.') { i += 1 }
+        if i > host + 1 && i < line.len() && line.byte(i) == ']' { end = i + 1 }
+    } else { end = spacing_uri_run(line, host, "") }
+    if end > host && end < line.len() && line.byte(end) == ':' {
+        end += 1
+        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+    }
+    end
 }
 
 priv fn spacing_uri_scheme_at(line: str, pos: u64, schemes: Vec<str>) -> u64 {
@@ -1541,15 +1570,30 @@ priv fn spacing_last_uri(line: str, schemes: Vec<str>) -> Option<SpacingSpan> {
         let sl = spacing_uri_scheme_at(line, i, schemes)
         if sl > 0 {
             let j = i + sl + 1
-            // URI.parse rejects either raw bracket in a fragment. Brackets
-            // before the fragment can delimit an IPv6 host.
-            let fragment = false
             let valid = true
-            while j < line.len() && spacing_uri_char(line.byte(j)) {
-                let b = line.byte(j)
-                if b == '#' { fragment = true }
-                if fragment && (b == '[' || b == ']') { valid = false }
-                j += 1
+            if j < line.len() && line.byte(j) != '/' {
+                j = spacing_uri_run(line, j, "_!~*'();?:@&=+$,")
+                if j > i + sl + 1 { j = spacing_uri_run(line, j, "_!~*'();/?:@&=+$,[]") }
+                // URI.parse only permits brackets in the query.
+                let opaque = line[i + sl + 1..j]
+                let path = opaque.find("?") ?? opaque.len()
+                valid = !opaque[0..path].contains("[") && !opaque[0..path].contains("]")
+            } else {
+                if spacing_word_at(line, j, "//") {
+                    let host = j + 2
+                    j = spacing_uri_authority(line, host)
+                    let authority = line[host..j]
+                    // URI.parse rejects brackets around anything but an IPv6 address.
+                    if authority.contains("[") { valid = authority.contains("::") || authority.count(":") >= 7 }
+                }
+                if j < line.len() && line.byte(j) == '/' { j = spacing_uri_run(line, j, "_!~*'();/:@&=+$,") }
+                if j < line.len() && line.byte(j) == '?' { j = spacing_uri_run(line, j + 1, "_!~*'();/?:@&=+$,[]") }
+            }
+            if j < line.len() && line.byte(j) == '#' {
+                let fragment = j + 1
+                j = spacing_uri_run(line, fragment, "_!~*'();/?:@&=+$,[]")
+                // URI.parse rejects either raw bracket in a fragment.
+                if line[fragment..j].contains("[") || line[fragment..j].contains("]") { valid = false }
             }
             if valid {
                 // URI matching in the RFC parser is case-sensitive for the
@@ -1564,9 +1608,9 @@ priv fn spacing_last_uri(line: str, schemes: Vec<str>) -> Option<SpacingSpan> {
                 let start_col = spacing_char_count(line, 0, i)
                 let end_col = spacing_char_count(line, 0, end)
                 found = .Some(SpacingSpan { start: start_col, end: end_col })
-                i = j
-                continue
             }
+            i = j
+            continue
         }
         i += 1
     }
