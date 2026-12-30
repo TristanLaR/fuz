@@ -782,40 +782,73 @@ priv fn sio_format_string_token_content(ctx: RuleContext, tok: sweep.mainspring.
     .None
 }
 
-priv fn sio_format_typical_context(ctx: RuleContext, m: SioModel, tok_span: sweep.mainspring.Span) -> bool {
-    // Adjacent literals form a single dynamic string, not a literal argument.
-    let index = sio_sig_pos_at_or_after(ctx, m, tok_span.start)
-    if index < m.sig.len() {
-        if index > 0 && ctx.syntax.tokens[m.sig[index - 1]].kind is .String {
-            let gap = ctx.source[sio_end_byte(ctx, m, index - 1)..tok_span.start]
-            if !gap.contains("\n") || gap.contains("\\\n") || gap.contains("\\\r\n") { return false }
-        }
-        if index + 1 < m.sig.len() && ctx.syntax.tokens[m.sig[index + 1]].kind is .String {
-            let gap = ctx.source[tok_span.end..sio_start_byte(ctx, m, index + 1)]
-            if !gap.contains("\n") || gap.contains("\\\n") || gap.contains("\\\r\n") { return false }
-        }
-        // Nested command arguments may have only the outer call recorded.
-        if index >= 2 && sio_text(ctx, m, index - 1) == "(" {
-            let method = sio_text(ctx, m, index - 2)
-            if method == "format" || method == "sprintf" || method == "printf" { return true }
-        }
+// Ruby builds a dynamic string from several physical lines. An escaped line
+// ending joins its neighbors unless the literal is raw.
+priv fn sio_format_spans_lines(tok: sweep.mainspring.Token, content: str) -> bool {
+    let heredoc = tok.text.starts_with("<<")
+    let raw = if heredoc { tok.text.contains("'") } else { tok.text.starts_with("'") || tok.text.starts_with("%q") }
+    let stop = content.len()
+    if heredoc {
+        // The body token includes its terminator line.
+        if stop > 0 && content.byte(stop - 1) == '\n' { stop -= 1 }
+        while stop > 0 && content.byte(stop - 1) != '\n' { stop -= 1 }
     }
-    // String is the first argument of format/sprintf/printf.
-    for call in ctx.syntax.calls {
-        if !(call.kind is .Send | .SafeSend) { continue }
-        let name = sio_call_method(ctx, call)
-        if name != "format" && name != "sprintf" && name != "printf" { continue }
-        if call.arguments.is_empty() { continue }
-        let arg0 = call.arguments[0]
-        if tok_span.start >= arg0.start && tok_span.end <= arg0.end { return true }
-    }
-    // String is the receiver of `%`.
-    let pos = sio_sig_pos_at_or_after(ctx, m, tok_span.end)
-    if pos < m.sig.len() {
-        let tok = ctx.syntax.tokens[m.sig[pos]]
-        if tok.kind is .Punct && tok.text == "%" { return true }
+    let i: u64 = 0
+    while i + 1 < stop {
+        let b = content.byte(i)
+        if b == '\n' { return true }
+        if b == '\\' && !raw {
+            i += if content.byte(i + 1) == '\r' { 3 } else { 2 }
+            continue
+        }
+        i += 1
     }
     false
+}
+
+// The complete literal must be the format argument or receiver. Being nested
+// in that expression, as in `format(_("%{name}"))`, is not enough.
+priv fn sio_format_operand(ctx: RuleContext, m: SioModel, first: u64, last: u64) -> bool {
+    let span = sweep.mainspring.Span { start: sio_start_byte(ctx, m, first), end: sio_end_byte(ctx, m, last) }
+    // Nested command arguments may have only the outer call recorded.
+    if first >= 2 && sio_text(ctx, m, first - 1) == "(" &&
+        sio_end_byte(ctx, m, first - 2) == sio_start_byte(ctx, m, first - 1) {
+        let method = sio_text(ctx, m, first - 2)
+        let next = sio_text(ctx, m, last + 1)
+        if (method == "format" || method == "sprintf" || method == "printf") && (next == "," || next == ")") &&
+            (first < 3 || sio_text(ctx, m, first - 3) != "&.") { return true }
+    }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || call.arguments.is_empty() { continue }
+        let name = sio_call_method(ctx, call)
+        if name == "format" || name == "sprintf" || name == "printf" {
+            if sio_span_eq(call.arguments[0], span) { return true }
+        } else if name == "%" && call.arguments.len() == 1 {
+            if call.receiver is .Some(receiver) && sio_span_eq(receiver, span) { return true }
+        }
+    }
+    for op in ctx.syntax.operators {
+        if sio_span_eq(op.receiver, span) && ctx.text(op.operator) == "%" { return true }
+    }
+    false
+}
+
+// Returns whether tokens can be corrected and whether the literal itself is
+// the format string. Parts of a dynamic string are correctable, but RuboCop
+// ignores their unannotated tokens and skips them in conservative mode.
+priv fn sio_format_context(ctx: RuleContext, m: SioModel, tok: sweep.mainspring.Token,
+                           content_start: u64, content: str) -> (bool, bool) {
+    let first = sio_sig_pos_at(ctx, m, tok.span.start)
+    if first == SIO_NONE { return (false, false) }
+    let last = first
+    while sio_format_adjacent_strings(ctx, m, first) { first -= 1 }
+    while sio_format_adjacent_strings(ctx, m, last + 1) { last += 1 }
+    if !sio_format_operand(ctx, m, first, last) { return (false, false) }
+    if first != last || sio_format_spans_lines(tok, content) { return (true, false) }
+    for expr in ctx.syntax.interpolations {
+        if expr.start >= content_start && expr.end <= content_start + content.len() { return (true, false) }
+    }
+    (true, true)
 }
 
 priv fn sio_format_message_text(style: str) -> str {
@@ -851,7 +884,7 @@ priv fn sio_check_format_string_token(ctx: RuleContext, m: SioModel, mut out: Ve
             let name = sio_call_method(ctx, call).to_owned()
             if sio_allowed_method_name(ctx, code, name) { continue }
         }
-        let typical = sio_format_typical_context(ctx, m, tok.span)
+        let (editable, direct) = sio_format_context(ctx, m, tok, content_start, content)
         let seqs = sio_fmt_scan(content)
         // Collect non-allowed detections.
         let det_indices: Vec<u64> = []
@@ -859,7 +892,7 @@ priv fn sio_check_format_string_token(ctx: RuleContext, m: SioModel, mut out: Ve
         while i < seqs.len() {
             let seq = seqs[i]
             if seq.type != "%" {
-                let allowed = (seq.style == "unannotated" || conservative) && !typical
+                let allowed = (seq.style == "unannotated" || conservative) && !direct
                 if !allowed { det_indices.push(i) }
             }
             i += 1
@@ -892,11 +925,11 @@ priv fn sio_check_format_string_token(ctx: RuleContext, m: SioModel, mut out: Ve
             let end = content_start + seq.end_pos
             let embedded = false
             for expr in ctx.syntax.interpolations {
-                if start >= expr.start && end <= expr.end { embedded = true; break }
+                if start < expr.end && end > expr.start { embedded = true; break }
             }
             if embedded { continue }
             let msg = "Prefer ${sio_format_message_text(target)} over ${sio_format_message_text(seq.style)}."
-            let can_edit = typical && target != "unannotated" && !seq.name.is_empty()
+            let can_edit = editable && target != "unannotated" && !seq.name.is_empty()
             if can_edit {
                 let ctype = if seq.style == "template" { "s" } else { seq.type.clone() }
                 let correction = if target == "annotated" {
