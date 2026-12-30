@@ -1,8 +1,93 @@
 # Fuz performance
 
-The [latest default run](../benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
+## Linting, parsing and syntax checks
 
-These measurements predate the rename to Fuz. The linked reports preserve the original binary names and hashes. The [development performance review](engineering/performance.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
+Fuz 0.5.0 checked **128,200 lines of Ruby in 640 ms** on an Apple M2.
+RuboCop 1.93.0 took **13.16 s**. Both reported the same 4,350 offenses
+across 1,010 files. This saved **12.52 seconds** on the lint step for
+this workload. A CI job that waits longer on other steps may see a smaller
+change in overall build time.
+
+### Linting with an empty result cache
+
+| Command | Median | p95 | Peak group footprint | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Fuz 0.5.0 | 640.22 ms | 987.49 ms | 38.45 MiB | 48.69 MiB |
+| RuboCop 1.93.0 | 13,162.84 ms | 13,850.69 ms | 770.23 MiB | 106.76 MiB |
+
+Fuz ran **20.6× faster** and its sampled peak footprint was **95% lower**
+across the whole job. In all four memory trials, the sampler saw one Fuz
+process and a RuboCop parent with eight workers. Looking only at the
+largest individual process would miss most of that difference.
+
+The project contains the library sources from RuboCop 1.93.0 and Rack 3.2.9
+plus one test file. It targets Ruby 3.4 with pending cops and project
+indexing disabled. Of 394 enabled cops, 382 applied and 141 reported
+offenses. Every scan had to match the complete file list, exit status and
+all diagnostics, including duplicates, severity, message, exact range,
+length and correctability.
+
+Fuz ran directly. RuboCop ran via Bundler with its usual parallel workers
+and no server. Both tools started with an empty results directory and
+populated their caches. OS file caches stayed warm. Timings include
+startup, configuration, discovery, linting, JSON output and exit. They
+exclude installation, checkout and the comparison itself.
+
+### How long does parsing alone take?
+
+| Workload | Median | p95 | Peak group footprint | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `Prism.parse_file` | 354.06 ms | 449.20 ms | 19.27 MiB | 26.66 MiB |
+| `ruby -wc` (8 workers) | 2,989.88 ms | 3,399.20 ms | 27.37 MiB | 10.48 MiB |
+
+Both baselines received the same file list up front. All 1,010 files
+passed both syntax checks.
+
+- **Prism 2.3.0** ran in one Ruby 3.4.3 process. It built a syntax tree
+  for each file with [`Prism.parse_file`](https://docs.ruby-lang.org/en/3.4/Prism.html#method-c-parse_file),
+  checked for errors and counted warnings. It loaded the pinned native
+  extension directly, without Bundler.
+- **`ruby -wc`** used Ruby 3.4.3's built-in parser with warnings enabled.
+  [Ruby checks one script per invocation](https://docs.ruby-lang.org/en/3.4/ruby/options_md.html).
+  We ran one interpreter per file, up to eight at a time. Those 1,010
+  startups contribute to the elapsed time.
+
+Fuz finished the full lint job in about **1.8× the wall time** of
+the single-process Prism pass. Fuz checks files concurrently, so the
+difference cannot tell us the cost of running the rules alone. The
+per-file `ruby -wc` workflow took **4.7× as long as Fuz**, including the
+cost of starting each interpreter.
+
+### How to read the measurements
+
+Each tool ran once to warm up, then 24 times in all 24 possible orders.
+The table shows the median and nearest-rank p95. Every sample counts,
+including outliers. These are local macOS measurements on eight logical
+CPUs, with no claim about other machines or repositories.
+
+Memory comes from four additional runs per tool, with the starting order
+rotated. Each column shows the median of the four peaks.
+
+- **Peak group footprint** estimates the memory of the whole command.
+  We sampled the [macOS physical footprint](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h)
+  of each live process with a target interval of 5 ms and kept the largest
+  simultaneous sum. This includes workers and excludes the measuring tools.
+  Brief spikes and shared pages can affect the estimate.
+- **Peak process RSS** is the largest individual resident set reported
+  by [`/usr/bin/time -l`](https://github.com/apple-oss-distributions/shell_cmds/blob/main/time/time.c).
+  [macOS retains the largest peak](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_resource.c#L1756)
+  across reaped descendants. This figure can miss the combined memory
+  needs of parallel workers. RSS and footprint account for memory differently.
+
+[Raw samples, versions and hashes](../benchmarks/results/2026-12-30-resources.json) ·
+[Reproduce the comparison](../benchmarks/README.md#project-timing-and-memory)
+
+## Earlier development builds
+
+The following measurements predate the rename to Fuz. The linked reports
+preserve their original binary names and hashes. The [engineering
+notes](engineering/performance.md) cover the rule indexes and Linux
+profile-guided optimization experiments.
 
 ## Fresh CI run with default rules
 

@@ -4,6 +4,59 @@ The [original baseline](baseline.json) records eight rules. Set `FUZ_BIN` to com
 
 Saved measurements retain the executable names, JSON keys and checksums from the day of each run. The [full report reader](compatibility/full_report.rb) accepts both the original `sweep` keys and the current `fuz` keys. New runs use `fuz`.
 
+## Project timing and memory
+
+The [resource benchmark](compatibility/resource_bench.rb) runs the same
+1,010 Ruby files through two linters, a parser and Ruby's syntax checker.
+See the [results](../docs/performance.md#linting-parsing-and-syntax-checks)
+for the distinction between these workloads.
+
+Use macOS, Ruby 3.4 with Fiddle, Bundler and a [release build](../docs/development.md#build-from-source).
+From the project root, run the following in a terminal with the machine otherwise idle.
+
+```sh
+out=$(mktemp -d)
+RUNS=24 ./benchmarks/compatibility/full_bench resources > "$out/resources.json" &&
+  ruby benchmarks/compatibility/resource_report.rb "$out/resources.json"
+```
+
+The [offline reader](compatibility/resource_report.rb) checks the recorded
+diagnostic agreement, file counts, order, worker observations and sample
+counts. It recomputes the medians and p95s. To check the archived run
+without starting any benchmarks, use Ruby alone.
+
+```sh
+ruby benchmarks/compatibility/resource_report.rb benchmarks/results/2026-12-30-resources.json
+```
+
+- **Linting.** The driver starts with the default project and diagnostic
+  checks from [the full benchmark](compatibility/full_bench.rb). Each run
+  gets its own empty result cache. Both linters must populate it and
+  produce all the expected findings. RuboCop runs via Bundler with its
+  default parallelism, Fuz runs directly, and both emit JSON.
+- **Parsing.** One Ruby process loads the pinned Prism C extension directly
+  with gems disabled. It calls `Prism.parse_file` once per path with the
+  Ruby 3.4 grammar, checks for errors, counts warnings and discards each
+  syntax tree. It never loads RuboCop.
+- **Syntax checks.** The driver feeds the same paths, separated by NULs,
+  to `xargs -0 -P <logical CPUs> -n 1 ruby -wc --`. Ruby treats later
+  filenames as script arguments, so this starts an interpreter per file.
+  Each file must return `Syntax OK`. Warnings are allowed and counted.
+  Both syntax baselines get the file list up front.
+- **Timing.** One warm-up per tool precedes all 24 permutations of the
+  four commands. Use multiples of 24 for a balanced report. The monotonic
+  clock covers start through output capture and exit. Validation, project
+  preparation and cache cleanup happen outside the timer. Filesystem
+  caches stay warm. The p95 uses nearest rank.
+- **Memory.** Four separate runs rotate the starting tool. The
+  [macOS sampler](compatibility/macos_memory.rb) records the largest
+  individual process RSS from `/usr/bin/time -l` and samples an isolated
+  process group with a target interval of 5 ms. Each sample sums the current
+  `ri_phys_footprint` of live group members, including workers and their
+  coordinator. The sampler and `time` are outside that sum. Short spikes
+  can be missed and shared memory can affect accounting. The reported
+  group peak is an estimate of concurrent usage.
+
 ## Full rule benchmarks
 
 [Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](compatibility/plugins/README.md) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
