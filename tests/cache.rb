@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "digest"
 require "fileutils"
 require "json"
 require "minitest/autorun"
@@ -73,6 +74,90 @@ class FuzCacheTest < Minitest::Test
     assert_equal before, entries.to_h { |path| [path, File.stat(path).ino] }
     assert_equal expected, scan("--parallel", "--no-cache")
     assert_equal expected, scan("--no-parallel")
+  end
+
+  # The gem launcher starts the native executable as plain "fuz". What PATH
+  # finds under that name may be a wrapper shared by every installed build.
+  def launch(binary, path, *flags)
+    command = [binary, "fuz"]
+    out, err, status = Open3.capture3({ "PATH" => path }, command, "check", "--cache-root", @root,
+                                      "--format=json", *flags, "lib", chdir: @dir, unsetenv_others: true)
+    [status.exitstatus, out, err]
+  end
+
+  def test_launched_builds_never_share_results
+    builds = %w[old new].map do |name|
+      dir = File.join(@dir, name)
+      Dir.mkdir(dir)
+      FileUtils.cp(BINARY, File.join(dir, "fuz"))
+      File.join(dir, "fuz")
+    end
+    wrapper, inert = %w[wrapper inert].map { |name| File.join(@dir, name).tap { |dir| Dir.mkdir(dir) } }
+    File.write(File.join(wrapper, "fuz"), "#!/bin/sh\n")
+    File.chmod(0o755, File.join(wrapper, "fuz"))
+    File.write(File.join(inert, "fuz"), "not executable\n")
+    expected = baseline
+
+    builds.each do |binary|
+      result = launch(binary, wrapper, "--debug")
+      refute_match(/Cache hit/, result.last, "a wrapper does not identify #{binary}")
+      assert_equal expected, launch(binary, wrapper)
+    end
+    # argv[0] and PATH both name a different *native* build. Only the
+    # running image is a reliable identifier, even if PATH looks genuine.
+    log = launch(builds.first, File.dirname(builds.last), "--debug").last
+    assert_equal @files.size, log.lines.grep(/Cache miss/).size, log
+    log = launch(builds.first, File.dirname(builds.first), "--debug").last
+    assert_equal @files.size, log.lines.grep(/Cache hit/).size, log
+    assert_equal expected, launch(builds.last, wrapper)
+
+    # A file the shell would skip must not stand in for the build after it.
+    # Each build replaces the other's entries, then reuses its own.
+    builds.each do |binary|
+      [/Cache miss/, /Cache hit/].each do |event|
+        log = launch(binary, "#{inert}:#{File.dirname(binary)}", "--debug").last
+        assert_equal @files.size, log.lines.grep(event).size, log
+      end
+    end
+  end
+
+  def test_empty_path_entry_is_the_working_directory
+    # Replace the local build while the one later on PATH stays the same.
+    other = File.join(@dir, "other")
+    Dir.mkdir(other)
+    FileUtils.cp(BINARY, File.join(other, "fuz"))
+    local = File.join(@dir, "fuz")
+    2.times do
+      FileUtils.rm_f(local)
+      FileUtils.cp(BINARY, local)
+      log = launch(local, ":#{other}", "--debug").last
+      assert_equal @files.size, log.lines.grep(/Cache miss/).size, log
+    end
+  end
+
+  def test_results_from_earlier_builds_are_retired
+    expected = baseline
+    assert_equal expected, scan
+    # Builds before the launcher fix keyed results by bare file metadata, even
+    # when that file was not the running build. Plant one for every source.
+    stat = File.stat(BINARY)
+    nanoseconds = ->(time) { time.to_i * 1_000_000_000 + time.nsec }
+    engine = [stat.dev, stat.ino, 0, stat.size, nanoseconds[stat.mtime], nanoseconds[stat.ctime]].join(":")
+    source = Digest::SHA256.hexdigest(SOURCE)
+    entries.each do |path|
+      header = JSON.parse(File.read(path).lines[2].delete_suffix(",\n"))
+      addresses = header.fetch("addresses").map do |address|
+        route = address.fetch("route")
+        key = Digest::SHA256.hexdigest("#{engine}:#{route}::#{source}")
+        { "route" => route, "key" => key, "checksum" => Digest::SHA256.hexdigest("#{route}:#{key}:[]") }
+      end
+      checksum = Digest::SHA256.hexdigest(JSON.generate(addresses))
+      rows = [addresses.size, JSON.generate("version" => header["version"], "checksum" => checksum,
+                                            "addresses" => addresses)]
+      File.write(path, "[\n#{(rows + ["[]"] * addresses.size).join(",\n")}\n]\n")
+    end
+    assert_equal expected, scan
+    trace(expected, "hit")
   end
 
   def test_same_size_edit_with_original_timestamp_and_rename
