@@ -6,7 +6,7 @@ Check just the files you changed or lint the whole project in CI.
 Fuz can drop into existing RuboCop workflows. Its standalone binary
 runs without Ruby, project gems or a background service.
 
-> **Fuz 0.5.2 is in alpha.** Commit your changes or keep a backup before
+> **Fuz is in alpha.** Commit your changes or keep a backup before
 > applying fixes or formatting files.
 
 ## Benchmarks
@@ -36,7 +36,7 @@ for files whose contents and settings haven't changed.
 
 ## Install
 
-To try the alpha, run one of these commands from your project directory.
+To install the 0.5.2 alpha, run the command for your platform from your project directory.
 
 ```sh
 # Apple Silicon, macOS 15+
