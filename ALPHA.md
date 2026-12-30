@@ -80,10 +80,11 @@ shasum -a 256 -c "$pkg.gem.sha256" &&
 
 A fresh install with RubyGems [3.5.19](https://blog.rubygems.org/2024/09/18/3.5.19-released.html)
 (September 2024) or later can link `fuz` directly to the native executable.
-Earlier versions use the standard Ruby launcher. Bundler, disabled plugins,
-multiple installed versions or a filesystem without symlinks can also
-use the launcher. Ruby starts once per command and hands control to the
-same executable. Either way, the checks are identical.
+Earlier versions use the standard Ruby launcher. A custom `--bindir` also
+uses the launcher so upgrades can find the selected version. Bundler,
+disabled plugins, multiple installed versions or a filesystem without
+symlinks can use this path too. Ruby starts once per command and hands
+control to the same executable. Either way, the checks are identical.
 
 If your shell says `command not found`, check `gem environment` for the
 executable directory. The installer doesn't change your shell profile.

@@ -53,6 +53,11 @@ module FuzGemPlugin
 
   def optimize(path, home, installer = nil)
     return if File.symlink?(path) || !File.file?(path)
+    # RubyGems doesn't record a custom --bindir or a formatted executable
+    # name. A later install in the normal directory could leave a link to
+    # an old or removed version. These entry points need version selection.
+    return unless File.basename(path) == "fuz" && File.identical?(File.dirname(path), Gem.bindir(home))
+
     replace(path) do |tmp|
       # Multiple versions need the normal RubyGems wrapper so Bundler can
       # activate the one in the project's lockfile.
@@ -75,9 +80,24 @@ module FuzGemPlugin
     end
   end
 
+  # A native link always runs one version. Before another version becomes
+  # available, restore wrappers in every gem home RubyGems searches.
+  def restore_all(installer)
+    home = installer.gem_home
+    current = command(installer, home)
+    restore(current, home)
+    return unless installer.spec.name == "fuz"
+
+    return unless Gem.path.any? { |path| File.identical?(path, home) }
+    Gem.path.each do |other|
+      path = File.join(Gem.bindir(other), "fuz")
+      restore(path, other) unless path == current
+    end
+  end
+
   def ruby_gems_install?(installer)
     # Bundler has its own Installer subclass and owns its project's binstubs.
-    managed?(installer.spec) && installer.instance_of?(Gem::Installer) &&
+    installer.instance_of?(Gem::Installer) &&
       !installer.build_root && !installer.options[:install_as_default] &&
       installer.respond_to?(:app_script_text) && installer.respond_to?(:formatted_program_filename)
   end
@@ -88,14 +108,16 @@ module FuzGemPlugin
 end
 
 Gem.pre_install do |installer|
-  if FuzGemPlugin.ruby_gems_install?(installer)
-    FuzGemPlugin.restore(FuzGemPlugin.command(installer, installer.gem_home), installer.gem_home)
+  # Other gems can ship a fuz command too. RubyGems needs to see our wrapper
+  # to report that conflict instead of overwriting an unknown file.
+  if installer.spec.executables.include?("fuz") && FuzGemPlugin.ruby_gems_install?(installer)
+    FuzGemPlugin.restore_all(installer)
   end
   true
 end
 
 Gem.post_install do |installer|
-  next unless FuzGemPlugin.ruby_gems_install?(installer)
+  next unless FuzGemPlugin.managed?(installer.spec) && FuzGemPlugin.ruby_gems_install?(installer)
   next if installer.options[:install_plugin] == false || installer.options[:prog_mode]
   FuzGemPlugin.optimize(FuzGemPlugin.command(installer, installer.gem_home), installer.gem_home, installer)
 end
