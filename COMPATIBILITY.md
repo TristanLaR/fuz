@@ -36,7 +36,9 @@ On the recheck, all 94,998 findings matched by file, rule, severity, message, ex
 
 The [supplemental comparison](benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
 
-The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. All 34 groups in that suite matched, including the individual edits in RuboCop JSON. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
+The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. All 42 groups in that suite matched, including the individual edits in RuboCop JSON.
+
+The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
 
 ## Project comparisons
 

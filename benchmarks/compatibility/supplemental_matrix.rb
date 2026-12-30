@@ -74,6 +74,40 @@ COLLECTIONS = {
 }.freeze
 BOUNDARY = [249, 250, 251].to_h { |n| ["size#{n}.rb", "p [#{(1..n).to_a.join(', ')}]\n"] }.freeze
 
+# Contrast a block attached to an array element with the same block used
+# inside an argument list. Only the command owns an argument after the comma.
+BLOCK_ARGUMENTS = begin
+  files = {}
+  blocks = ["seq.map { |x| x }", "seq.map { 1 }", "seq.each { |x| x }",
+            "lambda { |x| x }", "seq.map { |x| bar(x) }"]
+  blocks.product([0, 2, 4, 5, 6]).each_with_index do |(block, width), index|
+    pad = " " * width
+    files["array_#{index}.rb"] = "rows = [\n  #{block},\n#{pad}seq.each { |y| y },\n]\n"
+    files["first_#{index}.rb"] = "wrap #{block},\n#{pad}another\n"
+    files["middle_#{index}.rb"] = "wrap key,\n#{pad}#{block},\n#{pad}another\n"
+  end
+  files.freeze
+end
+
+COMMAND_CHAINS = begin
+  files = {}
+  receivers = ["runner\n  .send ", "runner(a)\n  &.send ", "runner.send ", "runner\n  .send arg,\n        "]
+  receivers.product([0, 2, 4]).each do |prefix, width|
+    pad = " " * width
+    # Ruby requires parentheses on the nested command after a comma.
+    nested = prefix.include?(",") ? "other(build(x))" : "other build(x)"
+    ["build(x)", nested, "params.make(:y)"].product([".", "&."]).each do |arg, op|
+      files["leading_#{files.size}.rb"] = "#{prefix}#{arg}\n#{pad}#{op}run(z)\n#{pad}#{op}finish\n"
+    end
+    ["build(x)", nested].each do |arg|
+      files["trailing_#{files.size}.rb"] = "#{prefix}#{arg}.\n#{pad}run(z).\n#{pad}finish\n"
+    end
+  end
+  ["a.\nclass", "a.\n  class", "task = a.\n  class", "task = a.\n    class",
+   "array.map { |t| t }.\n  class"].each_with_index { |src, n| files["selector_#{n}.rb"] = "#{src}\n" }
+  files.freeze
+end
+
 def run(command, dir, sources, args)
   sources.each { |path, bytes| File.binwrite(File.join(dir, path), bytes) }
   out, err, status = Open3.capture3(*command, "--format", "json", "--cache", "false",
@@ -95,6 +129,7 @@ groups = [
   ["gemfile", "Bundler/GemFilename", MANIFESTS, nil],
   ["gems", "Bundler/GemFilename", MANIFESTS, "EnforcedStyle: gems.rb"],
   ["line", "Layout/BeginEndAlignment", ALIGNMENT, nil],
+  ["block-arguments", "Layout/ArgumentAlignment", BLOCK_ARGUMENTS, nil],
   ["keyword", "Layout/BeginEndAlignment", ALIGNMENT, "EnforcedStyleAlignWith: begin"],
   ["assignment", "Lint/AmbiguousAssignment", ASSIGNMENTS, nil],
   ["severity", "Lint/AmbiguousAssignment", ASSIGNMENTS, "Severity: error"],
@@ -107,6 +142,9 @@ groups = [
   ["default-max", "Metrics/CollectionLiteralLength", BOUNDARY, nil],
   ["small-max", "Metrics/CollectionLiteralLength", COLLECTIONS, "Max: 3"]
 ]
+%w[aligned indented indented_relative_to_receiver].each do |style|
+  groups << ["chain-#{style}", "Layout/MultilineMethodCallIndentation", COMMAND_CHAINS, "EnforcedStyle: #{style}"]
+end
 { "Array" => "align_brackets", "Hash" => "align_braces" }.each do |kind, alignment|
   sources = interpolated_collections(kind)
   ["special_inside_parentheses", "consistent", alignment].each do |style|
@@ -125,6 +163,7 @@ groups.each do |name, cop, sources, setting, version|
             when "Layout/BeginEndAlignment" then [nil, "-a", "-A"]
             when "Lint/UselessTimes" then [nil, "-A"]
             when "Layout/FirstArrayElementIndentation", "Layout/FirstHashElementIndentation",
+                 "Layout/ArgumentAlignment", "Layout/MultilineMethodCallIndentation",
                  "Lint/UselessAssignment" then [nil, "-a"]
             else [nil]
             end
