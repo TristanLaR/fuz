@@ -280,77 +280,239 @@ priv fn sic_case_equality(ctx: RuleContext, model: SicModel, site: sweep.mainspr
 // Style/DoubleNegation
 // ---------------------------------------------------------------------------
 
-priv fn sic_double_negation_allowed_in_return(ctx: RuleContext, model: SicModel, pos: u64) -> bool {
-    if pos > 0 && sic_mtext(ctx, model, pos - 1) == "return" { return true }
-    // Endless methods have no block entry. Match the body separator after the signature.
-    if pos > 1 && sic_mtext(ctx, model, pos - 1) == "=" {
-        let signature_end = sic_end_byte(ctx, model, pos - 2)
-        for definition in ctx.syntax.definitions {
-            if !definition.endless { continue }
-            let signature = definition.parameters ?? definition.name
-            if signature.end == signature_end { return true }
+// The final child of a method's body decides whether a value is returned.
+// A pair, a hash or an array element never counts as a boolean result.
+@derive(Copy)
+priv struct SicTail {
+    span: sweep.mainspring.Span
+    keyed: bool = false
+}
+
+priv fn sic_tail(ctx: RuleContext, span: sweep.mainspring.Span) -> SicTail {
+    for site in ctx.syntax.collections {
+        if site.hash && site.span == span { return SicTail { span, keyed: true } }
+    }
+    SicTail { span }
+}
+
+// Bare keyword arguments share an implicit hash in the final position.
+priv fn sic_argument_tail(ctx: RuleContext, span: sweep.mainspring.Span) -> SicTail {
+    if ctx.source[span.start..span.end].starts_with("**") { return SicTail { span, keyed: true } }
+    for key in ctx.syntax.keys {
+        if key.span.start == span.start { return SicTail { span, keyed: true } }
+    }
+    sic_tail(ctx, span)
+}
+
+// Several statements form one sequence, while a sole statement stands alone.
+priv fn sic_sequence_tail(ctx: RuleContext, body: sweep.mainspring.BodySite) -> SicTail {
+    let last = body.statements[body.statements.len() - 1].span
+    if body.statements.len() == 1 { return sic_tail(ctx, last) }
+    SicTail { span: sweep.mainspring.Span { start: body.statements[0].span.start, end: last.end } }
+}
+
+priv fn sic_body_opened_at(ctx: RuleContext, start: u64) -> Option<u64> {
+    for i in 0..ctx.syntax.bodies.len() {
+        if ctx.syntax.bodies[i].opener.start == start && ctx.syntax.bodies[i].primary == i { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sic_compound_tail(ctx: RuleContext, primary: u64) -> Option<SicTail> {
+    let body = ctx.syntax.bodies[primary]
+    let word = ctx.text(body.opener)
+    if word == "begin" || word == "do" || word == "{" {
+        if body.statements.is_empty() { return .None }
+        // A rescue or ensure clause wraps every statement in one node.
+        if body.next_branch.is_some() {
+            return .Some(SicTail { span: sweep.mainspring.Span {
+                start: body.statements[0].span.start, end: ctx.syntax.body_end(primary).start } })
+        }
+        if word == "begin" { return .Some(sic_tail(ctx, body.statements[body.statements.len() - 1].span)) }
+    }
+    // The body of `unless` follows its else branch in the syntax tree.
+    let id = primary
+    let last: Option<u64> = .None
+    loop {
+        if !ctx.syntax.bodies[id].statements.is_empty() { last = .Some(id) }
+        if word == "unless" && last.is_some() { break }
+        let .Some(next) = ctx.syntax.bodies[id].next_branch else { break }
+        id = next
+    }
+    let .Some(found) = last else { return .None }
+    .Some(sic_sequence_tail(ctx, ctx.syntax.bodies[found]))
+}
+
+// The last child of a sole expression, from its loosest operator inwards.
+priv fn sic_expression_tail(ctx: RuleContext, node: sweep.mainspring.Span) -> SicTail {
+    for site in ctx.syntax.conditions {
+        if site.modified is .Some(body) && body.start == node.start && site.predicate.end == node.end {
+            return sic_tail(ctx, body)
         }
     }
-    // Use the innermost parsed method for direct assignments. A singleton
-    // setter's '=' can otherwise look like an endless method separator.
-    let offset = sic_start_byte(ctx, model, pos)
-    let method_start: u64 = 0
-    let method_last: Option<sweep.mainspring.Span> = .None
-    for body in ctx.syntax.bodies {
-        if body.header != body.opener || body.opener.start < method_start || body.opener.start >= offset || body.closing.start <= offset
-            || body.statements.is_empty() || ctx.source[body.opener.start..body.opener.end] != "def" { continue }
-        method_start = body.opener.start
-        method_last = .Some(body.statements[body.statements.len() - 1].span)
-    }
-    if method_last is .Some(last) {
-        if sic_line_of(model, last.start) > model.lines[pos] { return false }
-        if pos > 1 && sic_mtext(ctx, model, pos - 1) == "=" && sic_start_byte(ctx, model, pos - 2) == last.start {
-            return true
+    for site in ctx.syntax.rescue_modifiers {
+        if site.protected.start == node.start && site.fallback.end == node.end {
+            return sic_expression_tail(ctx, site.protected)
         }
     }
-    let bidx = sic_enclosing_block(model, pos)
-    if bidx == SIC_NONE { return false }
-    let branch = false
-    let enclosing_end = pos
-    while bidx != SIC_NONE && !sic_block_is_def_like(ctx, model, bidx) {
-        if !(model.blocks[bidx].kind is .If | .Unless | .Case) {
-            if model.blocks[bidx].close != SIC_NONE { enclosing_end = model.blocks[bidx].close }
-            bidx = model.blocks[bidx].parent
-            continue
+    for site in ctx.syntax.logical { if site.span == node { return sic_tail(ctx, site.right) } }
+    for site in ctx.syntax.assignments {
+        if !site.nested_write && site.span() == node { return sic_tail(ctx, site.value) }
+    }
+    for site in ctx.syntax.ternaries { if site.span == node { return sic_tail(ctx, site.negative) } }
+    for site in ctx.syntax.operators {
+        if site.span == node { return sic_tail(ctx, site.argument ?? site.receiver) }
+    }
+    for site in ctx.syntax.returns {
+        if site.span == node && !site.arguments.is_empty() {
+            return sic_argument_tail(ctx, site.arguments[site.arguments.len() - 1])
         }
-        let conditional = model.blocks[bidx]
-        if conditional.close == SIC_NONE { return false }
-        let next = conditional.close
-        for marker in conditional.branches { if marker > pos && marker < next { next = marker } }
-        if next > 0 && model.lines[next - 1] > model.lines[enclosing_end] { return false }
-        // A sole expression in a nested branch is compared to the end
-        // of the method's last statement using its nearest conditional.
-        if branch && enclosing_end < conditional.close {
-            for body in ctx.syntax.bodies {
-                if body.statements.len() == 1 && body.statements[0].span.start == offset
-                    && body.opener.start < offset && body.closing.start > offset { return false }
+    }
+    for call in ctx.syntax.calls {
+        if call.span.start != node.start { continue }
+        if call.block is .Some(block) {
+            if block.end == node.end {
+                if sic_body_opened_at(ctx, block.start) is .Some(body) {
+                    if sic_compound_tail(ctx, body) is .Some(tail) { return tail }
+                }
+                return SicTail { span: block }
             }
         }
-        branch = true
-        enclosing_end = conditional.close
-        bidx = conditional.parent
+        if call.span != node { continue }
+        if !call.arguments.is_empty() { return sic_argument_tail(ctx, call.arguments[call.arguments.len() - 1]) }
+        if call.receiver is .Some(receiver) { return sic_tail(ctx, receiver) }
     }
-    if bidx == SIC_NONE || !sic_block_is_def_like(ctx, model, bidx) { return false }
-    let b = model.blocks[bidx]
-    if b.close == SIC_NONE { return false }
-    let body_start = sic_start_byte(ctx, model, b.body_start)
-    let finish = b.close
-    for marker in b.branches { if marker > pos && marker < finish { finish = marker } }
-    let body_end = sic_start_byte(ctx, model, finish)
-    let .Some(last) = sic_last_direct_statement(ctx, body_start, body_end) else { return false }
-    if !branch && last.start == body_start {
-        let first = sic_mtext(ctx, model, b.body_start)
-        if first == "[" || first == "{" {
-            let close = sic_match_close(ctx, model.sig, b.body_start)
-            if close < model.sig.len() && sic_end_byte(ctx, model, close) == last.end { return false }
+    for site in ctx.syntax.groupings {
+        if site.span == node && !site.statements.is_empty() {
+            return sic_tail(ctx, site.statements[site.statements.len() - 1])
         }
     }
-    sic_line_of(model, last.start) <= model.lines[pos]
+    for site in ctx.syntax.collections { if site.span == node { return SicTail { span: node, keyed: true } } }
+    if sic_body_opened_at(ctx, node.start) is .Some(body) {
+        if ctx.syntax.body_end(body).end == node.end {
+            if sic_compound_tail(ctx, body) is .Some(tail) { return tail }
+        }
+    }
+    SicTail { span: node }
+}
+
+// Report the tail of the innermost method around offset. The outer option
+// distinguishes a missing method from one whose tail always permits !!,
+// such as define_method, whose name is its last argument.
+priv fn sic_method_tail(ctx: RuleContext, offset: u64) -> Option<Option<SicTail>> {
+    let found: Option<sweep.mainspring.DefinitionSite> = .None
+    let start: u64 = 0
+    for site in ctx.syntax.definitions {
+        if !(site.kind is .Method) || site.span.start > offset || site.span.end <= offset { continue }
+        if found.is_none() || site.span.start > start {
+            found = .Some(site)
+            start = site.span.start
+        }
+    }
+    for call in ctx.syntax.calls {
+        let .Some(block) = call.block else { continue }
+        if call.span.start > offset || block.end <= offset || (found.is_some() && call.span.start < start) { continue }
+        let name = ctx.text(call.selector)
+        if name == "define_method" || name == "define_singleton_method" { return .Some(.None) }
+    }
+    let .Some(method) = found else { return .None }
+    let .Some(id) = sic_body_opened_at(ctx, method.span.start) else { return .Some(.None) }
+    let statements = ctx.syntax.bodies[id].statements
+    if statements.is_empty() { return .Some(.None) }
+    let last = statements[statements.len() - 1].span
+    .Some(.Some(if statements.len() > 1 { sic_tail(ctx, last) } else { sic_expression_tail(ctx, last) }))
+}
+
+// A trailing while after begin/end is a loop, but not a conditional node.
+priv fn sic_trails_begin(ctx: RuleContext, body: sweep.mainspring.Span) -> bool {
+    let .Some(id) = sic_body_opened_at(ctx, body.start) else { return false }
+    ctx.text(ctx.syntax.bodies[id].opener) == "begin" && ctx.syntax.body_end(id).end == body.end
+}
+
+// End of the innermost conditional or loop around pos, without regard to
+// method boundaries. An elsif is itself a conditional inside the first if.
+priv fn sic_conditional_end(ctx: RuleContext, model: SicModel, pos: u64) -> Option<u64> {
+    let offset = sic_start_byte(ctx, model, pos)
+    let best = sweep.mainspring.Span { start: 0, end: 0 }
+    let found = false
+    let spans: Vec<sweep.mainspring.Span> = []
+    for site in ctx.syntax.ternaries { spans.push(site.span) }
+    for site in ctx.syntax.conditions {
+        let .Some(body) = site.modified else { continue }
+        let word = ctx.text(site.keyword)
+        if (word == "while" || word == "until") && sic_trails_begin(ctx, body) { continue }
+        spans.push(sweep.mainspring.Span { start: body.start, end: site.predicate.end })
+    }
+    let id = sic_enclosing_block(model, pos)
+    while id != SIC_NONE {
+        let block = model.blocks[id]
+        if block.close != SIC_NONE && (block.kind is .If | .Unless | .While | .Until | .Case) {
+            let start = sic_start_byte(ctx, model, block.open)
+            let end = sic_end_byte(ctx, model, block.close)
+            for marker in block.branches {
+                if marker < pos && sic_mtext(ctx, model, marker) == "elsif" {
+                    start = sic_start_byte(ctx, model, marker)
+                    end = sic_end_byte(ctx, model, block.close - 1)
+                }
+            }
+            spans.push(sweep.mainspring.Span { start, end })
+            break
+        }
+        id = block.parent
+    }
+    for span in spans {
+        if span.start > offset || span.end <= offset { continue }
+        if !found || span.start > best.start || (span.start == best.start && span.end < best.end) {
+            best = span
+            found = true
+        }
+    }
+    if found { .Some(best.end) } else { .None }
+}
+
+// End of the sequence directly holding node, looking through collections.
+// A plain begin/end is not a sequence unless it also has a rescue or ensure.
+priv fn sic_sequence_end(ctx: RuleContext, node: sweep.mainspring.Span) -> Option<u64> {
+    let at = node
+    let climbing = true
+    while climbing {
+        climbing = false
+        let pair = false
+        for key in ctx.syntax.keys { if key.expression == .Some(at) { pair = true; break } }
+        for site in ctx.syntax.collections {
+            if site.hash != pair || site.span.start > at.start || site.span.end < at.end { continue }
+            for element in site.elements {
+                if element == at || (pair && element.start < at.start && element.end == at.end) { climbing = true }
+            }
+            if climbing { at = site.span; break }
+        }
+        if pair && !climbing { return .None }
+    }
+    for site in ctx.syntax.groupings {
+        for statement in site.statements { if statement == at { return .Some(site.span.end) } }
+    }
+    for body in ctx.syntax.bodies {
+        let count = body.statements.len()
+        if count < 2 || (ctx.text(body.header) == "begin" && body.next_branch.is_none()) { continue }
+        for statement in body.statements {
+            if statement.span == at { return .Some(body.statements[count - 1].span.end) }
+        }
+    }
+    .None
+}
+
+priv fn sic_double_negation_allowed_in_return(ctx: RuleContext, model: SicModel, pos: u64,
+                                              node: sweep.mainspring.Span) -> bool {
+    let offset = node.start
+    for site in ctx.syntax.returns { if site.arguments.contains(node) { return true } }
+    let .Some(method) = sic_method_tail(ctx, offset) else { return false }
+    if sic_conditional_end(ctx, model, pos) is .Some(end) {
+        if sic_sequence_end(ctx, node) is .Some(last) { return sic_line_of(model, last - 1) == model.lines[pos] }
+        let .Some(tail) = method else { return true }
+        return sic_line_of(model, tail.span.end - 1) <= sic_line_of(model, end - 1)
+    }
+    let .Some(tail) = method else { return true }
+    !tail.keyed && sic_line_of(model, tail.span.start) <= model.lines[pos]
 }
 
 priv fn styleconditional_check_double_negation(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
@@ -363,19 +525,21 @@ priv fn styleconditional_check_double_negation(ctx: RuleContext, model: SicModel
         let t0 = ctx.syntax.tokens[sig[i]]
         let t1 = ctx.syntax.tokens[sig[i + 1]]
         if t0.text == "!" && t1.text == "!" && t0.kind is .Punct && t1.kind is .Punct
-            && !sic_is_member_or_label(ctx, model, i) && t0.span.end == t1.span.start {
+            && !sic_is_member_or_label(ctx, model, i) {
             // Skip longer negation chains.
             let longer = (i > 0 && (sic_mtext(ctx, model, i - 1) == "!" || sic_mtext(ctx, model, i - 1) == "not"))
                 || (i + 2 < sig.len() && sic_mtext(ctx, model, i + 2) == "not")
                 || (i + 2 < sig.len() && sic_mtext(ctx, model, i + 2) == "!")
             if !longer {
-                if !(style == "allowed_in_returns" && sic_double_negation_allowed_in_return(ctx, model, i)) {
-                    let end_idx = sic_expr_end_after(ctx, model, i + 2)
-                    if end_idx != SIC_NONE {
-                        let end_byte = sic_end_byte(ctx, model, end_idx)
+                let parsed: Option<sweep.mainspring.Span> = .None
+                for site in ctx.syntax.operators {
+                    if site.operator.start == t0.span.start { parsed = .Some(site.span); break }
+                }
+                if parsed is .Some(node) {
+                    if !(style == "allowed_in_returns" && sic_double_negation_allowed_in_return(ctx, model, i, node)) {
                         let edits: Vec<SicEdit> = [
                             sic_edit(t0.span.start, t0.span.end, ""),
-                            SicEdit { start: end_byte, end: end_byte, replacement: ".nil?", after: end_byte - t0.span.start },
+                            SicEdit { start: node.end, end: node.end, replacement: ".nil?", after: node.end - t0.span.start },
                         ]
                         out.push(sic_diag(code, "Avoid the use of double negation (`!!`).",
                             t0.span.start, t0.span.end, ctx.source, edits))

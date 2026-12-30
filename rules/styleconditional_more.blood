@@ -236,9 +236,96 @@ priv fn sic_if_modifier_line_length(ctx: RuleContext, model: SicModel, modifier:
     std.text.char_count(code_before) + std.text.char_count(modifier) + std.text.char_count(code_after)
 }
 
-priv fn sic_modifier_tail_line_length(ctx: RuleContext, model: SicModel, kw_pos: u64) -> u64 {
-    let line = model.lines[kw_pos]
-    sic_line_text(ctx, model, line).len()
+// Whether a line exceeds the limit without an exemption from the line
+// length cop. A comment counts unless it holds only a directive or a URI.
+priv fn sic_modifier_line_too_long(ctx: RuleContext, model: SicModel, line: u64, cap: u64) -> bool {
+    let code = "Layout/LineLength"
+    let text = sic_line_text(ctx, model, line)
+    let indent = spacing_indentation_difference(text, ctx.number("Layout/IndentationWidth", "Width", 2))
+    if text.len() + indent <= cap { return false }
+    let length = std.text.char_count(text) + indent
+    if length <= cap || spacing_allowed_pattern_match(text, ctx.values(code, "AllowedPatterns")) { return false }
+    let start = sic_line_start(model, line)
+    if ctx.source.contains("rubocop") {
+        for off in switch_ranges(code, collect_switches(ctx), ctx.source.len(), false) {
+            if off.start <= start && start < off.end { return false }
+        }
+    }
+    let comment = sic_first_line_comment(ctx, model, line)
+    if ctx.flag(code, "AllowCopDirectives", true) {
+        if spacing_directive_offset(comment) is .Some(at) {
+            return spacing_rstrip_len(text[0..text.len() - comment.len() + at]) > cap
+        }
+    }
+    if !ctx.flag(code, "AllowURI", true) { return true }
+    let schemes = ctx.values(code, "URISchemes")
+    if schemes.is_empty() { schemes = ["http", "https"].to_vec() }
+    let .Some(uri) = spacing_last_uri(text, schemes) else { return true }
+    uri.start + indent >= cap || uri.end + indent != length
+}
+
+// Expanding a modifier must not swallow a later statement on its line.
+priv fn sic_statement_follows_on_line(ctx: RuleContext, model: SicModel, span: (u64, u64)) -> bool {
+    let best = sweep.mainspring.Span { start: 0, end: ctx.source.len() + 1 }
+    let next = SIC_NONE
+    for site in ctx.syntax.groupings {
+        if site.span.start > span.0 || site.span.end < span.1 || site.span.end - site.span.start >= best.end - best.start { continue }
+        best = site.span
+        next = SIC_NONE
+        for statement in site.statements {
+            if statement.start >= span.1 { next = statement.start; break }
+        }
+    }
+    for body in ctx.syntax.bodies {
+        let count = body.statements.len()
+        if count < 2 || (ctx.text(body.header) == "begin" && body.next_branch.is_none()) { continue }
+        let whole = sweep.mainspring.Span { start: body.statements[0].span.start, end: body.statements[count - 1].span.end }
+        if whole.start > span.0 || whole.end < span.1 || whole.end - whole.start >= best.end - best.start { continue }
+        best = whole
+        next = SIC_NONE
+        for statement in body.statements {
+            if statement.span.start >= span.1 { next = statement.span.start; break }
+        }
+    }
+    next != SIC_NONE && sic_line_of(model, next) == sic_line_of(model, span.1 - 1)
+}
+
+// Expand a long modifier. A comment responsible for the length moves above
+// it instead, and heredoc bodies stay below the line with their openers.
+priv fn sic_modifier_edits(ctx: RuleContext, model: SicModel, pos: u64, span: (u64, u64), cap: u64) -> Vec<SicEdit> {
+    let kw = sic_mtext(ctx, model, pos)
+    let body = ctx.source[span.0..sic_end_byte(ctx, model, pos - 1)]
+    let cond_start = sic_start_byte(ctx, model, pos + 1)
+    let cond = ctx.source[cond_start..span.1]
+    // Indent from the start of the statement. The text
+    // before the modifier also contains its entire body.
+    let line = sic_line_of(model, span.0)
+    let prefix = ctx.source[sic_line_start(model, line)..span.0]
+    let offset = if prefix.trim_view().is_empty() { prefix.clone() }
+                 else { std.text.repeat(" ", std.text.char_count(prefix)) }
+    let comment = sic_first_line_comment(ctx, model, line)
+    if !comment.is_empty() {
+        let text = sic_line_text(ctx, model, line)
+        let length = std.text.char_count(text)
+        if length >= cap && length - std.text.char_count(comment) <= cap {
+            let end = sic_line_start(model, line) + text.len()
+            let start = end - comment.len()
+            while start > span.1 && (ctx.source.byte(start - 1) == ' ' || ctx.source.byte(start - 1) == '\t') { start -= 1 }
+            return [sic_edit(span.0, span.1, "$comment\n$offset$body $kw $cond"), sic_edit(start, end, "")]
+        }
+    }
+    let edits: Vec<SicEdit> = []
+    let cond_docs = ""
+    let body_docs = ""
+    for site in ctx.syntax.heredocs {
+        if site.opener.start < span.0 || site.opener.end > span.1 { continue }
+        let text = ctx.source[site.body.start..site.body.end]
+        if site.opener.start >= cond_start { cond_docs.push(text) } else { body_docs.push(text) }
+        if !text.ends_with("\n") { if site.opener.start >= cond_start { cond_docs.push("\n") } else { body_docs.push("\n") } }
+        edits.push(sic_edit(site.body.start, site.body.end, ""))
+    }
+    edits.push(sic_edit(span.0, span.1, "$kw $cond\n$cond_docs$offset  $body\n$body_docs${offset}end"))
+    edits
 }
 
 // A modifier in a nested expression is still a conditional descendant.
@@ -307,6 +394,22 @@ priv fn sic_unsafe_defined(ctx: RuleContext, model: SicModel, start: u64, from: 
         }
     }
     false
+}
+
+// One-line pattern matches can bind names, so they keep their position.
+// A => following a hash key is a pair separator instead.
+priv fn sic_matches_pattern(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let tok = ctx.syntax.tokens[model.sig[i]]
+        if tok.text == "in" && tok.kind is .Keyword && !sic_is_member_or_label(ctx, model, i) { return true }
+        if tok.text != "=>" || i == from { continue }
+        let key_end = sic_end_byte(ctx, model, i - 1)
+        let pair = false
+        for key in ctx.syntax.keys { if key.span.end == key_end { pair = true; break } }
+        if !pair { return true }
+    }
+    // A modifier's predicate range ends before the match itself.
+    to > from && to < model.sig.len() && sic_mtext(ctx, model, to) == "in" && model.lines[to] == model.lines[to - 1]
 }
 
 // A regexp on the left of =~ is a match-with-assignment node in Ruby,
@@ -410,7 +513,7 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
                 let body = sic_segment_body_text(ctx, model, first)
                 let single = stmts.len() == 1 || (!direct && stmts.is_empty() && !body.contains("\n") && !body.contains(";"))
                 let body_ok = first.body_start < first.body_end && single && !body.starts_with("def ")
-                    && !condition.contains("(?<") && !sic_expr_has_top_token(ctx, model, first.cond_start, first.cond_end, "in")
+                    && !condition.contains("(?<") && !sic_matches_pattern(ctx, model, first.cond_start, first.cond_end)
                     && !body.starts_with("in ") && !sic_unsafe_defined(ctx, model, b.span_start, first.cond_start, first.cond_end)
                     && !has_elsif && !has_else
                     && !sic_nested_conditional(ctx, model, first.body_start, first.body_end)
@@ -456,33 +559,21 @@ priv fn styleconditional_check_if_unless_modifier(ctx: RuleContext, model: SicMo
         if kw == "if" || kw == "unless" {
             let span = sic_modifier_span(ctx, model, j)
             if max_len is .Some(cap) {
-                let line = model.lines[j]
-                let text = sic_line_text(ctx, model, line)
-                if text.len() > cap && std.text.char_count(text) > cap && span.0 < span.1 && !ctx.source[span.0..span.1].contains("\n")
+                if span.0 < span.1 && sic_modifier_line_too_long(ctx, model, model.lines[j], cap)
+                    && !ctx.source[span.0..span.1].contains("\n")
                     && !sic_expr_has_top_token(ctx, model, sic_modifier_body_start(ctx, model, j), j, ";")
-                    && !(text.contains("#") && span.1 <= sic_line_start(model, line) + cap) {
+                    && !sic_statement_follows_on_line(ctx, model, span) {
                     let cond_end = sic_modifier_cond_end(ctx, model, j)
-                    if sic_unsafe_defined(ctx, model, span.0, j + 1, cond_end + 1) { continue }
+                    if sic_unsafe_defined(ctx, model, span.0, j + 1, cond_end + 1)
+                        || sic_matches_pattern(ctx, model, j + 1, cond_end + 1) { continue }
                     let kw_tok = ctx.syntax.tokens[model.sig[j]]
                     let msg = "Modifier form of `$kw` makes the line too long."
                     if sic_modifier_shares_collection(ctx, model, j) {
                         out.push(Diagnostic.new(code, msg, kw_tok.span.start, kw_tok.span.end))
                         continue
                     }
-                    // Body source from statement start through the token before the keyword.
-                    let body_start_idx = sic_modifier_body_start(ctx, model, j)
-                    let body = sic_slice(ctx, model, body_start_idx, j).trim().clone()
-                    let cond = sic_slice(ctx, model, j + 1, cond_end + 1)
-                    // Indent from the start of the statement. The text
-                    // before the modifier also contains its entire body.
-                    let line_no = model.lines[body_start_idx]
-                    let prefix = ctx.source[sic_line_start(model, line_no)..span.0]
-                    let offset = if prefix.trim_view().is_empty() { prefix.clone() }
-                                 else { std.text.repeat(" ", std.text.char_count(prefix)) }
-                    let body_indent = "$offset  "
-                    let replacement = "$kw $cond\n$body_indent$body\n${offset}end"
-                    let edits: Vec<SicEdit> = [sic_edit(span.0, span.1, replacement)]
-                    out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+                    out.push(sic_diag(code, msg, kw_tok.span.start, kw_tok.span.end, ctx.source,
+                        sic_modifier_edits(ctx, model, j, span, cap)))
                 }
             }
         }
