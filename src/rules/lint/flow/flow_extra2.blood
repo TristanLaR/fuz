@@ -7,6 +7,12 @@ priv fn flow_unsafe_edit(code: str, msg: str, ds: u64, de: u64,
     d
 }
 
+priv fn flow_edit(code: str, msg: str, ds: u64, de: u64,
+                  es: u64, ee: u64, repl: str, safe: bool) -> Diagnostic {
+    if safe { return Diagnostic.edit(code, msg, ds, de, es, ee, repl) }
+    flow_unsafe_edit(code, msg, ds, de, es, ee, repl)
+}
+
 priv fn flow_is_enumerable_method(name: str) -> bool {
     match name {
         "all?" | "any?" | "chain" | "chunk" | "chunk_while" | "collect"
@@ -212,18 +218,96 @@ priv fn flow_lac_commented_source(m: FModel, id: u64, edit_end: u64) -> str {
     flow_slice(m, start, stop)
 }
 
-priv fn flow_lac_sub_first(src: str, needle: str, replacement: str) -> str {
-    if needle.is_empty() { return src.clone() }
-    let at = src.find(needle) ?? src.len()
-    if at >= src.len() { return src.clone() }
-    let out = src[..at].clone()
-    out.push(replacement)
-    let after = at + needle.len()
-    if after < src.len() { out.push(src[after..].clone()) }
-    out
+// Dropping an expression is safe only if evaluating it cannot run other code.
+priv fn flow_discardable(m: FModel, ctx: RuleContext, id: u64) -> bool {
+    if id == FLOW_NONE { return false }
+    for node in flow_collect_tree(m, id) {
+        let k = flow_kind(m, node)
+        if k is .Var | .SelfLit | .Pair | .Begin { continue }
+        // The sign of a number is a separate token.
+        if k == .Call && (m.nodes[node].flags & FLOW_F_UNARY) != 0
+            && flow_kind(m, m.nodes[node].recv) == .NumberLit { continue }
+        if !flow_is_literal_kind(k) || flow_is_xstr_literal(m, node) { return false }
+        // A heredoc body lies outside the node, so removing the opener orphans it.
+        if flow_node_text(m, node).starts_with("<<") { return false }
+    }
+    let first = fuz.mainspring.interpolation_lower_bound(ctx.syntax.interpolations, m.nodes[id].b0)
+    first >= ctx.syntax.interpolations.len() || ctx.syntax.interpolations[first].start >= m.nodes[id].b1
 }
 
-priv fn flow_lac_on_bool(m: FModel, id: u64, mut ignored: Vec<u64>,
+// Ruby creates a local where an assignment is written, even on a path that
+// never runs. Without it a later read becomes a method call. `kept` is the
+// part of the node that survives the edit.
+priv fn flow_lac_drops_local(m: FModel, ctx: RuleContext, id: u64, kept: u64) -> bool {
+    let start = m.nodes[id].b0
+    let end = m.nodes[id].b1
+    let kept_start = if kept == FLOW_NONE { end } else { m.nodes[kept].b0 }
+    let kept_end = if kept == FLOW_NONE { end } else { m.nodes[kept].b1 }
+    for binding in ctx.syntax.locals {
+        if !(binding.kind is .Assignment | .Rescue | .Pattern) { continue }
+        let at = binding.declaration.start
+        if at < start || at >= end || (at >= kept_start && at < kept_end) { continue }
+        if !binding.heredoc_reads.is_empty() { return true }
+        for read in binding.reads {
+            if read.start < start || read.start >= end { return true }
+            if read.start >= kept_start && read.start < kept_end { return true }
+        }
+    }
+    false
+}
+
+// Whether tokens after a statement-level `end` continue its expression.
+priv fn flow_lac_continues(m: FModel, id: u64) -> bool {
+    let i = m.nodes[id].t2
+    if i == FLOW_NONE { return false }
+    i += 1
+    let same_line = !flow_is_newline(m, i)
+    while flow_is_newline(m, i) { i += 1 }
+    if i >= m.toks.len() { return false }
+    if flow_is(m, i, ".") || flow_is(m, i, "&.") { return true }
+    if !same_line || m.toks[i].kind is .Keyword { return false }
+    !(m.toks[i].text is ";" | ")" | "]" | "}" | ",")
+}
+
+// A list of statements can replace a node here without changing its parent.
+priv fn flow_lac_statement_slot(m: FModel, id: u64) -> bool {
+    if flow_lac_continues(m, id) { return false }
+    let p = flow_parent(m, id)
+    if p == FLOW_NONE { return true }
+    let k = flow_kind(m, p)
+    let flags = m.nodes[p].flags
+    if k is .Begin | .Kwbegin { return true }
+    if k is .If | .While | .Until {
+        return (flags & (FLOW_F_TERNARY | FLOW_F_MODIFIER)) == 0 && flow_kid(m, p, 0) != id
+    }
+    if k is .For { return flow_kid(m, p, 1) == id }
+    if k is .Def | .Block | .Class | .SClass | .Module | .When | .InPattern | .Case | .CaseMatch {
+        return m.nodes[p].body == id && (flags & FLOW_F_ENDLESS) == 0
+    }
+    false
+}
+
+// The conditional delimits its branch. Restore that grouping when the branch
+// becomes an operand, an argument or an assigned value.
+priv fn flow_lac_branch_text(m: FModel, id: u64, branch: u64) -> str {
+    let text = flow_node_text(m, branch)
+    if branch == FLOW_NONE || (m.nodes[id].flags & FLOW_F_TERNARY) != 0
+        || flow_lac_statement_slot(m, id) { return text }
+    let k = flow_kind(m, branch)
+    let flags = m.nodes[branch].flags
+    if k == .Begin && (flags & FLOW_F_PAREN) == 0 { return "begin\n  $text\nend" }
+    let p = flow_parent(m, id)
+    let pk = flow_kind(m, p)
+    // A postfix condition or loop accepts any single statement.
+    if (pk is .If | .While | .Until) && flow_kid(m, p, 0) != id
+        && (m.nodes[p].flags & FLOW_F_MODIFIER) != 0 { return text }
+    if flow_is_literal_kind(k) || (k is .Var | .Const | .SelfLit | .Begin | .Kwbegin) { return text }
+    if pk == .Assign && (k is .Call | .Block) && !flow_is(m, m.nodes[branch].t0, "not") { return text }
+    if k == .Call && (flags & (FLOW_F_CMD | FLOW_F_BINARY | FLOW_F_UNARY)) == 0 { return text }
+    "($text)"
+}
+
+priv fn flow_lac_on_bool(m: FModel, ctx: RuleContext, id: u64, mut ignored: Vec<u64>,
                          mut out: Vec<Diagnostic>) {
     let lhs = flow_kid(m, id, 0)
     let rhs = flow_kid(m, id, 1)
@@ -237,8 +321,9 @@ priv fn flow_lac_on_bool(m: FModel, id: u64, mut ignored: Vec<u64>,
     let d = Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de)
     if !flow_lac_void_rhs(m, rhs) && !flow_lac_ignored(m, id, ignored) {
         let repl = flow_node_text(m, rhs)
-        let fixed = Diagnostic.edit("Lint/LiteralAsCondition",
-            flow_lac_msg(m, lhs), ds, de, m.nodes[id].b0, m.nodes[id].b1, repl)
+        let fixed = flow_edit("Lint/LiteralAsCondition",
+            flow_lac_msg(m, lhs), ds, de, m.nodes[id].b0, m.nodes[id].b1, repl,
+            flow_discardable(m, ctx, lhs))
         ignored.push(id)
         out.push(fixed)
         return
@@ -246,7 +331,7 @@ priv fn flow_lac_on_bool(m: FModel, id: u64, mut ignored: Vec<u64>,
     out.push(d)
 }
 
-priv fn flow_lac_on_if(m: FModel, id: u64, mut ignored: Vec<u64>,
+priv fn flow_lac_on_if(m: FModel, ctx: RuleContext, id: u64, mut ignored: Vec<u64>,
                        mut out: Vec<Diagnostic>) {
     let cond = flow_kid(m, id, 0)
     if cond == FLOW_NONE { return }
@@ -277,19 +362,21 @@ priv fn flow_lac_on_if(m: FModel, id: u64, mut ignored: Vec<u64>,
     } else if is_elsif && !result {
         "else\n  ${flow_node_text(m, else_branch)}"
     } else if if_branch != FLOW_NONE && result {
-        flow_node_text(m, if_branch)
+        flow_lac_branch_text(m, id, if_branch)
     } else if elsif_conditional {
         let esrc = flow_node_text(m, else_branch)
-        "${flow_lac_sub_first(esrc, "elsif", "if")}\nend"
+        let rest = esrc["elsif".len()..].clone()
+        "if$rest\nend"
     } else if has_else || is_ternary {
-        flow_node_text(m, else_branch)
+        flow_lac_branch_text(m, id, else_branch)
     } else if flow_removable(m, id) {
         ""
     } else {
         "nil"
     }
-    out.push(Diagnostic.edit("Lint/LiteralAsCondition", msg, ds, de,
-        m.nodes[id].b0, m.nodes[id].b1, new_node))
+    let safe = flow_discardable(m, ctx, cond) && !flow_lac_drops_local(m, ctx, id, surviving)
+    out.push(flow_edit("Lint/LiteralAsCondition", msg, ds, de,
+        m.nodes[id].b0, m.nodes[id].b1, new_node, safe))
     ignored.push(id)
 }
 
@@ -322,6 +409,11 @@ priv fn flow_lac_loop_body_text(m: FModel, loop_id: u64) -> str {
     if bk != .Begin && bk != .Kwbegin { return flow_node_text(m, body) }
     let out = ""
     let n = m.nodes[body].kids.len()
+    // Rescue clauses need their begin, as do statements under a modifier.
+    let first = flow_kind(m, flow_kid(m, body, 0))
+    if (first is .Rescue | .Ensure) || (n > 1 && !flow_lac_statement_slot(m, loop_id)) {
+        return flow_node_text(m, body)
+    }
     let i: u64 = 0
     while i < n {
         let kid = m.nodes[body].kids[i]
@@ -334,7 +426,7 @@ priv fn flow_lac_loop_body_text(m: FModel, loop_id: u64) -> str {
     out
 }
 
-priv fn flow_lac_on_while(m: FModel, id: u64, is_until: bool, is_post: bool,
+priv fn flow_lac_on_while(m: FModel, ctx: RuleContext, id: u64, is_until: bool, is_post: bool,
                           mut ignored: Vec<u64>, mut out: Vec<Diagnostic>) {
     let cond = flow_kid(m, id, 0)
     if cond == FLOW_NONE { return }
@@ -349,57 +441,29 @@ priv fn flow_lac_on_while(m: FModel, id: u64, is_until: bool, is_post: bool,
     let de = m.nodes[cond].b1
     let base = Diagnostic.new("Lint/LiteralAsCondition", msg, ds, de)
     if flow_lac_ignored(m, id, ignored) { out.push(base); return }
+    // Either the literal is replaced or it disappears along with the loop.
+    let pure = flow_discardable(m, ctx, cond)
+    let endless = if is_until { falsey } else { truthy }
+    if endless {
+        if flow_lac_ignored(m, cond, ignored) { out.push(base); return }
+        out.push(flow_edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+            ds, de, if is_until { "false" } else { "true" }, pure))
+        ignored.push(cond)
+        return
+    }
     if is_post {
-        let d = base
-        let edit = false
-        if !is_until && truthy {
-            let full = flow_node_text(m, id)
-            let repl = flow_lac_sub_first(full, src, "true")
-            d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-                m.nodes[id].b0, m.nodes[id].b1, repl)
-            edit = true
-        } else if !is_until && falsey {
-            if !flow_lac_orphans_control(m, id) {
-                let repl = flow_lac_loop_body_text(m, id)
-                d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-                    m.nodes[id].b0, m.nodes[id].b1, repl)
-                edit = true
-            }
-        } else if is_until && falsey {
-            let full = flow_node_text(m, id)
-            let repl = flow_lac_sub_first(full, src, "false")
-            d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-                m.nodes[id].b0, m.nodes[id].b1, repl)
-            edit = true
-        } else {
-            if !flow_lac_orphans_control(m, id) {
-                let repl = flow_lac_loop_body_text(m, id)
-                d = Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-                    m.nodes[id].b0, m.nodes[id].b1, repl)
-                edit = true
-            }
-        }
-        if edit { ignored.push(id) }
-        out.push(d)
-        return
-    }
-    if !is_until && truthy {
-        if flow_lac_ignored(m, cond, ignored) { out.push(base); return }
-        out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-            ds, de, "true"))
-        ignored.push(cond)
-        return
-    }
-    if is_until && falsey {
-        if flow_lac_ignored(m, cond, ignored) { out.push(base); return }
-        out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-            ds, de, "false"))
-        ignored.push(cond)
+        if flow_lac_orphans_control(m, id) { out.push(base); return }
+        // The loop returns nil, while its body returns the last statement.
+        out.push(flow_edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+            m.nodes[id].b0, m.nodes[id].b1, flow_lac_loop_body_text(m, id),
+            pure && !flow_value_used(m, id)))
+        ignored.push(id)
         return
     }
     let repl = if flow_removable(m, id) { "" } else { "nil" }
-    out.push(Diagnostic.edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
-        m.nodes[id].b0, m.nodes[id].b1, repl))
+    out.push(flow_edit("Lint/LiteralAsCondition", flow_lac_msg(m, cond), ds, de,
+        m.nodes[id].b0, m.nodes[id].b1, repl,
+        pure && !flow_lac_drops_local(m, ctx, id, FLOW_NONE)))
     ignored.push(id)
 }
 
@@ -527,17 +591,17 @@ priv fn flow_check_literal_as_condition(m: FModel, ctx: RuleContext, mut out: Ve
     for id in all {
         let k = flow_kind(m, id)
         if k == .And || k == .Or {
-            flow_lac_on_bool(m, id, mut ignored, mut out)
+            flow_lac_on_bool(m, ctx, id, mut ignored, mut out)
         } else if k == .If {
-            flow_lac_on_if(m, id, mut ignored, mut out)
+            flow_lac_on_if(m, ctx, id, mut ignored, mut out)
         } else if k == .While {
-            flow_lac_on_while(m, id, false, false, mut ignored, mut out)
+            flow_lac_on_while(m, ctx, id, false, false, mut ignored, mut out)
         } else if k == .Until {
-            flow_lac_on_while(m, id, true, false, mut ignored, mut out)
+            flow_lac_on_while(m, ctx, id, true, false, mut ignored, mut out)
         } else if k == .WhilePost {
-            flow_lac_on_while(m, id, false, true, mut ignored, mut out)
+            flow_lac_on_while(m, ctx, id, false, true, mut ignored, mut out)
         } else if k == .UntilPost {
-            flow_lac_on_while(m, id, true, true, mut ignored, mut out)
+            flow_lac_on_while(m, ctx, id, true, true, mut ignored, mut out)
         } else if k == .Case {
             flow_lac_on_case(m, id, mut out)
         } else if k == .CaseMatch {

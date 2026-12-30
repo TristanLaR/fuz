@@ -2235,6 +2235,111 @@ priv fn measures_rescue_local_use(
     true
 }
 
+// The method, class or file body whose locals a block can share.
+priv fn local_frame(syntax: fuz.mainspring.RubySyntax, scope: u64) -> u64 {
+    let id = scope
+    while syntax.scopes[id].kind is .Block | .Lambda { id = syntax.scopes[id].parent ?? break }
+    id
+}
+
+priv fn measures_in_ranges(ranges: [(u64, u64)], at: u64) -> bool {
+    for range in ranges {
+        if at >= range.0 && at < range.1 { return true }
+    }
+    false
+}
+
+// The bodies of the other clauses that bind name themselves. A read there
+// sees that clause's exception, whatever happened to the name before.
+priv fn measures_rescue_bodies(ctx: RuleContext, scan: MeasuresScan, clauses: [MeasuresRescueClause],
+                               except: u64, name: str, local: u64) -> Vec<(u64, u64)> {
+    let tokens = ctx.syntax.tokens
+    let out: Vec<(u64, u64)> = []
+    for clause in clauses {
+        if clause.rescue_pos == except { continue }
+        let (found, pos) = measures_rescue_var_pos(ctx, scan, clause)
+        if !found { continue }
+        let target = tokens[scan.sig[pos]]
+        if target.text != name { continue }
+        let .Some(id) = ctx.syntax.visible_local(name, target.span.start) else { continue }
+        if id == local { out.push((target.span.end, tokens[scan.sig[clause.clause_end]].span.start)) }
+    }
+    out
+}
+
+// True when every read of a local stays in the scope that declared it and
+// directly inside one of the given clause bodies.
+priv fn measures_reads_within(syntax: fuz.mainspring.RubySyntax, local: fuz.mainspring.LocalBinding,
+                              bodies: [(u64, u64)]) -> bool {
+    for read in local.reads {
+        let at = syntax.expression_offset(read.start)
+        if !measures_in_ranges(bodies, at) || syntax.scope_at(at) != local.scope { return false }
+    }
+    local.heredoc_reads.is_empty()
+}
+
+// A rename keeps the program's meaning only when it covers every read that
+// can observe this exception, and when the new name is not already in use.
+priv fn measures_rescue_rename_safe(
+    ctx: RuleContext, scan: MeasuresScan, clauses: [MeasuresRescueClause], clause: MeasuresRescueClause,
+    target: fuz.mainspring.Span, binding: Option<u64>, preferred: str, renamed: Set<u64>
+) -> bool {
+    let syntax = ctx.syntax
+    // An instance or global variable outlives the clause.
+    let .Some(id) = binding else { return false }
+    let local = syntax.locals[id]
+    if !local.heredoc_reads.is_empty() { return false }
+    let body_end = syntax.tokens[scan.sig[clause.clause_end]].span.start
+    let sole_write = local.declaration.start == target.start && local.writes.len() == 1
+    if !sole_write {
+        for write in local.writes {
+            let at = syntax.expression_offset(write.start)
+            if at > target.start && at < body_end { return false }
+        }
+    }
+    let others = measures_rescue_bodies(ctx, scan, clauses, clause.rescue_pos, local.name, id)
+    for read in local.reads {
+        let at = syntax.expression_offset(read.start)
+        let own = at >= target.end && at < body_end
+        if renamed.contains(read.start) {
+            if !own && !sole_write { return false }
+        } else if sole_write || own || !measures_in_ranges(others, at) { return false }
+        // A block can run after a later clause has replaced the exception.
+        if !sole_write && syntax.scope_at(at) != local.scope { return false }
+    }
+    let scope = syntax.scope_at(target.start)
+    let frame = local_frame(syntax, scope)
+    for i in 0..syntax.locals.len() {
+        let other = syntax.locals[i]
+        if other.name != preferred || local_frame(syntax, other.scope) != frame { continue }
+        let span = syntax.scopes[other.scope].span
+        if other.scope == 0 || (span.start <= target.start && target.start < span.end) {
+            // Bare super forwards the current value of a parameter.
+            if other.kind is .Parameter { return false }
+            let bodies = measures_rescue_bodies(ctx, scan, clauses, clause.rescue_pos, preferred, i)
+            if !measures_reads_within(syntax, other, bodies) { return false }
+            continue
+        }
+        // A renamed read inside this block would resolve to its own local.
+        for read in local.reads {
+            let at = syntax.expression_offset(read.start)
+            if renamed.contains(read.start) && span.start <= at && at < span.end { return false }
+        }
+    }
+    // Without a local, the same name is a call until this clause binds it.
+    for call in syntax.calls {
+        if !(call.kind is .Bare) || call.local.is_some() || call.parenthesized || !call.arguments.is_empty() ||
+            call.selector.start < target.start || ctx.text(call.selector) != preferred { continue }
+        if local_frame(syntax, call.scope) == frame { return false }
+    }
+    for usage in syntax.embedded_names {
+        if usage.name != preferred || !(usage.kind is .Bare) { continue }
+        let at = syntax.expression_offset(usage.at)
+        if at > target.start && local_frame(syntax, syntax.scope_at(at)) == frame { return false }
+    }
+    true
+}
+
 priv fn measures_check_rescued(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
     let code = "Naming/RescuedExceptionsVariableName"
     if !ctx.enabled(code) { return }
@@ -2346,6 +2451,7 @@ priv fn measures_check_rescued(ctx: RuleContext, scan: MeasuresScan, mut out: Ve
                         }
                         // bound_fragments appends captured reads after ordinary reads.
                         // Use the execution site for scope and the physical span for edits.
+                        let renamed: Set<u64> = Set.new()
                         if binding is .Some(id) {
                             for read in ctx.syntax.locals[id].reads {
                                 let at = ctx.syntax.expression_offset(read.start)
@@ -2356,6 +2462,7 @@ priv fn measures_check_rescued(ctx: RuleContext, scan: MeasuresScan, mut out: Ve
                                     if at >= range.0 && at < range.1 { hidden = true }
                                 }
                                 if hidden { continue }
+                                let _ = renamed.insert(read.start)
                                 if read.end < ctx.source.len() && ctx.source.byte(read.end) == ':'
                                     && !ctx.source[read.end..ctx.source.len()].starts_with("::") {
                                     edits.push((read.end + 1, read.end + 1))
@@ -2377,8 +2484,13 @@ priv fn measures_check_rescued(ctx: RuleContext, scan: MeasuresScan, mut out: Ve
                         if call_parent {
                             out.push(Diagnostic.new(code, msg, vtok.span.start, vtok.span.end))
                         } else {
-                            out.push(measures_rename(ctx.source, code, msg, vtok.span.start,
-                                                     vtok.span.end, edits, preferred))
+                            let finding = measures_rename(ctx.source, code, msg, vtok.span.start,
+                                                          vtok.span.end, edits, preferred)
+                            if !measures_rescue_rename_safe(ctx, scan, clauses[..], clause, vtok.span,
+                                                            binding, preferred, renamed) {
+                                require_unsafe_fix(mut finding)
+                            }
+                            out.push(move finding)
                         }
                     }
                 }

@@ -98,8 +98,14 @@ priv fn sr_sig_tokens_in(ctx: RuleContext, span: fuz.mainspring.Span) -> Vec<u64
 // ---------------------------------------------------------------------------
 // Style/RedundantAssignment
 
-priv fn sr_simple_lvar_assignment(ctx: RuleContext, stmt: fuz.mainspring.StatementSite)
-    -> Option<(str, fuz.mainspring.Span)> {
+priv struct SrLocalWrite {
+    name: str
+    value: fuz.mainspring.Span
+    // x = a, b and x = *a build an array without brackets.
+    list: bool
+}
+
+priv fn sr_simple_lvar_assignment(ctx: RuleContext, stmt: fuz.mainspring.StatementSite) -> Option<SrLocalWrite> {
     if stmt.repeated { return .None }
     if stmt.span.start != stmt.expression.start || stmt.span.end != stmt.expression.end { return .None }
     let sig = sr_sig_tokens_in(ctx, stmt.span)
@@ -115,7 +121,34 @@ priv fn sr_simple_lvar_assignment(ctx: RuleContext, stmt: fuz.mainspring.Stateme
     let rhs = sr_trim_span(ctx, fuz.mainspring.Span {
         start: tokens[sig[2]].span.start, end: tokens[sig[sig.len() - 1]].span.end,
     })
-    .Some((first.text.clone(), rhs))
+    for site in ctx.syntax.assignments {
+        if site.operator != tokens[sig[1]].span { continue }
+        // In x = a and b or x = a => b the assignment is only an operand.
+        if site.value.end != rhs.end { return .None }
+        // A rescue after a list protects the whole assignment instead.
+        if site.value_list && sr_rescued_value(ctx, site.value) { return .None }
+        return .Some(SrLocalWrite { name: first.text.clone(), value: rhs, list: site.value_list })
+    }
+    .None
+}
+
+priv fn sr_rescued_value(ctx: RuleContext, value: fuz.mainspring.Span) -> bool {
+    for site in ctx.syntax.rescue_modifiers {
+        if site.protected.start == value.start && site.fallback.end == value.end { return true }
+    }
+    false
+}
+
+// The value reads the local that this very assignment declares, as in a
+// recursive lambda. Without the assignment, that name is a method call.
+priv fn sr_value_needs_declaration(ctx: RuleContext, target: u64, value: fuz.mainspring.Span) -> bool {
+    for local in ctx.syntax.locals {
+        if local.declaration.start != target { continue }
+        for read in local.reads {
+            if value.start <= read.start && read.end <= value.end { return true }
+        }
+    }
+    false
 }
 
 priv fn sr_lvar_reference(ctx: RuleContext, stmt: fuz.mainspring.StatementSite) -> Option<str> {
@@ -141,7 +174,7 @@ priv fn sr_check_assignment_sequence(ctx: RuleContext, stmts: [fuz.mainspring.St
         let prev = stmts[n - 2]
         if sr_lvar_reference(ctx, last) is .Some(name) {
             if sr_simple_lvar_assignment(ctx, prev) is .Some(assign) {
-                if assign.0 == name {
+                if assign.name == name {
                     let a = prev.span
                     let r = last.span
                     let line_a = sr_line_of(lines, a.start)
@@ -156,12 +189,14 @@ priv fn sr_check_assignment_sequence(ctx: RuleContext, stmts: [fuz.mainspring.St
                     if has_comment {
                         out.push(Diagnostic.new(code, msg, a.start, a.end))
                     } else {
-                        let rhs = ctx.source[assign.1.start..assign.1.end].clone()
+                        let text = ctx.text(assign.value)
+                        let rhs = if assign.list { "[$text]" } else { "$text" }
                         let edits: Vec<SrEdit> = [
                             sr_edit(a.start, a.end, rhs),
                             sr_edit(r.start, r.end, ""),
                         ]
-                        out.push(sr_diag_edits(code, msg, a.start, a.end, ctx.source, edits, true))
+                        let safe = !sr_value_needs_declaration(ctx, a.start, assign.value)
+                        out.push(sr_diag_edits(code, msg, a.start, a.end, ctx.source, edits, safe))
                     }
                     return
                 }
@@ -288,6 +323,73 @@ priv fn sr_low_precedence_statement(ctx: RuleContext, span: fuz.mainspring.Span)
     ctx.source[span.start..span.end].starts_with("not") && ctx.syntax.tokens[ctx.syntax.token_at(span.start)].text == "not"
 }
 
+// Parse the statement again where its begin block stands. Heredoc bodies
+// after the statement come along. The method allows yield and return.
+priv fn sr_reparse_statement(ctx: RuleContext, st: fuz.mainspring.Span, open: str, close: str) -> fuz.mainspring.RubySyntax {
+    let source = "def m\n$open${ctx.text(st)}$close\n"
+    for doc in ctx.syntax.heredocs {
+        if st.start <= doc.opener.start && doc.opener.end <= st.end && doc.body.start >= st.end { source.push(ctx.text(doc.body)) }
+    }
+    source.push("\nend\n")
+    fuz.mainspring.parse_versioned(source, ctx.syntax.version)
+}
+
+// Whether the bare statement stays one assigned or returned value. Lists,
+// multiple assignment, pattern matches and low precedence operators do not:
+// x = a, b = 1, 2 assigns an array of three elements.
+priv fn sr_reads_as_value(ctx: RuleContext, st: fuz.mainspring.Span) -> bool {
+    let syntax = sr_reparse_statement(ctx, st, "_ = ", "")
+    if !syntax.issues.is_empty() { return false }
+    let start: u64 = 10
+    let end = start + st.end - st.start
+    let whole = false
+    for site in syntax.assignments {
+        if site.value.end != end { continue }
+        if site.value_list { return false }
+        if site.value.start == start { whole = true }
+    }
+    whole
+}
+
+// Whether the bare statement stays one array element, hash value or ternary
+// branch. A command call or a multiple assignment needs its own statement.
+priv fn sr_reads_as_element(ctx: RuleContext, st: fuz.mainspring.Span) -> bool {
+    let sig = sr_sig_tokens_in(ctx, st)
+    if sig.is_empty() { return false }
+    let tokens = ctx.syntax.tokens
+    let first = tokens[sig[0]].text
+    if first == "*" { return false }
+    // The parser accepts these two commands as elements. Ruby does not.
+    if (first == "yield" || first == "super") && sig.len() > 1 {
+        let next = tokens[sig[1]].text
+        if next != "(" && next != "." && next != "&." { return false }
+    }
+    let syntax = sr_reparse_statement(ctx, st, "[", "]")
+    if !syntax.issues.is_empty() { return false }
+    let element = fuz.mainspring.Span { start: 7, end: 7 + st.end - st.start }
+    // The parser accepts [a = *b]. Ruby allows that list only in a statement.
+    for site in syntax.assignments {
+        if site.value_list && site.value.end == element.end { return false }
+    }
+    for site in syntax.collections {
+        if site.span.start == 6 { return site.implicit_hash is .None && site.elements.len() == 1 && site.elements[0] == element }
+    }
+    false
+}
+
+// Whether an expression ends before the next token. In return begin a end.b
+// the block is only a receiver, and dropping it would regroup its statement.
+priv fn sr_operand_ends(ctx: RuleContext, end: u64, next: u64) -> bool {
+    if next == SR_NONE { return true }
+    let token = ctx.syntax.tokens[next]
+    match token.text {
+        "," | ";" | ")" | "]" | "}" | "|" | "end" | "if" | "unless" | "while" | "until" | "rescue"
+        | "and" | "or" | "else" | "elsif" | "when" | "ensure" => true,
+        "." | "&." => false,
+        _ => ctx.source[end..token.span.start].contains("\n"),
+    }
+}
+
 // RuboCop measures a block between its delimiters, so a call spread over
 // several lines still counts as single-line when its block does.
 priv fn sr_statement_single_line(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
@@ -390,7 +492,7 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                 let inner = b.statements.len()
                 if inner == 0 {
                     mut_flagged = false
-                } else if inner >= 2 && popen != "" {
+                } else if inner >= 2 && (popen != "" || parent.statements.len() > 1) {
                     mut_flagged = false
                 } else {
                     mut_flagged = true
@@ -404,6 +506,7 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         let open_end = b.opener.end
         let replacement = ""
         let edits: Vec<SrEdit> = []
+        let withheld = false
         if b.statements.len() == 1 && !sr_body_has_clauses(ctx, begin_id) {
             let st = b.statements[0]
             if st.span.end > end_span.start || st.span.start < open_end { continue }
@@ -428,7 +531,8 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
             let value = assignment || left == "return" || left == "next" || left == "break" || (default_arg && left == ":")
             let modifier = (right == "if" || right == "unless") && !ctx.source[full_end..tokens[next].span.start].contains("\n")
             let ternary = for t in ctx.syntax.ternaries {
-                if t.positive.start == full_start || t.negative.start == full_start { break true }
+                if t.positive.start == full_start && t.positive.end == full_end { break true }
+                if t.negative.start == full_start && t.negative.end == full_end { break true }
             } else { false }
             let low = sr_low_precedence_statement(ctx, st.span)
             // Endless method bodies are expressions, even when the
@@ -439,8 +543,11 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                         && inner.statements.len() == 1 && inner.next_branch is .None { break true }
                 } else { false }
                 if nested_begin { continue }
+                // Plain assignments already matched the whole value above.
+                if (!assignment || default_arg || prefix.starts_with("def ")) && !sr_operand_ends(ctx, full_end, next) { continue }
                 if prefix.starts_with("def ") && !default_arg {
                     if !ctx.source[open_end..st.span.start].trim().is_empty() { continue }
+                    withheld = !sr_reads_as_value(ctx, st.span)
                     open_end = st.span.start
                     replacement = " "
                 } else {
@@ -451,12 +558,12 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                     let command_parent = for call in ctx.syntax.calls {
                         if call.span.start < full_start && call.span.end >= full_end && call.arguments.len() > 0 { break true }
                     } else { false }
-                    let nested = command_parent || default_arg || prefix.starts_with("if ") || prefix.starts_with("when ")
+                    let nested = command_parent || default_arg || right == "," || prefix.starts_with("if ") || prefix.starts_with("when ")
                         || prefix.contains("(") || prefix.trim().contains(" ") && !assignment
                     let text = ctx.source[st.span.start..st.span.end].clone()
                     let column = std.text.char_count(ctx.source[line_start..full_start])
                     if assignment && !default_arg && sr_assigned_begin_allowed(ctx, st.span, column, left == "||=", low) { continue }
-                    if low || (command && nested) { replacement = "($text)" } else { replacement = text }
+                    if low || (command && nested) || !sr_reads_as_value(ctx, st.span) { replacement = "($text)" } else { replacement = text }
                     let comments = ctx.source[open_end..st.span.start]
                     if comments.contains(";") && !comments.contains("#") {
                         // RuboCop moves nonblank text before the value to
@@ -483,8 +590,23 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                     open_end = st.span.end
                 }
                 mut_flagged = true
-            } else if !mut_flagged && !low && (ternary || sr_collection_member(ctx, fuz.mainspring.Span { start: full_start, end: full_end }) || ((left == "if" || left == "unless") && ctx.text(st.span).starts_with("begin")) || (modifier && prefix.is_empty())) {
-                mut_flagged = true
+            } else if !mut_flagged && !low {
+                let element = ternary || sr_collection_member(ctx, fuz.mainspring.Span { start: full_start, end: full_end })
+                if element || ((left == "if" || left == "unless") && ctx.text(st.span).starts_with("begin")) || (modifier && prefix.is_empty()) {
+                    mut_flagged = true
+                    withheld = element && !sr_reads_as_element(ctx, st.span)
+                    // The separators have no place in the enclosing expression.
+                    let lead = ctx.source[open_end..st.span.start].clone()
+                    let tail = ctx.source[st.span.end..end_span.start].clone()
+                    if lead.contains(";") {
+                        if !lead.replace(";", "").trim().is_empty() { withheld = true }
+                        open_end = st.span.start
+                    }
+                    if tail.contains(";") {
+                        if !tail.replace(";", "").trim().is_empty() { withheld = true }
+                        end_start = st.span.end
+                    }
+                }
             }
             if after && end_start != st.span.end {
                 if !ctx.source[st.span.end..end_span.start].trim().is_empty() {
@@ -508,6 +630,10 @@ priv fn check_styleredundant_begin(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         }
         if mut_already { continue }
         mut_flag_positions.push(b.opener.start)
+        if withheld {
+            out.push(Diagnostic.new(code, msg, b.opener.start, b.opener.end))
+            continue
+        }
         edits.push(sr_edit(b.opener.start, open_end, replacement))
         edits.push(sr_edit(end_start, end_span.end, ""))
         out.push(sr_diag_edits(code, msg, b.opener.start, b.opener.end, ctx.source, edits, true))
@@ -1345,13 +1471,70 @@ priv fn sr_self_it_in_empty_block(ctx: RuleContext, pos: u64) -> bool {
     false
 }
 
+// A local that RuboCop does not see when it decides that self is redundant.
+// Offsets are absolute, even for a declaration inside an interpolation.
+priv struct SrHiddenLocal {
+    name: str
+    declaration: u64
+}
+
+priv fn sr_self_hidden_locals(ctx: RuleContext) -> Vec<SrHiddenLocal> {
+    let out: Vec<SrHiddenLocal> = []
+    if !ctx.source.contains("self") { return out }
+    sr_self_named_captures(ctx.syntax.tokens, 0, mut out)
+    for child in ctx.fragments {
+        for local in child.syntax.locals {
+            if !(local.kind is .Assignment | .Rescue | .Pattern) { continue }
+            if !(child.syntax.scopes[local.scope].kind is .File) { continue }
+            out.push(SrHiddenLocal { name: local.name.clone(), declaration: child.span.start + local.declaration.start })
+        }
+        sr_self_named_captures(child.syntax.tokens, child.span.start, mut out)
+    }
+    out
+}
+
+// A regexp literal on the left of =~ assigns its named groups to locals.
+priv fn sr_self_named_captures(tokens: [fuz.mainspring.Token], origin: u64, mut out: Vec<SrHiddenLocal>) {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if !(t.kind is .String) || !(t.text.starts_with("/") || t.text.starts_with("%r")) { continue }
+        let next = sr_next_sig(tokens, i)
+        while next != SR_NONE && tokens[next].text == ")" { next = sr_next_sig(tokens, next) }
+        if next == SR_NONE || tokens[next].text != "=~" { continue }
+        for (open, close) in [("(?<", ">"), ("(?'", "'")] {
+            let at = t.text.find(open) ?? SR_NONE
+            while at != SR_NONE {
+                let start = at + open.len()
+                let end = t.text.find_from(close, start) ?? break
+                out.push(SrHiddenLocal { name: t.text[start..end].clone(), declaration: origin + t.span.start })
+                at = t.text.find_from(open, start) ?? SR_NONE
+            }
+        }
+    }
+}
+
+// Blocks read the locals around them. Methods and classes do not.
+priv fn sr_self_sees(syntax: fuz.mainspring.RubySyntax, declaration: u64, used: u64) -> bool {
+    let from = syntax.expression_offset(declaration)
+    let to = syntax.expression_offset(used)
+    if to < from || (to == from && used <= declaration) { return false }
+    let owner = syntax.scope_at(from)
+    let scope = syntax.scope_at(to)
+    while scope != owner {
+        if !(syntax.scopes[scope].kind is .Block | .Lambda) { return false }
+        scope = syntax.scopes[scope].parent ?? return false
+    }
+    true
+}
+
 priv fn check_styleredundant_self(ctx: RuleContext, mut out: Vec<Diagnostic>) {
     let code = "Style/RedundantSelf"
     if !ctx.enabled(code) { return }
     // Fragment contexts lack the enclosing Ruby scope. Check them here
     // so a bare replacement cannot turn into a read of an outer local.
     if ctx.flag("Fuz", "Interpolation", false) { return }
-    sr_self_calls(ctx, ctx, .None, mut out)
+    let hidden = sr_self_hidden_locals(ctx)
+    sr_self_calls(ctx, ctx, .None, hidden, mut out)
     for child in ctx.fragments {
         let span = child.span
         if !ctx.source[span.start..span.end].contains("self") { continue }
@@ -1359,7 +1542,7 @@ priv fn check_styleredundant_self(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                                   syntax: child.syntax.clone(), selected: ctx.selected.clone(),
                                   options: ctx.options.clone() }
         let rows: Vec<Diagnostic> = []
-        sr_self_calls(inner, ctx, .Some(span), mut rows)
+        sr_self_calls(inner, ctx, .Some(span), hidden, mut rows)
         for d in move rows {
             shift_diagnostic(mut d, span.start)
             out.push(move d)
@@ -1431,7 +1614,8 @@ priv fn sr_prior_block_parameter(ctx: RuleContext, scope: u64, at: u64) -> bool 
     false
 }
 
-priv fn sr_self_calls(ctx: RuleContext, outer: RuleContext, fragment: Option<fuz.mainspring.Span>, mut out: Vec<Diagnostic>) {
+priv fn sr_self_calls(ctx: RuleContext, outer: RuleContext, fragment: Option<fuz.mainspring.Span>,
+                       hidden: Vec<SrHiddenLocal>, mut out: Vec<Diagnostic>) {
     let code = "Style/RedundantSelf"
     let msg = "Redundant `self` detected."
     let tokens = ctx.syntax.tokens
@@ -1523,6 +1707,10 @@ priv fn sr_self_calls(ctx: RuleContext, outer: RuleContext, fragment: Option<fuz
             }
         }
         if SR_KERNEL_METHODS.contains(" $sel ") { continue }
+        let used = if fragment is .Some(span) { span.start + recv.start } else { recv.start }
+        for local in hidden {
+            if local.name == sel && sr_self_sees(outer.syntax, local.declaration, used) { ambiguous = true; break }
+        }
         let edit_end = op.end
         let gap = ctx.source[recv.end..op.start].clone()
         // Keep the diagnostic, but a bare name can read the existing
