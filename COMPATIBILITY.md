@@ -58,7 +58,7 @@ A fix can expose more findings on a subsequent pass, so the number corrected can
 
 ### Ruby 3.4.3 standard library
 
-The [current release comparison](benchmarks/results/2026-12-29-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies.
+The [current release comparison](benchmarks/results/2026-12-30-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies.
 
 | Mode | RuboCop corrections | Sweep corrections | Different files | RuboCop remaining | Sweep remaining |
 | --- | ---: | ---: | ---: | ---: | ---: |
