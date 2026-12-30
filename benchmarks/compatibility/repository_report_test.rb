@@ -68,6 +68,28 @@ class RepositoryReportTest < Minitest::Test
     reject_report(/diagnostics/)
   end
 
+  def test_linux_and_macos_compare_the_same_work_and_findings
+    mac = read("large-projects")
+    linux = read("large-projects-linux")
+    assert_equal "Darwin", mac.dig("machine", "sysname")
+    assert_equal "Linux", linux.dig("machine", "sysname")
+    [mac, linux].each { |report| RepositoryReport.new(report).table }
+    %w[sources_sha256 versions config runs warmups order library_sample].each do |key|
+      assert_equal mac.fetch(key), linux.fetch(key), key
+    end
+    # The Mac control additionally sampled memory. Compare inputs and full
+    # diagnostic fingerprints independently of resource measurements.
+    workloads = [mac, linux].map do |report|
+      projects = report.fetch("repositories").merge("libraries" => report.fetch("control"))
+      projects.transform_values do |project|
+        result = project.fetch("policies", project).fetch("default")
+        assert result.fetch("match")
+        [project.except("policies", "default"), result.except("timing", "memory")]
+      end
+    end
+    assert_equal workloads.first, workloads.last
+  end
+
   def test_rejects_a_speedup_when_total_counts_hide_differences
     mismatch = @projects.fetch("mastodon").fetch("policies").fetch("default")
     assert_equal mismatch.fetch("rubocop"), mismatch.fetch("fuz")
