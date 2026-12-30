@@ -17,6 +17,12 @@ priv fn scan_interpolation(
     let names = NameContext.None
     let prev_kind = TokenKind.Newline
     let had_space = true
+    let outside = literals.declared.len()
+    // The last token if it is a name that could be a local.
+    let name: Option<Span> = .None
+    // Whether a block has just opened, and whether its pipes are open.
+    let opened = false
+    let parameters = false
     while at < source.len() {
         let b = source.byte(at)
         if b == '}' && nesting == 0 {
@@ -24,12 +30,15 @@ priv fn scan_interpolation(
                 if depth == 1 { literals.failed_expression = .Some(Span { start: expr_start, end: at }) }
                 fail malformed(span, "unexpected token \\")
             }
+            literals.declared.truncate(outside)
             if collect { literals.interpolations.push(Span { start: expr_start, end: at }) }
             return at + 1
         }
         if b == '{' {
             nesting += 1
             at += 1
+            opened = true
+            name = .None
             state = .Beg
             prev_kind = .Punct
             had_space = false
@@ -38,11 +47,16 @@ priv fn scan_interpolation(
         if b == '}' {
             nesting -= 1
             at += 1
+            name = .None
             state = .End
             prev_kind = .Punct
             had_space = false
             continue
         }
+        if name is .Some(span) && ambiguous_literal(source, at, state, had_space) &&
+            embedded_local(mut literals, source, span) { state = .End }
+        let start = at
+        let selector = state is .Dot
         let raw = scan_token(
             source, at, prev_kind, state, had_space, mut names,
             mut literals, depth, false, mut pending
@@ -57,6 +71,19 @@ priv fn scan_interpolation(
         if raw.kind is .Other && bad_escape.is_none() { bad_escape = .Some(Span { start: at, end: raw.end }) }
         prev_kind = raw.kind
         at = raw.end
+        if !(raw.kind is .Whitespace | .Comment) {
+            let text: view str = source[start..at]
+            if text == "|" && (opened || parameters) { parameters = !parameters }
+            else if text == "=" && name is .Some(span) {
+                literals.declared.push(source[span.start..span.end].clone())
+            }
+            name = .None
+            if raw.kind is .Identifier && !selector {
+                name = .Some(Span { start, end: at })
+                if parameters { literals.declared.push(source[start..at].clone()) }
+            }
+            opened = text == "do" && !selector
+        }
         if !pending.is_empty() && source.byte(at - 1) == '\n' {
             // Expressions within this span will be visited by the fragment parser.
             at = nested_heredocs(source, at, mut literals, depth, false, mut pending)?
@@ -77,6 +104,77 @@ priv fn scan_interpolation(
     }
     if depth == 1 { literals.failed_expression = .Some(Span { start: expr_start, end: at }) }
     fail malformed(Span { start: hash_at, end: hash_at + 2 }, "Unterminated string interpolation.")
+}
+
+priv fn ambiguous_literal(source: str, at: u64, state: LexState, had_space: bool) -> bool {
+    if !had_space || !(state is .Arg) { return false }
+    (source.byte(at) == '/' && regex_can_start(source, at, state, had_space)) ||
+        (source.byte(at) == '%' && percent_can_start(source, at, state, had_space)) ||
+        (source[at..].starts_with("<<") && heredoc_start_like(source, at + 2))
+}
+
+// A literal is scanned as one token, before the parser sees the code in it.
+// Guess that an unknown name is a method, but note it for the lexer to check.
+priv fn embedded_local(mut literals: LiteralScan, source: str, span: Span) -> bool {
+    let name = source[span.start..span.end].clone()
+    if literals.locals.contains(name) || literals.declared.contains(name) { return true }
+    if !literals.uncertain.contains(name) { literals.uncertain.push(name) }
+    false
+}
+
+// Resolve the noted names at the literal's position. Each repeated scan
+// knows at least one more local, which bounds the number of attempts.
+priv fn learn_locals(mut literals: LiteralScan, mut r: LocalResolver, mut tokens: Vec<Token>, at: u64) -> bool {
+    let learned = false
+    for name in std.mem.take(mut literals.uncertain) {
+        tokens.push(Token { kind: .Identifier, text: name.clone(), span: Span { start: at, end: at + 1 } })
+        let found = local_before_literal(mut r, mut tokens, at + 1)
+        let _ = tokens.try_pop()
+        if found {
+            let _ = literals.locals.insert(name.clone())
+            learned = true
+        } else if !literals.unresolved.contains(name) { literals.unresolved.push(name.clone()) }
+    }
+    if learned {
+        literals.failed_expression = .None
+        literals.declared.clear()
+    }
+    learned
+}
+
+priv fn scan_literal_locals(
+    source: str, at: u64, prev_kind: TokenKind, state: LexState, had_space: bool, mut names: NameContext,
+    mut literals: LiteralScan, mut pending: Vec<HeredocOpen>, mut r: LocalResolver, mut tokens: Vec<Token>
+) -> LexRawToken fails { ParseIssue } {
+    if !literals.locals.is_empty() { literals.locals.clear() }
+    let slot = names
+    let interpolations = literals.interpolations.len()
+    let heredocs = literals.heredocs.len()
+    let opened = pending.len()
+    loop {
+        let raw = try scan_token(source, at, prev_kind, state, had_space, mut names,
+            mut literals, 0, true, mut pending)
+        if literals.uncertain.is_empty() || !learn_locals(mut literals, mut r, mut tokens, at) { return raw? }
+        names = slot
+        literals.interpolations.truncate(interpolations)
+        literals.heredocs.truncate(heredocs)
+        pending.truncate(opened)
+    }
+}
+
+priv fn scan_heredoc_locals(
+    source: str, at: u64, open: HeredocOpen, mut literals: LiteralScan, mut r: LocalResolver, mut tokens: Vec<Token>
+) -> u64 fails { ParseIssue } {
+    if !literals.locals.is_empty() { literals.locals.clear() }
+    let interpolations = literals.interpolations.len()
+    let heredocs = literals.heredocs.len()
+    loop {
+        let end = try scan_heredoc_body(source, at, open.ident, open.indent, open.interpolate, open.name,
+            mut literals, 0, true)
+        if literals.uncertain.is_empty() || !learn_locals(mut literals, mut r, mut tokens, at) { return end? }
+        literals.interpolations.truncate(interpolations)
+        literals.heredocs.truncate(heredocs)
+    }
 }
 
 // Recover the opening delimiter at the token boundary when an embedded

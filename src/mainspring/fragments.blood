@@ -63,30 +63,85 @@ priv fn inside_string(syntax: RubySyntax, span: Span) -> bool {
         !text.starts_with("`") && !text.starts_with("%I")
 }
 
+// A spaced name before one of these tokens reads the name if it is a local
+// and otherwise passes it an argument: 'a -1' or 'a [0]'.
+priv fn ambiguous_after_name(token: Token) -> bool {
+    match token.text {
+        "[" | "-" | "+" | "*" | "**" | "&" | "::" | "<<" | "/" | "%" => true,
+        _ => token.text.starts_with("/") || token.text.starts_with("%") || token.text.starts_with("<<"),
+    }
+}
+
+// Whether an expression evaluated at an offset can read an enclosing local.
+priv fn enclosing_local(root: RubySyntax, parts: [Fragment], parents: [Option<u64>],
+                        from: Option<u64>, start: u64, name: str) -> bool {
+    // An implicit parameter is not declared anywhere it could be looked up.
+    if root.version.at_least(2, 7) && numbered(name) { return true }
+    let at = start
+    let parent = from
+    while parent is .Some(i) {
+        let origin = parts[i].span.start
+        let offset = parts[i].syntax.expression_offset(at - origin)
+        if !parts[i].syntax.scopes.is_empty() {
+            let scope = parts[i].syntax.scope_at(offset)
+            if local_at(parts[i].syntax, scope, name, offset).is_some() { return true }
+            if !reads_outer_scope(parts[i].syntax, scope) { return false }
+        }
+        at = origin
+        parent = parents[i]
+    }
+    root.visible_local(name, at).is_some()
+}
+
+// Collect the locals that change how an embedded expression reads. The
+// common case has no ambiguous token and needs no second parse.
+priv fn learn_outer_names(inner: RubySyntax, root: RubySyntax, parts: [Fragment], parents: [Option<u64>],
+                          parent: Option<u64>, start: u64, mut outer: Set<str>) -> bool {
+    let known = outer.len()
+    for name in inner.outer_candidates {
+        if !outer.contains(name) && enclosing_local(root, parts, parents, parent, start, name) { let _ = outer.insert(name.clone()) }
+    }
+    let i: u64 = 0
+    while i + 2 < inner.tokens.len() {
+        let token = inner.tokens[i]
+        i += 1
+        if !(token.kind is .Identifier) || !(inner.tokens[i].kind is .Whitespace) { continue }
+        if !ambiguous_after_name(inner.tokens[i + 1]) || !simple_param_name(token) || outer.contains(token.text) { continue }
+        if enclosing_local(root, parts, parents, parent, start, token.text) { let _ = outer.insert(token.text.clone()) }
+    }
+    outer.len() > known
+}
+
 pub fn fragments(source: str, syntax: RubySyntax) -> Vec<Fragment> {
     let out: Vec<Fragment> = []
     if !syntax.issues.is_empty() { return out }
     // Push siblings in reverse source order to visit parents before their
     // children. This also avoids sorting (and moving) complete syntax trees.
-    let pending: Vec<(Span, bool)> = []
+    let pending: Vec<(Span, bool, Option<u64>)> = []
+    // The enclosing expression of each fragment, if it is not the file.
+    let parents: Vec<Option<u64>> = []
     let i = syntax.interpolations.len()
     while i > 0 {
         i -= 1
         let span = syntax.interpolations[i]
-        pending.push((span, inside_string(syntax, span)))
+        pending.push((span, inside_string(syntax, span), .None))
     }
     while !pending.is_empty() {
-        let (span, in_string) = pending.pop() ?? break
+        let (span, in_string, parent) = pending.pop() ?? break
         if span.start > span.end || span.end > source.len() ||
             !source.is_char_boundary(span.start) || !source.is_char_boundary(span.end) { continue }
-        let inner = parse_source(source[span.start..span.end], syntax.version, true, [])
+        let outer: Set<str> = Set.new()
+        let inner = parse_source(source[span.start..span.end], syntax.version, true, [], outer)
+        while learn_outer_names(inner, syntax, out, parents, parent, span.start, mut outer) {
+            inner = parse_source(source[span.start..span.end], syntax.version, true, [], outer)
+        }
         if inner.issues.is_empty() {
             let n = inner.interpolations.len()
             while n > 0 {
                 n -= 1
                 let nested = inner.interpolations[n]
                 let absolute = Span { start: span.start + nested.start, end: span.start + nested.end }
-                pending.push((absolute, in_string || inside_string(inner, nested)))
+                pending.push((absolute, in_string || inside_string(inner, nested), .Some(out.len())))
             }
         } else if span.end < source.len() && source.byte(span.end) == '}' {
             // The fragment EOF is the enclosing interpolation's closing brace.
@@ -98,6 +153,7 @@ pub fn fragments(source: str, syntax: RubySyntax) -> Vec<Fragment> {
             }
         }
         out.push(Fragment { span, syntax: inner, in_string })
+        parents.push(parent)
     }
     out
 }

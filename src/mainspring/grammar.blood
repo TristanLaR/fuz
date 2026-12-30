@@ -13,6 +13,26 @@ priv fn no_args_follows(token: Token) -> bool {
     command_stop_keyword(token.text)
 }
 
+// Statements that declare something instead of producing a value. A group
+// can contain them, but no operator can.
+priv fn parse_declaration(tokens: [Token], mut st: ParseState) -> bool fails { ParseIssue } {
+    let text = tokens[st.pos].text
+    match text {
+        "alias" => parse_alias(tokens, mut st)?,
+        "undef" => parse_undef(tokens, mut st)?,
+        "BEGIN" | "END" => {
+            let hook = tokens[st.pos].span
+            if text == "BEGIN" && (st.depth != 1 || st.fragment) { fail malformed(hook, "BEGIN is permitted only at top level.") }
+            advance(tokens, mut st)
+            if !consume(tokens, mut st, "{") { fail malformed(hook, "Expected '{' after $text.") }
+            parse_body(tokens, mut st, "}", hook, .BraceBlock)?
+            if !consume(tokens, mut st, "}") { fail malformed(hook, "Unterminated $text block.") }
+        },
+        _ => return false,
+    }
+    true
+}
+
 priv fn parse_statement(tokens: [Token], mut st: ParseState) -> StatementSite fails { ParseIssue } {
     let start = tokens[st.pos].span.start
     let text = tokens[st.pos].text
@@ -23,17 +43,7 @@ priv fn parse_statement(tokens: [Token], mut st: ParseState) -> StatementSite fa
             "return" => parse_return(tokens, mut st)?,
             "break" | "next" => parse_jump_args(tokens, mut st)?,
             "redo" | "retry" => parse_bare_jump(tokens, mut st)?,
-            "alias" => parse_alias(tokens, mut st)?,
-            "undef" => parse_undef(tokens, mut st)?,
-            "BEGIN" | "END" => {
-                let hook = tokens[st.pos].span
-                if text == "BEGIN" && st.depth != 1 { fail malformed(hook, "BEGIN is permitted only at top level.") }
-                advance(tokens, mut st)
-                if !consume(tokens, mut st, "{") { fail malformed(hook, "Expected '{' after $text.") }
-                parse_body(tokens, mut st, "}", hook, .BraceBlock)?
-                if !consume(tokens, mut st, "}") { fail malformed(hook, "Unterminated $text block.") }
-            },
-            _ => {
+            _ => if !parse_declaration(tokens, mut st)? {
                 let start = st.pos
                 let before = st.calls.len()
                 let value = parse_expression_value(tokens, mut st, true)?
@@ -51,8 +61,13 @@ priv fn parse_statement(tokens: [Token], mut st: ParseState) -> StatementSite fa
 // A multiple assignment takes argument expressions on the right. A low
 // precedence operator can occur inside a group, but cannot continue this
 // statement. A single assignment like `a = x or y` is a normal expression.
-priv fn assignment_item(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue } {
-    if consume(tokens, mut st, "*") { skip_lines(tokens, mut st) }
+// Only a sole value can be a command: a, b = c 1 but not a, b = 1, c 2.
+priv fn assignment_item(tokens: [Token], mut st: ParseState, first: bool) -> Expr fails { ParseIssue } {
+    let command = first
+    if consume(tokens, mut st, "*") {
+        command = false
+        skip_lines(tokens, mut st)
+    }
     if tokens[st.pos].text == "not" {
         let mark = tokens[st.pos].span
         let next = tokens[next_significant(tokens, st.pos + 1)]
@@ -66,7 +81,7 @@ priv fn assignment_item(tokens: [Token], mut st: ParseState) -> Expr fails { Par
             fail malformed(point_at(mark.end), "expected a `(` immediately after `not`")
         }
     }
-    let item = parse_assignment(tokens, mut st, true)?
+    let item = parse_assignment(tokens, mut st, command)?
     let tail = tokens[st.pos]
     if tail.text is "and" | "or" {
         fail malformed(tail.span, "unexpected '${tail.text}', expecting end-of-input")
@@ -88,7 +103,7 @@ priv fn finish_assignment_list(tokens: [Token], mut st: ParseState, start: u64) 
         if tokens[st.pos].kind is .Eof || tokens[st.pos].text == ";" {
             fail missing_rhs_element(tokens, mut st, comma)
         }
-        let next = assignment_item(tokens, mut st)?
+        let next = assignment_item(tokens, mut st, false)?
         if next is .Void { fail malformed(site.operator, "Void value expression.") }
         st.assignments[index].value_count += 1
     }
@@ -474,7 +489,7 @@ priv fn parse_remaining_targets(tokens: [Token], mut st: ParseState, first: u64)
     let before_rhs = st.assignments.len()
     let value_list = tokens[st.pos].text == "*"
     let value_count: u64 = 1
-    let first_value = assignment_item(tokens, mut st)?
+    let first_value = assignment_item(tokens, mut st, true)?
     if first_value is .Void { fail malformed(open, "Void value expression.") }
     while consume(tokens, mut st, ",") {
         value_list = true
@@ -483,7 +498,7 @@ priv fn parse_remaining_targets(tokens: [Token], mut st: ParseState, first: u64)
         if !can_start_expression(tokens[st.pos]) {
             fail missing_rhs_element(tokens, mut st, comma)
         }
-        let next_value = assignment_item(tokens, mut st)?
+        let next_value = assignment_item(tokens, mut st, false)?
         if next_value is .Void { fail malformed(open, "Void value expression.") }
         value_count += 1
     }
@@ -552,7 +567,12 @@ priv fn parse_endless_body(tokens: [Token], mut st: ParseState, open: Span) fail
     let start = tokens[st.pos].span.start
     st.bodies.push(BodySite { scope: st.scope, opener: open, header: open, closing: open, parent: outer, primary: body })
     st.body = .Some(body)
-    defer { st.body = outer }
+    let outer_endless = st.endless_depth
+    st.endless_depth = st.depth + 1
+    defer {
+        st.body = outer
+        st.endless_depth = outer_endless
+    }
     if tokens[st.pos].text == "return" {
         parse_return(tokens, mut st)?
     } else {
@@ -682,6 +702,9 @@ priv fn parse_method_definition(tokens: [Token], mut st: ParseState) fails { Par
         }
         st.definitions[index].endless = true
         let eq = tokens[st.pos].span
+        if !has_paren && st.version.at_least(3, 0) && st.last_end > parameter_start {
+            fail malformed(eq, "could not parse the endless method parameters")
+        }
         require_version(mut st, eq, 3, 0, "Endless method definitions")
         advance(tokens, mut st)
         skip_lines(tokens, mut st)
@@ -771,7 +794,7 @@ priv fn parse_class_definition(tokens: [Token], mut st: ParseState) fails { Pars
             fail malformed(open, "Missing singleton class receiver.")
         }
         let start = tokens[st.pos].span.start
-        let receiver = parse_expression_value(tokens, mut st, false)?
+        let receiver = parse_expression_value(tokens, mut st, true)?
         if receiver is .Void { fail malformed(open, "Void value expression.") }
         st.definitions[index].name = Span { start, end: st.last_end }
         if !separator(tokens[st.pos]) && tokens[st.pos].text != "end" {
@@ -926,12 +949,16 @@ priv fn parse_destructured_param(
     tokens: [Token], mut st: ParseState, mut seen: Set<str>
 ) fails { ParseIssue } {
     let open = tokens[st.pos].span
+    enter(mut st, open)?
+    defer { st.depth -= 1 }
     advance(tokens, mut st)
+    skip_lines(tokens, mut st)
     if tokens[st.pos].text == ")" || tokens[st.pos].text == "," {
         fail malformed(point_at(open.end), "expected an identifier for the required parameter")
     }
     loop {
         parse_destructured_element(tokens, mut st, mut seen)?
+        if tokens[next_line_token(tokens, st.pos)].text == ")" { skip_lines(tokens, mut st) }
         if consume(tokens, mut st, ")") { return }
         if !consume(tokens, mut st, ",") {
             if st.scopes[st.scope].kind is .Method && tokens[st.pos].kind is .Identifier {
@@ -961,13 +988,19 @@ priv fn parse_destructured_param(
     }
 }
 
+// A line break can separate a prefix from its name inside delimiters.
+priv fn parameter_prefix(tokens: [Token], mut st: ParseState, closer: str) {
+    advance(tokens, mut st)
+    if closer == ")" && simple_param_name(tokens[next_line_token(tokens, st.pos)]) { skip_lines(tokens, mut st) }
+}
+
 priv fn parse_param(
     tokens: [Token], mut st: ParseState, mut seen: Set<str>, closer: str,
     collect_forwarding: bool
 ) fails { ParseIssue } {
     let token = tokens[st.pos]
     if token.text == "*" {
-        advance(tokens, mut st)
+        parameter_prefix(tokens, mut st, closer)
         if param_end_token(tokens[st.pos], closer) {
             if collect_forwarding { st.allow_splat = true }
             return
@@ -982,7 +1015,7 @@ priv fn parse_param(
         return
     }
     if token.text == "**" {
-        advance(tokens, mut st)
+        parameter_prefix(tokens, mut st, closer)
         if tokens[st.pos].kind is .Keyword && tokens[st.pos].text == "nil" {
             advance(tokens, mut st)
             return
@@ -1001,7 +1034,7 @@ priv fn parse_param(
         return
     }
     if token.text == "&" {
-        advance(tokens, mut st)
+        parameter_prefix(tokens, mut st, closer)
         if param_end_token(tokens[st.pos], closer) {
             let end = tokens[st.pos].span
             require_version(mut st, end, 3, 1, "Anonymous block parameters")
@@ -1197,9 +1230,6 @@ priv fn parameter_list(
 ) fails { ParseIssue } {
     let seen: Set<str> = Set.new()
     let order = ParameterOrder {}
-    let saved_pipe = st.stop_pipe
-    if closer == "|" { st.stop_pipe = true }
-    defer { st.stop_pipe = saved_pipe }
     let opening = st.pos
     let comma_end = st.last_end
     let trailing: Option<Span> = .None
@@ -1485,7 +1515,7 @@ priv fn parse_when_clause(tokens: [Token], mut st: ParseState, open: Span, stray
             }
             fail missing
         }
-        let condition = list_value(tokens, mut st, true)?
+        let condition = list_value(tokens, mut st)?
         if condition is .Void { fail malformed(mark, "unexpected void value expression") }
         if alternative { st.match_alternatives.push(Span { start: token.span.start, end: st.last_end }) }
         if tokens[st.pos].text != "," { break }
@@ -1583,7 +1613,11 @@ priv fn parse_case(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
     let has_expression = !separator(head) && !(head.kind is .Eof)
         && head.text != "when" && head.text != "in" && head.text != "else" && head.text != "end"
     if has_expression {
+        // The subject starts a new expression even inside an argument.
+        let outer_predicate = st.allow_predicate
+        st.allow_predicate = true
         let predicate = parse_expression_value(tokens, mut st, true)?
+        st.allow_predicate = outer_predicate
         if predicate is .Void { fail malformed(tokens[st.pos].span, "Void value expression.") }
     }
     let saw_else = false
@@ -1639,7 +1673,7 @@ priv fn parse_rescue_clause(tokens: [Token], mut st: ParseState, open: Span) fai
     if !no_args_follows(token) && token.text != "then" && token.text != "=>" && token.text != "," {
         loop {
             let start = tokens[st.pos].span.start
-            let _ = list_value(tokens, mut st, false)?
+            let _ = list_value(tokens, mut st)?
             st.rescue_headers[index].exceptions.push(Span { start, end: st.last_end })
             if !consume(tokens, mut st, ",") { break }
             skip_lines(tokens, mut st)
@@ -1675,8 +1709,7 @@ priv fn parse_rescue_clause(tokens: [Token], mut st: ParseState, open: Span) fai
         }
         st.rescue_headers[index].target = .Some(Span { start: target.span.start, end: st.last_end })
     }
-    if !clause_separator(tokens, mut st)
-        && tokens[st.pos].text != "end" && !body_stops(tokens[st.pos], .ClauseBody) {
+    if !clause_separator(tokens, mut st) {
         // The absent delimiter belongs immediately after the header. The
         // next token may still begin a body with its own diagnostic.
         st.related_issues.push(malformed(point_at(st.last_end), "expected a closing delimiter for the `rescue` clause"))
@@ -1800,6 +1833,7 @@ priv fn parse_return(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
     let open = tokens[st.pos].span
     let outside = st.definition is .ClassBody && st.parameters is .Outside
     advance(tokens, mut st)
+    invalid_jump_block(tokens, st)?
     let args: Vec<Span> = []
     let implicit_hash = false
     if !no_args_follows(tokens[st.pos]) {
@@ -1816,9 +1850,18 @@ priv fn parse_return(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
     }
 }
 
+// A jump takes values, so it cannot pass a block.
+priv fn invalid_jump_block(tokens: [Token], st: ParseState) fails { ParseIssue } {
+    if tokens[st.pos].text == "&" { fail malformed(tokens[st.pos].span, "unexpected '&', expecting end-of-input") }
+}
+
 priv fn parse_jump_args(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
     advance(tokens, mut st)
+    invalid_jump_block(tokens, st)?
     if !no_args_follows(tokens[st.pos]) {
+        if st.version.at_least(3, 3) && label_at(tokens, st.pos) {
+            fail malformed(tokens[st.pos + 1].span, "unexpected ':', expecting end-of-input")
+        }
         argument_list(tokens, mut st, "")?
     }
 }
