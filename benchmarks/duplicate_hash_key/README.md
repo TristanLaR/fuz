@@ -9,12 +9,12 @@ Parity and timing default to pinned RuboCop with its server disabled and
 native Fuz. Set `WITH_NITROCOP=1` on either launcher to include NitroCop
 and reproduce the historical comparison.
 
-See [current timings](../../PERFORMANCE.md) for the release measurements.
+See [current timings](../../docs/performance.md) for the release measurements.
 [Earlier samples](results.json) used the original tool selection.
 
 ## Reproduce
 
-Build the [release executable](../../README.md#develop) first. With Ruby 3.4
+Build the [release executable](../../docs/development.md#build-from-source) first. With Ruby 3.4
 or later and Bundler available, run the following from the Fuz package
 root. The launchers use the existing [lockfile](../Gemfile.lock) and install
 missing dependencies in `benchmarks/vendor/`.

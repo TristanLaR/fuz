@@ -199,7 +199,7 @@ any selected result is mismatch/unsupported/invalid; `2` for harness errors.
 Fuz bundles the nine pinned extensions as native Blood rules. The
 documentation examples above exercise all 424 names. The test archives
 supply another 9,474 inputs for 418 of those rules. See the
-[compatibility report](../../../COMPATIBILITY.md) for the latest results.
+[compatibility report](../../../docs/compatibility.md) for the latest results.
 
 Place the nine release source archives in one directory using the filenames
 in [archives.sha256](probes/archives.sha256). From `benchmarks/compatibility/plugins/probes`,

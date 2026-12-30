@@ -1,0 +1,142 @@
+# Developing Fuz
+
+## Build from source
+
+Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19).
+On macOS with the standalone Command Line Tools wrapper, set the compiler
+before building.
+
+```sh
+export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
+```
+
+From the repository root, build the native executable and run it directly.
+
+```sh
+blood build --release -o fuz
+./fuz --help
+```
+
+## Run the tests
+
+```sh
+blood check
+blood test
+blood lint
+```
+
+The black-box test driver uses Ruby with Minitest. It copies the executable
+into a temporary directory and runs it with an empty `PATH`. It does not
+need the reference gems.
+
+```sh
+ruby tests/cli.rb
+ruby tests/standalone.rb
+ruby tests/mcp_changed.rb
+ruby tests/multibyte.rb
+ruby tests/cache.rb
+ruby tests/safe_fixes.rb
+ruby benchmarks/compatibility/full_bench_test.rb
+ruby benchmarks/compatibility/full_report_test.rb
+ruby benchmarks/compatibility/cache_population_test.rb
+ruby benchmarks/compatibility/instruction_scaling_test.rb
+ruby benchmarks/compatibility/mixed_project_test.rb
+```
+
+## Source layout
+
+A check starts at [the CLI entry point](../src/main.blood). The
+[engine](../src/engine/engine.blood) passes parsed Ruby and the effective
+configuration to the enabled rules. To follow a small rule end to end,
+start with [duplicate hash keys](../src/rules/lint/duplicate_hash_key.blood)
+and its [tests](../src/rules/lint/duplicate_hash_key_tests.blood).
+
+| Path | Purpose |
+| --- | --- |
+| [src/mainspring](../src/mainspring/) | Reusable Ruby lexer, parser, source positions and encodings |
+| [src/cli](../src/cli/) and [src/output](../src/output/) | Arguments, file I/O, diagnostics and report formats |
+| [src/discovery](../src/discovery/), [src/config](../src/config/) and [src/project](../src/project/) | File selection, RuboCop settings and project checks |
+| [src/engine](../src/engine/), [src/syntax](../src/syntax/) and [src/directives](../src/directives/) | Analysis, syntax diagnostics and inline directives |
+| [src/rules](../src/rules/) | Registry, core rule groups and [bundled extensions](../src/rules/extensions/) |
+| [src/corrections](../src/corrections/) | Edit ordering, safety checks and rewriting |
+| [src/cache](../src/cache/) and [src/vcs](../src/vcs/) | Stored results and Git change detection |
+| [src/server](../src/server/) | Editor and coding agent protocols |
+| [tests](../tests/) | Black-box CLI, editor and packaging tests |
+| [benchmarks](../benchmarks/) | Pinned reference tools, compatibility fixtures and timings |
+| [exe](../exe/) and [lib](../lib/) | RubyGems launcher and optional install hook |
+| [script](../script/) | Local release packaging |
+
+Blood tests live next to the code they exercise in files ending in
+`_tests.blood`. Run a focused test from the repository root.
+
+```sh
+blood test src/rules/lint/duplicate_hash_key_tests.blood
+```
+
+When adding, removing or renaming a rule group, regenerate
+[the dispatcher](../src/rules/groups.blood) with
+`ruby benchmarks/compatibility/register.rb` before rebuilding.
+
+## Runtime
+
+Fuz implements Ruby parsing, configuration, rules, fixes, formatting and
+diagnostics in Blood. The standalone executable uses the Blood runtime
+and platform system libraries. It runs as one process without a VM,
+subprocess, daemon, foreign parser or launcher.
+
+The gem carries the same executable at `libexec/fuz`. An [installation
+hook](../lib/rubygems_plugin.rb) can link the `fuz` command directly to it.
+When RubyGems or Bundler needs to select a version, the [gem launcher](../exe/fuz)
+uses `exec` to replace its Ruby process with the selected native binary.
+
+[Mainspring](../src/mainspring/parser.blood) is the reusable Ruby syntax layer.
+`fuz.mainspring.parse_ruby(source)` returns
+[tokens and syntax](../src/mainspring/syntax.blood) with zero-based, end-exclusive
+byte ranges in the UTF-8 text passed to the parser. The token stream
+preserves whitespace, comments and unparsed input. Fuz owns file
+discovery, rule policy, suppressions and rendering.
+
+[Mainspring's source decoder](../src/mainspring/encoding.blood) reads an encoding
+comment on the first line, or the second after a shebang. An initial UTF-8
+BOM takes precedence. The CLI accepts UTF-8, US-ASCII, ASCII-8BIT and
+[53 single-byte code pages](../src/mainspring/encoding_tables.blood), plus
+[20 multibyte encodings](../benchmarks/compatibility/multibyte_tables.rb).
+These include Shift_JIS, Windows-31J, EUC-JP, GBK, GB18030, Big5 and EUC-KR.
+The native decoder accepts only mappings that round-trip without losing
+bytes. It validates the entire file, including the `__END__` data section.
+Corrections preserve the declared encoding and the original data section.
+Unsupported encodings, lossy mappings and unrepresentable edits produce an
+incomplete result. Open editor documents and inline MCP requests already
+supply Unicode text.
+
+Treat source and configuration as data. Never execute project code or
+fall back to a Ruby parser or RuboCop at runtime. Unknown extensions,
+unsupported syntax and dynamic configuration that Fuz cannot resolve must
+produce explicit errors. The development-only comparison tools live under
+[benchmarks](../benchmarks/).
+
+## Benchmarks
+
+Use Ruby 3.4 or later and Bundler for the reference commands. The launchers
+keep locked dependencies under `benchmarks/vendor/`. Compare positions,
+messages and exit behavior before comparing speed. See the
+[performance report](performance.md) for the recorded medians and p95s.
+
+```sh
+./benchmarks/duplicate_hash_key/parity --fuz-bin "$PWD/fuz"
+RUNS=30 ./benchmarks/duplicate_hash_key/bench --fuz-bin "$PWD/fuz" --output /tmp/fuz-single.json
+./benchmarks/compatibility/corpus --eight --fuz-bin "$PWD/fuz"
+FUZ_BIN="$PWD/fuz" RUNS=20 ./benchmarks/bench > /tmp/fuz-eight.json
+```
+
+The [full benchmarks](../benchmarks/README.md#full-rule-benchmarks) compare
+Fuz and RuboCop under the default policy, all 613 core rules, and
+all 1,037 rules with nine extensions. The
+[single-rule workload](../benchmarks/duplicate_hash_key/README.md) measures
+startup through JSON output and exit. Save new results separately from
+[the original eight-rule baseline](../benchmarks/baseline.json).
+
+## Packaging
+
+Follow the [release checklist](releasing.md) to stage the standalone
+archives, platform gems and checksums locally.

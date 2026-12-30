@@ -6,15 +6,15 @@ directory. Older directories may contain packages with different terms.
 
 ## Stage the files
 
-1. Set the same numeric version in [fuz.gemspec](fuz.gemspec),
-   [package.blood](package.blood) and `FUZ_VERSION` in
-   [arguments.blood](src/cli/arguments.blood). Update the gem date, version tests,
-   this checklist, [README](README.md), [install guide](ALPHA.md) and
-   [release notes](RELEASE_NOTES.md). The numeric version lets
+1. Set the same numeric version in [fuz.gemspec](../fuz.gemspec),
+   [package.blood](../package.blood) and `FUZ_VERSION` in
+   [arguments.blood](../src/cli/arguments.blood). Update the gem date, version tests,
+   this checklist, [README](../README.md), [install guide](../ALPHA.md) and
+   [release notes](../RELEASE_NOTES.md). The numeric version lets
    `gem install fuz` resolve the gem without a prerelease flag. Label the
-   alpha in the docs. Include the MIT license and [third-party notices](licenses/README.md)
+   alpha in the docs. Include the MIT license and [third-party notices](../licenses/README.md)
    in both distributions.
-2. [Package each platform](README.md#package-an-alpha) into the same
+2. [Package each platform](#package-an-alpha) into the same
    version directory. A version bump requires a native build for each
    platform. For packaging changes alone, `--from-gem` can reuse an
    earlier alpha gem with the same engine version and a trusted checksum.
@@ -43,6 +43,37 @@ Use the exact `.gem` filename for `gem install --local`. With both platforms
 in one directory, RubyGems 3.6.8 can select the first file for a version
 before checking the platform. A registry indexes the platforms separately.
 
+## Package an alpha
+
+Run the packager once on each target with the tested release binary.
+It reads `./fuz` or `FUZ_BIN` and stages the exact files listed in
+[fuz.gemspec](../fuz.gemspec). Use the packaging script so the binary is
+placed at `libexec/fuz` and the gem platform comes from the executable.
+Ruby is needed for packaging and the installation tests. The standalone
+executable runs without it.
+
+```sh
+release=fuz-0.5.0
+out="dist/$release"
+ruby script/package_alpha.rb "$out"
+case "$(uname -sm)" in
+  "Darwin arm64") ruby tests/alpha_install.rb "$out/$release-arm64-darwin.gem" ;;
+  "Linux x86_64") ruby tests/alpha_install.rb "$out/$release-x86_64-linux-gnu.gem" ;;
+esac
+```
+
+The script writes a `.tar.gz`, a `.gem` and a SHA-256 sidecar for each.
+It compares the extracted files with the inputs and runs the standalone
+smoke test once on the shared executable. It refuses to overwrite a
+different build with the same name. The installation test uses temporary
+RubyGems and Bundler directories and runs entirely offline.
+
+When the engine version changes, build a fresh executable on each target.
+The optional `--from-gem PREVIOUS.gem` flag accepts a trusted, checksummed
+alpha gem only when its engine already has the requested version.
+Run `ruby tests/gem_launcher.rb` to exercise upgrades and version selection
+with tiny offline fixtures.
+
 ## Publication is a separate decision
 
 Wait for the maintainer's approval before doing any of the following.
@@ -59,6 +90,6 @@ Wait for the maintainer's approval before doing any of the following.
   links and its releases. Review the repository and history before any
   visibility change.
 - For GitHub, tag the chosen commit as `v0.5.0` and mark its release
-  as a prerelease. Use [the notes](RELEASE_NOTES.md) for the description.
+  as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.

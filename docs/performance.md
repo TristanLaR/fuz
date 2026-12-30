@@ -1,8 +1,8 @@
 # Fuz performance
 
-The [latest default run](benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
+The [latest default run](../benchmarks/results/2026-12-30-default-ci.json) checked 1,010 files with an empty result cache in **608 ms**. RuboCop 1.93.0 took **11.89 s** for the same 4,350 findings. That saves **11.29 s per lint step** on this Apple M2. If tests run alongside lint and take longer than 11.89 s, the faster lint step alone won’t make this build finish sooner.
 
-These measurements predate the rename to Fuz. The linked reports preserve the original binary names and hashes. The [development performance review](PERFORMANCE_REVIEW.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
+These measurements predate the rename to Fuz. The linked reports preserve the original binary names and hashes. The [development performance review](engineering/performance.md) covers the later rule indexes, experiments with profile-guided optimization on Linux and the distinction between CPU work and elapsed time.
 
 ## Fresh CI run with default rules
 
@@ -23,7 +23,7 @@ The release shares source positions across rules and reuses earlier analysis. Th
 
 On the 1,010-file project with all 613 core rules enabled, Fuz took **94 ms on an unchanged project and 95 ms after one edit**. The earlier Fuz build took 396 ms and 394 ms, respectively. Both builds returned the same JSON for every revision. RuboCop 1.93.0 took 2.26 s and 2.64 s for the same checks.
 
-Each cell shows **median / p95 in milliseconds**. Lower is faster. The timer covers startup, configuration, checking, JSON capture and process exit on an Apple M2 with 8 logical CPUs and macOS arm64. The [benchmark guide](benchmarks/README.md#full-rule-benchmarks) includes reproduction commands and an [offline check](benchmarks/README.md#check-an-archived-result) for the tables.
+Each cell shows **median / p95 in milliseconds**. Lower is faster. The timer covers startup, configuration, checking, JSON capture and process exit on an Apple M2 with 8 logical CPUs and macOS arm64. The [benchmark guide](../benchmarks/README.md#full-rule-benchmarks) includes reproduction commands and an [offline check](../benchmarks/README.md#check-an-archived-result) for the tables.
 
 - **Fuz** is the Blood 0.0.19 release from `65888d6`, SHA-256 `d9eba18e1dd38cb0d5bbbd8848b97dcf1612235ded54c0d605a797f4cb32a31e`.
 - **Earlier Fuz** is `d15282f`, before the position lookup changes. Both builds use the same on-disk cache layout. Separate cache tests below compare against two older builds.
@@ -39,10 +39,10 @@ A job with no restored lint results starts from an empty cache. These medians in
 
 | Fresh cache | Fuz | RuboCop | Time saved per lint step | Speedup |
 | --- | ---: | ---: | ---: | ---: |
-| [Default core policy](benchmarks/results/2026-12-29-default.json) | 1.13 s | 12.79 s | 11.66 s | 11.4× |
-| [All core rules](benchmarks/results/2026-12-29-core-full-positions.json) | 1.51 s | 15.36 s | 13.85 s | 10.2× |
-| [Core and extensions on libraries](benchmarks/results/2026-12-29-extensions.json) | 3.16 s | 22.64 s | 19.48 s | 7.2× |
-| [Core and extensions on mixed paths](benchmarks/results/2026-12-29-mixed-positions.json) | 2.97 s | 19.27 s | 16.30 s | 6.5× |
+| [Default core policy](../benchmarks/results/2026-12-29-default.json) | 1.13 s | 12.79 s | 11.66 s | 11.4× |
+| [All core rules](../benchmarks/results/2026-12-29-core-full-positions.json) | 1.51 s | 15.36 s | 13.85 s | 10.2× |
+| [Core and extensions on libraries](../benchmarks/results/2026-12-29-extensions.json) | 3.16 s | 22.64 s | 19.48 s | 7.2× |
+| [Core and extensions on mixed paths](../benchmarks/results/2026-12-29-mixed-positions.json) | 2.97 s | 19.27 s | 16.30 s | 6.5× |
 
 If lint blocks the next step, the difference can shorten the build. If tests run in parallel and always finish later, changing the linter alone saves no developer waiting time. Use timings from your own runner and configuration before switching. These were local macOS runs. A project that restores lint results should also look at the unchanged and one-edit rows below.
 
@@ -50,7 +50,7 @@ If lint blocks the next step, the difference can shorten the build. If tests run
 
 This run leaves pending rules disabled. It uses the same source files and Ruby target as the full core test.
 
-The [measurements](benchmarks/results/2026-12-29-default.json) cover 1,010 files and 4,350 findings. Of 394 enabled rules, 382 were eligible and 141 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-default.json) cover 1,010 files and 4,350 findings. Of 394 enabled rules, 382 were eligible and 141 produced findings.
 
 | 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -65,7 +65,7 @@ The driver confirmed 1,010 cache hits on the unchanged project and exactly one m
 
 The project contains 1,009 Ruby files from the pinned RuboCop and Rack libraries plus a probe that changes once per edit.
 
-The [measurements](benchmarks/results/2026-12-29-core-full-positions.json) cover 1,010 files and 20,930 findings. Of 613 enabled rules, 591 were eligible and 211 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-core-full-positions.json) cover 1,010 files and 20,930 findings. Of 613 enabled rules, 591 were eligible and 211 produced findings.
 
 | 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -78,15 +78,15 @@ The [measurements](benchmarks/results/2026-12-29-core-full-positions.json) cover
 
 The cache already hit on all 1,010 files before the optimization. Generating a 7,836,944-byte JSON report still required converting byte offsets to positions for overlapping findings and edits. Moving backward could rescan the same prefix many times.
 
-[Source position lookups](src/output/diagnostic.blood) now save a checkpoint at a character boundary every 256 bytes. [JSON output](src/output/json.blood) uses the difference between normalized positions to measure multiline ranges, and suppression checks reuse locations computed during annotation. The [position tests](src/output/diagnostic_tests.blood) cover multibyte characters, CRLF, overlapping ranges and backward lookups.
+[Source position lookups](../src/output/diagnostic.blood) now save a checkpoint at a character boundary every 256 bytes. [JSON output](../src/output/json.blood) uses the difference between normalized positions to measure multiline ranges, and suppression checks reuse locations computed during annotation. The [position tests](../src/output/diagnostic_tests.blood) cover multibyte characters, CRLF, overlapping ranges and backward lookups.
 
 Both Fuz builds used 64 cache files. An untimed trace showed 1,010 hits for the unchanged project and 1,009 after an edit. Every timed warm check replaced zero cache files, and every one-edit check replaced one. The median time for both workloads fell by about 76%. The builds also differ in parser and rule fixes, so this comparison measures the combined change.
 
 ## All core rules and nine extensions on a mixed project
 
-The original library project gains [36 application files](benchmarks/compatibility/mixed_project.rb) in Rails, RSpec, Minitest and other conventional locations. Gemfiles and gemspecs exercise rules that only apply to certain paths. The target Rails version is 8.0.
+The original library project gains [36 application files](../benchmarks/compatibility/mixed_project.rb) in Rails, RSpec, Minitest and other conventional locations. Gemfiles and gemspecs exercise rules that only apply to certain paths. The target Rails version is 8.0.
 
-The [measurements](benchmarks/results/2026-12-29-mixed-positions.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-mixed-positions.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
 
 | 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -101,7 +101,7 @@ On the warm project Fuz reused all 1,046 results. On an edit it reused 1,045 and
 
 A repeat checks the noisy cache-disabled comparison with the same two executables, source files and rule configuration. Each tool order occurs five times.
 
-The [measurements](benchmarks/results/2026-12-29-mixed-repeat.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-mixed-repeat.json) cover 1,046 files and 23,064 findings. Of 1,037 enabled rules, 1,032 were eligible and 618 produced findings.
 
 | 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -116,7 +116,7 @@ The repeat put the two uncached medians within 3.2 ms of each other. Fuz finishe
 
 This run keeps the same paths as the core test and enables all nine extensions. Many extension rules require an application path, which limits their coverage on the library sources.
 
-The [measurements](benchmarks/results/2026-12-29-extensions.json) cover 1,010 files and 21,543 findings. Of 1,037 enabled rules, 730 were eligible and 244 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-extensions.json) cover 1,010 files and 21,543 findings. Of 1,037 enabled rules, 730 were eligible and 244 produced findings.
 
 | 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -129,7 +129,7 @@ The [measurements](benchmarks/results/2026-12-29-extensions.json) cover 1,010 fi
 
 The probe is a small Ruby file with a changing line offset. This run measures interactive latency from process startup through JSON output and exit.
 
-The [measurements](benchmarks/results/2026-12-29-core-single-positions.json) cover one file and 13 findings. Of 613 enabled rules, 591 were eligible and 11 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-core-single-positions.json) cover one file and 13 findings. Of 613 enabled rules, 591 were eligible and 11 produced findings.
 
 | 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -144,7 +144,7 @@ All four medians and p95s were below the 20 ms single-file startup target. A lar
 
 The same probe runs with pending rules disabled.
 
-The [measurements](benchmarks/results/2026-12-29-default-single.json) cover one file and 8 findings. Of 394 enabled rules, 382 were eligible and 8 produced findings.
+The [measurements](../benchmarks/results/2026-12-29-default-single.json) cover one file and 8 findings. Of 394 enabled rules, 382 were eligible and 8 produced findings.
 
 | 30 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -155,7 +155,7 @@ The [measurements](benchmarks/results/2026-12-29-default-single.json) cover one 
 
 ## What changed in the cache
 
-The [paired comparison](benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `4901603`. Every run matched the [original digest](benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Fuz builds produced the same detailed per-file reports.
+The [paired comparison](../benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `4901603`. Every run matched the [original digest](../benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Fuz builds produced the same detailed per-file reports.
 
 | Workload, 30 rounds | Original Fuz | Fuz | Median time saved |
 | --- | ---: | ---: | ---: |
@@ -164,11 +164,11 @@ The [paired comparison](benchmarks/results/2026-12-29-cache-paired-positions.jso
 | One file edited | 43.63 / 55.60 | 36.84 / 42.99 | 15.6% |
 | Cache disabled | 88.04 / 168.74 | 87.11 / 151.47 | 1.1% |
 
-The [batch writer](src/cache/batch.blood) groups records by project and path. It merges results in target order and writes each changed group once. For this corpus the first scan creates 64 cache files instead of 1,010. One-off checks with no chance of reuse still benefit from `--no-cache`. The uncached median changed by about 1%, which is small compared with the spread of the samples.
+The [batch writer](../src/cache/batch.blood) groups records by project and path. It merges results in target order and writes each changed group once. For this corpus the first scan creates 64 cache files instead of 1,010. One-off checks with no chance of reuse still benefit from `--no-cache`. The uncached median changed by about 1%, which is small compared with the spread of the samples.
 
 ### Unrelated projects
 
-The [cache pressure test](benchmarks/results/2026-12-29-population-positions.json) measures the overhead of an earlier version that shared the same 64 files across projects. Retrieving the results for one project could involve reading megabytes of unrelated data. The test compares that build (`e4d77f1`) and the current build on warm checks before and after four other projects added 10,000 files to each cache. Every file had 42 known findings.
+The [cache pressure test](../benchmarks/results/2026-12-29-population-positions.json) measures the overhead of an earlier version that shared the same 64 files across projects. Retrieving the results for one project could involve reading megabytes of unrelated data. The test compares that build (`e4d77f1`) and the current build on warm checks before and after four other projects added 10,000 files to each cache. Every file had 42 known findings.
 
 | Warm checks, 30 rounds | Shared files | Project-specific files |
 | --- | ---: | ---: |
@@ -181,4 +181,4 @@ After population, each cache held about 176 MiB of results. Neither build evicte
 
 ## Earlier measurements
 
-The repository retains the [original eight-rule baseline](benchmarks/baseline.json), [early cache probe](benchmarks/results/2026-12-29-cache.json) and [earlier single-rule](benchmarks/results/2026-12-29-single.json) and [eight-rule](benchmarks/results/2026-12-29-eight.json) runs. The previous release also has [paired cache](benchmarks/results/2026-12-29-cache-paired.json), [population](benchmarks/results/2026-12-29-population.json), [single-file](benchmarks/results/2026-12-29-core-single.json), [core project](benchmarks/results/2026-12-29-core-full.json) and [mixed project](benchmarks/results/2026-12-29-mixed.json) results. Use the paired samples above to compare builds under the same conditions.
+The repository retains the [original eight-rule baseline](../benchmarks/baseline.json), [early cache probe](../benchmarks/results/2026-12-29-cache.json) and [earlier single-rule](../benchmarks/results/2026-12-29-single.json) and [eight-rule](../benchmarks/results/2026-12-29-eight.json) runs. The previous release also has [paired cache](../benchmarks/results/2026-12-29-cache-paired.json), [population](../benchmarks/results/2026-12-29-population.json), [single-file](../benchmarks/results/2026-12-29-core-single.json), [core project](../benchmarks/results/2026-12-29-core-full.json) and [mixed project](../benchmarks/results/2026-12-29-mixed.json) results. Use the paired samples above to compare builds under the same conditions.

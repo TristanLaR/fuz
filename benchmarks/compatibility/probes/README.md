@@ -178,7 +178,7 @@ The pinned archive yields 22,924 distinct inputs across 608 core cops.
 The extractor expands bounded literal loops and shared examples. It skips
 arbitrary Ruby evaluation and setup hooks. Settings that cannot be resolved
 statically use the reference defaults. The harness lists oracle errors and
-parser rejections separately. See [the compatibility report](../../../COMPATIBILITY.md)
+parser rejections separately. See [the compatibility report](../../../docs/compatibility.md)
 for counts and limits.
 
 The generated corpus and oracle live in `.generated/specs/`, separate from

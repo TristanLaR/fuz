@@ -1,12 +1,12 @@
 # Fuz compatibility and performance baseline
 
-The [original baseline](baseline.json) records eight rules. Set `FUZ_BIN` to compare a local Fuz release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../COMPATIBILITY.md) run separately.
+The [original baseline](baseline.json) records eight rules. Set `FUZ_BIN` to compare a local Fuz release with RuboCop on the same workload. The [single-rule benchmark](duplicate_hash_key/README.md) and [compatibility checks](../docs/compatibility.md) run separately.
 
 Saved measurements retain the executable names, JSON keys and checksums from the day of each run. The [full report reader](compatibility/full_report.rb) accepts both the original `sweep` keys and the current `fuz` keys. New runs use `fuz`.
 
 ## Full rule benchmarks
 
-[Build the native executable](../README.md#develop) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](compatibility/plugins/README.md) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
+[Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](compatibility/plugins/README.md) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
 
 ```sh
 (
@@ -140,7 +140,7 @@ BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \
   ruby benchmarks/compatibility/build_pgo.rb /path/to/training /path/to/evaluation /path/to/new-output
 ```
 
-This builds a release, an instrumented binary and a profile-guided binary. It trains on the first directory and checks for byte-identical reports on the second. It keeps `release` and `pgo` in the requested output directory and removes the temporary profile files. It doesn't change the default build. See the [performance review](../PERFORMANCE_REVIEW.md) for the exact workloads and limitations.
+This builds a release, an instrumented binary and a profile-guided binary. It trains on the first directory and checks for byte-identical reports on the second. It keeps `release` and `pgo` in the requested output directory and removes the temporary profile files. It doesn't change the default build. See the [performance review](../docs/engineering/performance.md) for the exact workloads and limitations.
 
 ### Independent project checks
 
@@ -210,7 +210,7 @@ The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy a
 ./benchmarks/compatibility/corpus --stdlib --only Lint/UselessAssignment,Lint/UselessTimes --autocorrect
 ```
 
-A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../REVIEW.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../COMPATIBILITY.md#project-comparisons).
+A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../docs/engineering/review.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../docs/compatibility.md#project-comparisons).
 
 ## As Fuz grows
 

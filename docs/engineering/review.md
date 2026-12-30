@@ -9,7 +9,7 @@ until the affected rules have been exercised on that project.
 This summarizes the December 29 independent Claude Opus review and the
 follow-up work. The reviewer inspected an earlier build during development.
 The cases below distinguish observations on that build from changes
-verified since. [Compatibility](COMPATIBILITY.md) records the measured
+verified since. [Compatibility](../compatibility.md) records the measured
 scope, including unsuccessful comparisons.
 
 ## The highest-risk findings
@@ -36,7 +36,7 @@ in `def dev? = T.must(name).start_with?('X')` as a parameter and renamed
 a method call.
 
 The fixes track conditional writes and limit parameter detection to the
-definition header. [Behavior tests](tests/safe_fixes.rb) execute small,
+definition header. [Behavior tests](../../tests/safe_fixes.rb) execute small,
 authored programs before and after correction and compare their results.
 They exercise the successful first lookup, fallback and miss, side effects,
 explicit and implicit arguments, and endless definitions. Ruby is used
@@ -62,7 +62,7 @@ p [sample(true), sample(false)]
 RuboCop 1.93.0 removed the first assignment under `-a`. The output changed
 from `[1, 2]` to `[nil, 2]`. Fuz preserved the original program under
 `-a`, and its JSON marked the proposed edit unsafe. With `-A`, both tools
-applied the edit and changed the output. The [guard](src/rules/lint/variables/lintvars_edit_safety.blood)
+applied the edit and changed the output. The [guard](../../src/rules/lint/variables/lintvars_edit_safety.blood)
 is conservative. It can also withhold an edit when a `break` skips the
 only subsequent read. A control-flow analysis could distinguish those cases.
 
@@ -84,7 +84,7 @@ opposite can also happen. In `in "a" | "#{value = 2}"`, matching `"a"`
 skips the write, so removing the earlier assignment can lose a live
 value. Mainspring records later alternatives in a pattern or `when` list.
 Fuz uses those ranges to distinguish a skipped write from two ordered
-writes within one test. The [match safety comparison](benchmarks/compatibility/match_safety.rb)
+writes within one test. The [match safety comparison](../../benchmarks/compatibility/match_safety.rb)
 checks the diagnostics, runs the resulting programs and verifies that
 a second safe correction changes nothing.
 
@@ -101,10 +101,10 @@ sample exposed the converse ambiguity, `it %Q(description) do` inside a
 block. Here `it` starts a command. With a parameter named `it`, the percent
 sign can be an operator.
 
-[Mainspring](src/mainspring/) now attaches an implicit hash to the consuming
-call. Its [lexer](src/mainspring/lexer_locals.blood) consults local bindings
+[Mainspring](../../src/mainspring/) now attaches an implicit hash to the consuming
+call. Its [lexer](../../src/mainspring/lexer_locals.blood) consults local bindings
 at ambiguous tokens, reusing resolved prefixes where possible. The
-[regressions](src/mainspring/lexer_locals_tests.blood) distinguish explicit,
+[regressions](../../src/mainspring/lexer_locals_tests.blood) distinguish explicit,
 numbered and implicit parameters. Preserve the incomplete-result path.
 A syntax rejection on a valid file counts against coverage even if other
 files in the run match exactly.
@@ -118,12 +118,12 @@ Fuz now carries more reads and calls into the enclosing scopes and
 uses physical columns for several alignment checks.
 
 For `Lint/UselessAssignment` and `Lint/ShadowedArgument`, Fuz now
-[analyzes writes in evaluation order](src/rules/lint/variables/lintvars_inline.blood).
+[analyzes writes in evaluation order](../../src/rules/lint/variables/lintvars_inline.blood).
 It constructs a temporary source view
 only when a fragment can bind a local, runs the same scope analysis as
 plain Ruby and maps edits back to the original file. A heredoc executes
 where it opens. Losing that ordering can remove the value used by a later
-argument on the same line. The [behavior tests](tests/safe_fixes.rb)
+argument on the same line. The [behavior tests](../../tests/safe_fixes.rb)
 execute examples before and after a fix.
 
 Replacing a symbol in `alias` or `undef` with a statement list used to
@@ -132,7 +132,7 @@ exact bounds of each expanded literal. It accepts those groups in the
 analysis view while rejecting an ordinary assignment group in the same
 slot in user code. The same technique covers pattern range endpoints.
 
-The [expression filter](src/engine/interpolation.blood) still limits other rules.
+The [expression filter](../../src/engine/interpolation.blood) still limits other rules.
 If a view cannot be parsed, variable analysis falls back to the original
 document and can miss embedded writes. A shared representation of
 evaluation order and enclosing bindings in Mainspring would let other rules
@@ -150,7 +150,7 @@ reuse those facts without another parse.
 
 The review found that one invalid `Style/FormatString` rewrite on a
 continued string prevented unrelated writes. That rewrite was fixed.
-[Correction reporting](src/corrections/corrections.blood) now identifies the failing pass
+[Correction reporting](../../src/corrections/corrections.blood) now identifies the failing pass
 and participating rules and summarizes withheld changes. Preserve the
 all-or-nothing decision until a narrower retry can demonstrate independent
 edits and deterministic results. A list of participating rules does not
@@ -159,24 +159,24 @@ prove which one caused a failure.
 ## Architecture work in priority order
 
 1. **Share syntax ownership and scope information.**
-   [RubySyntax](src/mainspring/syntax.blood) exposes indexed collections of
+   [RubySyntax](../../src/mainspring/syntax.blood) exposes indexed collections of
    calls, bodies and other facts. Several groups independently reconstruct
    expression ends, precedence and siblings. Start with callers of the
-   [selector index](src/mainspring/sites.blood) and the
-   [method visibility walk](src/rules/style/classes/styleclasses_methods.blood). Give a
+   [selector index](../../src/mainspring/sites.blood) and the
+   [method visibility walk](../../src/rules/style/classes/styleclasses_methods.blood). Give a
    statement an owning body and an ordered sibling range, and give each
    embedded expression its outer scope and absolute offset. Migrate one
    rule family at a time. Compare old and new findings and corrected bytes
    on the same input before deleting the old traversal.
 
 2. **Keep rule registration and selection together.**
-   Extend the [registry](src/rules/registry.blood) with each rule's input needs
+   Extend the [registry](../../src/rules/registry.blood) with each rule's input needs
    and interpolation behavior. Generate dispatch and inventory from that
    data. A focused `--only` test should assert that unrelated expensive
    passes do no work, in addition to checking the emitted rule names.
 
 3. **Make edit conflicts explicit.**
-   [Correction policy](src/corrections/correction_policy.blood) has exceptions keyed by
+   [Correction policy](../../src/corrections/correction_policy.blood) has exceptions keyed by
    combinations of rules. Record the source ranges an edit reads as well
    as those it changes. Start with overlapping indentation and delimiter
    edits. Use stable precedence, rerun affected checks and reject repeated
@@ -188,5 +188,5 @@ prove which one caused a failure.
    regression set. Record missing and extra diagnostics separately because
    equal totals can conceal different results. Include rejected files and
    malformed edits. Measure scaling on one large class as well as throughput
-   on many small files. The [benchmark guide](benchmarks/README.md)
+   on many small files. The [benchmark guide](../../benchmarks/README.md)
    explains how to repeat these checks.
