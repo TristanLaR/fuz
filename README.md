@@ -263,25 +263,19 @@ and testing. This command neither publishes the build nor notarizes it.
 
 ### Gem distribution plan
 
-**The private alpha uses the archives above.** The proposed gem name is
-`fuz`. It hasn't been registered. The existing
+**The private alpha uses the archives above.** No gem has been published
+for this project. The existing
 [`sweep` gem](https://rubygems.org/gems/sweep) is an unrelated UI testing tool.
 
 For teams that want to pin Sweep in a lockfile, a platform-specific gem can
 carry the native executable at `libexec/sweep`. The
 [RubyGems executable mechanism](https://guides.rubygems.org/specification-reference/#executables)
-expects Ruby scripts, so the gem would leave that list empty. Bundler would
-handle installation with `gem "fuz", require: false`. After installation,
-CI could resolve the directory once and run the binary directly.
-
-```sh
-sweep_dir=$(bundle info fuz --path) || exit 1
-"$sweep_dir/libexec/sweep" check .
-```
-
-This also selects the pinned binary when another tool named `sweep` is on
-`PATH`. A local macOS arm64 packaging experiment preserved both the binary's
-bytes and its executable mode. A public gem would still need its own release.
+expects Ruby scripts, so the gem would leave that list empty. Bundler can
+install it with `require: false`. CI can resolve the package directory once
+with `bundle info "$gem_name" --path` and run the pinned binary directly.
+This avoids a Ruby startup on every invocation and also works when another
+tool has the same command name. A local macOS arm64 packaging experiment
+preserved both the binary's bytes and its executable mode.
 
 ## Benchmarks
 
