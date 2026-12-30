@@ -38,9 +38,16 @@ are easy to trace.
 
 ## Run the tests
 
+For the full suite on Apple Silicon, use the same native LLVM backend as
+CI. It compiles tests in batches and keeps the release build unchanged.
+
 ```sh
 blood check
-blood test
+if [ "$(uname -sm)" = "Darwin arm64" ]; then
+  BLOOD_DEV_BACKEND=llvm BLOOD_TEST_CC=clang blood test
+else
+  blood test
+fi
 blood lint
 ```
 
