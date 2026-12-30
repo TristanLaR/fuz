@@ -858,25 +858,45 @@ priv fn check_stylemethods_method_call_without_args_parentheses(ctx: RuleContext
 
 // --- ExplicitBlockArgument -------------------------------------------------
 
-// A receiver may itself be a chain of calls with attached blocks.
-priv fn stylemethods_yielding_span(scan: StyleMethodsScan, tokens: [sweep.mainspring.Token], idx: u64) -> (u64, u64) {
-    let r = scan.regions[idx]
-    let start = r.call_start
-    // A grouped expression on the next line starts a new statement.
-    if start + 1 < r.selector && scan.lines[start] != scan.lines[start + 1] &&
-        tokens[scan.sig[start + 1]].text == "(" { start += 1 }
-    loop {
-        let previous = start
-        for other in scan.regions {
-            if other.kind != .DoBlock && other.kind != .BraceBlock { continue }
-            if (other.close == start || other.open == start) && other.call_start < start {
-                start = other.call_start
-                break
-            }
+// The call that owns the block opening at this byte.
+priv fn stylemethods_block_call(syntax: sweep.mainspring.RubySyntax, open: u64) -> Option<u64> {
+    for i in 0..syntax.calls.len() {
+        if syntax.calls[i].block is .Some(block) {
+            if block.start == open { return .Some(i) }
         }
-        if previous == start { break }
     }
-    (tokens[scan.sig[start]].span.start, stylemethods_region_end_pos(scan, tokens, idx))
+    .None
+}
+
+// The parser's method for a def region. Token regions can lose their `end`
+// to a modifier, as in `yield if ready?`, and then run into later methods.
+priv fn stylemethods_method_site(syntax: sweep.mainspring.RubySyntax, name_start: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = syntax.definitions.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if syntax.definitions[middle].name.start < name_start { low = middle + 1 } else { high = middle }
+    }
+    if low < syntax.definitions.len() && syntax.definitions[low].name.start == name_start &&
+        syntax.definitions[low].kind is .Method { return .Some(low) }
+    .None
+}
+
+// The def region and method range that directly enclose a source offset.
+priv fn stylemethods_method_around(
+    syntax: sweep.mainspring.RubySyntax, scan: StyleMethodsScan, offset: u64
+) -> Option<(u64, sweep.mainspring.Span)> {
+    let i = scan.regions.len()
+    while i > 0 {
+        i -= 1
+        let r = scan.regions[i]
+        if r.kind != .Def || r.name_start > offset { continue }
+        if stylemethods_method_site(syntax, r.name_start) is .Some(id) {
+            let span = syntax.definitions[id].span
+            if offset < span.end { return .Some((i, span)) }
+        }
+    }
+    .None
 }
 
 priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
@@ -930,8 +950,12 @@ priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: Style
         }
         if !matching { continue }
         // Enclosing method definition.
-        let def_idx = stylemethods_enclosing_def(scan, r.call_start)
-        if def_idx == std.u64.MAX { continue }
+        let open = tokens[sig[r.open]].span.start
+        let .Some((def_idx, method)) = stylemethods_method_around(ctx.syntax, scan, open) else { continue }
+        let .Some(call_idx) = stylemethods_block_call(ctx.syntax, open) else { continue }
+        let call = ctx.syntax.calls[call_idx]
+        let block_start = call.span.start
+        let block_end = stylemethods_region_end_pos(scan, tokens, idx)
         let dr = scan.regions[def_idx]
         let def_params = stylemethods_def_params(scan, tokens, def_idx)
         let has_forward = false
@@ -949,46 +973,28 @@ priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: Style
             existing_block_name
         } else { "block" }
         if !has_blockarg {
-            // Check that the chosen name is not already an argument or assignment.
+            // Nested parameters and assignments also make the name unavailable.
             let taken = false
-            for p in def_params {
-                if p.name == block_name { taken = true }
-            }
-            let q = dr.body_start
-            while q < dr.close {
-                let tok = tokens[sig[q]]
-                if tok.kind is .Identifier && tok.text == block_name
-                    && !stylemethods_is_member_or_label(tokens, sig, q) {
-                    if q + 1 < dr.close {
-                        let nt = tokens[sig[q + 1]].text
-                        if nt == "=" || nt == "||=" || nt == "&&=" { taken = true }
-                    }
-                }
-                q += 1
+            for local in ctx.syntax.locals {
+                if local.name == block_name && method.start <= local.declaration.start &&
+                    local.declaration.start < method.end &&
+                    !(local.kind is .Pattern | .Implicit | .Captured) { taken = true }
             }
             if taken {
-                let (start, end) = stylemethods_yielding_span(scan, tokens, idx)
-                out.push(Diagnostic.new(code, msg, start, end))
+                out.push(Diagnostic.new(code, msg, block_start, block_end))
                 continue
             }
         }
-        let (block_start, block_end) = stylemethods_yielding_span(scan, tokens, idx)
         let edits: Vec<(u64, u64, str)> = []
-        let command = false
-        for call in ctx.syntax.calls {
-            if call.block is .Some(block) {
-                if block.start != tokens[sig[r.open]].span.start || call.parenthesized || call.arguments.is_empty() { continue }
-                block_start = call.span.start
-                command = true
-                let arg = call.arguments[call.arguments.len() - 1]
-                for inner in ctx.syntax.calls {
-                    if inner.span.start == arg.start && inner.span.end == arg.end && !inner.parenthesized &&
-                        !inner.arguments.is_empty() && inner.selector.end < inner.arguments[0].start {
-                        edits.push((inner.selector.end, inner.arguments[0].start, "("))
-                        edits.push((inner.span.end, inner.span.end, ")"))
-                    }
+        let command = !call.parenthesized && !call.arguments.is_empty() && !(call.kind is .Index)
+        if command {
+            let arg = call.arguments[call.arguments.len() - 1]
+            for inner in ctx.syntax.calls {
+                if inner.span.start == arg.start && inner.span.end == arg.end && !inner.parenthesized &&
+                    !inner.arguments.is_empty() && inner.selector.end < inner.arguments[0].start {
+                    edits.push((inner.selector.end, inner.arguments[0].start, "("))
+                    edits.push((inner.span.end, inner.span.end, ")"))
                 }
-                break
             }
         }
         // Add block parameter to the method definition.
@@ -1110,6 +1116,12 @@ priv fn stylemethods_forward_block(
     stylemethods_forward_edit(source, tokens, scan, msg, start, end, "&")
 }
 
+priv fn stylemethods_push_once(
+    mut reported: Set<sweep.mainspring.Span>, mut out: Vec<Diagnostic>, move d: Diagnostic
+) {
+    if reported.insert(sweep.mainspring.Span { start: d.start, end: d.end }) { out.push(move d) }
+}
+
 priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
     let code = "Style/ArgumentsForwarding"
     if !ctx.enabled(code) { return }
@@ -1128,10 +1140,10 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
     let msg_args = "Use anonymous positional arguments forwarding (`*`)."
     let msg_kwargs = "Use anonymous keyword arguments forwarding (`**`)."
     let msg_block = "Use anonymous block arguments forwarding (`&`)."
+    // Sends in a nested method belong to every enclosing method as well.
+    let reported: Set<sweep.mainspring.Span> = Set.new()
     for def_idx in stylemethods_regions_of(scan, .Def) {
         let r = scan.regions[def_idx]
-        if r.close == std.u64.MAX { continue }
-        if !stylemethods_def_body_exists(tokens, scan, def_idx) { continue }
         let params = stylemethods_def_params(scan, tokens, def_idx)
         // Locate redundant forwardable parameters.
         let rest_name = ""
@@ -1168,18 +1180,27 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             }
         }
         if !has_rest && !has_kwrest && !has_block { continue }
+        let .Some(site) = stylemethods_method_site(ctx.syntax, r.name_start) else { continue }
+        let method = ctx.syntax.definitions[site]
+        if method.span.end <= r.name_end { continue }
+        // One past the last body token: the closing `end`, if there is one.
+        let close = stylemethods_sig_of_byte(scan, tokens, method.span.end - 1)
+        if method.endless { close += 1 }
+        let body_start = r.body_start
+        while body_start < close && tokens[sig[body_start]].text == ";" { body_start += 1 }
+        if body_start >= close { continue }
         // Referenced outside forwarding positions cannot be forwarded.
         let rest_referenced = false
         let kwrest_referenced = false
         let block_referenced = false
-        let j = r.body_start
-        while j < r.close {
+        let j = body_start
+        while j < close {
             let tok = tokens[sig[j]]
             if tok.kind is .Identifier && !stylemethods_is_member_or_label(tokens, sig, j) {
-                let is_forward_pos = j > r.body_start && {
+                let is_forward_pos = j > body_start && {
                     let pv = tokens[sig[j - 1]]
                     (pv.text == "*" || pv.text == "**" || pv.text == "&") && pv.span.end == tok.span.start &&
-                        (j + 1 >= r.close || !stylemethods_in_list([".", "&.", "::", "["], tokens[sig[j + 1]].text))
+                        (j + 1 >= close || !stylemethods_in_list([".", "&.", "::", "["], tokens[sig[j + 1]].text))
                 }
                 if !is_forward_pos {
                     if has_rest && tok.text == rest_name { rest_referenced = true }
@@ -1192,11 +1213,13 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
         // Collect send classifications inside the method body.
         // Each entry: (call_end_abs, forward_rest span Option, forward_kwrest Option, forward_block Option,
         //              arg_count, last_arg_end, first_forward_start)
-        let body_start_byte = tokens[sig[r.body_start]].span.start
-        let body_end_byte = tokens[sig[r.close]].span.start
+        let body_start_byte = tokens[sig[body_start]].span.start
+        let body_end_byte = method.span.end
         // Interpolated expressions are separate from the outer string token.
         for span in ctx.syntax.interpolations {
-            if span.start < body_start_byte || span.end > body_end_byte { continue }
+            // A heredoc body can lie past the end of an endless method.
+            let at = ctx.syntax.expression_offset(span.start)
+            if at < body_start_byte || at >= body_end_byte { continue }
             let inner = sweep.mainspring.parse_ruby(source[span.start..span.end].clone())
             let nested = stylemethods_scan(source[span.start..span.end], inner)
             for pos in 0..nested.sig.len() {
@@ -1264,13 +1287,13 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             rec_all.push(all)
         }
         if has_kwrest && !kwrest_name.is_empty() && !kwrest_referenced && use_anonymous {
-            let pos = r.body_start
-            while pos + 1 < r.close {
+            let pos = body_start
+            while pos + 1 < close {
                 if tokens[sig[pos]].text == "**" && tokens[sig[pos + 1]].text == kwrest_name &&
-                    pos > r.body_start && stylemethods_in_list(["{", ","], tokens[sig[pos - 1]].text) {
+                    pos > body_start && stylemethods_in_list(["{", ","], tokens[sig[pos - 1]].text) {
                     let begin = pos - 1
-                    while begin > r.body_start && tokens[sig[begin]].text != "{" && tokens[sig[begin]].text != "}" && scan.lines[begin - 1] == scan.lines[pos] { begin -= 1 }
-                    if begin > r.body_start && tokens[sig[begin]].text == "{" && stylemethods_in_list(["=", "<<"], tokens[sig[begin - 1]].text) {
+                    while begin > body_start && tokens[sig[begin]].text != "{" && tokens[sig[begin]].text != "}" && scan.lines[begin - 1] == scan.lines[pos] { begin -= 1 }
+                    if begin > body_start && tokens[sig[begin]].text == "{" && stylemethods_in_list(["=", "<<"], tokens[sig[begin - 1]].text) {
                         let start = tokens[sig[pos]].span.start
                         let end = tokens[sig[pos + 1]].span.end
                         rec_start.push(start)
@@ -1301,7 +1324,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             while ri < rec_start.len() {
                 let first_start = if rec_rest[ri].0 != 0 { rec_rest[ri].0 } else { rec_kw[ri].0 }
                 let last_end = rec_last[ri]
-                out.push(stylemethods_forward_edit(source, tokens, scan, msg_all, first_start, last_end, "..."))
+                stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_all, first_start, last_end, "..."))
                 ri += 1
             }
             // Definition argument range.
@@ -1318,21 +1341,21 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                         out.push(stylemethods_forward_edit(source, tokens, scan, msg_args, rest_start, rest_end, "*"))
                         emitted_rest = true
                     }
-                    out.push(stylemethods_forward_edit(source, tokens, scan, msg_args, rec_rest[ri].0, rec_rest[ri].1, "*"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rec_rest[ri].0, rec_rest[ri].1, "*"))
                 }
                 if rec_kw[ri].0 != 0 && !kwrest_name.is_empty() {
                     if !emitted_kw {
                         out.push(stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest_start, kwrest_end, "**"))
                         emitted_kw = true
                     }
-                    out.push(stylemethods_forward_edit(source, tokens, scan, msg_kwargs, rec_kw[ri].0, rec_kw[ri].1, "**"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, rec_kw[ri].0, rec_kw[ri].1, "**"))
                 }
                 if rec_blk[ri].0 != 0 && !block_name.is_empty() {
                     if !emitted_blk {
                         out.push(stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, if r.has_parens || has_rest || has_kwrest { block_start } else { params[0].start }))
                         emitted_blk = true
                     }
-                    out.push(stylemethods_forward_block(source, tokens, scan, msg_block, rec_blk[ri].0, rec_blk[ri].1, rec_first_arg[ri]))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, rec_blk[ri].0, rec_blk[ri].1, rec_first_arg[ri]))
                 }
                 ri += 1
             }
