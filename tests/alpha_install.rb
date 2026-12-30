@@ -38,7 +38,8 @@ platform_matches = if Gem::Platform.respond_to?(:match_spec?)
 else
   Gem::Platform.match(spec.platform)
 end
-abort "Unexpected gem" unless spec.name == "fuz" && spec.file_name == File.basename(package) &&
+# Validate the published filename before RubyGems normalizes the platform.
+abort "Unexpected gem" unless spec.name == "fuz" && "#{spec.original_name}.gem" == File.basename(package) &&
   !spec.version.prerelease? && platform_matches
 abort "Unexpected release metadata" unless spec.licenses == ["MIT"] &&
   spec.metadata["allowed_push_host"] == "https://rubygems.org" &&
@@ -55,10 +56,7 @@ Dir.mktmpdir("fuz-install-") do |tmp|
       "RUBYOPT" => nil, "BUNDLE_IGNORE_CONFIG" => "1", "BUNDLE_DISABLE_VERSION_CHECK" => "true"
     )
     gem = [RbConfig.ruby, "-S", "gem"]
-    # Use just this platform in the offline directory. Exercise the same
-    # unversioned gem name a user supplies to `gem install fuz`.
-    FileUtils.cp(package, spec.file_name)
-    run(env, *gem, "install", "--local", "--no-document", "--norc", "fuz")
+    run(env, *gem, "install", "--local", "--no-document", "--norc", package)
     installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
     native = check_install(installed, gems, original)
     link = File.join(gems, "bin", "fuz")
@@ -78,7 +76,8 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     # A separate install from vendor/cache proves Bundler can resolve the
     # pinned version even if Fuz is absent from the user's installed gems.
     FileUtils.mkdir_p("vendor/cache")
-    FileUtils.cp(package, "vendor/cache")
+    # Bundler looks up the filename computed by this RubyGems version.
+    FileUtils.cp(package, File.join("vendor/cache", spec.file_name))
     File.write("Gemfile", <<~GEMFILE)
       source "https://offline.invalid"
       gem "fuz", "#{spec.version}", require: false

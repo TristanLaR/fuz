@@ -36,14 +36,14 @@ for files whose contents and settings haven't changed.
 
 ## Install
 
-To try the alpha, install the local gem for your platform.
+To try the alpha, run one of these commands from your project directory.
 
 ```sh
 # Apple Silicon, macOS 15+
-gem install --local ./fuz-0.5.2-arm64-darwin.gem
+gem install --local ~/Downloads/fuz-0.5.2-arm64-darwin.gem
 
 # Linux x86-64, glibc 2.36+
-gem install --local ./fuz-0.5.2-x86_64-linux-gnu.gem
+gem install --local ~/Downloads/fuz-0.5.2-x86_64-linux-gnu.gem
 ```
 
 Once Fuz is on RubyGems, just run `gem install fuz`.

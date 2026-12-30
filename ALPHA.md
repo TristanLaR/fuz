@@ -76,6 +76,9 @@ shasum -a 256 -c "$pkg.gem.sha256" &&
   fuz --version
 ```
 
+If an older RubyGems reports `Unable to find spec`, run the install from
+your project directory with the full path to the downloaded gem.
+
 ### How the command starts
 
 A fresh install with RubyGems [3.5.19](https://blog.rubygems.org/2024/09/18/3.5.19-released.html)

@@ -82,8 +82,10 @@ end
 
 def expect_version(env, command, version)
   args = ["file with spaces", "x;echo oops", "*.rb", "", "café.rb"]
+  # Pipes inherit the locale, which may be US-ASCII in a minimal image.
+  # The command must forward the original bytes in either locale.
   abort "Wrong executable or arguments for #{command.inspect}" unless
-    run(env, *command, *args) == [version, *args].join("\n") + "\n"
+    run(env, *command, *args).b == ([version, *args].join("\n") + "\n").b
 end
 
 Dir.mktmpdir("fuz-launchers-") do |tmp|
@@ -113,7 +115,7 @@ Dir.mktmpdir("fuz-launchers-") do |tmp|
     abort "Expected a native link" unless File.symlink?(cmd) && File.readlink(cmd).end_with?("/libexec/fuz")
 
     second = fixture(new_version)
-    install(env, second)
+    install(env, "fuz") # An unversioned request must select the newer gem.
     abort "Bundler requires version selection" if File.symlink?(cmd)
     expect_version(env, [cmd], new_version)
     expect_version(env, [cmd, "_#{old}_"], old)
