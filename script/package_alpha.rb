@@ -26,8 +26,9 @@ def platform_for(binary)
   end
 end
 
-# A packaging-only revision can reuse an already tested private gem, even
-# on another host. Check its identity and extract just the native payload.
+# A packaging-only revision can reuse a trusted, previously tested gem
+# across hosts. Only the engine carries over. All notices, installer files
+# and metadata come from the current checkout.
 def reuse_binary(package, spec, dir)
   path = File.realpath(package)
   digest = Digest::SHA256.file(path).hexdigest
@@ -35,10 +36,9 @@ def reuse_binary(package, spec, dir)
   gem = Gem::Package.new(path)
   gem.verify
   source = gem.spec
-  abort "Expected an earlier private alpha of the same engine" unless source.name == spec.name &&
-    source.license == spec.license &&
-    source.file_name == File.basename(path) && source.version.prerelease? && source.version < spec.version &&
-    source.version.release == spec.version.release && source.metadata["allowed_push_host"] == "https://private.invalid"
+  abort "Expected an earlier Fuz alpha of the same engine" unless source.name == spec.name &&
+    source.file_name == File.basename(path) && source.version < spec.version &&
+    source.version.to_s.start_with?("#{spec.version.release}.alpha.") && source.files.include?("libexec/fuz")
 
   gem.extract_files(dir, "libexec/fuz")
   binary = File.join(dir, "libexec/fuz")
@@ -95,7 +95,8 @@ def verify_packages(dir, spec, files, archive, standalone, reuse:)
 
   gem = Gem::Package.new(File.join(dir, spec.file_name))
   gem.verify
-  abort "Incorrect gem identity" unless gem.spec.full_name == spec.full_name
+  abort "Incorrect gem identity" unless gem.spec.full_name == spec.full_name &&
+    gem.spec.licenses == spec.licenses && gem.spec.metadata == spec.metadata
   unpacked = File.join(dir, "unpacked")
   gem.extract_files(unpacked)
   verify_files(unpacked, files)
@@ -139,8 +140,9 @@ abort usage if ARGV.size > 1 || ARGV.first&.start_with?("-")
 abort "Choose --from-gem or FUZ_BIN" if source && ENV.key?("FUZ_BIN")
 out = File.expand_path(ARGV.first || File.join(ROOT, "dist"))
 spec = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")) or abort "Invalid Fuz gemspec"
-abort "Expected a private prerelease" unless spec.version.prerelease? &&
-  spec.metadata["allowed_push_host"] == "https://private.invalid"
+abort "Expected an MIT-licensed Fuz prerelease for RubyGems.org" unless spec.name == "fuz" &&
+  spec.version.prerelease? && spec.licenses == ["MIT"] &&
+  spec.metadata["allowed_push_host"] == "https://rubygems.org"
 
 ENV["SOURCE_DATE_EPOCH"] = spec.date.to_i.to_s
 FileUtils.mkdir_p(out)

@@ -13,8 +13,6 @@ def fixture(version)
   spec = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")).dup
   spec.version = version
   spec.files = %w[exe/fuz lib/rubygems_plugin.rb libexec/fuz]
-  # RubyGems 3.0 predates support for LicenseRef identifiers in its builder.
-  spec.license = "Nonstandard" if Gem::Version.new(Gem::VERSION) < Gem::Version.new("3.1")
   File.write("libexec/fuz", <<~SHELL)
     #!/bin/sh
     printf '%s\\n' '#{version}' "$@"
@@ -67,8 +65,8 @@ Dir.mktmpdir("fuz-launchers-") do |tmp|
   Dir.chdir(tmp) do
     %w[libexec lib exe].each { |dir| Dir.mkdir(dir) }
     %w[exe/fuz lib/rubygems_plugin.rb].each { |file| FileUtils.cp(File.join(ROOT, file), file) }
-    old = "0.1.0.alpha.2"
-    new_version = "0.1.0.alpha.3"
+    old = Gem::Specification.load(File.join(ROOT, "fuz.gemspec")).version.to_s
+    new_version = "#{old}.1"
     first = fixture(old)
     home = File.join(File.realpath(tmp), "private gems")
     bin = File.join(home, "bin")
@@ -94,7 +92,7 @@ Dir.mktmpdir("fuz-launchers-") do |tmp|
     expect_version(env, [cmd], new_version)
     expect_version(env, [cmd, "_#{old}_"], old)
 
-    File.write("Gemfile", %(source "https://private.invalid"\ngem "fuz", "#{old}", require: false\n))
+    File.write("Gemfile", %(source "https://offline.invalid"\ngem "fuz", "#{old}", require: false\n))
     bundle = [RbConfig.ruby, "-rbundler", "-rbundler/cli", "-e", "Bundler::CLI.start(ARGV)", "--"]
     bundle_env = env.merge("BUNDLE_PATH__SYSTEM" => "true")
     run(bundle_env, *bundle, "install", "--local")

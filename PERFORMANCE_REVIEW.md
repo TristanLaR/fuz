@@ -2,7 +2,7 @@
 
 Checking one edited file, linting a whole project in CI and analyzing one very large Ruby class exercise different parts of Fuz. For CI, the most useful number is **time from starting the linter to receiving its complete report**. To improve a rule, counting CPU instructions helps isolate repeated work without charging the rule for time the machine spent on other jobs.
 
-The [earlier benchmarks](PERFORMANCE.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. This review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. The production changes are on `main` through `a73de1f`. The private alpha remains at `3df6e46`.
+The [earlier benchmarks](PERFORMANCE.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. This review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a73de1f` and the alpha build was at `3df6e46`.
 
 ## How close is another 10×?
 

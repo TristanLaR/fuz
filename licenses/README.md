@@ -1,10 +1,10 @@
 # Third-party notices
 
-The private evaluation terms in the top-level `LICENSE` cover Fuz. The
-following notices accompany materials used to build the executable.
+Fuz is distributed under the [MIT License](../LICENSE). The following
+third-party materials retain their own licenses and notices.
 
-- RuboCop 1.93.0 and its bundled extension data are credited in the
-  top-level `RUBOCOP-LICENSE.txt` and `RUBOCOP-PLUGIN-LICENSES.txt`.
+- See the [RuboCop 1.93.0 license](../RUBOCOP-LICENSE.txt) and the
+  [notices for the nine bundled extensions](../RUBOCOP-PLUGIN-LICENSES.txt).
 - The Blood 0.0.19 toolchain supplies the native runtime and standard
   library. The [Blood license](blood/LICENSE), [Unicode terms](blood/UNICODE-LICENSE.txt)
   and [toolchain notices](blood/THIRD-PARTY-NOTICES.md) come from the

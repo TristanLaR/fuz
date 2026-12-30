@@ -7,6 +7,8 @@ require "open3"
 require "rubygems/package"
 require "tmpdir"
 
+ROOT = File.expand_path("..", __dir__)
+
 def run(env, *command, expected: 0)
   stdout, stderr, result = Open3.capture3(env, *command)
   unless result.exitstatus == expected
@@ -19,20 +21,28 @@ def check_install(dir, root, original)
   path = File.realpath(File.join(dir, "libexec", "fuz"))
   abort "Installed outside the sandbox" unless path.start_with?(File.realpath(root) + "/")
   abort "Installed executable changed" unless File.executable?(path) && FileUtils.compare_file(path, original)
-  abort "Missing evaluation terms" unless File.file?(File.join(dir, "LICENSE"))
+  %w[LICENSE RUBOCOP-LICENSE.txt RUBOCOP-PLUGIN-LICENSES.txt licenses/README.md].each do |file|
+    abort "Missing or different #{file}" unless FileUtils.compare_file(File.join(dir, file), File.join(ROOT, file))
+  end
   path
 end
 
 abort "Usage: ruby tests/alpha_install.rb FILE.gem" unless ARGV.size == 1
 package = File.realpath(ARGV.first)
-original = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+original = File.realpath(ENV.fetch("FUZ_BIN", File.join(ROOT, "fuz")))
 expected = "#{Digest::SHA256.file(package).hexdigest}  #{File.basename(package)}\n"
 abort "Incorrect checksum" unless File.binread("#{package}.sha256") == expected
 spec = Gem::Package.new(package).spec
+platform_matches = if Gem::Platform.respond_to?(:match_spec?)
+  Gem::Platform.match_spec?(spec)
+else
+  Gem::Platform.match(spec.platform)
+end
 abort "Unexpected gem" unless spec.name == "fuz" && spec.file_name == File.basename(package) &&
-  spec.version.prerelease? && Gem::Platform.match_spec?(spec)
-abort "Missing private release safeguards" unless spec.license == "LicenseRef-LICENSE" &&
-  spec.metadata["allowed_push_host"] == "https://private.invalid"
+  spec.version.prerelease? && platform_matches
+abort "Unexpected release metadata" unless spec.licenses == ["MIT"] &&
+  spec.metadata["allowed_push_host"] == "https://rubygems.org" &&
+  spec.metadata["fuz_native"] == "libexec/fuz" && spec.metadata["source_code_uri"] == spec.homepage
 abort "Unexpected runtime code" unless spec.runtime_dependencies.empty? &&
   spec.bindir == "exe" && spec.executables == ["fuz"] && spec.extensions.empty? &&
   (%w[exe/fuz libexec/fuz] - spec.files).empty? && spec.files.grep(/\.rb$/) == ["lib/rubygems_plugin.rb"]
@@ -49,10 +59,15 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
     native = check_install(installed, gems, original)
     link = File.join(gems, "bin", "fuz")
-    abort "Expected a symlink" unless File.symlink?(link)
-    target = File.expand_path(File.readlink(link), File.dirname(link))
-    abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
-    version = run(env.merge("PATH" => File.dirname(link)), "fuz", "--version")
+    if Gem.respond_to?(:open_file_with_lock)
+      abort "Expected a symlink" unless File.symlink?(link)
+      target = File.expand_path(File.readlink(link), File.dirname(link))
+      abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
+      version = run(env.merge("PATH" => File.dirname(link)), "fuz", "--version")
+    else
+      abort "Expected the RubyGems launcher" if File.symlink?(link)
+      version = run(env, link, "--version")
+    end
     abort "Unexpected native version" unless version.strip == "fuz #{spec.version.release}"
     abort "Launcher version mismatch" unless run(env, RbConfig.ruby, File.join(installed, "exe", "fuz"), "--version") == version
     puts "Local RubyGems installation passed (#{spec.full_name})"
@@ -62,7 +77,7 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     FileUtils.mkdir_p("vendor/cache")
     FileUtils.cp(package, "vendor/cache")
     File.write("Gemfile", <<~GEMFILE)
-      source "https://private.invalid"
+      source "https://offline.invalid"
       gem "fuz", "#{spec.version}", require: false
     GEMFILE
     bundle_dir = File.join(tmp, "bundle")

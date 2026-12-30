@@ -7,15 +7,10 @@ executable is written in Blood and runs without a Ruby installation.
 [How RuboCop and Fuz find the same bug](HOW_IT_WORKS.md) follows one
 line of Ruby through both linters and explains where Fuz saves time.
 
-**Fuz 0.1.0.alpha.2** is packaged for invited testers as a
-standalone archive or local gem. Follow the [installation guide](ALPHA.md)
-for Apple Silicon Macs and x86-64 Linux. See the [release notes](RELEASE_NOTES.md)
-and [private evaluation terms](LICENSE). Keep RuboCop as the required CI
-check while comparing reports on your own project.
-
-For a terminal or CI job, use the command-line interface (CLI), starting
-with `fuz check .`. Editors and AI tools can [use the same executable](#editors-and-coding-agents)
-to check unsaved text or request changes.
+**Fuz 0.1.0.alpha.3** is available as a local gem or standalone archive
+for Apple Silicon Macs on macOS 15+ and x86-64 Linux with glibc 2.36+.
+See the [installation guide](ALPHA.md) and [release notes](RELEASE_NOTES.md).
+Keep RuboCop as the required CI check while comparing reports.
 
 Fuz targets **RuboCop 1.93.0**. The native registry covers 613 core cops
 and 424 cops from nine bundled extensions. Matching a rule name is only the
@@ -24,16 +19,30 @@ the comparisons, known differences, and runtime limits. The
 [engineering review](REVIEW.md) covers the safety issues found in earlier
 builds, their regression tests and remaining design work.
 
-## Check a file
+## Install
 
-[Build the executable](#develop) and run it from the package root. Using
-`./fuz` selects this build even if you have another command or alias named
-`fuz`. Use `--only` to check a single rule.
+For a local package, [choose your platform and verify the download](ALPHA.md#choose-your-platform).
+Once this prerelease is on RubyGems.org, you can install it with Ruby 2.6+
+and run a read-only check from your project directory.
 
 ```sh
-./fuz check settings.rb
-./fuz check --only Lint/DuplicateHashKey settings.rb
-./fuz check --only Lint/DuplicateHashKey --format json settings.rb
+gem install fuz --version 0.1.0.alpha.3
+fuz check .
+```
+
+Use `bundle exec fuz` for a [Gemfile install](ALPHA.md#bundler-and-ci)
+or `./fuz` from the extracted directory or a [source build](#develop).
+The package version includes the alpha suffix. `fuz --version` reports
+the engine version, `fuz 0.1.0`.
+
+## Check a file
+
+Use `--only` to check a single rule and `--format json` for a tool or editor.
+
+```sh
+fuz check settings.rb
+fuz check --only Lint/DuplicateHashKey settings.rb
+fuz check --only Lint/DuplicateHashKey --format json settings.rb
 ```
 
 For `{ timeout: 5, timeout: 30 }` the second command reports the second key.
@@ -51,12 +60,12 @@ outside the diagnostic range.
 ## Inspect a project
 
 ```sh
-./fuz check .
-./fuz check --changed --format json-lines
-./fuz check --show-settings lib/user.rb --format json
-./fuz check --list-target-files lib
-./fuz rule Lint/DuplicateHashKey
-./fuz rubocop --only Lint,Layout --format json lib
+fuz check .
+fuz check --changed --format json-lines
+fuz check --show-settings lib/user.rb --format json
+fuz check --list-target-files lib
+fuz rule Lint/DuplicateHashKey
+fuz rubocop --only Lint,Layout --format json lib
 ```
 
 `check` uses concise human output by default. Passing `rubocop` or omitting
@@ -110,12 +119,12 @@ matching `# rubocop:enable Lint/DuplicateHashKey`. Fuz also recognizes
 ## Preview or apply changes
 
 ```sh
-./fuz check --diff lib
-./fuz check --fix lib
-./fuz rubocop -A lib
-./fuz fmt --check lib
-./fuz format --diff lib
-./fuz format lib
+fuz check --diff lib
+fuz check --fix lib
+fuz rubocop -A lib
+fuz fmt --check lib
+fuz format --diff lib
+fuz format lib
 ```
 
 `fmt` is short for `format`. `--diff` and `format --check` leave files
@@ -141,7 +150,7 @@ Read an unsaved buffer under its intended project path with `--stdin`.
 
 ```sh
 printf '%s\n' '{ timeout: 5, timeout: 30 }' |
-  ./fuz check --stdin settings.rb --only Lint/DuplicateHashKey --format json
+  fuz check --stdin settings.rb --only Lint/DuplicateHashKey --format json
 ```
 
 The native single-document response uses one-based lines and Unicode
@@ -264,7 +273,7 @@ When adding or renaming a rule group, regenerate
 [the dispatcher](rules/groups.blood) with
 `ruby benchmarks/compatibility/register.rb` before rebuilding.
 
-## Package a private alpha
+## Package an alpha
 
 Run the packager once on each target with the tested release binary.
 It reads `./fuz` or `FUZ_BIN` and stages the exact files listed in
@@ -274,11 +283,12 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-out=dist/fuz-0.1.0.alpha.2
+release=fuz-0.1.0.alpha.3
+out="dist/$release"
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
-  "Darwin arm64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.2-arm64-darwin.gem" ;;
-  "Linux x86_64") ruby tests/alpha_install.rb "$out/fuz-0.1.0.alpha.2-x86_64-linux-gnu.gem" ;;
+  "Darwin arm64") ruby tests/alpha_install.rb "$out/$release-arm64-darwin.gem" ;;
+  "Linux x86_64") ruby tests/alpha_install.rb "$out/$release-x86_64-linux-gnu.gem" ;;
 esac
 ```
 
@@ -295,10 +305,9 @@ package, platform and engine release, then checks the bytes in both new
 packages without rerunning the engine. Run `ruby tests/gem_launcher.rb`
 to exercise upgrades and version selection with tiny offline fixtures.
 
-The package version adds a prerelease suffix to the engine version. Keep
-the version, date and evaluation terms in sync before preparing a new
-package. This private gem restricts registry pushes to a non-resolving
-host. The packaging script never publishes, signs or notarizes a release.
+The [release checklist](RELEASING.md) covers staging the two platforms
+and their checksums together. Packaging runs locally and never uploads,
+signs or notarizes a release.
 
 ## Benchmarks
 
@@ -324,3 +333,9 @@ all 1,037 rules with nine extensions. The
 [single-rule workload](benchmarks/duplicate_hash_key/README.md) measures
 startup through JSON output and exit. Save new results separately from
 [the original eight-rule baseline](benchmarks/baseline.json).
+
+## License
+
+Copyright © 2026 Tristan La Rusic. Fuz is released under the
+[MIT License](LICENSE). See the [third-party notices](licenses/README.md)
+for RuboCop, its extensions, Blood and Ruby data.

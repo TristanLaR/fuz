@@ -1,10 +1,29 @@
-# Fuz 0.1.0.alpha.2
+# Fuz 0.1.0.alpha.3
 
-December 30, 2026 · Private evaluation release by Tristan La Rusic
+Fuz is an MIT-licensed Ruby linter and formatter by Tristan La Rusic.
+It reads your Ruby files and RuboCop configuration in one native process.
+This alpha updates the license and packaging. The engine is unchanged
+from alpha.2 and reports `fuz 0.1.0`.
 
-Try Fuz alongside RuboCop on one project. The [alpha guide](ALPHA.md)
-explains how to verify the download, run a read-only comparison and report
-a difference. Please keep the packages within your invited evaluation team.
+## Get started
+
+Use the standalone archive without Ruby, or install the platform gem
+with Ruby 2.6 or later. Both contain the same executable for each platform.
+Each package includes `ALPHA.md` with checksum, installation and Bundler
+instructions, the MIT license and third-party notices.
+
+- **Apple Silicon, macOS 15+** uses `arm64-darwin`. The executable has an
+  ad hoc signature. Apple has not notarized it, so macOS may block it
+  on first launch.
+- **Linux x86-64, glibc 2.36+** uses `x86_64-linux-gnu`. The Linux build
+  requires glibc and does not support Alpine's default musl environment.
+
+Once the gem is on RubyGems.org, use the following commands in a Ruby project.
+
+```sh
+gem install fuz --version 0.1.0.alpha.3
+fuz check .
+```
 
 ## What to try
 
@@ -17,22 +36,6 @@ a difference. Please keep the packages within your invited evaluation team.
 - Preview corrections with `fuz check --diff` in a clean working tree.
   Keep automatic writes out of the initial CI trial.
 
-## Distribution
-
-This update changes installation only. The standalone archive and local
-gem contain the same native executable as alpha.1 on each platform.
-`fuz --version` prints `fuz 0.1.0`.
-
-The gem now installs a `fuz` command and supports `bundle exec fuz`.
-On a fresh, supported RubyGems install the command links directly to the
-binary. Older installers, disabled plugins and multiple versions can use
-the standard Ruby launcher. It hands control to the same binary. The
-standalone archive remains Ruby-free.
-
-The Mac package targets Apple Silicon on macOS 15 or later. It has an ad
-hoc signature and has not been notarized. The Linux package targets x86-64
-with glibc 2.36 or later. Neither package is available from a public registry.
-
 ## Known differences
 
 Fuz cannot run custom Ruby cops, executable configuration or Ruby
@@ -43,3 +46,7 @@ Some fixes have stricter safety checks. For example, Fuz can flag a
 redundant `self.` but withhold the fix when a pattern match might make
 Ruby read a local variable instead of calling a method. Check the diff
 and run your own tests before accepting changes.
+
+If you find a difference, please include your platform, package version,
+commands, exit codes and the smallest Ruby example that reproduces it.
+Remove secrets and private code before sharing.

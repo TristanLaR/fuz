@@ -1,32 +1,47 @@
-# Fuz private alpha
+# Install Fuz 0.1.0.alpha.3
 
-Choose **one** package for your machine. The local gem installs the
-`fuz` command and works with Bundler. The archive needs no Ruby
-installation. Both contain the same executable. No registry account is needed.
+Choose **one** package for your machine. The gem installs the `fuz`
+command and works with Bundler. The standalone archive needs no Ruby
+installation. Both contain the same native executable. Running
+`fuz --version` prints the engine version, `fuz 0.1.0`.
 
-This build is for [private evaluation](LICENSE). See the
-[release notes](RELEASE_NOTES.md) for features and known differences.
-Keep RuboCop as the required check while you compare results.
+Fuz is [MIT licensed](LICENSE). See the [release notes](RELEASE_NOTES.md)
+for known differences and the [third-party notices](licenses/README.md)
+for bundled materials. Keep RuboCop as the required CI check while you
+compare results.
+
+## RubyGems
+
+Once this version is published on RubyGems.org, install it with Ruby 2.6
+or later on a supported platform. Until then, use one of the local
+packages below.
+
+```sh
+gem install fuz --version 0.1.0.alpha.3
+fuz check .
+```
 
 ## Choose your platform
 
-Run the command for your machine in the directory containing the package
-and its matching `.sha256` file. Keep that shell open for the next step.
+For a local install, put the package and its matching `.sha256` file
+in a fresh directory. In that directory, set `pkg` for your machine and
+keep that shell open for the next step.
 
 **Apple Silicon, macOS 15 or later**
 
 ```sh
-pkg=fuz-0.1.0.alpha.2-arm64-darwin
+pkg=fuz-0.1.0.alpha.3-arm64-darwin
 ```
 
-The executable has an ad hoc signature and has not been notarized. If
-macOS blocks a download, ask the maintainer for a signed build or use
-a trusted local checkout. Keep system protections enabled.
+The executable has an ad hoc signature and has not been notarized by
+Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block a
+downloaded copy. If that happens, keep system protections enabled and
+build from a trusted checkout or wait for a notarized release.
 
 **Linux x86-64, glibc 2.36 or later**
 
 ```sh
-pkg=fuz-0.1.0.alpha.2-x86_64-linux-gnu
+pkg=fuz-0.1.0.alpha.3-x86_64-linux-gnu
 ```
 
 The Linux build uses packed relative relocations, which require
@@ -52,9 +67,8 @@ Check `command -v fuz` to see which copy your shell will use.
 
 ## Option 2. Install the local gem
 
-Use RubyGems from a writable Ruby installation. Keep the `--local` flag
-and give it the exact file you received. The private alpha is unavailable
-on RubyGems.org.
+Use a writable Ruby 2.6 or later installation. The `--local` flag keeps
+RubyGems offline. Stop if the checksum fails.
 
 ```sh
 shasum -a 256 -c "$pkg.gem.sha256" &&
@@ -62,13 +76,14 @@ shasum -a 256 -c "$pkg.gem.sha256" &&
   fuz --version
 ```
 
-Run `fuz check .` like any other gem command. Version output is
-`fuz 0.1.0`, the native engine version.
+### How the command starts
 
-A fresh install on supported RubyGems links the command directly to the
-native executable. If the plugin doesn't run, or several versions supply
-the command, RubyGems can use its normal launcher. Ruby starts once per
-command and hands control to Fuz. Either way, the checks are identical.
+A fresh install with RubyGems [3.5.19](https://blog.rubygems.org/2024/09/18/3.5.19-released.html)
+(September 2024) or later can link `fuz` directly to the native executable.
+Earlier versions use the standard Ruby launcher. Bundler, disabled plugins,
+multiple installed versions or a filesystem without symlinks can also
+use the launcher. Ruby starts once per command and hands control to the
+same executable. Either way, the checks are identical.
 
 If your shell says `command not found`, check `gem environment` for the
 executable directory. The installer doesn't change your shell profile.
@@ -77,24 +92,23 @@ If `$HOME/.local/bin` is already on your PATH and has no command named
 You can also run this version directly without changing your PATH.
 
 ```sh
-fuz_dir="$(gem contents fuz --version 0.1.0.alpha.2 --show-install-dir)" &&
+fuz_dir="$(gem contents fuz --version 0.1.0.alpha.3 --show-install-dir)" &&
   fuz="$fuz_dir/libexec/fuz" &&
   "$fuz" --version
 ```
 
-### Bundler and CI
+## Bundler and CI
 
-To pin the gem, keep the verified package in a private cache on the
-runner. Put the matching `.gem` file in `vendor/cache/` and add this
-line to the evaluation project's Gemfile.
+To pin this alpha, add this line to your project's Gemfile.
 
 ```ruby
-gem "fuz", "0.1.0.alpha.2", require: false
+gem "fuz", "0.1.0.alpha.3", require: false
 ```
 
-With the project's other dependencies already cached, run these commands
-from the project root. Keep the private package out of public repositories,
-caches and logs. Use the archive instead if you want to avoid Gemfile edits.
+For an offline install, put the verified `.gem` for the runner's platform
+in `vendor/cache/` alongside the project's other cached dependencies.
+From the project root, run the following commands. Once the gem is on
+RubyGems.org, you can use `bundle install` without the local cache.
 
 ```sh
 bundle install --local && bundle exec fuz --version
@@ -151,21 +165,21 @@ classes require RuboCop. Keep automatic correction off for this trial.
 To measure a normal cached run, repeat `fuz check .` in the same
 directory without `--no-cache`.
 
-For a discrepancy, record the archive name, OS, command, exit status,
+For a discrepancy, record the package name, OS, command, exit status,
 RuboCop version and smallest example that reproduces it. Remove secrets,
 private paths and unrelated source before sharing anything.
 
 ## Upgrade or remove
 
-When upgrading from an earlier private build, point editor and CI
+When upgrading from an earlier build, point editor and CI
 commands at the new executable. Use `source.fixAll.fuz` for the editor
 fix-all action. The previous cache stays untouched. Fuz can regenerate
 an unmodified alpha TODO with its original checksum and refuses to replace
 a hand-edited file. Earlier archives keep their original names and guides.
 
-To end the trial, remove the optional CI step, any trial Gemfile and
-lockfile changes, the private package files and the extracted directory.
+To remove Fuz, undo the optional CI, Gemfile and lockfile changes and
+delete any downloaded packages and extracted directories.
 For a gem installed with `gem install`, run
-`gem uninstall fuz --version 0.1.0.alpha.2 --executables` in that same
+`gem uninstall fuz --version 0.1.0.alpha.3 --executables` in that same
 Ruby environment. If you supplied `--bindir` when installing, supply that
 directory again when uninstalling. No service needs to be stopped.

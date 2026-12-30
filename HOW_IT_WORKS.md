@@ -210,5 +210,5 @@ the parser or any individual rule.
 The tradeoff is flexibility. Fuz ships its rules together and cannot load
 custom Ruby cops or execute Ruby configuration. Built-in checks can still
 differ on [edge cases](COMPATIBILITY.md). Keep RuboCop as the required
-check during [private evaluation](ALPHA.md). For more on what helped on
+check while you [compare results](ALPHA.md#compare-with-rubocop). For more on what helped on
 large files and what barely moved, see the [performance review](PERFORMANCE_REVIEW.md).
