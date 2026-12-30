@@ -338,23 +338,11 @@ priv fn measures_block_is_class_constructor(
 
 // ---- Metrics/CollectionLiteralLength ----
 
-priv fn measures_count_list_entries(
-    tokens: [sweep.mainspring.Token], sig: [u64], open_pos: u64, close_pos: u64
-) -> u64 {
-    if close_pos <= open_pos + 1 { return 0 }
-    let depth: u64 = 0
-    let segs: u64 = 1
-    let i = open_pos + 1
-    while i < close_pos {
-        let t = tokens[sig[i]].text
-        if t == "(" || t == "[" || t == "{" { depth += 1 }
-        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-        if depth == 0 && t == "," { segs += 1 }
-        i += 1
-    }
-    let _ = depth
-    // trailing comma does not create an empty entry
-    if tokens[sig[close_pos - 1]].text == "," { segs - 1 } else { segs }
+// Mainspring keeps each pair available to layout checks. A trailing
+// keyword hash occupies just one position in its array or Set call.
+priv fn measures_list_size(ctx: RuleContext, size: u64, implicit: Option<u64>) -> u64 {
+    if implicit is .Some(index) { return size - ctx.syntax.implicit_hashes[index].entries + 1 }
+    size
 }
 
 // Percent arrays are single tokens. Escapes and interpolation belong to
@@ -392,63 +380,45 @@ priv fn measures_check_collection_length(ctx: RuleContext, scan: MeasuresScan, m
     let code = "Metrics/CollectionLiteralLength"
     if !ctx.enabled(code) { return }
     let max = ctx.number(code, "Max", 250)
-    // In a command call like `print [a, b]`, the identifier before the
-    // bracket is a method name. Keep the token fallback for partial parses.
-    let arrays: Set<u64> = Set.new()
-    for site in ctx.syntax.collections {
-        if !site.hash { let _ = arrays.insert(site.span.start) }
-    }
-    let tokens = ctx.syntax.tokens
-    let sig = scan.sig
     let msg = "Avoid hard coding large quantities of data in code. Prefer reading the data from an external source."
-    let i: u64 = 0
-    while i < sig.len() {
-        let tok = tokens[sig[i]]
-        let t = tok.text
-        if (tok.kind is .String | .Symbol) && t.len() >= 4
-            && (t.starts_with("%w") || t.starts_with("%W") || t.starts_with("%i") || t.starts_with("%I")) {
-            if measures_percent_count(ctx, tok) >= max {
-                out.push(Diagnostic.new(code, msg, tok.span.start, tok.span.end))
-            }
-        } else if t == "[" {
-            let prev_expr = i > 0 && measures_is_expr_end_token(tokens[sig[i - 1]])
-            if !prev_expr || arrays.contains(tok.span.start) {
-                let close = measures_matching_close(tokens, sig, i, "[")
-                let n = measures_count_list_entries(tokens, sig, i, close)
-                if n >= max {
-                    out.push(Diagnostic.new(code, msg, tok.span.start, tokens[sig[close]].span.end))
-                }
-            }
-        } else if t == "{" && !measures_brace_is_block(tokens, sig, i) {
-            let close = measures_matching_close(tokens, sig, i, "{")
-            let n = measures_count_list_entries(tokens, sig, i, close)
-            if n >= max {
-                out.push(Diagnostic.new(code, msg, tok.span.start, tokens[sig[close]].span.end))
-            }
-        } else if tok.kind is .Identifier && t == "Set" && i + 1 < sig.len() && tokens[sig[i + 1]].text == "["
-            && tokens[sig[i + 1]].span.start == tok.span.end {
-            // global const Set (Set or ::Set)
-            let global = true
-            let start_byte = tok.span.start
-            if i > 0 && tokens[sig[i - 1]].text == "::" {
-                let before = if i >= 2 { tokens[sig[i - 2]] } else { tok }
-                if i >= 2 && measures_is_expr_end_token(before) && before.kind is .Identifier
-                    && !(before.text.byte(0) >= 'A' && before.text.byte(0) <= 'Z') { global = false }
-                // For Foo::Set, before is constant Identifier -> not global
-                if i >= 2 && before.kind is .Identifier { global = false }
-                if global { start_byte = tokens[sig[i - 1]].span.start }
-            } else if i > 0 && (tokens[sig[i - 1]].text == "." || tokens[sig[i - 1]].text == "&.") {
-                global = false
-            }
-            if global {
-                let close = measures_matching_close(tokens, sig, i + 1, "[")
-                let n = measures_count_list_entries(tokens, sig, i + 1, close)
-                if n >= max {
-                    out.push(Diagnostic.new(code, msg, start_byte, tokens[sig[close]].span.end))
-                }
-            }
+    for site in ctx.syntax.collections {
+        if measures_list_size(ctx, site.elements.len(), site.implicit_hash) >= max {
+            out.push(Diagnostic.new(code, msg, site.span.start, site.span.end))
         }
-        i += 1
+    }
+    for site in ctx.syntax.implicit_hashes {
+        if site.entries >= max { out.push(Diagnostic.new(code, msg, site.span.start, site.span.end)) }
+    }
+    for write in ctx.syntax.assignments {
+        if write.value_list && write.value_count >= max {
+            out.push(Diagnostic.new(code, msg, write.value.start, write.value.end))
+        }
+    }
+    for header in ctx.syntax.rescue_headers {
+        let count = header.exceptions.len()
+        if count >= 2 && count >= max {
+            out.push(Diagnostic.new(code, msg, header.exceptions[0].start, header.exceptions[count - 1].end))
+        }
+    }
+    for call in ctx.syntax.calls {
+        let size = call.arguments.len()
+        if size < max || call.index_write().is_some() { continue }
+        if !(call.kind is .Index) && (!(call.kind is .Send) || ctx.selector(call) != "[]") { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if !(ctx.text(recv) is "Set" | "::Set") { continue }
+        if size > 0 && ctx.source.byte(call.arguments[size - 1].start) == '&' { size -= 1 }
+        if measures_list_size(ctx, size, call.implicit_hash) >= max {
+            out.push(Diagnostic.new(code, msg, call.span.start, call.span.end))
+        }
+    }
+    for index in scan.sig {
+        let tok = ctx.syntax.tokens[index]
+        if !(tok.kind is .String | .Symbol) { continue }
+        let t = tok.text
+        if t.len() >= 4 && (t.starts_with("%w") || t.starts_with("%W") || t.starts_with("%i") || t.starts_with("%I"))
+            && measures_percent_count(ctx, tok) >= max {
+            out.push(Diagnostic.new(code, msg, tok.span.start, tok.span.end))
+        }
     }
 }
 
@@ -806,7 +776,17 @@ priv fn measures_heredoc_body_end(
     for doc in ctx.syntax.heredocs {
         if doc.opener.start >= start && doc.opener.start < stop { last_body = std.num.max(last_body, doc.body.end) }
     }
-    if last_body == 0 || !measures_closes_body(ctx, scan, start, body_end_sig) { return .None }
+    if last_body == 0 { return .None }
+    // For a sole no-argument send the receiver is the last child. Its
+    // selector, even when written below the heredoc terminator, is not.
+    let whole = sweep.mainspring.Span { start, end: stop }
+    if ctx.syntax.call_for(whole) is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        if call.arguments.is_empty() && call.block.is_none() && call.receiver is .Some(recv) {
+            return .Some(std.num.max(last_body, recv.end))
+        }
+    }
+    if !measures_closes_body(ctx, scan, start, body_end_sig) { return .None }
     let last = body_end_sig
     while last > body_start_sig {
         last -= 1
