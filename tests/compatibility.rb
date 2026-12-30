@@ -1,6 +1,72 @@
 # frozen_string_literal: true
 
 class FuzCliTest
+  def test_recoverable_configuration_preserves_json_across_cache_and_command_modes
+    code = "Layout/TrailingWhitespace"
+    active = "#{code}:\n  Enabled: true\n"
+    write("dirty.rb", "x = 1  \ny = 2  \n")
+    write("clean.rb", "x = 1\n")
+    flags = ["--cache-root", File.join(File.realpath(@dir), "cache"), "--cache", "true", "-f", "json"]
+    namespace = ".rubocop.yml: Warning: Style/TrailingWhitespace has the wrong namespace - replace it with #{code}\n"
+    option = "Warning: #{code} does not support Bogus parameter.\n\nSupported parameters are:\n\n  - Enabled\n  - AllowInHeredoc\n"
+    severity = "Warning: Invalid severity 'banana'. Valid severities are info, refactor, convention, warning, error, fatal.\n"
+    [
+      [active.sub("Layout", "Style"), namespace, "convention"],
+      [active + "  Bogus: true\n  Severity: error\n", option, "error"],
+      [active + "  Severity: banana\n", severity, "convention"]
+    ].each do |yaml, warning, level|
+      project_config(yaml)
+      expected = invoke(1, "rubocop", *flags, "dirty.rb")
+      assert_equal warning == severity ? warning * 2 : warning, expected.last
+      offenses = JSON.parse(expected.first).fetch("files").first.fetch("offenses")
+      assert_equal [[code, level, 1], [code, level, 2]],
+                   offenses.map { |o| [o["cop_name"], o["severity"], o.dig("location", "line")] }
+      assert_equal expected, invoke(1, *flags, "dirty.rb")
+      _, trace = invoke(1, "rubocop", "--debug", *flags, "dirty.rb")
+      assert_includes trace, "Cache hit: dirty.rb"
+      assert_includes trace, expected.last
+      clean = invoke(0, "rubocop", *flags, "clean.rb")
+      assert_equal warning == severity ? "" : warning, clean.last
+      invoke(2, "check", "--fix", "dirty.rb")
+      assert_equal "x = 1  \ny = 2  \n", File.read(File.join(@dir, "dirty.rb"))
+    end
+    write("disabled.rb", "# rubocop:disable Layout/TrailingWhitespace\nx = 1  \ny = 2  \n# rubocop:enable Layout/TrailingWhitespace\n")
+    2.times do
+      out, err = invoke(0, "rubocop", *flags, "disabled.rb")
+      assert_equal severity * 2, err
+      assert_empty JSON.parse(out).fetch("files").first.fetch("offenses")
+    end
+    out, err = invoke(0, "rubocop", "-a", *flags, "dirty.rb")
+    assert_equal severity * 2, err
+    assert_equal 2, JSON.parse(out).dig("summary", "offense_count")
+    assert_equal "x = 1\ny = 2\n", File.read(File.join(@dir, "dirty.rb"))
+    write("dirty.rb", "x = 1  \ny = 2  \n")
+    project_config(active)
+    assert_empty invoke(1, "rubocop", *flags, "dirty.rb").last
+  end
+
+  def test_inherited_renames_are_resolved_before_autocorrect
+    write("edit.rb", "x = 1  \n")
+    %w[TrailingWhitespace Style/TrailingWhitespace].each do |name|
+      write("base.yml", "#{name}:\n  Enabled: true\n")
+      project_config("inherit_from: base.yml\nLayout:\n  Enabled: false\n")
+      out, err = invoke(0, "rubocop", "-a", "-f", "json", "edit.rb")
+      assert_includes err, "base.yml: Warning:"
+      assert_empty JSON.parse(out).fetch("files").first.fetch("offenses")
+      assert_equal "x = 1  \n", File.read(File.join(@dir, "edit.rb"))
+    end
+  end
+
+  def test_unrecoverable_configuration_cannot_write_even_when_another_cop_can_fix
+    write("edit.rb", "x = 1  \n")
+    ["Imaginary/Unknown:\n  Enabled: true\n", "Style/IfUnlessModifier:\n  Enabled: banana\n",
+     "plugins: [unknown-plugin]\n", "Style/IfUnlessModifier:\n  Exclude: [\n"].each do |yaml|
+      project_config("Layout/TrailingWhitespace:\n  Enabled: true\n" + yaml)
+      invoke(2, "rubocop", "-a", "edit.rb")
+      assert_equal "x = 1  \n", File.read(File.join(@dir, "edit.rb"))
+    end
+  end
+
   def test_merged_correction_reports_deduplicate_suppressed_offenses_by_exact_position
     project_config(%w[Style/FrozenStringLiteralComment Layout/EmptyLineAfterMagicComment
                       Layout/SpaceAfterComma Lint/RedundantCopDisableDirective

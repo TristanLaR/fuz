@@ -1,0 +1,172 @@
+namespace fuz
+
+priv const RECOVERY_BASE: str = "AllCops:\n  TargetRubyVersion: 3.4\n  DisabledByDefault: true\n  NewCops: disable\n"
+priv const RECOVERY_COP: str = "Layout/TrailingWhitespace:\n  Enabled: true\n"
+priv const RECOVERY_SEVERITY: str = "Warning: Invalid severity 'banana'. Valid severities are info, refactor, convention, warning, error, fatal.\n"
+priv const RECOVERY_OPTION: str = "Warning: Layout/TrailingWhitespace does not support Bogus parameter.\n\nSupported parameters are:\n\n  - Enabled\n  - AllowInHeredoc\n"
+priv const RECOVERY_NAMESPACE: str = "/.rubocop.yml: Warning: Style/TrailingWhitespace has the wrong namespace - replace it with Layout/TrailingWhitespace\n"
+
+priv fn recovery_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "clean.rb"), "x = 1\n")?
+    std.sys.write_text(std.path.join(dir, "dirty.rb"), "x = 1  \ny = 2  \n")?
+    std.sys.write_text(std.path.join(dir, "other.rb"), "x = 3  \n")?
+}
+
+priv fn recovery_check(dir: str, yaml: str, names: Vec<str>, rubocop: bool) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let config = std.path.join(dir, ".rubocop.yml")
+    std.sys.write_text(config, "$RECOVERY_BASE$yaml")?
+    let paths: Vec<str> = []
+    for name in names { paths.push(std.path.join(dir, name)) }
+    let opts = CheckOptions { rubocop, format: if rubocop { .Rubocop } else { .Json }, explicit_format: true,
+                              config, file: paths[0].clone(), paths, cache: false }
+    run_check(opts)
+}
+
+test "compatibility mode warns on stderr, applies valid settings and keeps linting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("fuz-recovery")?
+        defer t.close_quiet()
+        recovery_files(t.path())?
+        let wrong = RECOVERY_COP.replace("Layout", "Style")
+        let cases = [
+            (wrong.clone(), RECOVERY_NAMESPACE.clone()),
+            ("$RECOVERY_COP  Bogus: true\n", RECOVERY_OPTION.clone()),
+            // The corrected section replaces the correctly named one.
+            ("${wrong}Layout/TrailingWhitespace:\n  Enabled: false\n", RECOVERY_NAMESPACE.clone()),
+        ]
+        for (yaml, warning) in cases {
+            let dirty = recovery_check(t.path(), yaml, ["clean.rb", "dirty.rb", "other.rb"], true)?
+            assert dirty.exit_code == 1
+            assert dirty.stderr.ends_with(warning) && dirty.stderr.split("Warning:").len() == 2
+            assert dirty.stdout.starts_with("{") && !dirty.stdout.contains("Warning:")
+            assert dirty.stdout.contains("\"offense_count\":3")
+            let clean = recovery_check(t.path(), yaml, ["clean.rb"], true)?
+            assert clean.exit_code == 0 && clean.stderr == dirty.stderr
+            let strict = recovery_check(t.path(), yaml, ["dirty.rb"], false)?
+            assert strict.exit_code == 2 && !strict.stderr.contains("Warning:")
+        }
+    }
+}
+
+test "an invalid severity warns once per offense and uses the department level" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("fuz-recovery")?
+        defer t.close_quiet()
+        recovery_files(t.path())?
+        let yaml = "$RECOVERY_COP  Severity: banana\n"
+        let dirty = recovery_check(t.path(), yaml, ["clean.rb", "dirty.rb", "other.rb"], true)?
+        assert dirty.exit_code == 1 && dirty.stderr == "$RECOVERY_SEVERITY$RECOVERY_SEVERITY$RECOVERY_SEVERITY"
+        assert dirty.stdout.contains("\"severity\":\"convention\"") && !dirty.stdout.contains("banana")
+        let clean = recovery_check(t.path(), yaml, ["clean.rb"], true)?
+        assert clean.exit_code == 0 && clean.stderr.is_empty()
+        let disabled = recovery_check(t.path(), yaml.replace("true", "false"), ["dirty.rb"], true)?
+        assert disabled.exit_code == 0 && disabled.stderr.is_empty()
+        let dept = recovery_check(t.path(), "Layout:\n  Severity: banana\n$RECOVERY_COP", ["other.rb"], true)?
+        assert dept.exit_code == 1 && dept.stderr == RECOVERY_SEVERITY
+        let both = recovery_check(t.path(), "$yaml  Bogus: 1\n", ["other.rb"], true)?
+        assert both.exit_code == 1 && both.stderr == "$RECOVERY_OPTION$RECOVERY_SEVERITY"
+        assert recovery_check(t.path(), yaml, ["dirty.rb"], false)?.exit_code == 2
+    }
+}
+
+test "compatibility mode still rejects mistakes RuboCop does not recover from" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("fuz-recovery")?
+        defer t.close_quiet()
+        recovery_files(t.path())?
+        for yaml in [
+            "Layout/TrailingWhitespce:\n  Enabled: true\n",
+            "Imaginary/Unknown:\n  Enabled: true\n",
+            // Two cops share this name, and the next one was moved.
+            "Naming/SelfAssignment:\n  Enabled: true\n",
+            "SelfAssignment:\n  Enabled: true\n",
+            "Metrics/LineLength:\n  Max: 80\n",
+            "layout/TrailingWhitespace:\n  Enabled: true\n",
+            "Layout/TrailingWhitespace:\n  Enabled: banana\n",
+            "Style/IpAddresses:\n  Whitelist: ['::1']\n",
+            "Layout/LineLength:\n  IgnoredPatterns: ['x']\n",
+            "Lint/Syntax:\n  Severity: banana\n",
+            "Lint/Syntax:\n  Bogus: true\n",
+            "Layout:\n  Bogus: true\n",
+        ] {
+            assert recovery_check(t.path(), yaml, ["clean.rb"], true)?.exit_code == 2
+        }
+    }
+}
+
+test "only parameters missing from the bundled defaults count as unknown" {
+    let registry = build_registry()
+    assert default_parameters("Layout/TrailingWhitespace").contains("AllowInHeredoc")
+    assert default_parameters("Bundler/DuplicatedGem").contains("Severity")
+    for code in registry.cops.keys_view() {
+        let keys = default_parameters(code)
+        assert keys.contains("Enabled")
+        for key in keys { assert unknown_parameter_warning(registry, code, key).is_empty() }
+    }
+    for key in all_cops_parameters() { assert project_key(key) }
+    assert unknown_parameter_warning(registry, "AllCops", "RunRailsCops").is_empty()
+    let text = unknown_parameter_warning(registry, "AllCops", "Bogus")
+    assert text.contains("  - RubyInterpreters\n") && !text.contains("  - Preview\n")
+    // Severity: warning is a bundled override here, so it does not survive.
+    let p = test_project()
+    p.rubocop = true
+    configured_value(mut p, registry, "Bundler/DuplicatedGem", "Severity", "banana")
+    configure_project(mut p, registry, CheckOptions { rubocop: true, rules: ["Bundler/DuplicatedGem"] })
+    assert p.issues.is_empty() && setting(p.options, "Bundler/DuplicatedGem.Severity", "") == "convention"
+}
+
+test "namespace corrections resolve only loaded extensions" {
+    let registry = build_registry()
+    let p = test_project()
+    p.rubocop = true
+    let file = "/app/.rubocop.yml"
+    assert resolve_namespace(mut p, registry, [], "/app", "Style/Pluck", file, 1, []).is_none()
+    assert resolve_namespace(mut p, registry, ["rubocop-rails"], "/app", "Style/Pluck", file, 1, []) == .Some("Rails/Pluck")
+    assert resolve_namespace(mut p, registry, [], "/app", "Style/Pluck", file, 1, ["rubocop-rails"]) == .Some("Rails/Pluck")
+    p.rubocop = false
+    assert resolve_namespace(mut p, registry, ["rubocop-rails"], "/app", "Style/Pluck", file, 1, []).is_none()
+}
+
+test "inherited cop names are resolved before department switches and list merging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("fuz-recovery")?
+        defer t.close_quiet()
+        recovery_files(t.path())?
+        let base = std.path.join(t.path(), "base.yml")
+        let inherited = "inherit_from: base.yml\n"
+        let files: Vec<str> = ["dirty.rb", "other.rb"]
+        for name in ["TrailingWhitespace", "Style/TrailingWhitespace"] {
+            std.sys.write_text(base, "$name:\n  Enabled: true\n  Exclude: [dirty.rb]\n")?
+            let off = recovery_check(t.path(), "${inherited}Layout:\n  Enabled: false\n", files, true)?
+            assert off.exit_code == 0 && off.stderr.contains("base.yml: Warning:")
+            let yaml = "${inherited}inherit_mode:\n  merge: [Exclude]\n"
+            let merge = recovery_check(t.path(), "$yaml$RECOVERY_COP  Exclude: [other.rb]\n", files, true)?
+            assert merge.exit_code == 0
+            let override = recovery_check(t.path(), "$yaml$name:\n  Enabled: true\n  Exclude: [other.rb]\n", files, true)?
+            assert override.exit_code == 1 && override.stdout.contains("\"offense_count\":2")
+            assert override.stderr.split("Warning:").len() == 3
+        }
+    }
+}
+
+test "cached results repeat the severity warnings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("fuz-recovery")?
+        defer t.close_quiet()
+        // Cache roots cannot cross a symlink such as /var.
+        let dir = std.sys.Fs.resolve(t.path())?
+        recovery_files(dir)?
+        let config = std.path.join(dir, ".rubocop.yml")
+        std.sys.write_text(config, "$RECOVERY_BASE$RECOVERY_COP  Severity: banana\n")?
+        let paths = [std.path.join(dir, "dirty.rb"), std.path.join(dir, "other.rb")]
+        let opts = CheckOptions { rubocop: true, format: .Rubocop, explicit_format: true, config, paths: paths.to_vec(),
+                                  file: paths[0].clone(), cache: true, cache_explicit: true, engine_identity: "test",
+                                  cache_root: std.path.join(dir, "cache") }
+        let fresh = run_check(opts)
+        assert !std.sys.Fs.list(std.path.join(dir, "cache/fuz/v1"))?.is_empty()
+        let cached = run_check(opts)
+        assert fresh.exit_code == 1 && fresh.stderr == "$RECOVERY_SEVERITY$RECOVERY_SEVERITY$RECOVERY_SEVERITY"
+        assert cached.exit_code == 1 && cached.stderr == fresh.stderr && cached.stdout == fresh.stdout
+    }
+}

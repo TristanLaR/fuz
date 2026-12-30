@@ -119,20 +119,25 @@ priv fn missing_report(opts: CheckOptions, files: Vec<CheckedFile>, total: u64, 
 priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOptions) -> Outcome
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let phase = TodoPhase {}
-    let second: Option<Workspace> = .None
     if opts.command is .Todo && opts.rubocop {
         phase.reason = todo_skip_reason(original, opts)
         if phase.reason.is_empty() {
-            second = .Some(todo_first_pass(original, registry, opts, mut phase))
+            let updated = todo_first_pass(original, registry, opts, mut phase)
             for file in phase.files {
                 if is_incomplete(file) { return render_reports(opts, original, phase.files, 2, opts.target_ruby) }
             }
+            return check_resolved_workspace(updated, registry, opts, phase)
         }
     }
-    let ws: view Workspace = if second is .Some(updated) { updated } else { original }
+    check_resolved_workspace(original, registry, opts, phase)
+}
+
+priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckOptions, phase: TodoPhase) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let files: Vec<CheckedFile> = []
     let limit = ReportLimit { counts: Map.new() }
     let status: u8 = 0
+    let severities = ""
     let invalid = false
     let pending = false
     let ruby = opts.target_ruby.clone()
@@ -170,6 +175,11 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
         }
         if ruby.is_empty() { ruby = setting(project.options, "AllCops.TargetRubyVersion", "2.7") }
         pending = pending || files[index].updated.is_some()
+        severities.push(severity_warnings(project, files[index]))
+        if !opts.display_suppressed && !project.invalid_severities.is_empty() {
+            files[index].diagnostics = files[index].diagnostics.filter { d => !d.suppressed }
+            files[index].corrected = files[index].corrected.filter { d => !d.suppressed }
+        }
         for i in 0..files[index].diagnostics.len() {
             if files[index].diagnostics[i].code != "Lint/Syntax" { continue }
             invalid = true
@@ -189,9 +199,15 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
     }
     cache_flush(batch, concurrent)
     if ws.missing_argument.is_some() {
-        return missing_report(opts, files, ws.targets.len() + 1, absolute_path(ws.cwd, ws.errors[0].file), ruby)
+        let partial = missing_report(opts, files, ws.targets.len() + 1, absolute_path(ws.cwd, ws.errors[0].file), ruby)
+        partial.stderr = "$severities${partial.stderr}"
+        return partial
     }
-    if opts.command is .Todo && status != 2 { return route_output(opts, generate_todo(ws, opts, files, phase)) }
+    if opts.command is .Todo && status != 2 {
+        let todo = route_output(opts, generate_todo(ws, opts, files, phase))
+        todo.stderr = "$severities${todo.stderr}"
+        return todo
+    }
     let writes = !(opts.fixes is .None) && !opts.stdin && !opts.dry_run && !opts.diff
     // A single-file compatibility report can describe a syntax offense.
     // A project rewrite cannot commit partial edits around a broken file.
@@ -213,6 +229,7 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
         }
     }
     let outcome = render_reports(opts, ws, files, status, ruby)
+    outcome.stderr = "$severities${outcome.stderr}"
     outcome.stderr.push(limit_warning(limit, opts.max_offenses))
     for warning in ws.warnings { outcome.stderr.push(warning) }
     outcome
@@ -232,6 +249,7 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
             },
         }
     }
+    let explicit_warnings: Vec<str> = []
     if opts.force_default && !opts.config.is_empty() {
         // RuboCop validates -c before applying the default configuration.
         let path = absolute_path(cwd, opts.config)
@@ -239,6 +257,7 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
         if !explicit.issues.is_empty() {
             return error_outcome(opts.format, path, "ConfigurationError", std.text.join(explicit.issues, "\n"))
         }
+        explicit_warnings = explicit.warnings
     }
     if !(opts.command is .DocsUrl | .Explain) {
         if validate_selectors(registry, opts.rules, opts.command is .ShowCops) is .Some(problem) {
@@ -261,6 +280,8 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
             .ListEnabled => list_enabled_rules(opts, registry, p),
             _ => show_rules(opts, registry, p, cwd),
         }
+        for warning in explicit_warnings { add_notice(mut p.warnings, warning) }
+        result.stderr = "${std.text.join(p.warnings, "")}${result.stderr}"
         if !opts.output.is_empty() {
             let ws = Workspace { cwd: cwd.clone(), projects: Map.new(), directories: Map.new() }
             ws.projects.insert(path.clone(), move p)
@@ -278,6 +299,8 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
         }
     }
     let ws = find_targets(opts, registry, cwd)
+    for warning in explicit_warnings { add_notice(mut ws.notices, warning) }
+    let notices = std.text.join(ws.notices, "")
     if opts.rubocop && opts.parallel_explicit && opts.parallel && !opts.fail_fast &&
         !(opts.cache_explicit && !opts.cache) {
         // Explicit parallelism is checked against the configuration for
@@ -318,7 +341,7 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
     let pending = pending_warning(opts, registry, ws)
     if opts.command is .ListFiles | .ShowSettings {
         let listing = list_targets(ws, registry, opts)
-        if !pending.is_empty() { listing.stderr = "$pending${listing.stderr}" }
+        listing.stderr = "$notices$pending${listing.stderr}"
         if opts.rubocop && opts.command is .ListFiles { return listing }
         return route_output(opts, move listing)
     }
@@ -357,7 +380,7 @@ priv fn run_check(opts: CheckOptions) -> Outcome needs { std.sys.Fs, std.sys.Std
         let conflicts = std.text.join(ignored, ", ")
         checked.stderr = "-P/--parallel is being ignored because it is not compatible with $conflicts.\n${checked.stderr}"
     }
-    if !pending.is_empty() { checked.stderr = "$pending${checked.stderr}" }
+    checked.stderr = "$notices$pending${checked.stderr}"
     if opts.audit_todo && checked.exit_code != 2 { audit_todo(opts, cwd, registry, mut checked) }
     checked
 }

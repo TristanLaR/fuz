@@ -113,24 +113,47 @@ module RuleChanges
     hits
   end
 
-  # Probe broken settings separately. RuboCop warns and continues for some
-  # inputs that Fuz rejects. Do not count such cases as diagnostic matches.
+  def warning_result(command, path, cache)
+    out, err, status = Open3.capture3(*command, "--cache", cache.to_s, "--format", "json", path)
+    raise "#{command.first}: #{status} #{err[0, 400]}" unless [0, 1].include?(status.exitstatus)
+    doc = JSON.parse(out)
+    raise "Skipped #{path}" unless doc.fetch("files").map { |file| file.fetch("path") } == [path]
+    raise "Incomplete result" if doc["complete"] == false || doc.dig("skipped", "total").to_i.positive?
+    [status.exitstatus, err, doc.fetch("files"), doc.fetch("summary")]
+  end
+
+  # For recoverable mistakes compare the actual warning and every reported
+  # offense, both on and off the cache. Malformed settings must still fail.
   def broken_inputs
     active = "Layout/TrailingWhitespace:\n  Enabled: true\n"
-    examples = {
-      typo: active.sub("Whitespace", "Whitespce"),
+    warnings = {
       namespace: active.sub("Layout", "Style"),
-      unknown: active + "Imaginary/Unknown:\n  Enabled: true\n",
       option: active + "  Bogus: true\n",
-      severity: active + "  Severity: banana\n",
+      severity: active + "  Severity: banana\n"
+    }
+    warnings.each do |label, yaml|
+      File.write(".rubocop.yml", BASE + yaml)
+      %w[lib/hash.rb spec/clean.rb].each do |path|
+        ref = warning_result(REFERENCE, path, false)
+        dirty = path == "lib/hash.rb"
+        raise "Unexpected reference status for #{label}" unless ref.first == (dirty ? 1 : 0)
+        raise "Unexpected warning for #{label}" unless ref[1].empty? == (!dirty && label == :severity)
+        [true, true, false].each do |cache|
+          actual = warning_result(FUZ, path, cache)
+          abort JSON.pretty_generate(label:, path:, cache:, ref:, actual:) unless actual == ref
+        end
+      end
+    end
+    errors = {
+      typo: active.sub("Whitespace", "Whitespce"),
+      unknown: active + "Imaginary/Unknown:\n  Enabled: true\n",
       enabled: active.sub("true", "banana"),
       removed: active + "Style/MethodMissing:\n  Enabled: true\n",
       extension: active + "require: fuz_nonexistent_test_extension\n",
       yaml: active + "  Exclude: [\n",
       selector: active
     }
-    differences = {}
-    examples.each do |label, yaml|
+    errors.each do |label, yaml|
       File.write(".rubocop.yml", BASE + yaml)
       args = label == :selector ? %w[--only Layout/TrailingWhitespce] : []
       ref, fuz = [REFERENCE, FUZ].map do |command|
@@ -138,11 +161,9 @@ module RuleChanges
                                      "--format", "json", *args, "lib/hash.rb")
         status.exitstatus
       end
-      raise "Unexpected exit for #{label}: RuboCop #{ref.inspect}, Fuz #{fuz.inspect}" unless
-        [1, 2].include?(ref) && fuz == 2
-      differences[label] = { rubocop: ref, fuz: } if ref != fuz
+      raise "Unexpected exit for #{label}: RuboCop #{ref.inspect}, Fuz #{fuz.inspect}" unless ref == 2 && fuz == 2
     end
-    { cases: examples.size, exit_differences: differences }
+    { matching_warning_cases: warnings.size, matching_error_exits: errors.size }
   end
 
   def test(seed, steps)
