@@ -927,6 +927,161 @@ priv fn lintstrings_lit_interp_value_from_single(source_tok: LintToken) -> (bool
     (false, "")
 }
 
+priv fn lintstrings_lit_interp_plain(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < ' ' || b > '~' || b == '\\' || b == '"' || b == '#' { return false }
+    }
+    true
+}
+
+// Number#to_s matches the correction for ordinary decimal output. Rationals,
+// legacy octals, exponents and integers past 64 bits print differently.
+priv fn lintstrings_lit_interp_number_exact(token: LintToken) -> bool {
+    let text = token.text.replace("_", "")
+    if text.ends_with("r") || text.ends_with("i") { return false }
+    if !token.floating {
+        if text.len() == 1 || text.byte(0) != '0' { return text.len() <= 19 }
+        return !lintstrings_lex_digit(text.byte(1)) && text.len() <= 18
+    }
+    let shown = lintstrings_float_to_s(text)
+    if shown.len() > 15 || shown.starts_with("0.0000") { return false }
+    for i in 0..shown.len() {
+        if shown.byte(i) != '.' && !lintstrings_lex_digit(shown.byte(i)) { return false }
+    }
+    true
+}
+
+// RuboCop pastes the source of an array or range, while Ruby prints its
+// inspected value. They agree when the source is already in that format.
+priv fn lintstrings_lit_interp_inspected(raw: str, tokens: [LintToken], sig: [u64], from: u64, to: u64) -> bool {
+    let range = tokens[sig[from]].text != "["
+    let out = ""
+    for p in from..to {
+        let t = tokens[sig[p]]
+        if t.kind is .Number {
+            if !lintstrings_lit_interp_number_exact(t) { return false }
+            let shown = if t.floating { lintstrings_float_to_s(t.text) } else { lintstrings_int_to_s(t.text) }
+            if shown != t.text { return false }
+        } else if t.kind is .Punct {
+            if t.text == "," {
+                if p + 1 < to && tokens[sig[p + 1]].text == "]" { return false }
+                out.push(", ")
+                continue
+            }
+            if t.text != "[" && t.text != "]" && !range { return false }
+        } else if range {
+            // Range#to_s prints strings and symbols without their delimiters.
+            return false
+        } else if t.kind is .String {
+            if !lintstrings_lit_interp_plain(t.value) || t.text != lintstrings_string_inspect(t.value) { return false }
+        } else if t.kind is .Symbol {
+            if !lintstrings_lit_interp_plain(t.value) || t.text != lintstrings_sym_inspect(t.value) { return false }
+        } else if !(t.kind is .Keyword) { return false }
+        out.push(t.text)
+    }
+    out == raw
+}
+
+// RuboCop's replacement is not always what the interpolation prints. Keep
+// its edit for unsafe corrections when the two can differ.
+priv fn lintstrings_lit_interp_exact(raw: str, tokens: [LintToken], sig: [u64], from: u64, to: u64) -> bool {
+    // Earlier statements run for their effects and would be deleted.
+    if from > 0 { return false }
+    let t = tokens[sig[from]]
+    if to > from + 1 {
+        if to == from + 2 { return true }
+        // Ruby 3.4 changed Hash#inspect, so no text fits every version.
+        return t.text != "{" && lintstrings_lit_interp_inspected(raw, tokens, sig, from, to)
+    }
+    if t.kind is .Number { return lintstrings_lit_interp_number_exact(t) }
+    if t.kind is .Symbol {
+        // The correction copies the symbol's source without decoding it.
+        if t.text.starts_with(":\"") { return !t.text.contains("\\\"") }
+        return !t.text.contains("\\") && !t.text.contains("#")
+    }
+    if t.kind is .String && t.form is .Percent {
+        // The elements of %i are symbols but are written as strings.
+        if t.pct == "i" || t.pct == "I" { return false }
+        if t.pct == "w" || t.pct == "W" { return lintstrings_lit_interp_plain(t.text) }
+    }
+    true
+}
+
+// A regexp reads the interpolated text as pattern source. Escaping a
+// backslash there turns an escape such as \. into a literal backslash.
+priv fn lintstrings_lit_interp_regexp_exact(expanded: str) -> bool {
+    !expanded.replace("\\/", "/").replace("\\\"", "\"").contains("\\")
+}
+
+// Whether an unfinished octal or hex escape ends the text and `next` would
+// extend it, as in "\1#{2}".
+priv fn lintstrings_lit_interp_open_escape(text: str, from: u64, end: u64, next: u8) -> bool {
+    if lintstrings_lex_hex(next) >= 16 { return false }
+    if end >= from + 3 && lintstrings_lex_hex(text.byte(end - 1)) < 16 && text.byte(end - 2) == 'x'
+        && lintstrings_lit_interp_escaped(text, from, end - 2) { return true }
+    if next < '0' || next > '7' { return false }
+    let at = end
+    while at > from && end - at < 2 && text.byte(at - 1) >= '0' && text.byte(at - 1) <= '7' { at -= 1 }
+    at < end && lintstrings_lit_interp_escaped(text, from, at)
+}
+
+priv fn lintstrings_lit_interp_escaped(text: str, from: u64, at: u64) -> bool {
+    let slash = at
+    while slash > from && text.byte(slash - 1) == '\\' { slash -= 1 }
+    let count = at - slash
+    count % 2 == 1
+}
+
+// Interpolated text cannot end a heredoc or change its indentation. Literal
+// text can do both.
+priv fn lintstrings_lit_interp_heredoc_exact(source: str, parent: LintToken, start: u64, end: u64,
+                                             expanded: str, first: u8) -> bool {
+    if expanded.contains("\n") { return false }
+    let from = start
+    while from > parent.content_start && source.byte(from - 1) != '\n' { from -= 1 }
+    let to = end
+    while to < parent.content_end && source.byte(to) != '\n' { to += 1 }
+    let lead = source[from..start].trim()
+    let rest = source[end..to].trim()
+    let closing = source[parent.content_end..parent.heredoc_end].trim()
+    let head = "${lead}${expanded}".trim()
+    // Another correction on the line may supply the rest of the terminator.
+    if "${head}${rest}" == closing || (closing.starts_with(head) && rest.contains("#{")) { return false }
+    if !parent.heredoc_squiggly || !lead.is_empty() { return true }
+    first != ' ' && first != '\t' && first != '\n' && first != '\r'
+}
+
+// A line break in the replacement would start the body of a heredoc opened
+// earlier on the line.
+priv fn lintstrings_lit_interp_after_heredoc(source: str, start: u64) -> bool {
+    let at = start
+    while at > 0 && source.byte(at - 1) != '\n' {
+        at -= 1
+        if source.byte(at) != '<' || source.byte(at + 1) != '<' || at + 2 >= start { continue }
+        let b = source.byte(at + 2)
+        if b == '~' || b == '-' || b == '"' || b == '\'' || b == '`' || lintstrings_lex_ident_start(b) { return true }
+    }
+    false
+}
+
+// Whether the replacement keeps its meaning next to the surrounding source.
+priv fn lintstrings_lit_interp_fits(source: str, parent: LintToken, start: u64, end: u64,
+                                    expanded: str, next: u8) -> bool {
+    // Ruby drops a literal carriage return before a line break.
+    if expanded.contains("\r") { return false }
+    let first = if expanded.is_empty() { next } else { expanded.byte(0) }
+    // A regexp joins its parts before it reads escapes.
+    if !(parent.kind is .Regexp) {
+        if lintstrings_lit_interp_open_escape(source, parent.content_start, start, first) { return false }
+        if lintstrings_lit_interp_open_escape(expanded, 0, expanded.len(), next) { return false }
+    }
+    if parent.form is .Heredoc {
+        return lintstrings_lit_interp_heredoc_exact(source, parent, start, end, expanded, first)
+    }
+    !expanded.contains("\n") || !lintstrings_lit_interp_after_heredoc(source, start)
+}
+
 // ---- LiteralInInterpolation traversal ----
 
 priv fn lintstrings_lit_interp_printable(text: str, tokens: [LintToken], sig: [u64],
@@ -1258,10 +1413,16 @@ priv fn lintstrings_lit_interp_part(source: str, base: u64, parent: LintToken,
                         out.push(Diagnostic.new(LINTSTRINGS_LITERAL_IN_INTERPOLATION,
                             "Literal interpolation detected.", off_start, off_end))
                     } else {
-                        if expanded.is_empty() || expanded.ends_with("#") { defer_at = ext_end }
-                        out.push(Diagnostic.edit(LINTSTRINGS_LITERAL_IN_INTERPOLATION,
-                            "Literal interpolation detected.",
-                            off_start, off_end, edit_start, edit_end, expanded))
+                        // Recheck a neighbor once this text is in place. '0' extends any open escape.
+                        if expanded.is_empty() || expanded.ends_with("#")
+                            || lintstrings_lit_interp_open_escape(expanded, 0, expanded.len(), '0') { defer_at = ext_end }
+                        let safe = lintstrings_lit_interp_exact(expr[fs..fe], inner_scan_tokens, inner_sig, ts, te)
+                            && (!(parent.kind is .Regexp) || lintstrings_lit_interp_regexp_exact(expanded))
+                            && lintstrings_lit_interp_fits(source, parent, ext_start, ext_end, expanded, following_ch)
+                        let d = Diagnostic.new(LINTSTRINGS_LITERAL_IN_INTERPOLATION,
+                            "Literal interpolation detected.", off_start, off_end)
+                        d.edit = .Some(Edit { start: edit_start, end: edit_end, replacement: expanded.clone(), safe })
+                        out.push(d)
                     }
                 }
             }

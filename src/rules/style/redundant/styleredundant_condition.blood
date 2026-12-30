@@ -212,6 +212,62 @@ priv fn sr_cond_is_send_child(ctx: RuleContext, span: fuz.mainspring.Span) -> bo
     false
 }
 
+// True when a command call without parentheses reaches the end of the span,
+// so it would take a following || as part of its last argument.
+priv fn sr_cond_open_command(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for call in ctx.syntax.calls {
+        if call.span.start < span.start || sr_call_full_end(call) != span.end { continue }
+        if !(call.kind is .Index) && !call.parenthesized && !call.arguments.is_empty() { return true }
+    }
+    false
+}
+
+// Tokens inside a do, begin or def body cannot regroup around a new ||.
+priv fn sr_cond_outer_tokens(ctx: RuleContext, span: fuz.mainspring.Span) -> Vec<u64> {
+    let nested: Vec<fuz.mainspring.Span> = []
+    for b in ctx.syntax.bodies {
+        if span.start <= b.opener.start && b.closing.end <= span.end && b.opener.start < b.closing.start {
+            nested.push(fuz.mainspring.Span { start: b.opener.end, end: b.closing.start })
+        }
+    }
+    let out: Vec<u64> = []
+    for idx in sr_sig_tokens_in(ctx, span) {
+        let at = ctx.syntax.tokens[idx].span.start
+        let inside = for body in nested {
+            if body.start <= at && at < body.end { break true }
+        } else { false }
+        if !inside { out.push(idx) }
+    }
+    out
+}
+
+priv fn sr_cond_left_groups(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let sig = sr_cond_outer_tokens(ctx, span)
+    let looser = ["and", "or", "not", "?", "..", "...", "in", "=>", "rescue", "defined?"]
+    !sr_paren_has_top_level_assign_op(ctx, sig) && !sr_paren_top_level_has(ctx, sig, looser)
+}
+
+priv fn sr_cond_right_groups(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let sig = sr_cond_outer_tokens(ctx, span)
+    if sig.is_empty() { return false }
+    let first = ctx.syntax.tokens[sig[0]].text
+    if first == "*" || first == "alias" || first == "undef" { return false }
+    !sr_paren_top_level_has(ctx, sig, [",", "?", "in", "=>"]) && !sr_cond_open_command(ctx, span)
+}
+
+// The edit replaces a whole if expression, which binds tighter than ||.
+priv fn sr_cond_neighbor_binds(ctx: RuleContext, node: fuz.mainspring.Span) -> bool {
+    if sr_prev_sig_offset(ctx, node.start) is .Some(idx) {
+        if ctx.syntax.tokens[idx].text == "&&" { return true }
+    }
+    let .Some(idx) = sr_next_sig_offset(ctx, node.end) else { return false }
+    let next = ctx.syntax.tokens[idx]
+    if next.text == "." || next.text == "&." { return true }
+    // On a later line these start a new statement.
+    if ctx.source[node.end..next.span.start].contains("\n") { return false }
+    next.text == "::" || next.text == "[" || next.text == "&&" || (next.text != "||" && sr_operator_method_name(next.text))
+}
+
 priv fn sr_cond_make_or_form(ctx: RuleContext, cond: fuz.mainspring.Span,
                              if_span: fuz.mainspring.Span,
                              else_span: fuz.mainspring.Span, else_stmt: fuz.mainspring.StatementSite) -> str {
@@ -229,6 +285,9 @@ priv fn sr_cond_emit_or(ctx: RuleContext, code: str, node_span: fuz.mainspring.S
                         use_assignment: bool, if_rhs: Option<fuz.mainspring.Span>,
                         lines: SrLines, mut out: Vec<Diagnostic>) {
     let msg = "Use double pipes `||` instead."
+    let left = sr_cond_true_branch_if_source(ctx, cond, if_span)
+    let safe = sr_cond_left_groups(ctx, cond)
+        && (left != ctx.text(cond) || !sr_cond_open_command(ctx, cond))
     let has_comment = false
     for t in ctx.syntax.tokens {
         if t.kind is .Comment && t.span.start < node_span.end && t.span.end > node_span.start {
@@ -239,9 +298,12 @@ priv fn sr_cond_emit_or(ctx: RuleContext, code: str, node_span: fuz.mainspring.S
         // if foo; @v = foo; else; @v = bar; end -> @v = foo || bar
         let if_raw = ctx.source[if_span.start..if_span.end].clone()
         let mut_else_raw = ctx.source[else_span.start..else_span.end].clone()
+        safe = sr_cond_left_groups(ctx, cond) && !sr_cond_open_command(ctx, cond)
+            && !sr_cond_neighbor_binds(ctx, node_span)
         if if_rhs is .Some(r) {
             let t = sr_trim_span(ctx, r)
             mut_else_raw = sr_cond_else_source(ctx, t, else_stmt, .Some(t))
+            if mut_else_raw == ctx.text(t) && !sr_cond_right_groups(ctx, t) { safe = false }
         }
         let else_raw = mut_else_raw
         let mut_form = if_raw
@@ -249,13 +311,15 @@ priv fn sr_cond_emit_or(ctx: RuleContext, code: str, node_span: fuz.mainspring.S
         mut_form.push(else_raw)
         if !has_comment {
             out.push(sr_diag_fix(code, msg, node_span.start, node_span.end,
-                                 node_span.start, node_span.end, mut_form, true))
+                                 node_span.start, node_span.end, mut_form, safe))
         } else {
             out.push(Diagnostic.new(code, msg, node_span.start, node_span.end))
         }
         return
     }
     let mut_form = sr_cond_make_or_form(ctx, cond, if_span, else_span, else_stmt)
+    if sr_cond_else_source(ctx, else_span, else_stmt, .None) == ctx.text(else_span)
+        && !sr_cond_right_groups(ctx, else_span) { safe = false }
     let operator_parent = if sr_prev_sig_offset(ctx, node_span.start) is .Some(idx) {
         let op = ctx.syntax.tokens[idx].text
         // Ruby represents an indexed write as a send to []=.
@@ -270,11 +334,11 @@ priv fn sr_cond_emit_or(ctx: RuleContext, code: str, node_span: fuz.mainspring.S
         p.push(mut_form)
         p.push(")")
         mut_form = p
-    }
+    } else if sr_cond_neighbor_binds(ctx, node_span) { safe = false }
     let _ = lines
     if !has_comment {
         out.push(sr_diag_fix(code, msg, node_span.start, node_span.end,
-                             node_span.start, node_span.end, mut_form, true))
+                             node_span.start, node_span.end, mut_form, safe))
     } else {
         out.push(Diagnostic.new(code, msg, node_span.start, node_span.end))
     }
@@ -305,17 +369,18 @@ priv fn check_styleredundant_condition(ctx: RuleContext, mut out: Vec<Diagnostic
             }
         }
         if !mut_matches {
-            if sr_cond_shared_call(ctx, cond, pos, neg) is .Some(form) {
+            if sr_cond_shared_call(ctx, cond, pos, neg) is .Some((form, safe)) {
                 if sr_is_comment_or_heredoc_in(ctx, t.span.start, t.span.end) {
                     out.push(Diagnostic.new(code, msg_or, t.span.start, t.span.end))
                 } else {
-                    out.push(sr_diag_fix(code, msg_or, t.span.start, t.span.end, t.span.start, t.span.end, form, true))
+                    out.push(sr_diag_fix(code, msg_or, t.span.start, t.span.end, t.span.start, t.span.end, form, safe))
                 }
             }
             continue
         }
         let off_start = t.question.start
         let off_end = t.colon.end
+        let left_safe = sr_cond_left_groups(ctx, cond) && !sr_cond_open_command(ctx, cond)
         let has_comment = false
         for tok in ctx.syntax.tokens {
             if tok.kind is .Comment && tok.span.start < t.span.end && tok.span.end > t.span.start {
@@ -326,10 +391,10 @@ priv fn check_styleredundant_condition(ctx: RuleContext, mut out: Vec<Diagnostic
             out.push(Diagnostic.new(code, msg_or, off_start, off_end))
         } else if sr_paren_top_level_has(ctx, sr_sig_tokens_in(ctx, neg), ["..", "..."]) {
             let right = ctx.text(neg)
-            out.push(sr_diag_fix(code, msg_or, off_start, off_end, off_start, neg.end, "|| ($right)", true))
+            out.push(sr_diag_fix(code, msg_or, off_start, off_end, off_start, neg.end, "|| ($right)", left_safe))
         } else {
             out.push(sr_diag_fix(code, msg_or, off_start, off_end,
-                                 off_start, off_end, "||", true))
+                                 off_start, off_end, "||", left_safe && sr_cond_right_groups(ctx, neg)))
         }
     }
     // Block if/unless.
@@ -406,11 +471,12 @@ priv fn check_styleredundant_condition(ctx: RuleContext, mut out: Vec<Diagnostic
         } else { false }
         if covered { continue }
         if !mut_matches {
-            if sr_cond_shared_call(ctx, cond, if_span, else_span) is .Some(form) {
+            if sr_cond_shared_call(ctx, cond, if_span, else_span) is .Some((form, safe)) {
                 if sr_is_comment_or_heredoc_in(ctx, node_span.start, node_span.end) {
                     out.push(Diagnostic.new(code, msg_or, node_span.start, node_span.end))
                 } else {
-                    out.push(sr_diag_fix(code, msg_or, node_span.start, node_span.end, node_span.start, node_span.end, form, true))
+                    out.push(sr_diag_fix(code, msg_or, node_span.start, node_span.end, node_span.start, node_span.end, form,
+                                         safe && !sr_cond_neighbor_binds(ctx, node_span)))
                 }
             }
             continue
@@ -421,7 +487,7 @@ priv fn check_styleredundant_condition(ctx: RuleContext, mut out: Vec<Diagnostic
 }
 
 priv fn sr_cond_shared_call(ctx: RuleContext, cond: fuz.mainspring.Span,
-                           yes: fuz.mainspring.Span, no: fuz.mainspring.Span) -> Option<str> {
+                           yes: fuz.mainspring.Span, no: fuz.mainspring.Span) -> Option<(str, bool)> {
     let a = sr_sig_tokens_in(ctx, yes)
     let b = sr_sig_tokens_in(ctx, no)
     let tokens = ctx.syntax.tokens
@@ -436,7 +502,10 @@ priv fn sr_cond_shared_call(ctx: RuleContext, cond: fuz.mainspring.Span,
             let y = fuz.mainspring.Span { start: tokens[b[index]].span.start, end: no.end }
             if !sr_span_equal(ctx, x, cond) || sr_cond_requires_parens(ctx, y) { return .None }
             let pair = "${ctx.text(x)} || ${ctx.text(y)}"
-            return if setter { .Some("$lhs$pair") } else { .Some("$lhs($pair)") }
+            let safe = sr_cond_left_groups(ctx, x) && !sr_cond_open_command(ctx, x) && sr_cond_right_groups(ctx, y)
+            if setter { return .Some(("$lhs$pair", safe)) }
+            safe = safe && sr_cond_operand_binds(ctx, op, x) && sr_cond_operand_binds(ctx, op, y)
+            return .Some(("$lhs($pair)", safe))
         }
     }
     let .Some(i) = sr_cond_call_exact(ctx, yes) else { return .None }
@@ -453,5 +522,28 @@ priv fn sr_cond_shared_call(ctx: RuleContext, cond: fuz.mainspring.Span,
     if value.starts_with("*") || value.starts_with("&") || value == "..." { return .None }
     if sr_cond_requires_parens(ctx, y) { value = "($value)" }
     else if sr_paren_top_level_has(ctx, sr_sig_tokens_in(ctx, y), ["=>", ":"]) { value = "{ $value }" }
-    .Some("${ctx.source[yes.start..x.end]} || $value${ctx.source[x.end..yes.end]}")
+    let safe = sr_cond_left_groups(ctx, x) && !sr_cond_open_command(ctx, x)
+        && (value != ctx.text(y) || sr_cond_right_groups(ctx, y))
+    .Some(("${ctx.source[yes.start..x.end]} || $value${ctx.source[x.end..yes.end]}", safe))
+}
+
+// In `x * b + c` the operand of * is b alone, so grouping b + c with the
+// shared receiver is only correct when its operators bind tighter.
+priv fn sr_cond_operand_binds(ctx: RuleContext, op: str, operand: fuz.mainspring.Span) -> bool {
+    let tighter: Vec<str> = match op {
+        "*" | "/" | "%" | "**" => [],
+        "+" | "-" => ["*", "/", "%", "**"],
+        _ => ["+", "-", "*", "/", "%", "**"],
+    }
+    let sig = sr_cond_outer_tokens(ctx, operand)
+    let depth: u64 = 0
+    for i in 0..sig.len() {
+        let text = ctx.syntax.tokens[sig[i]].text
+        if text == "(" || text == "[" || text == "{" { depth += 1; continue }
+        if text == ")" || text == "]" || text == "}" { if depth > 0 { depth -= 1 }; continue }
+        if i == 0 || depth > 0 || !(text == "&&" || text == "||" || sr_operator_method_name(text)) { continue }
+        let binds = for t in tighter { if t == text { break true } } else { false }
+        if !binds { return false }
+    }
+    true
 }

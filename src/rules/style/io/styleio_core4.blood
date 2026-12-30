@@ -373,11 +373,30 @@ priv fn sio_check_require_order(ctx: RuleContext, m: SioModel, mut out: Vec<Diag
 // Style/RescueModifier
 // ---------------------------------------------------------------------------
 
-priv fn sio_rescue_is_clause_header(ctx: RuleContext, token_start: u64) -> bool {
-    for body in ctx.syntax.bodies {
-        if body.header.start == token_start || body.opener.start == token_start { return true }
+// The operation and fallback of a rescue modifier, and whether the operation
+// is a bare list of values.
+priv struct SioRescue {
+    start: u64
+    end: u64
+    list: bool
+}
+
+priv fn sio_rescue_modifier(ctx: RuleContext, keyword: u64) -> Option<SioRescue> {
+    for site in ctx.syntax.rescue_modifiers {
+        if site.keyword.start != keyword { continue }
+        let found = SioRescue { start: site.protected.start, end: site.fallback.end, list: false }
+        if !ctx.syntax.version.at_least(2, 7) { return .Some(found) }
+        // Since Ruby 2.7 the values of a multiple assignment are rescued
+        // before they are assigned. Other statements are rescued whole.
+        for write in ctx.syntax.assignments {
+            if !write.multiple || write.target.start != site.protected.start
+                || write.value.end != site.protected.end { continue }
+            found.start = write.value.start
+            found.list = write.value_list
+        }
+        return .Some(found)
     }
-    false
+    .None
 }
 
 priv fn sio_spaces(count: u64) -> str {
@@ -392,57 +411,21 @@ priv fn sio_check_rescue_modifier(ctx: RuleContext, m: SioModel, mut out: Vec<Di
     if !ctx.enabled(code) { return }
     let msg = "Avoid using `rescue` in its modifier form."
     let chained_at = SIO_NONE
+    let chained_start: u64 = 0
     let chained = ""
     let i: u64 = 0
     while i < m.sig.len() {
         let tok = ctx.syntax.tokens[m.sig[i]]
-        if tok.kind is .Keyword && tok.text == "rescue" && !sio_rescue_is_clause_header(ctx, tok.span.start) && !sio_member_before(ctx, m, i) {
-            // Skip statement-level rescue clauses that have a body header elsewhere.
-            let ls = sio_expr_start_before(ctx, m, i)
-            if i > 0 && sio_text(ctx, m, i - 1) == "end" {
-                for body in ctx.syntax.bodies {
-                    if body.closing.start != sio_start_byte(ctx, m, i - 1) { continue }
-                    let opener = sio_sig_pos_at_or_after(ctx, m, body.opener.start)
-                    if opener > 0 && opener < i && sio_text(ctx, m, opener) == "do" {
-                        ls = sio_expr_start_before(ctx, m, opener)
-                        break
-                    }
-                }
-            }
-            if ls > 0 && m.lines[ls - 1] == m.lines[i] {
-                let keyword = sio_text(ctx, m, ls - 1)
-                if keyword == "super" || keyword == "yield" { ls -= 1 }
-                if (keyword == "if" || keyword == "unless") && ls > 1 && m.lines[ls - 2] == m.lines[i] {
-                    ls = sio_expr_start_before(ctx, m, ls - 1)
-                    if ls > 0 && m.lines[ls - 1] == m.lines[ls] && sio_text(ctx, m, ls - 1) == "return" { ls -= 1 }
-                    else if ls > 1 && sio_text(ctx, m, ls - 1) == "=" {
-                        ls = sio_expr_start_before(ctx, m, ls - 1)
-                    }
-                }
-            }
-            let multiple = false
-            while ls > 1 {
-                let sep = sio_text(ctx, m, ls - 1)
-                if sep != "or" && sep != "and" && sep != "rescue" && sep != "," { break }
-                if sep == "rescue" && sio_rescue_is_clause_header(ctx, sio_start_byte(ctx, m, ls - 1)) { break }
-                let prev = sio_expr_start_before(ctx, m, ls - 1)
-                if (sep == "and" || sep == "or") && prev > 1 && sio_text(ctx, m, prev - 1) == "=" {
-                    prev = sio_expr_start_before(ctx, m, prev - 1)
-                }
-                if prev >= ls - 1 { break }
-                if sep == "," {
-                    if prev == 0 || sio_text(ctx, m, prev - 1) != "=" { break }
-                    multiple = true
-                }
-                ls = prev
-            }
-            if ls >= i { i += 1; continue }
-            let re = sio_expr_end_after(ctx, m, i + 1)
-            if re == SIO_NONE || re < i + 1 { i += 1; continue }
+        if tok.kind is .Keyword && tok.text == "rescue" {
+            // Clause headers and member names have no modifier site.
+            let .Some(site) = sio_rescue_modifier(ctx, tok.span.start) else { i += 1; continue }
+            let ls = sio_sig_pos_at_or_after(ctx, m, site.start)
+            let re = sio_sig_pos_at_or_after(ctx, m, site.end)
+            if ls >= i || re <= i + 1 { i += 1; continue }
+            re -= 1
+            let multiple = site.list
             let node_start = sio_start_byte(ctx, m, ls)
             let node_end = sio_end_byte(ctx, m, re)
-            // Skip if this rescue modifier has already been folded into a parent
-            // statement's expression boundary (non-modifier rescue would be a header).
             let op_start = node_start
             let op_end = sio_end_byte(ctx, m, i - 1)
             let body_start = sio_start_byte(ctx, m, i + 1)
@@ -460,8 +443,11 @@ priv fn sio_check_rescue_modifier(ctx: RuleContext, m: SioModel, mut out: Vec<Di
             let edit_start = if parenthesized { sio_start_byte(ctx, m, ls - 1) } else { node_start }
             let edit_end = if parenthesized { sio_end_byte(ctx, m, re + 1) } else { node_end }
             let operation = ctx.source[op_start..op_end].clone()
-            if chained_at == i { operation = chained.clone() }
-            else if multiple { operation = "[$operation]" }
+            if chained_at == i {
+                // The next rescue can protect more, as in `x = a rescue b rescue c`.
+                let lead = if chained_start > op_start { ctx.source[op_start..chained_start].clone() } else { "" }
+                operation = "$lead$chained"
+            } else if multiple { operation = "[$operation]" }
             if has_heredoc {
                 let line = sio_line_of(m, node_end)
                 let raw_end = sio_line_raw_end(ctx, m, line)
@@ -480,6 +466,7 @@ priv fn sio_check_rescue_modifier(ctx: RuleContext, m: SioModel, mut out: Vec<Di
             if re + 1 < m.sig.len() && sio_text(ctx, m, re + 1) == "rescue" && m.lines[re] == m.lines[re + 1] {
                 chained_at = re + 1
                 chained = replacement
+                chained_start = edit_start
                 out.push(sio_diag(code, msg, node_start, node_end))
                 i += 1
                 continue
