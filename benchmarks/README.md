@@ -37,11 +37,22 @@ RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/sweep-one.json
 | `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
 | `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Sweep. |
 | `stdlib` | Apply the same default policy to a copy of the installed Ruby standard library and the edit probe. |
+| `gitlab` | Check all 6,882 Ruby files from the pinned GitLab application tree with core defaults and pending rules enabled. |
 | `cache` | Compare two Sweep releases on the original eight rules. Set `BASE_SWEEP_BIN` to the earlier executable. |
 
-The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed` or `stdlib`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
+The common project contains 1,009 Ruby files from pinned Rack and RuboCop sources and one generated probe. `mixed` expands it to 1,046 paths. `--single` keeps only the probe and cannot be combined with `mixed`, `stdlib` or `gitlab`. The target is Ruby 3.4 with project indexing disabled. Enabled rules, rules eligible for at least one path and Ruby version, and rules with findings are separate counts. The [inventory](compatibility/benchmark_rules.rb) gets eligibility from the pinned RuboCop team. It does not imply a positive test for every rule.
 
 The `stdlib` corpus uses the regular `.rb` files under the development Ruby’s `rubylibdir`. Distributions and patch releases can differ. For comparisons across machines, check the Ruby description, manifest, source and configuration hashes. The source count includes comments, blank lines, the probe and any final line without a newline. Bytes and physical lines are measured before the edit trials.
+
+For `gitlab`, point `GITLAB_APP` at the `app/` directory from [gitlabhq/gitlabhq at d7b9a617](https://github.com/gitlabhq/gitlabhq/tree/d7b9a6176ab4e279465ba3ee09922cde2b74de47/app). The [loader](compatibility/gitlab_project.rb) copies only regular Ruby files to a temporary project and verifies the paths and contents against the pinned SHA-256 manifest. A different revision or a local edit that changes these sources fails the check.
+
+```sh
+export GITLAB_APP=/path/to/gitlab/app
+./benchmarks/compatibility/full_bench gitlab --verify
+RUNS=20 ./benchmarks/compatibility/full_bench gitlab > /tmp/sweep-gitlab.json
+```
+
+Both tools use Ruby 3.4 syntax with `NewCops: enable` and project indexing disabled. The run excludes GitLab’s own configuration, custom rules and plugins. The empty-cache and unchanged checks use the original file contents. Each edit adds a different amount of trailing whitespace on the first line of the temporary `app/models/user.rb`. This changes a real diagnostic without introducing a synthetic file. RuboCop checks each revision independently before timing starts.
 
 The [validator](compatibility/full_diagnostics.rb) checks the file list, counts, exit status and diagnostics as multisets, retaining duplicates. For Sweep it compares rule, path, severity, message, first and last line and column, length and correctability.
 

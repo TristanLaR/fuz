@@ -12,7 +12,7 @@ require "rubocop"
 
 class FullBench
   CASES = %w[empty_cache unchanged edit_one disabled_cache].freeze
-  MODES = %w[all plugins mixed default stdlib shared matched].freeze
+  MODES = %w[all plugins mixed default stdlib gitlab shared matched].freeze
 
   def initialize(root, mode, single: false, compare_sweep: false)
     @root = root
@@ -22,7 +22,14 @@ class FullBench
     @mode = mode
     @dir = File.join(root, "project")
     Dir.mkdir(@dir)
-    if mode == "stdlib"
+    @probe_path = "probe.rb"
+    if mode == "gitlab"
+      raise "The GitLab benchmark uses all of app/" if single
+
+      require_relative "gitlab_project"
+      @gitlab = GitLabProject.install(@dir)
+      @probe_path = GitLabProject::EDIT_PATH
+    elsif mode == "stdlib"
       raise "The standard library requires multiple files" if single
 
       require_relative "corpus"
@@ -30,9 +37,11 @@ class FullBench
     else
       install_corpus(@dir, single: single)
     end
-    edit_probe(@dir, 0)
+    edit_source(0)
     @paths = Dir.glob("**/*.rb", base: @dir).sort
-    if mode == "stdlib"
+    if @gitlab
+      raise "Unexpected GitLab manifest" unless @paths.size == GitLabProject::FILES && @paths.include?(@probe_path)
+    elsif mode == "stdlib"
       # Ruby distributions ship different sets of files. Record the exact
       # manifest and its contents and never time a probe by itself.
       raise "Empty standard library" unless @paths.size > 1
@@ -81,6 +90,7 @@ class FullBench
 
   def configure(selected)
     all = @mode == "all" || @extensions
+    new_cops = all || @mode == "gitlab"
     config = +""
     if @extensions
       config << "plugins:\n"
@@ -89,7 +99,7 @@ class FullBench
     config << <<~YAML
       AllCops:
         TargetRubyVersion: 3.4
-        NewCops: #{all ? 'enable' : 'disable'}
+        NewCops: #{new_cops ? 'enable' : 'disable'}
         SuggestExtensions: false
         UseProjectIndex: false
     YAML
@@ -205,26 +215,32 @@ class FullBench
     ms
   end
 
+  def edit_source(revision)
+    return @gitlab.edit(revision) if @gitlab
+
+    edit_probe(@dir, revision)
+  end
+
   def edit_references
     # Compare each probe revision with an independent uncached reference.
     # The rest of the project must still match the original preflight.
-    @stable = @gold.reject { |row| row[1] == "probe.rb" }
+    @stable = @gold.reject { |row| row[1] == @probe_path }
     previous = @gold - @stable
     @probes = (1..REPS + 1).map do |revision|
-      edit_probe(@dir, revision)
-      current = inspect_once(:rubocop, @env, false, ["probe.rb"]).last
+      edit_source(revision)
+      current = inspect_once(:rubocop, @env, false, [@probe_path]).last
       raise "Edit did not change diagnostics" if previous.tally == current.tally
       previous = current
       current
     end
-    edit_probe(@dir, 0)
+    edit_source(0)
   end
 
   # Probe the pinned CLI itself. --debug is compatible with RuboCop's
   # parallel default. Only one target file never needs multiple workers.
   def verify_rubocop_parallelism
     env = cache_environment("validation", :rubocop, "parallel")
-    paths = (["probe.rb"] + @paths).uniq.take(2)
+    paths = ([@probe_path] + @paths).uniq.take(2)
     [true, false].to_h do |cached|
       args = scan_command(:rubocop, cached) + ["--debug", *paths]
       _, out, = measure(env, @dir, args)
@@ -240,19 +256,19 @@ class FullBench
   # and use a separate disposable cache, with the same diagnostic checks.
   def verify_cache(tool)
     env = cache_environment("validation", tool, "trace")
-    edit_probe(@dir, 0)
+    edit_source(0)
     expected = @gold
     traces = {}
     %w[cold unchanged edit_one].each do |kind|
       if kind == "edit_one"
-        edit_probe(@dir, 1)
+        edit_source(1)
         expected = @stable + @probes.first
       end
       args = @commands.fetch(tool) + Array(@except) + %w[--cache true --debug --format json .]
       out, err, status = Open3.capture3(env, *args, chdir: @dir)
       rows = FullDiagnostics.validate(tool, out, status.exitstatus, @paths)
       raise "Incorrect diagnostics tracing #{kind}" unless rows.tally == expected.tally
-      misses = { "cold" => @paths, "unchanged" => [], "edit_one" => ["probe.rb"] }.fetch(kind)
+      misses = { "cold" => @paths, "unchanged" => [], "edit_one" => [@probe_path] }.fetch(kind)
       hits = @paths - misses
       events = hits.map { |f| "Cache hit: #{f}" } + misses.map { |f| "Cache miss: #{f}" }
       actual = err.lines(chomp: true)
@@ -263,14 +279,14 @@ class FullBench
       traces[kind] = { hits: hits.size, misses: misses.size, cache_files: files.size,
                        bytes: files.sum { |path| File.size(File.join(env.fetch("XDG_CACHE_HOME"), path)) } }
     end
-    edit_probe(@dir, 0)
+    edit_source(0)
     traces
   end
 
   def verify_nitrocop_cache
     env = cache_environment("validation", :nitrocop, "trace")
     %w[cold unchanged edit_one].to_h do |kind|
-      edit_probe(@dir, 1) if kind == "edit_one"
+      edit_source(1) if kind == "edit_one"
       expected = kind == "edit_one" ? @stable + @probes.first : @gold
       args = scan_command(:nitrocop, true) + %w[--debug .]
       out, err, status = Open3.capture3(env, *args, chdir: @dir)
@@ -286,7 +302,7 @@ class FullBench
       [kind, { stat_hits: stat, content_hits: content, misses: misses }]
     end
   ensure
-    edit_probe(@dir, 0)
+    edit_source(0)
   end
 
   def result_paths(tool, cache)
@@ -320,7 +336,7 @@ class FullBench
   end
 
   def scenario(kind)
-    edit_probe(@dir, 0)
+    edit_source(0)
     tools = @commands.keys
     @cache_files[kind] = {}
     @writes[kind] = {}
@@ -336,7 +352,7 @@ class FullBench
     (0..REPS).each do |round|
       expected = @gold
       if kind == "edit_one"
-        edit_probe(@dir, round + 1)
+        edit_source(round + 1)
         expected = @stable + @probes.fetch(round)
       end
       Measurement.order(tools, round).each do |tool|
@@ -376,6 +392,10 @@ class FullBench
     report[:nitrocop_sha256] = Digest::SHA256.file(@native).hexdigest if @three_way
     if @mode == "stdlib"
       report[:stdlib_runner_sha256] = Digest::SHA256.file(File.join(__dir__, "corpus.rb")).hexdigest
+    end
+    if @gitlab
+      report[:gitlab] = @gitlab.metadata
+      report[:application_sha256] = Digest::SHA256.file(File.join(__dir__, "gitlab_project.rb")).hexdigest
     end
     if @extra_paths
       report[:additional_files] = @extra_paths
