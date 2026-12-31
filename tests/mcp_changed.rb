@@ -233,7 +233,7 @@ class FuzCliTest
 
   def test_mcp_workspace_config_under_dot_config
     FileUtils.mkdir_p(File.join(@dir, ".config/rubocop"))
-    write(".config/rubocop/config.yml", "AllCops:\n  Exclude: ['../../skip.rb']\n")
+    write(".config/rubocop/config.yml", "AllCops:\n  Exclude: ['skip.rb']\n")
     files = %w[edit.rb skip.rb .hidden.rb]
     files.each { |name| write(name, "run  \n") }
     assert_mcp_selection(".", files, ["edit.rb"])
