@@ -56,9 +56,9 @@ class FuzCliTest
     assert_equal 0o644, mode.call
   end
 
-  def with_language_server(command = "server", rules: "#{COP},Layout/TrailingWhitespace")
+  def with_language_server(command = "server", rules: "#{COP},Layout/TrailingWhitespace", isolated: true)
     env = { "PATH" => "" }
-    args = %W[#{command} --isolated --only #{rules}]
+    args = [command, ("--isolated" if isolated), "--only", rules].compact
     Open3.popen3(env, @exe, *args, chdir: @dir, unsetenv_others: true) do |stdin, stdout, stderr, wait|
       send_frame = lambda do |fields|
         body = JSON.generate({ jsonrpc: "2.0" }.merge(fields))
@@ -140,6 +140,43 @@ class FuzCliTest
       edits.each do |edit|
         refute edit.key?("changes")
         assert_equal({ "uri" => uri, "version" => 4 }, edit.dig("documentChanges", 0, "textDocument"))
+      end
+    end
+  end
+
+  def test_disable_actions_respect_literal_boundaries
+    project_config("Layout/LineLength:\n  Enabled: true\n  Max: 20\n  AllowHeredoc: false\n")
+    body = "abcdefghijklmnopqrstuvwxyz"
+    sources = ["text = \"first\n#{body}\nlast\"\n", "text = <<TEXT\n#{body}\nTEXT\n",
+               "text = %Q(first\n#{body}\nlast)\n", "text = \"🎉#{body}\"\r\n"]
+    with_language_server("--lsp", rules: "Layout/LineLength", isolated: false) do |send_message, receive|
+      send_message.call("initialize", { capabilities: VERSIONED_CLIENT }, 1)
+      receive.call
+      sources.each_with_index do |source, i|
+        doc = { uri: "file://#{@dir}/literal#{i}.rb" }
+        send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 5, text: source) })
+        params = receive.call.fetch("params")
+        assert_equal 5, params.fetch("version")
+        finding = params.fetch("diagnostics").find { |d| d["code"] == "Layout/LineLength" }
+        actions = finding.fetch("data").fetch("code_actions")
+        query = { textDocument: doc, range: finding["range"], context: { diagnostics: [finding] } }
+        send_message.call("textDocument/codeAction", query, i + 2)
+        assert_equal actions, receive.call.fetch("result")
+        disable = actions.find { |a| a["title"].start_with?("Disable ") }
+        if i < 3
+          assert_nil disable
+          next
+        end
+
+        change = disable.dig("edit", "documentChanges", 0)
+        assert_equal 5, change.dig("textDocument", "version")
+        edit = change.fetch("edits").first
+        point = { "line" => 0, "character" => source.chomp.encode("UTF-16LE").bytesize / 2 }
+        assert_equal({ "start" => point, "end" => point }, edit.fetch("range"))
+        updated = source.chomp + edit.fetch("newText") + "\r\n"
+        assert_equal source.chomp + " # rubocop:disable Layout/LineLength\r\n", updated
+        send_message.call("textDocument/didChange", { textDocument: doc.merge(version: 6), contentChanges: [{ text: updated }] })
+        refute receive.call.dig("params", "diagnostics").any? { |d| d["code"] == "Layout/LineLength" }
       end
     end
   end
