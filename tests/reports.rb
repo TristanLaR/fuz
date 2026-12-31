@@ -42,6 +42,16 @@ class FuzCliTest
     end
   end
 
+  def test_display_time_preserves_direct_json_responses
+    project_config
+    out, err = invoke(0, "rubocop", "-L", "-fj", "--display-time", "edit.rb")
+    assert_equal ["edit.rb"], JSON.parse(out)
+    assert_match TIMING, err
+    out, err = invoke(2, "rubocop", "-fj", "--only", "Unknown/MatrixCop", "--display-time", "edit.rb")
+    assert_empty JSON.parse(out).fetch("files")
+    assert_match TIMING, err.delete_prefix("Unrecognized cop or department: Unknown/MatrixCop.\n")
+  end
+
   def test_display_time_respects_report_destinations
     args = ["check", "--only", COP, "edit.rb", "--display-time"]
     out, err = invoke(1, *args, "-f", "json", "-o", "report.json")
