@@ -10,41 +10,76 @@ Gem::Specification.new do |spec|
   spec.authors = ["TristanLaR"]
   spec.summary = "A lightning-fast Ruby linter and formatter with RuboCop compatibility"
   spec.description = <<~RDOC
+    == A lightning-fast Ruby linter and formatter.
+
     Fuz brings linting, autofixes and formatting together in one native binary.
-    Check the files you’ve touched before a commit or scan your whole project in CI.
+    Run it on the files you’ve touched, then check the whole project in CI.
 
-    == Coming from RuboCop
+    * 💎 <b>1,037 built-in rules</b> covering Ruby, Rails, RSpec and more.
+    * ⚙️ <b>Keep your RuboCop setup</b> with support for +.rubocop.yml+ and inline directives.
+    * ⌨️ <b>Use the RuboCop flags you know</b>, including +--only+, +--except+ and <tt>--format json</tt>.
+    * 🎯 <b>Check your changes</b> with +--changed+, including untracked files.
+    * 🛠️ <b>Review fixes</b> with +--diff+ before applying them with +--fix+.
+    * 📦 <b>Reuse cached results</b> for files whose contents and settings haven’t changed.
 
-    Replace +rubocop+ with +fuz+ in your existing command. Keep your
-    .rubocop.yml, inline directives and familiar flags like +--only+ and +--except+.
-    Fuz includes 1,037 rules covering Ruby, Rails, RSpec and more. It currently
-    supports nine bundled extensions and can’t run arbitrary Ruby plugins.
+    == Benchmarks
+
+    We benchmarked Fuz on two popular open-source Ruby projects, GitLab and
+    Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
+
+    Fuz matched <b>all 52,503 findings</b> RuboCop reported across the three samples.
+
+    Median lint time
+
+      Sample       Files      Fuz   RuboCop   Speedup
+      GitLab       6,882   3.43 s   77.66 s     22.6×
+      Mastodon     1,301   456 ms    9.70 s     21.3×
+      Libraries    1,000   606 ms   12.74 s     21.0×
+
+    Median peak memory, including all workers
+
+      Sample          Fuz      RuboCop   Reduction
+      GitLab      161 MiB    1,143 MiB         86%
+      Mastodon     40 MiB      634 MiB         94%
+      Libraries    38 MiB      714 MiB         95%
+
+    Fuz 0.5.0 and RuboCop 1.93.0 ran with the same core defaults and empty
+    result caches. Each figure is the median of four runs.
+    {See charts and methodology}[https://github.com/TristanLaR/fuz#benchmarks].
 
     == Getting started
 
+      gem install fuz
       fuz check .
+
+    Fuz is in alpha. Commit your changes or keep a backup before applying fixes
+    or formatting files. Prebuilt gems support Apple Silicon Macs running macOS
+    15 or later and x86-64 Linux with glibc 2.36 or later.
+
+    == Usage
+
       fuz check --changed
       fuz check --diff
       fuz check --fix
       fuz fmt --check
+      fuz fmt lib
+      fuz check --format json .
 
-    Fuz is in alpha. Commit your changes or keep a backup before applying fixes
-    or formatting files.
+    == Why it’s fast
 
-    == Performance
+    Written in {Blood}[https://blood-lang.org/], Fuz checks files in parallel
+    in one native process. Rules share the parser’s indexes of method calls,
+    definitions and source locations. Repeat runs skip unchanged files.
 
-    Fuz checks files in parallel and caches results for unchanged files.
-    With empty result caches, Fuz 0.5.0 checked 6,882 Ruby files in GitLab’s
-    app directory in 3.43 seconds. RuboCop 1.93.0 took 77.66 seconds.
-    Both reported the same 42,099 findings.
+    == Coming from RuboCop
 
-    See the {benchmarks}[https://github.com/TristanLaR/fuz#benchmarks] for
-    timings, memory usage and test conditions.
+    Replace +rubocop+ with +fuz+ in your CI command.
 
-    == Supported platforms
+      fuz --only Lint,Layout --format json lib
 
-    Apple Silicon Macs running macOS 15 or later and x86-64 Linux systems
-    with glibc 2.36 or later.
+    Fuz currently includes 613 core rules and 424 rules from nine extensions.
+    It can’t run arbitrary Ruby plugins or executable configuration. Some fixes
+    are more conservative, so compare results on your project before switching CI.
   RDOC
   spec.homepage = "https://github.com/TristanLaR/fuz"
   spec.license = "MIT"
