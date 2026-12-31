@@ -15,7 +15,53 @@ priv fn regexp_error(body: str, flags: str, base: u64, start: u64, end: u64, rea
 }
 
 @derive(Copy)
-priv struct RegexpGroup { start: u64, extended: bool, lookbehind: bool }
+priv struct RegexpGroup {
+    start: u64
+    extended: bool
+    lookbehind: bool
+    negative: bool
+    content: u64 = 0
+    capture: bool = true
+    alternative: bool = false
+}
+
+// Unequal top-level alternatives are legal in a lookbehind. A nested
+// capture or a group concatenated with another atom must have one width.
+// Only compare literal branches here. Other atoms can change the width.
+priv fn unequal_literal_branches(body: str, group: RegexpGroup, end: u64) -> bool {
+    if group.extended { return false }
+    let width: Option<u64> = .None
+    let count: u64 = 0
+    let unequal = false
+    for c in body[group.content..end].chars() {
+        if c == '|' {
+            if width is .Some(n) && n != count { unequal = true }
+            width = .Some(count)
+            count = 0
+        } else {
+            if c == '\\' || c == '[' || c == '(' || c == '{' || c == '^' || c == '$' { return false }
+            count += 1
+        }
+    }
+    unequal || (width ?? count) != count
+}
+
+priv fn lookbehind_pattern(body: str) -> str {
+    let text = ""
+    let first: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) == '\\' { i += 2; continue }
+        if body.byte(i) == '/' {
+            text.push(body[first..i])
+            text.push("\\/")
+            first = i + 1
+        }
+        i += 1
+    }
+    text.push(body[first..])
+    text
+}
 
 // Control and meta escapes consume their operand even when it is punctuation.
 priv fn regexp_escape_end(body: str, start: u64) -> u64 {
@@ -102,6 +148,7 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
     let extended = flags.contains("x")
     let opener: u64 = if base >= 3 && source.byte(base - 3) == '%' && source.byte(base - 2) == 'r' { 3 } else { 1 }
     let lookbehind = false
+    let negative = false
     let variable_lookbehind = false
     let groups: Vec<RegexpGroup> = []
     let names: Vec<str> = []
@@ -124,6 +171,20 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             }
             if classes.is_empty() && i + 2 < body.len() && body.byte(i + 1) == 'k' {
                 regexp_reference(body, flags, base, i + 2, names)?
+            }
+            if lookbehind && classes.is_empty() && i + 1 < body.len() {
+                let escape = body.byte(i + 1)
+                if escape == 'R' || escape == 'X' { variable_lookbehind = true }
+                // A relative subexpression call may contain a '+' sign.
+                if (escape == 'g' || escape == 'k') && i + 2 < body.len() &&
+                    (body.byte(i + 2) == '<' || body.byte(i + 2) == 39) {
+                    let close = if body.byte(i + 2) == '<' { ">" } else { "'" }
+                    let stop = body.find_from(close, i + 3) ?? body.len()
+                    if stop < body.len() {
+                        i = stop + 1
+                        continue
+                    }
+                }
             }
             i = regexp_escape_end(body, i)
             continue
@@ -168,13 +229,30 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             i = body.find_from("\n", i) ?? body.len()
             continue
         }
-        let variable = if b == '{' { regexp_repeat(body, flags, base, i)? }
-                       else { b == '*' || b == '+' || b == '?' }
-        if lookbehind && variable { variable_lookbehind = true }
+        if b == '{' {
+            let (next, variable) = regexp_repeat(body, flags, base, i)?
+            if lookbehind && variable { variable_lookbehind = true }
+            i = next
+            continue
+        }
+        if lookbehind && b == '|' { groups[groups.len() - 1].alternative = true }
+        if lookbehind && (b == '*' || b == '+' || b == '?') {
+            if i == groups[groups.len() - 1].content {
+                fail regexp_error(body, flags, base, i, i + 1, "target of repeat operator is not specified")
+            }
+            variable_lookbehind = true
+        }
         if b == ')' {
             let .Some(group) = groups.try_pop() else {
                 fail regexp_error(body, flags, base, i, i + 1, "unmatched close parenthesis")
             }
+            if group.lookbehind && group.alternative && !groups.is_empty() {
+                let parent = groups[groups.len() - 1]
+                let whole = group.start == parent.content + 1 && i + 1 < body.len() &&
+                    (body.byte(i + 1) == ')' || body[i + 1..].starts_with("{1})"))
+                if (group.capture || !whole) && unequal_literal_branches(body, group, i) { variable_lookbehind = true }
+            }
+            negative = group.negative
             extended = group.extended
             lookbehind = group.lookbehind
         }
@@ -183,7 +261,7 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             continue
         }
         i += 1
-        let group = RegexpGroup { start: i, extended, lookbehind }
+        let group = RegexpGroup { start: i, extended, lookbehind, negative }
         if i < body.len() && body.byte(i) == '?' {
             i += 1
             if i == body.len() {
@@ -219,10 +297,14 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
                 continue
             }
             let marker = body.byte(i)
-            if marker == '<' && i + 1 < body.len() && (body.byte(i + 1) == '=' || body.byte(i + 1) == '!') {
+            group.capture = false
+            if marker == ':' { i += 1 }
+            else if marker == '<' && i + 1 < body.len() && (body.byte(i + 1) == '=' || body.byte(i + 1) == '!') {
                 lookbehind = true
+                negative = body.byte(i + 1) == '!'
                 i += 2
             } else if marker == 39 || (marker == '<' && i + 1 < body.len() && body.byte(i + 1) != '=' && body.byte(i + 1) != '!') {
+                group.capture = true
                 // A capture is visible inside its own body, but not before it.
                 let close = if marker == '<' { ">" } else { "'" }
                 let name_end = body.find_from(close, i + 1) ?? body.len()
@@ -235,6 +317,8 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
                 fail regexp_error(body, flags, base, i, i + 1, "undefined group option")
             }
         }
+        if group.negative && group.capture { variable_lookbehind = true }
+        group.content = i
         groups.push(group)
     }
     if classes.try_pop() is .Some(start) {
@@ -247,6 +331,6 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
         // The compiler reports the literal through the closing delimiter,
         // retaining only free-spacing mode in the displayed pattern.
         let options = if flags.contains("x") { "x" } else { "" }
-        fail regexp_error(body, options, 0, base - opener, end + 1, "invalid pattern in look-behind")
+        fail regexp_error(lookbehind_pattern(body), options, 0, base - opener, end + 1, "invalid pattern in look-behind")
     }
 }
