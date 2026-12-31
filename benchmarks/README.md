@@ -256,6 +256,8 @@ BASE_FUZ_BIN=/path/to/before FUZ_BIN=/path/to/after \
 
 For the four-rule experiment, set `ONLY=Lint/NumericOperationWithConstantResult,Style/ZeroLengthPredicate,Lint/SuppressedExceptionInNumberConversion,Style/RedundantParentheses` on that command. Omit `ONLY` for the default policy with pending cops disabled. The shapes `mixed`, `branch` and `service` repeat a method. Each unit of `interpolation` adds two statements containing two interpolations each.
 
+Use `SHAPES=siblings SIZES=2000,6000 ONLY=Metrics/BlockNesting` to check how nesting scales. Each file has the chosen number of independent conditionals and one deeply nested conditional that triggers a single finding.
+
 The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Fuz JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
 
 ### Linux profile-guided optimization

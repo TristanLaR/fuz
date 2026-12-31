@@ -12,7 +12,7 @@ require "tmpdir"
 require_relative "full_diagnostics"
 
 module InstructionScaling
-  SHAPES = %w[mixed branch service interpolation].freeze
+  SHAPES = %w[mixed branch service interpolation siblings].freeze
   CONFIG = <<~YAML
     AllCops:
       TargetRubyVersion: 3.4
@@ -58,6 +58,21 @@ module InstructionScaling
   module_function
 
   def source(size, shape = "mixed")
+    if shape == "siblings"
+      # One finding after a long series of disjoint spans. Keep the
+      # diagnostic payload fixed as the number of siblings increases.
+      return "if ready\n  work\nend\n" * size + <<~RUBY
+        if a
+          if b
+            if c
+              if d
+                work
+              end
+            end
+          end
+        end
+      RUBY
+    end
     if shape == "interpolation"
       return "# frozen_string_literal: true\n\n" +
              (1..(2 * size)).map { |id| "puts \"item #{id} \#{item.id} \#{item.name}\"\n" }.join
