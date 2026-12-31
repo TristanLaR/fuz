@@ -69,6 +69,14 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, source, source, output: output)
   end
 
+  def test_array_join_requires_complete_literal_operands
+    assert_untouched("Style/ArrayJoin", "p(%w(a b) * ', '.strip)\n", output: %Q{"a,b"\n})
+    assert_untouched("Style/ArrayJoin", "p(%w(a b) * '-'.length)\n", output: %Q{["a", "b"]\n})
+    assert_untouched("Style/ArrayJoin", "p(%w(a b).reverse * '-')\n")
+    assert_correction("Style/ArrayJoin", "p((%w(a b) * ', ').strip)\n",
+                      "p((%w(a b).join(', ')).strip)\n", output: %Q{"a, b"\n})
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
