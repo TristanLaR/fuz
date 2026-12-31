@@ -7,6 +7,7 @@ require "rubygems/package"
 require "tmpdir"
 require "zlib"
 require_relative "package_files"
+require_relative "macos_release"
 
 # A packaging-only revision can reuse a trusted, previously tested gem
 # across hosts. Only the engine carries over. All notices, installer files
@@ -84,8 +85,12 @@ def save_packages(out, artifacts)
   paths.each { |path| puts File.join(out, File.basename(path)) }
 end
 
-usage = "Usage: ruby script/package_alpha.rb [--from-gem PREVIOUS.gem] [OUTPUT_DIR]"
-if ARGV.first == "--from-gem"
+usage = "Usage: ruby script/package_alpha.rb [--from-gem PREVIOUS.gem | --notarize IDENTITY PROFILE] [OUTPUT_DIR]"
+if ARGV.first == "--notarize"
+  ARGV.shift
+  identity, profile = ARGV.shift(2)
+  abort usage if identity.to_s.empty? || profile.to_s.empty?
+elsif ARGV.first == "--from-gem"
   ARGV.shift
   source = ARGV.shift
   abort usage unless source&.end_with?(".gem")
@@ -113,6 +118,10 @@ Dir.mktmpdir(".fuz-package-", out) do |dir|
   platform = platform_for(binary)
   spec.platform = platform
   abort "Update RubyGems to package #{platform} without changing its name" unless spec.platform.to_s == platform
+  if identity
+    abort "Expected macOS arm64" unless platform == "arm64-darwin" && RUBY_PLATFORM.include?("darwin")
+    binary = notarized_copy(binary, dir, identity, profile)
+  end
   files = package_files(spec, binary)
   archive = File.join(dir, "#{spec.full_name}.tar.gz")
   write_archive(archive, spec.full_name, standalone_files(files))
