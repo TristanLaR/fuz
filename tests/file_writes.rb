@@ -102,6 +102,82 @@ class FuzFileWritesTest < Minitest::Test
     assert_source SOURCE, "alias"
   end
 
+  def test_reports_protect_index_inputs_before_any_publication_or_fix
+    write(".rubocop.yml", <<~YAML)
+      AllCops:
+        UseProjectIndex: true
+        DisabledByDefault: true
+      Lint/ArgumentMismatch:
+        Enabled: true
+      Layout/TrailingWhitespace:
+        Enabled: true
+    YAML
+    api = "class API\n  def self.read(path); end\nend\n"
+    write("api.rb", api)
+    write("edit.rb")
+    File.link(path("api.rb"), path("alias"))
+    [%w[edit.rb], %w[--stdin edit.rb]].each do |target|
+      out = fuz("check", "-f", "json", "-o", "api.rb", *target, status: 2)
+      assert_includes out, "indexed source file"
+      assert_source api, "api.rb"
+      assert_source SOURCE, "edit.rb"
+    end
+    out = fuz("check", "--fix", "-f", "json", "-o", "first", "-f", "simple", "-o", "alias", "edit.rb", status: 2)
+    assert_includes out, "indexed source file"
+    refute File.exist?(path("first"))
+    assert_source api, "api.rb"
+    assert_source api, "alias"
+    assert_source SOURCE, "edit.rb"
+
+    write("report", "old report")
+    fuz("check", "--fix", "-f", "json", "-o", "report", "edit.rb")
+    assert_source FORMATTED, "edit.rb"
+    assert_includes File.read(path("report")), "edit.rb"
+  end
+
+  def test_stdin_index_error_protects_remaining_dependencies
+    write(".rubocop.yml", "AllCops:\n  UseProjectIndex: true\n  DisabledByDefault: true\nLint/ArgumentMismatch:\n  Enabled: true\n")
+    write("broken.rb", "def broken(\n")
+    write("z.rb")
+    out = fuz("check", "--stdin", "edit.rb", "-f", "json", "-o", "z.rb", status: 2)
+    assert_includes out, "indexed source file"
+    assert_source SOURCE, "z.rb"
+  end
+
+  def test_report_protects_lockfile_used_only_for_inherit_gem
+    write(".rubocop.yml", "inherit_gem:\n  style-team: config.yml\nAllCops:\n  TargetRubyVersion: 3.4\n")
+    FileUtils.mkdir_p(path("vendor/gems/style-team-2.1.0"))
+    write("vendor/gems/style-team-2.1.0/config.yml", "Layout/LineLength:\n  Max: 91\n")
+    lock = "GEM\n  specs:\n    style-team (2.1.0)\n"
+    write("Gemfile.lock", lock)
+    write("edit.rb")
+    out = fuz("check", "--only", "Layout/TrailingWhitespace", "-o", "Gemfile.lock", "edit.rb", status: 2)
+    assert_includes out, "replace a project input"
+    assert_source lock, "Gemfile.lock"
+  end
+
+  def test_reports_protect_consumed_project_settings
+    write("edit.rb")
+    FileUtils.mkdir_p(path("db"))
+    FileUtils.mkdir_p(path("config"))
+    {
+      ".ruby-version" => ["3.4.0\n", "Layout/TrailingWhitespace"],
+      "db/schema.rb" => ["create_table :users do |t|\n  t.string 'email'\nend\n", "Rails/UniqueValidationWithoutIndex"],
+      "config/database.yml" => ["development:\n  adapter: postgresql\n", "Rails/BulkChangeTable"],
+      "Gemfile.lock" => ["    railties (7.1.0)\n", "Rails/BulkChangeTable"]
+    }.each do |name, (source, rule)|
+      write(name, source)
+      File.link(path(name), path("alias"))
+      [name, "alias"].each do |dest|
+        out = fuz("check", "--only", rule, "-o", dest, "edit.rb", status: 2)
+        assert_includes out, "replace a project input"
+        assert_source source, name
+        assert_source source, "alias"
+      end
+      File.unlink(path("alias"))
+    end
+  end
+
   def test_reports_cannot_share_an_existing_file_through_aliases
     write("a.rb")
     write("report", "original")
@@ -214,6 +290,21 @@ class FuzFileWritesTest < Minitest::Test
     assert_equal 0o755, File.stat(path("one.rb")).mode & 0o7777
   end
 
+  def test_symlink_policy_must_agree_with_mode_only_correction
+    script = "#!/usr/bin/env ruby\nputs 1\n"
+    write("run.rb", script)
+    File.symlink("run.rb", path("alias.rb"))
+    args = %w[check --fix --only Lint/ScriptPermission run.rb alias.rb]
+    write(".rubocop.yml", CONFIG + "Lint/ScriptPermission:\n  Exclude: ['alias.rb']\n")
+    assert_includes fuz(*args, status: 2), "conflicting"
+    assert_equal 0o644, File.stat(path("run.rb")).mode & 0o7777
+    write(".rubocop.yml", CONFIG)
+    fuz(*args)
+    assert_equal 0o755, File.stat(path("run.rb")).mode & 0o7777
+    assert_equal "run.rb", File.readlink(path("alias.rb"))
+    assert_source script, "run.rb"
+  end
+
   def test_refused_targets_do_not_change
     write("target.txt")
     File.symlink("target.txt", path("link.rb"))
@@ -279,6 +370,30 @@ class FuzFileWritesTest < Minitest::Test
       assert_source SOURCE, "one.rb"
       assert_source SOURCE, "other.rb"
     end
+  end
+
+  def test_an_unchanged_symlink_protects_only_its_own_target
+    write(".rubocop.yml", CONFIG + <<~YAML)
+      Layout/TrailingWhitespace:
+        Exclude: ['other.rb']
+    YAML
+    write("pending.rb")
+    write("one.rb", mode: 0o750)
+    File.symlink("one.rb", path("other.rb"))
+    %w[one.rb other.rb].permutation.each do |files|
+      out = fuz(*FIX, "pending.rb", *files, status: 2)
+      assert_includes out, "conflicting"
+      assert_includes out, "one.rb"
+      assert_includes out, "other.rb"
+      assert_equal "one.rb", File.readlink(path("other.rb"))
+      assert_equal 0o750, File.stat(path("one.rb")).mode & 0o7777
+      assert_source SOURCE, "one.rb"
+      assert_source SOURCE, "pending.rb"
+    end
+    fuz(*FIX, "pending.rb", "other.rb")
+    assert_source FORMATTED, "pending.rb"
+    assert_source SOURCE, "one.rb"
+    assert_equal "one.rb", File.readlink(path("other.rb"))
   end
 
   # Interrupt after the first write to exercise restoration, not just
