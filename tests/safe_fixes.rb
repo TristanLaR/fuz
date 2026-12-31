@@ -851,4 +851,34 @@ class FuzSafeFixesTest < Minitest::Test
   }.each do |name, (cop, source)|
     define_method("test_behavior_#{name}") { assert_preserves_behavior(cop, source) }
   end
+
+  def test_multiple_comparison_preserves_equality_receiver
+    assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "true\n")
+      x = Object.new
+      def x.==(other)
+        other == 'a'
+      end
+      matched = x == 'a' || x == 'b'
+      p matched
+    RUBY
+  end
+
+  def test_multiple_comparison_preserves_reads
+    ["queue.shift == 1 || queue.shift == 2", "1 == queue.shift || 2 == queue.shift"].each do |comparison|
+      assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "[true, []]\n[true, [2]]\n")
+        [[0, 2], [1, 2]].each do |queue|
+          matched = #{comparison}
+          p [matched, queue]
+        end
+      RUBY
+    end
+    assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "[true, 2]\n")
+      def take
+        @calls += 1
+      end
+      @calls = 0
+      matched = take == 0 || take == 2
+      p [matched, @calls]
+    RUBY
+  end
 end
