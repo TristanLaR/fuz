@@ -18,6 +18,127 @@ class FuzCliTest
     error ? text : JSON.parse(text)
   end
 
+  def assert_mcp_selection(path, candidates, expected, changed: false)
+    cop = "Layout/TrailingWhitespace"
+    args = { path: path, only: [cop], changed: changed }
+    before = candidates.to_h { |name| [name, read_output(name)] }
+    flags = changed ? ["--changed=HEAD"] : []
+    out, = invoke(1, "rubocop", "--format", "json", "--only", cop, *flags, path)
+    cli = JSON.parse(out).fetch("files").map { |file| file.fetch("path") }.sort
+    assert_equal expected.sort, cli
+    inspect = changed_call("inspection", **args)
+    preview = changed_call("autocorrection", **args, safety: true, dry_run: true, apply: true)
+    [inspect, preview].each do |result|
+      assert_equal cli, result.fetch("files").map { |file| file.fetch("path") }.sort
+      assert_equal cli.size, result.dig("summary", "target_file_count")
+    end
+    preview.fetch("files").each { |file| assert_includes file.fetch("diff"), "-run  " }
+    before.each { |name, source| assert_equal source, read_output(name), name }
+    applied = changed_call("autocorrection", **args, safety: true, apply: true)
+    assert_equal cli, applied.fetch("files").map { |file| file.fetch("path") }.sort
+    assert_equal cli.size, applied.dig("summary", "corrected_file_count")
+    before.each do |name, source|
+      assert_equal(cli.include?(name) ? "run\n" : source, read_output(name), name)
+    end
+  end
+
+  def test_mcp_directory_selection_and_explicit_hidden_root
+    FileUtils.mkdir_p(File.join(@dir, "lib/.cache"))
+    files = %w[edit.rb lib/main.rb lib/.cache/file.rb lib/main.foo]
+    files.each { |name| write(name, "run  \n") }
+    assert_mcp_selection(".", files, %w[edit.rb lib/main.rb])
+    assert_mcp_selection("lib/.cache", files, ["lib/.cache/file.rb"])
+  end
+
+  def test_mcp_replacement_and_merged_includes_before_changed
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    files = %w[edit.rb lib/main.rb lib/main.foo lib/control.foo]
+    files.each { |name| write(name, "run  \n") }
+    config = "AllCops:\n  Include: ['lib/**/*.foo']\n"
+    write(".rubocop.yml", config)
+    assert_mcp_selection(".", files, %w[lib/main.foo lib/control.foo])
+    write(".rubocop.yml", "inherit_mode:\n  merge: [Include]\n" + config)
+    fixture_git("init", "-q")
+    fixture_git("add", "edit.rb")
+    git_save
+    write("lib/main.foo", "run  \n")
+    write("lib/control.foo", "run  \n")
+    assert_mcp_selection(".", files, %w[lib/main.rb lib/main.foo lib/control.foo], changed: true)
+  end
+
+  def test_mcp_nested_directory_inherits_workspace_exclusions
+    FileUtils.mkdir_p(File.join(@dir, "lib/generated"))
+    write(".rubocop.yml", "AllCops:\n  Exclude: ['lib/generated/**/*']\n")
+    write("lib/.rubocop.yml", "AllCops:\n  NewCops: disable\n")
+    files = %w[lib/generated/skip.rb lib/main.rb]
+    files.each { |name| write(name, "run  \n") }
+    assert_mcp_selection("lib", files, ["lib/main.rb"])
+  end
+
+  def test_mcp_workspace_config_under_dot_config
+    FileUtils.mkdir_p(File.join(@dir, ".config/rubocop"))
+    write(".config/rubocop/config.yml", "AllCops:\n  Exclude: ['../../skip.rb']\n")
+    files = %w[edit.rb skip.rb .hidden.rb]
+    files.each { |name| write(name, "run  \n") }
+    assert_mcp_selection(".", files, ["edit.rb"])
+  end
+
+  def test_mcp_directory_apply_confines_custom_includes
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/.rubocop.yml", "AllCops:\n  Include: ['**/*.foo']\n")
+    write("lib/main.foo", "run  \n")
+    write("hidden.foo", "run  \n")
+    File.symlink("../hidden.foo", File.join(@dir, "lib/link.foo"))
+    args = { path: "lib", only: ["Layout/TrailingWhitespace"], safety: true, apply: true }
+    result = changed_call("autocorrection", **args)
+    assert_equal ["lib/main.foo"], result.fetch("files").map { |file| file.fetch("path") }
+    assert_equal "run\n", read_output("lib/main.foo")
+    assert_equal "run  \n", read_output("hidden.foo")
+    write("lib/main.foo", "run  \n")
+    File.rename(File.join(@dir, "lib/.rubocop.yml"), File.join(@dir, "config.yml"))
+    File.symlink("../config.yml", File.join(@dir, "lib/.rubocop.yml"))
+    assert_includes changed_call("autocorrection", **args, error: true), "Unsafe configuration path"
+    assert_equal "run  \n", read_output("lib/main.foo")
+  end
+
+  def test_mcp_script_permission_is_disk_only_and_report_only
+    path = File.join(@dir, "script.rb")
+    source = "#!/usr/bin/env ruby\nrun\n"
+    cop = "Lint/ScriptPermission"
+    args = { path: "script.rb", only: [cop] }
+    [[source, 0o644, 1], [source, 0o755, 0], ["run\n", 0o644, 0]].each do |text, mode, count|
+      write("script.rb", text)
+      File.chmod(mode, path)
+      cli = check_json(count, "--only", cop, "script.rb").fetch("diagnostics")
+      assert_equal [cop] * count, cli.map { |d| d.fetch("code") }
+      assert_empty changed_call("inspection", **args, source_code: text).fetch("files")
+      [{}, { dry_run: true, apply: true }, { apply: true }].each do |flags|
+        result = if flags.empty?
+                   changed_call("inspection", **args)
+                 else
+                   changed_call("autocorrection", **args, safety: false, **flags)
+                 end
+        assert_equal 0, result.dig("summary", "corrected_file_count") unless flags.empty?
+        offenses = result.fetch("files").flat_map { |file| file.fetch("offenses") }
+        assert_equal [cop] * count, offenses.map { |d| d.fetch("cop_name") }
+        offenses.each { |d| refute d.fetch("correctable") }
+        assert_equal text, File.binread(path)
+        assert_equal mode, File.stat(path).mode & 0o777
+      end
+    end
+    write("script.rb", source.sub("run", "run  "))
+    mixed = changed_call("autocorrection", path: "script.rb", apply: true, safety: false,
+                         only: [cop, "Layout/TrailingWhitespace"])
+    assert_equal 1, mixed.dig("summary", "corrected_file_count")
+    assert_equal [cop], mixed.fetch("files").first.fetch("offenses").map { |d| d.fetch("cop_name") }
+    assert_equal source, File.binread(path)
+    assert_equal 0o644, File.stat(path).mode & 0o777
+    File.symlink("script.rb", File.join(@dir, "link.rb"))
+    error = changed_call("autocorrection", **args, path: "link.rb", safety: false, apply: true, error: true)
+    assert_includes error, "Unsafe file path"
+    assert_equal 0o644, File.stat(path).mode & 0o777
+  end
+
   def test_mcp_changed_inspection
     git_project
     git_save

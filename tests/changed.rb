@@ -13,9 +13,10 @@ class FuzCliTest
     out
   end
 
-  def git_project(*init_flags)
+  def git_project(*init_flags, skip_hash: false)
     project_config
     fixture_git("init", "-q", "-b", "trunk", *init_flags)
+    fixture_git("config", "index.skipHash", "true") if skip_hash
     FileUtils.mkdir_p(File.join(@dir, "lib"))
     write("lib/hello.rb", "puts 'hello'\n")
     write("lib/café.rb", "puts 'bonjour'\n")
@@ -70,6 +71,56 @@ class FuzCliTest
     assert_equal 4, report.dig("summary", "offense_count")
     fixture_git("update-index", "--index-version=4")
     assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+  end
+
+  def test_changed_reuses_ignored_directories_only_within_one_selection
+    git_project
+    FileUtils.mkdir_p(File.join(@dir, "generated"))
+    write("generated/tracked.rb", "puts :before\n")
+    fixture_git("add", "generated/tracked.rb")
+    git_save
+    write("generated/tracked.rb", SAMPLE)
+    write("lib/hello.rb", SAMPLE)
+    write("visible.rb", SAMPLE)
+    literals = 100.times.map { |i| format("ignored%03d\n", i) }.join
+    write(".gitignore", literals + "generated/\nlib/*.rb\n")
+    write("lib/.gitignore", "!keep.rb\n")
+    write("lib/drop.rb", SAMPLE)
+    write("lib/keep.rb", SAMPLE)
+    5000.times { |i| write("generated/#{i}.rb", SAMPLE) }
+
+    expected = git_paths_since
+    assert_equal %w[generated/tracked.rb lib/hello.rb lib/keep.rb visible.rb], expected
+    assert_equal expected, invoke(0, "check", "--changed", "-L").first.lines(chomp: true)
+
+    write("lib/.gitignore", "!drop.rb\n")
+    expected = git_paths_since
+    assert_equal %w[generated/tracked.rb lib/drop.rb lib/hello.rb visible.rb], expected
+    assert_equal expected, invoke(0, "check", "--changed", "-L").first.lines(chomp: true)
+  end
+
+  def test_changed_skip_hash_matches_checksummed_index_without_rewriting_it
+    git_project("--object-format=sha1", skip_hash: true)
+    git_save
+    write("lib/hello.rb", SAMPLE)
+    write("new.rb", SAMPLE)
+    write(".gitignore", "ignored.rb\n")
+    write("ignored.rb", SAMPLE)
+    expected = git_paths_since
+    assert_equal %w[lib/hello.rb new.rb], expected
+
+    index = File.join(@dir, ".git/index")
+    skipped = File.binread(index)
+    assert_equal "\0" * 20, skipped.byteslice(-20, 20)
+    assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+    assert_equal skipped, File.binread(index)
+
+    fixture_git("config", "index.skipHash", "false")
+    fixture_git("read-tree", "HEAD")
+    checked = File.binread(index)
+    refute_equal "\0" * 20, checked.byteslice(-20, 20)
+    assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+    assert_equal checked, File.binread(index)
   end
 
   def test_changed_loose_packed_and_annotated_revisions
