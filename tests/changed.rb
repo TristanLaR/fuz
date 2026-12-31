@@ -279,8 +279,11 @@ class FuzCliTest
     args = %w[check --only Layout/TrailingWhitespace --diff]
     Dir.mktmpdir("fuz-alias-") do |other|
       File.symlink(@dir, File.join(other, "project"))
-      patch, = invoke(1, *args, File.join(other, "project", "inside.rb"))
+      aliased = File.join(other, "project", "inside.rb")
+      patch, = invoke(1, *args, aliased)
       assert_includes patch.lines, "diff --git a/inside.rb b/inside.rb\n"
+
+      assert_equal patch, invoke(1, *args, aliased, "inside.rb").first
 
       File.binwrite(File.join(other, "outside.rb"), "puts 1  \n")
       File.symlink(other, File.join(@dir, "linked"))
