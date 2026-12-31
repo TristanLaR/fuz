@@ -21,6 +21,17 @@ The examples cover all 1,037 rule names. Static extraction from the upstream spe
 
 **84 corrections differ under `--fix`.** Fuz 0.5.2 makes more conservative edits in safe mode. It left 82 of these inputs unchanged and applied part of the correction in the other two. With `-A` all 84 match RuboCop. The report lists the rule and fixture for each one.
 
+A targeted replay with the regexp fix in `5e53177` used the same
+corpus digests and regenerated the RuboCop 1.93.0 results for those 89
+exceptions. All five diagnostic cases matched. One of the 84 corrections
+now matches in safe mode. In `Lint/LiteralInInterpolation` spec 698, Fuz
+can remove a string interpolation because the resulting regexp has the
+same source. An odd number of backslashes before the slash can change
+`Regexp#source`, so the [behavior tests](../tests/safe_fixes.rb) cover both
+even and odd runs. Of the remaining 83 cases, safe mode left 81 unchanged
+and partially corrected two. All 83 matched with `-A`. This replay did
+not rerun the full example suite.
+
 The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are unchanged from the earlier run and outside the comparable totals.
 
 ## Project checks
@@ -51,6 +62,26 @@ The other five configurations stopped with exit 2. Rails required
 `rubocop-i18n`. Jekyll loaded custom Ruby code and RubyGems.org used Ruby
 YAML tags. Keep RuboCop for these configurations. None of these five
 projects counted as a clean scan.
+
+### What the missing plugins would need
+
+- **Rack** loads `rubocop-packaging`. Version 0.6.0 checks Bundler setup
+  in tests, git commands in gemspecs and two forms of hard-coded library
+  paths. Rack disables cops by default and enables none of these four.
+  As a control, removing the require from a copy gave identical reports
+  on 49 library files with 19 findings. The unmodified configuration still
+  fails explicitly.
+- **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
+  code and prose before inspection, filters reports and restores Markdown
+  during correction. Rails enables invalid-snippet warnings and disables
+  autodetection. Version 2.0.4 also adds a line-length ignore pattern.
+  Without these plugins and the Markdown section, a control on 289
+  Active Support files still differed on four files, including indentation
+  after `module_function` and syntax diagnostics.
+- **Mastodon** uses the RailsI18n group of `rubocop-i18n` and disables
+  GetText. Implementing the six cops in version 3.3.0 would still leave
+  a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
+  Fuz does not load that Ruby code.
 
 ### Earlier project checks
 

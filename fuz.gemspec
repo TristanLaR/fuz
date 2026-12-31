@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require "yaml"
+
+listing = YAML.safe_load(File.read(File.join(__dir__, "script/gem-listing.yml")))
+
 # script/package_alpha.rb stages just these files and sets the platform
 # from the actual executable (which may differ from the build host).
 Gem::Specification.new do |spec|
@@ -7,15 +11,17 @@ Gem::Specification.new do |spec|
   spec.version = "0.5.5"
   spec.date = "2026-12-31"
   spec.required_ruby_version = ">= 2.6"
-  spec.authors = ["Tristan La Rusic"]
-  spec.summary = "A native Ruby linter and formatter"
-  spec.description = "Fuz checks and formats Ruby code using your RuboCop configuration. " \
-                     "This alpha includes a native executable for the command line, editors and CI."
+  spec.authors = [listing.fetch("author")]
+  spec.summary = listing.fetch("summary")
+  spec.description = listing.fetch("description")
+  spec.post_install_message = listing.fetch("post_install_message")
   spec.homepage = "https://github.com/TristanLaR/fuz"
   spec.license = "MIT"
   spec.metadata["allowed_push_host"] = "https://rubygems.org"
   spec.metadata["source_code_uri"] = spec.homepage
-  spec.metadata["changelog_uri"] = "#{spec.homepage}/blob/main/RELEASE_NOTES.md"
+  %w[documentation_uri bug_tracker_uri changelog_uri].each do |key|
+    spec.metadata[key] = listing.fetch(key)
+  end
 
   # RubyGems and Bundler always have a conventional executable to load.
   # The optional installer hook can bypass it for unambiguous installs.
@@ -30,5 +36,4 @@ Gem::Specification.new do |spec|
     licenses/blood/LICENSE licenses/blood/THIRD-PARTY-NOTICES.md licenses/blood/UNICODE-LICENSE.txt
     licenses/ruby/BSDL licenses/ruby/COPYING licenses/ruby/LEGAL
   ]
-  spec.post_install_message = "Try `fuz check .` or `bundle exec fuz check .`. Keep RuboCop in CI while comparing results."
 end
