@@ -148,6 +148,12 @@ abort "Expected an MIT-licensed Fuz release for RubyGems.org" unless spec.name =
 manifest = File.read(File.join(ROOT, "package.blood"))
 abort "Blood and gem versions differ" unless manifest[/^\s*version:\s*"([^"]+)"/, 1] == spec.version.to_s
 
+%w[ALPHA.md RELEASE_NOTES.md].each do |name|
+  title = File.open(File.join(ROOT, name), &:gets)
+  prefix = name == "ALPHA.md" ? "Install Fuz" : "Fuz"
+  abort "Update the version in #{name} for #{spec.version}" unless title&.strip == "# #{prefix} #{spec.version} (alpha)"
+end
+
 ENV["SOURCE_DATE_EPOCH"] = spec.date.to_i.to_s
 FileUtils.mkdir_p(out)
 Dir.mktmpdir(".fuz-package-", out) do |dir|

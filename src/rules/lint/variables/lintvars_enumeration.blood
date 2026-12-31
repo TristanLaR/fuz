@@ -1,0 +1,229 @@
+namespace fuz
+
+priv fn lintvars_pair_is_keyword_var(
+    tokens: [fuz.mainspring.Token], sig: [u64], start: u64, end: u64, name: str
+) -> bool {
+    if start >= end { return false }
+    let first = tokens[sig[start]]
+    // Label form `name: name`
+    if lint_label_at(tokens, sig, start) && end == start + 3 {
+        let key_name = if first.kind is .String { first.value.clone() } else { first.text.clone() }
+        let value = tokens[sig[start + 2]]
+        if key_name == name && lintvars_is_local_ident(value) && value.text == name { return true }
+    }
+    // Rocket form `:name => name`
+    if first.kind is .Symbol && first.value == name && end == start + 3
+        && tokens[sig[start + 1]].text == "=>" {
+        let value = tokens[sig[start + 2]]
+        if lintvars_is_local_ident(value) && value.text == name { return true }
+    }
+    false
+}
+
+priv fn lintvars_pass_kw_name(
+    tokens: [fuz.mainspring.Token], sig: [u64], start: u64, end: u64
+) -> Option<str> {
+    if start >= end { return .None }
+    let first = tokens[sig[start]]
+    if lint_label_at(tokens, sig, start) {
+        if first.kind is .String { return .Some(first.value.clone()) }
+        return .Some(first.text.clone())
+    }
+    if first.kind is .Symbol && start + 1 < end && tokens[sig[start + 1]].text == "=>" {
+        return .Some(first.value.clone())
+    }
+    .None
+}
+
+priv fn lintvars_to_enum_arg_match(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+    param: LintvarsParam, arg: LintvarsArg
+) -> bool {
+    let sig = scan.sig
+    let arg_src = ctx.source[arg.byte_start..arg.byte_end].clone()
+    let param_src = ctx.source[param.span_start..param.span_end].clone()
+    if param.kind is .Arg || param.kind is .RestArg {
+        return arg_src == param_src
+    }
+    if param.kind is .OptArg {
+        return arg_src == param.name
+    }
+    if param.kind is .KwOptArg || param.kind is .KwArg {
+        if !arg.hash || arg.braced { return false }
+        let segs = lintvars_raw_segments(tokens, scan, arg.start, arg.end)
+        for seg in segs {
+            if lintvars_pair_is_keyword_var(tokens, sig, seg.start, seg.end, param.name) {
+                return true
+            }
+        }
+        return false
+    }
+    if param.kind is .KwRestArg {
+        if !arg.hash || arg.braced { return false }
+        let segs = lintvars_raw_segments(tokens, scan, arg.start, arg.end)
+        for seg in segs {
+            if tokens[sig[seg.start]].text == "**" {
+                let seg_src = ctx.source[seg.byte_start..seg.byte_end].clone()
+                if seg_src == param_src { return true }
+            }
+        }
+        return false
+    }
+    if param.kind is .Forward {
+        return arg_src == "..."
+    }
+    false
+}
+
+priv fn check_lintvars_to_enum_arguments(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_TO_ENUM_ARGUMENTS
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && (tok.text == "to_enum" || tok.text == "enum_for")
+            && !lint_label_at(tokens, sig, p) {
+            let receiver_ok = false
+            if lint_member_before(tokens, sig, p) {
+                let sep = tokens[sig[p - 1]].text
+                if sep == "." && p >= 2 && tokens[sig[p - 2]].kind is .Keyword
+                    && tokens[sig[p - 2]].text == "self" {
+                    receiver_ok = true
+                }
+            } else {
+                let prev = if p > 0 { tokens[sig[p - 1]].text } else { "" }
+                if prev != "def" && prev != "alias" && prev != "undef" { receiver_ok = true }
+            }
+            if receiver_ok {
+                let di = lintvars_enclosing_def(scan, p)
+                if di != std.u64.MAX {
+                    let d = defs[di]
+                    let id = ctx.syntax.call_at_selector(tok.span) ?? { p += 1; continue }
+                    let call = ctx.syntax.calls[id]
+                    let args = lintvars_arguments(ctx, scan, call)
+                    if !args.is_empty() {
+                        let method_node = args[0]
+                        let name_ok = false
+                        if method_node.end == method_node.start + 1 {
+                            let mt = tokens[sig[method_node.start]]
+                            if lintvars_is_local_ident(mt)
+                                && (mt.text == "__method__" || mt.text == "__callee__")
+                                && !lint_member_before(tokens, sig, method_node.start) {
+                                name_ok = true
+                            }
+                            if mt.kind is .Symbol && mt.value == d.name { name_ok = true }
+                        } else if method_node.end == method_node.start + 3 {
+                            let mt = tokens[sig[method_node.start]]
+                            if lintvars_is_local_ident(mt)
+                                && (mt.text == "__method__" || mt.text == "__callee__")
+                                && tokens[sig[method_node.start + 1]].text == "("
+                                && tokens[sig[method_node.start + 2]].text == ")" {
+                                name_ok = true
+                            }
+                        }
+                        if name_ok {
+                            let arguments: Vec<LintvarsArg> = []
+                            let ai: u64 = 1
+                            while ai < args.len() {
+                                arguments.push(LintvarsArg {
+                                    start: args[ai].start, end: args[ai].end,
+                                    byte_start: args[ai].byte_start, byte_end: args[ai].byte_end,
+                                    hash: args[ai].hash, braced: args[ai].braced,
+                                })
+                                ai += 1
+                            }
+                            // Match parameters in order.
+                            let index: u64 = 0
+                            let all_present = for param in d.params {
+                                if param.kind is .BlockArg { continue }
+                                if index >= arguments.len() {
+                                    break false
+                                }
+                                let send_arg = arguments[index]
+                                if param.kind is .Arg || param.kind is .RestArg
+                                    || param.kind is .OptArg {
+                                    index += 1
+                                }
+                                if !lintvars_to_enum_arg_match(ctx, tokens, scan, param, send_arg) {
+                                    break false
+                                }
+                            } else { true }
+                            // Positional overflow.
+                            let variadic = false
+                            let positional_params: u64 = 0
+                            for param in d.params {
+                                if param.kind is .RestArg || param.kind is .Forward { variadic = true }
+                                if param.kind is .Arg || param.kind is .OptArg { positional_params += 1 }
+                            }
+                            let expandable = false
+                            let positional_args: u64 = 0
+                            for arg in arguments {
+                                let first = tokens[sig[arg.start]].text
+                                if first == "*" || first == "..." { expandable = true }
+                                if !arg.hash && first != "&" { positional_args += 1 }
+                            }
+                            let extra_positional = !variadic && !expandable
+                                && positional_args > positional_params
+                            // Keyword overflow.
+                            let variadic_kw = false
+                            let keyword_params: Vec<str> = []
+                            for param in d.params {
+                                if param.kind is .KwRestArg || param.kind is .Forward { variadic_kw = true }
+                                if param.kind is .KwArg || param.kind is .KwOptArg {
+                                    keyword_params.push(param.name.clone())
+                                }
+                            }
+                            let expandable_kw = false
+                            let passed_kw: Vec<str> = []
+                            for arg in arguments {
+                                let inner = arg
+                                if inner.braced && inner.start < inner.end {
+                                    inner.start += 1
+                                    if inner.end > inner.start { inner.end -= 1 }
+                                }
+                                if !arg.braced && tokens[sig[arg.start]].text == "..." {
+                                    expandable_kw = true
+                                }
+                                if arg.hash {
+                                    let segs = lintvars_raw_segments(tokens, scan, inner.start, inner.end)
+                                    for seg in segs {
+                                        if tokens[sig[seg.start]].text == "**" {
+                                            expandable_kw = true
+                                        } else if lintvars_pass_kw_name(tokens, sig, seg.start, seg.end) is .Some(k) {
+                                            passed_kw.push(k)
+                                        }
+                                    }
+                                } else if tokens[sig[arg.start]].text == "..." {
+                                    expandable_kw = true
+                                }
+                            }
+                            let extra_kw = false
+                            if !variadic_kw && !expandable_kw {
+                                for k in passed_kw {
+                                    let present = false
+                                    for kp in keyword_params {
+                                        if kp == k { present = true }
+                                    }
+                                    if !present { extra_kw = true }
+                                }
+                            }
+                            if !all_present || extra_positional || extra_kw {
+                                let start = call.span.start
+                                let end = call.span.end
+                                out.push(Diagnostic.new(
+                                    code, "Ensure you correctly provided all the arguments.",
+                                    start, end,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}

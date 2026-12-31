@@ -1,0 +1,239 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/TrivialAccessors
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_trivial_default_allowed() -> Vec<str> {
+    [
+        "to_ary", "to_a", "to_c", "to_enum", "to_h", "to_hash", "to_i", "to_int",
+        "to_io", "to_open", "to_path", "to_proc", "to_r", "to_regexp", "to_str",
+        "to_s", "to_sym",
+    ]
+}
+
+// RuboCop ignores a method in a module or instance_eval block, and one that
+// is the whole file. Only the innermost container counts.
+priv fn styleclasses_trivial_ignored_scope(ctx: RuleContext, d: StyleclassesDefInfo) -> bool {
+    let container = styleclasses_container(ctx, d)
+    let start = if container.definition is .Some(i) { ctx.syntax.definitions[i].span.start } else { 0 }
+    if container.block_call is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        if call.block is .Some(block) {
+            if start <= block.start { return ctx.text(call.selector) == "instance_eval" }
+        }
+    }
+    if container.definition is .Some(i) { return ctx.syntax.definitions[i].kind is .Module }
+    let top = styleclasses_direct_statements(ctx, 0, ctx.source.len())
+    top.len() == 1 && top[0] == d.span
+}
+
+priv fn styleclasses_trivial_names_match(ctx: RuleContext, d: StyleclassesDefInfo, body_text: str) -> bool {
+    let name = ctx.text(d.name).to_owned()
+    let mut_stem = name.clone()
+    if mut_stem.ends_with("=") || mut_stem.ends_with("?") || mut_stem.ends_with("!") {
+        mut_stem = mut_stem[..mut_stem.len() - 1].clone()
+    }
+    if body_text.starts_with("@") && body_text.len() > 1 {
+        return mut_stem == body_text[1..]
+    }
+    false
+}
+
+priv fn styleclasses_trivial_reader(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> (bool, str) {
+    // Returns (looks_like_reader, body_text)
+    if d.has_params || !d.has_body { return (false, "") }
+    if d.body_sig_start != d.body_sig_end { return (false, "") }
+    let tok = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+    if tok.kind is .Identifier && tok.text.starts_with("@") && !tok.text.starts_with("@@") && tok.text.len() > 1 {
+        return (true, tok.text.clone())
+    }
+    (false, "")
+}
+
+priv fn styleclasses_trivial_writer(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> bool {
+    if !d.has_body { return false }
+    let params = styleclasses_def_params(ctx, model, d)
+    if params.len() != 1 || params[0].kind != "arg" { return false }
+    if d.body_sig_end < d.body_sig_start || d.body_sig_end - d.body_sig_start != 2 { return false }
+    let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+    let t1 = ctx.syntax.tokens[model.sig[d.body_sig_start + 1]]
+    let t2 = ctx.syntax.tokens[model.sig[d.body_sig_end]]
+    if !(t0.kind is .Identifier) || !t0.text.starts_with("@") || t0.text.starts_with("@@") { return false }
+    if t1.text != "=" { return false }
+    if t2.kind is .Identifier && t2.text == ctx.source[params[0].name_start..params[0].name_end] { return true }
+    false
+}
+
+priv fn styleclasses_trivial_method_name(d: StyleclassesDefInfo, ctx: RuleContext) -> str {
+    ctx.text(d.name).to_owned()
+}
+
+priv fn styleclasses_trivial_predicate(name: str) -> bool {
+    name.ends_with("?")
+}
+
+priv fn styleclasses_trivial_dsl_writer(name: str) -> bool {
+    // dsl_writer? = !node.assignment_method?
+    let mut_assign = styleclasses_is_setter_name(name);
+    !mut_assign
+}
+
+// Whether self in a method definition's surroundings is a class, so that it
+// responds to attr_reader. Main and ordinary objects do not.
+priv fn styleclasses_accepts_attr(ctx: RuleContext, d: StyleclassesDefInfo) -> bool {
+    let container = styleclasses_container(ctx, d)
+    let start: u64 = 0
+    let inside = false
+    if container.definition is .Some(i) {
+        start = ctx.syntax.definitions[i].span.start
+        inside = true
+    }
+    if container.block_call is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        if call.block is .Some(block) {
+            if start <= block.start {
+                start = block.start
+                let name = ctx.text(call.selector)
+                if name == "class_eval" || name == "class_exec" || name == "module_eval" || name == "module_exec" {
+                    inside = true
+                } else if name == "new" || name == "define" {
+                    let receiver = ctx.receiver(call)
+                    for owner in ["Class", "Module", "Struct", "Data", "::Class", "::Module", "::Struct", "::Data"] {
+                        if receiver == owner { inside = true }
+                    }
+                }
+            }
+        }
+    }
+    if !inside { return false }
+    // A method nested in another one is defined while self is an instance.
+    for outer in ctx.syntax.definitions {
+        if outer.kind is .Method && start <= outer.span.start && outer.span.start < d.span.start &&
+            d.span.end <= outer.span.end { return false }
+    }
+    true
+}
+
+// A definition returns its name, while attr_reader returns an array.
+priv fn styleclasses_def_value_used(ctx: RuleContext, d: StyleclassesDefInfo) -> bool {
+    for call in ctx.syntax.calls {
+        if call.arguments.contains(d.span) { return true }
+    }
+    for site in ctx.syntax.assignments {
+        if site.value == d.span { return true }
+    }
+    false
+}
+
+priv fn styleclasses_check_trivial_accessors(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/TrivialAccessors"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let exact_name = ctx.flag(code, "ExactNameMatch", true)
+    let allow_predicates = ctx.flag(code, "AllowPredicates", true)
+    let allow_dsl_writers = ctx.flag(code, "AllowDSLWriters", true)
+    let ignore_class = ctx.flag(code, "IgnoreClassMethods", false)
+    let allowed_methods = styleclasses_allowed_method_list(ctx, code, styleclasses_trivial_default_allowed())
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if d.kind != .Method { mut_i += 1; continue }
+        if ignore_class && d.receiver is .Some(_) { mut_i += 1; continue }
+        let method_name = styleclasses_trivial_method_name(d, ctx)
+        if method_name == "initialize" { mut_i += 1; continue }
+        let mut_allowed_name = false
+        for a in allowed_methods { if a == method_name { mut_allowed_name = true } }
+        let mut_is_reader = false
+        let mut_body_text = ""
+        let (looks_r, body_text) = styleclasses_trivial_reader(ctx, model, d)
+        if looks_r {
+            let name_match = styleclasses_trivial_names_match(ctx, d, body_text)
+            if exact_name && !name_match { mut_allowed_name = true }
+            if allow_predicates && styleclasses_trivial_predicate(method_name) { mut_allowed_name = true }
+            if !mut_allowed_name {
+                mut_is_reader = true
+                mut_body_text = body_text
+            }
+        }
+        let mut_is_writer = false
+        if !mut_is_reader && styleclasses_trivial_writer(ctx, model, d) {
+            let mut_name2 = method_name.clone()
+            let mut_stem = mut_name2
+            if mut_stem.ends_with("=") || mut_stem.ends_with("?") || mut_stem.ends_with("!") {
+                mut_stem = mut_stem[..mut_stem.len() - 1].clone()
+            }
+            let mut_name_match = false
+            let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+            if t0.text.len() > 1 && t0.text[1..] == mut_stem { mut_name_match = true }
+            if exact_name && !mut_name_match { mut_allowed_name = true }
+            if allow_dsl_writers && styleclasses_trivial_dsl_writer(method_name) {
+                mut_allowed_name = true
+            }
+            if !mut_allowed_name {
+                mut_is_writer = true
+            }
+        }
+        // Few methods look like accessors, so find the scope only for those.
+        if (mut_is_reader || mut_is_writer) && !styleclasses_trivial_ignored_scope(ctx, d) {
+            let kind = if mut_is_writer {
+                if styleclasses_trivial_dsl_writer(method_name) { "" } else { "writer" }
+            } else { "reader" }
+            let message_kind = if mut_is_reader { "reader" } else { "writer" }
+            let message = "Use `attr_${message_kind}` to define trivial ${message_kind} methods."
+            let mut_edits: Vec<StyleclassesEdit> = []
+            // Autocorrect only when names match, not predicate, and kind known.
+            let mut_name_match = if mut_is_reader {
+                styleclasses_trivial_names_match(ctx, d, mut_body_text)
+            } else {
+                let mut_stem = method_name.clone()
+                if mut_stem.ends_with("=") { mut_stem = mut_stem[..mut_stem.len() - 1].clone() }
+                let t0 = ctx.syntax.tokens[model.sig[d.body_sig_start]]
+                t0.text.len() > 1 && t0.text[1..] == mut_stem
+            };
+            let parent_is_send = styleclasses_def_inline_modifier_stmt(ctx, model, defs, d) ||
+                styleclasses_def_value_used(ctx, d);
+            // Singleton accessors open their own class body.
+            let safe = d.receiver is .Some(_) || styleclasses_accepts_attr(ctx, d)
+            if !parent_is_send && mut_name_match && !styleclasses_trivial_predicate(method_name)
+                && !method_name.ends_with("!")
+                && !kind.is_empty() {
+                let attr_name = method_name.clone()
+                let mut_trimmed = attr_name
+                if mut_trimmed.ends_with("=") { mut_trimmed = mut_trimmed[..mut_trimmed.len() - 1].clone() }
+                let accessor = "attr_${kind} :$mut_trimmed"
+                if d.receiver is .Some(recv) {
+                    if ctx.source[recv.start..recv.end] == "self" {
+                        let indent = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+                        let replacement = "class << self\n${indent}  $accessor\n${indent}end"
+                        mut_edits.push(styleclasses_edit(d.span.start, d.span.end, replacement))
+                    }
+                } else {
+                    mut_edits.push(styleclasses_edit(d.span.start, d.span.end, accessor))
+                }
+            }
+            out.push(styleclasses_diag(code, message, d.keyword_start, d.keyword_end,
+                ctx.source, mut_edits, safe))
+        }
+        mut_i += 1
+    }
+}
+
+priv fn styleclasses_def_inline_modifier_stmt(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], d: StyleclassesDefInfo
+) -> bool {
+    let stmts = styleclasses_def_scope_stmts(ctx, model, defs, d)
+    for st in stmts {
+        if st.start <= d.span.start && d.span.end <= st.end && st.start < d.span.start {
+            let p = styleclasses_sig_at_byte(ctx, model, st.start)
+            if p != STYLECLASSES_NONE {
+                let t = styleclasses_text(ctx, model, p)
+                if t == "private" || t == "protected" || t == "public" || t == "module_function"
+                    || t == "ruby2_keywords" || t == "private_class_method" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

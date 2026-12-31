@@ -1,0 +1,385 @@
+namespace fuz
+
+// InvertibleUnlessCondition
+
+priv struct SmxInv {
+    ok: bool = false
+    prefer: str = ""
+    edits: Vec<SmEdit> = []
+}
+
+priv fn smx_default_inverse() -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    v.push(("!=", "=="))
+    v.push((">", "<="))
+    v.push(("<=", ">"))
+    v.push(("<", ">="))
+    v.push((">=", "<"))
+    v.push(("!~", "=~"))
+    v.push(("zero?", "nonzero?"))
+    v.push(("nonzero?", "zero?"))
+    v.push(("any?", "none?"))
+    v.push(("none?", "any?"))
+    v.push(("even?", "odd?"))
+    v.push(("odd?", "even?"))
+    v
+}
+
+priv fn smx_inverse_map(ctx: RuleContext, code: str) -> Vec<(str, str)> {
+    let out = smx_default_inverse()
+    if !ctx.options.contains("$code.InverseMethods") { return out }
+    let keys = ctx.values(code, "InverseMethods")
+    for raw in keys {
+        if !raw.starts_with(":") || raw.len() == 1 { continue }
+        let key = raw[1..].clone()
+        let vals = ctx.values(code, "InverseMethods.$raw")
+        if vals.is_empty() { continue }
+        let inverse = if vals[0].starts_with(":") { vals[0][1..].clone() } else { vals[0].clone() }
+        if inverse.is_empty() { continue }
+        let mut_found = false
+        for i in 0..out.len() {
+            if out[i].0 == key {
+                out[i].1 = inverse.clone()
+                mut_found = true
+            }
+        }
+        if !mut_found { out.push((key, inverse)) }
+    }
+    out
+}
+
+priv fn smx_inverse_of(inv: [(str, str)], name: str) -> str {
+    for pair in inv {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn smx_logical_root(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let best = SM_NONE
+    let best_prec: u64 = 0
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && (t == "&&" || t == "||" || t == "and" || t == "or") {
+            let p = sm_binary_prec(t)
+            if best == SM_NONE || p < best_prec || p == best_prec {
+                best = i
+                best_prec = p
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn smx_is_and_kind(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    let r = smx_logical_root(ctx, model, from, to)
+    if r == SM_NONE { return false }
+    let t = sm_text(ctx, model, r)
+    t == "&&" || t == "and"
+}
+
+priv fn smx_last_top_dot(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    // An unparenthesized argument may have a method chain of its own.
+    // Use the operator of the call spanning the condition in that case.
+    if from < to {
+        let start = sm_start(ctx, model, from)
+        let end = sm_end(ctx, model, to - 1)
+        for call in ctx.syntax.calls {
+            if call.span.start != start || call.span.end != end || call.arguments.is_empty() ||
+                call.parenthesized || call.block.is_some() { continue }
+            let .Some(op) = call.operator else { return SM_NONE }
+            if ctx.text(op) == "." || ctx.text(op) == "&." {
+                return ctx.syntax.significant_at_or_after(op.start)
+            }
+        }
+    }
+    let depth: u64 = 0
+    let last = SM_NONE
+    let i = from
+    while i < to {
+        let t = sm_text(ctx, model, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && (t == "." || t == "&.") { last = i }
+        i += 1
+    }
+    last
+}
+
+priv fn smx_join_args(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> (bool, str) {
+    if from >= to { return (false, "") }
+    let parts = sm_split_top_level(ctx, model, from, to, ",")
+    let joined = ""
+    let mut_first = true
+    for part in parts {
+        if !mut_first { joined.push(", ") }
+        mut_first = false
+        joined.push(sm_slice(ctx, model, part.0, part.1))
+    }
+    (!joined.is_empty(), joined)
+}
+
+// A block changes the condition node from a send to a block. Skip
+// parenthesized arguments so a hash inside the call remains an argument.
+priv fn smx_has_call_block(ctx: RuleContext, model: SmModel, after_sel: u64, to: u64) -> bool {
+    let pos = after_sel
+    if pos < to && sm_text(ctx, model, pos) == "(" {
+        pos = sm_match_close_pos(ctx, model, pos) + 1
+    }
+    pos < to && (sm_text(ctx, model, pos) == "{" || sm_text(ctx, model, pos) == "do")
+}
+
+priv fn smx_parse_call_args(ctx: RuleContext, model: SmModel, after_sel: u64, to: u64) -> (bool, bool, str) {
+    // (args_present, parenthesized, joined)
+    if after_sel >= to { return (false, false, "") }
+    if sm_text(ctx, model, after_sel) == "(" && sm_match_close_pos(ctx, model, after_sel) == to - 1 {
+        let inner_from = after_sel + 1
+        let inner_to = to - 1
+        if inner_from >= inner_to { return (false, true, "") }
+        let (_, joined) = smx_join_args(ctx, model, inner_from, inner_to)
+        return (true, true, joined)
+    }
+    let (present, joined) = smx_join_args(ctx, model, after_sel, to)
+    (present, false, joined)
+}
+
+priv fn smx_invert_bad() -> SmxInv {
+    SmxInv { ok: false, prefer: "", edits: [] }
+}
+
+priv fn smx_invert_range(ctx: RuleContext, model: SmModel, from: u64, to: u64, inv: [(str, str)]) -> SmxInv {
+    let bad = smx_invert_bad()
+    if from >= to { return bad }
+    if sm_text(ctx, model, from) == "begin" && sm_text(ctx, model, to - 1) == "end" { return bad }
+    // Parenthesized single expression.
+    if sm_text(ctx, model, from) == "(" {
+        let close = sm_match_close_pos(ctx, model, from)
+        if close == to - 1 {
+            for group in ctx.syntax.groupings {
+                if group.span.start == sm_start(ctx, model, from) && group.statements.len() != 1 { return bad }
+            }
+            let inner = smx_invert_range(ctx, model, from + 1, to - 1, inv)
+            if !inner.ok { return bad }
+            return SmxInv { ok: true, prefer: "(${inner.prefer})", edits: inner.edits.clone() }
+        }
+    }
+    // Logical operators.
+    let lroot = smx_logical_root(ctx, model, from, to)
+    if lroot != SM_NONE {
+        let op = sm_text(ctx, model, lroot).clone()
+        let lhs_to = lroot
+        let rhs_from = lroot + 1
+        let l = smx_invert_range(ctx, model, from, lhs_to, inv)
+        if !l.ok { return bad }
+        let r = smx_invert_range(ctx, model, rhs_from, to, inv)
+        if !r.ok { return bad }
+        let node_is_or = op == "||" || op == "or"
+        let inv_op = if op == "&&" { "||" } else if op == "||" { "&&" } else if op == "and" { "or" } else { "and" }
+        let mut_plhs = l.prefer.clone()
+        let mut_prhs = r.prefer.clone()
+        let mut_edits: Vec<SmEdit> = []
+        if node_is_or && lhs_to > from && smx_is_and_kind(ctx, model, from, lhs_to) {
+            mut_plhs = "(${mut_plhs})"
+            mut_edits.push(SmEdit { start: sm_start(ctx, model, from), end: sm_start(ctx, model, from), replacement: "(" })
+            mut_edits.push(SmEdit { start: sm_end(ctx, model, lhs_to - 1), end: sm_end(ctx, model, lhs_to - 1), replacement: ")" })
+        }
+        if node_is_or && rhs_from < to && smx_is_and_kind(ctx, model, rhs_from, to) {
+            mut_prhs = "(${mut_prhs})"
+            mut_edits.push(SmEdit { start: sm_start(ctx, model, rhs_from), end: sm_start(ctx, model, rhs_from), replacement: "(" })
+            mut_edits.push(SmEdit { start: sm_end(ctx, model, to - 1), end: sm_end(ctx, model, to - 1), replacement: ")" })
+        }
+        mut_edits = smx_add_edits(move mut_edits, l.edits[..])
+        mut_edits = smx_add_edits(move mut_edits, r.edits[..])
+        mut_edits.push(SmEdit { start: sm_start(ctx, model, lroot), end: sm_end(ctx, model, lroot),
+                               replacement: inv_op.clone() })
+        let prefer = "${mut_plhs} ${inv_op} ${mut_prhs}"
+        return SmxInv { ok: true, prefer: prefer, edits: mut_edits }
+    }
+    // Binary operator send.
+    let root = smo_root_op(ctx, model, from, to)
+    if root != SM_NONE {
+        let op = sm_text(ctx, model, root).clone()
+        if !smo_op_method_token_set(op) { return bad }
+        let inverse = smx_inverse_of(inv, op.clone())
+        if inverse.is_empty() { return bad }
+        if root <= from || root + 1 >= to { return bad }
+        if op == "<" {
+            // Inheritance-like comparison against a mixed-case constant is not invertible.
+            if smx_const_body(ctx, model, root + 1, to) {
+                let arg_src = sm_slice(ctx, model, root + 1, to)
+                let short = sm_last_const_segment(arg_src.trim())
+                if !sm_all_upper(short) { return bad }
+            }
+        }
+        let recv_src = sm_slice(ctx, model, from, root)
+        let (_, joined) = smx_join_args(ctx, model, root + 1, to)
+        let prefer = "${recv_src} ${inverse} ${joined}"
+        let edits: Vec<SmEdit> = []
+        edits.push(SmEdit { start: sm_start(ctx, model, root), end: sm_end(ctx, model, root), replacement: inverse.clone() })
+        return SmxInv { ok: true, prefer: prefer, edits: edits }
+    }
+    // Unary ! send.
+    if sm_text(ctx, model, from) == "!" && from + 1 < to {
+        let recv_src = sm_slice(ctx, model, from + 1, to)
+        let edits: Vec<SmEdit> = []
+        edits.push(SmEdit { start: sm_start(ctx, model, from), end: sm_end(ctx, model, from), replacement: "" })
+        return SmxInv { ok: true, prefer: recv_src, edits: edits }
+    }
+    // Method call or bare method.
+    let dot = smx_last_top_dot(ctx, model, from, to)
+    if dot != SM_NONE && dot > from && dot + 1 < to {
+        let sel = dot + 1
+        if sm_text(ctx, model, dot) == "&." || smx_has_call_block(ctx, model, sel + 1, to) { return bad }
+        let name = sm_text(ctx, model, sel).clone()
+        let inverse = smx_inverse_of(inv, name.clone())
+        if inverse.is_empty() { return bad }
+        let recv_src = sm_slice(ctx, model, from, dot).trim().clone()
+        let (present, paren, joined) = smx_parse_call_args(ctx, model, sel + 1, to)
+        let dotted = "${recv_src}."
+        let prefer = if !present {
+            "${dotted}${inverse}"
+        } else if paren {
+            "${dotted}${inverse}(${joined})"
+        } else {
+            "${dotted}${inverse} ${joined}"
+        }
+        let edits: Vec<SmEdit> = []
+        edits.push(SmEdit { start: sm_start(ctx, model, sel), end: sm_end(ctx, model, sel), replacement: inverse.clone() })
+        return SmxInv { ok: true, prefer: prefer, edits: edits }
+    }
+    if from + 1 == to {
+        let name = sm_text(ctx, model, from).clone()
+        let inverse = smx_inverse_of(inv, name.clone())
+        if inverse.is_empty() { return bad }
+        let edits: Vec<SmEdit> = []
+        edits.push(SmEdit { start: sm_start(ctx, model, from), end: sm_end(ctx, model, from), replacement: inverse.clone() })
+        return SmxInv { ok: true, prefer: inverse, edits: edits }
+    }
+    // Bare method with call arguments.
+    if smx_has_call_block(ctx, model, from + 1, to) { return bad }
+    let name = sm_text(ctx, model, from).clone()
+    if sm_kind(ctx, model, from) is .Identifier | .Keyword {
+        let inverse = smx_inverse_of(inv, name.clone())
+        if !inverse.is_empty() {
+            let (present, paren, joined) = smx_parse_call_args(ctx, model, from + 1, to)
+            let prefer = if !present {
+                inverse.clone()
+            } else if paren {
+                "${inverse}(${joined})"
+            } else {
+                "${inverse} ${joined}"
+            }
+            let edits: Vec<SmEdit> = []
+            edits.push(SmEdit { start: sm_start(ctx, model, from), end: sm_end(ctx, model, from), replacement: inverse.clone() })
+            return SmxInv { ok: true, prefer: prefer, edits: edits }
+        }
+    }
+    bad
+}
+
+priv fn smx_cond_tokens_range(ctx: RuleContext, model: SmModel, after_header: u64, before_body: u64) -> (u64, u64) {
+    let from = ctx.syntax.significant_at_or_after(after_header)
+    let to = ctx.syntax.significant_at_or_after(before_body)
+    if from >= to { return (from, from) }
+    let mut_to = to
+    loop {
+        if mut_to <= from { break }
+        let last = sm_text(ctx, model, mut_to - 1)
+        if last == "then" || last == ";" { mut_to -= 1; continue }
+        break
+    }
+    (from, mut_to)
+}
+
+priv fn check_stylemeta_invertible_unless(ctx: RuleContext, model: SmModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/InvertibleUnlessCondition"
+    if !ctx.enabled(code) { return }
+    let inv = smx_inverse_map(ctx, code)
+    let mut_i: u64 = 0
+    while mut_i < model.sig.len() {
+        let t = sm_text(ctx, model, mut_i)
+        if t != "unless" || !(sm_kind(ctx, model, mut_i) is .Keyword) { mut_i += 1; continue }
+        if sm_preceded_by_member(ctx, model, mut_i) { mut_i += 1; continue }
+        let unless_s = sm_start(ctx, model, mut_i)
+        let unless_e = sm_end(ctx, model, mut_i)
+        // Find block body starting at this unless.
+        let mut_primary: u64 = SM_NONE
+        for bi in 0..ctx.syntax.bodies.len() {
+            if ctx.syntax.bodies[bi].opener.start == unless_s && ctx.syntax.bodies[bi].header.start == unless_s {
+                mut_primary = ctx.syntax.bodies[bi].primary
+                break
+            }
+        }
+        if mut_primary != SM_NONE {
+            let body = ctx.syntax.bodies[mut_primary]
+            let before_byte = if body.statements.len() > 0 { body.statements[0].span.start } else { body.closing.start }
+            let (cf, ct) = smx_cond_tokens_range(ctx, model, unless_e, before_byte)
+            if cf >= ct { mut_i += 1; continue }
+            let cond_src = sm_slice(ctx, model, cf, ct)
+            let res = smx_invert_range(ctx, model, cf, ct, inv[..])
+            if !res.ok { mut_i += 1; continue }
+            // Node end: closing of last branch.
+            let mut_cur = mut_primary
+            loop {
+                if ctx.syntax.bodies[mut_cur].next_branch is .Some(nb) { mut_cur = nb } else { break }
+            }
+            let node_end = ctx.syntax.bodies[mut_cur].closing.end
+            let prefer = "if ${res.prefer}"
+            let current = "unless ${cond_src}"
+            let message = "Prefer `${prefer}` over `${current}`."
+            let mut_edits: Vec<SmEdit> = []
+            mut_edits = smx_add_edits(move mut_edits, res.edits[..])
+            mut_edits.push(SmEdit { start: unless_s, end: unless_e, replacement: "if" })
+            out.push(sm_combined_diag(code, message, unless_s, node_end, ctx.source, mut_edits, false))
+            mut_i += 1
+            continue
+        }
+        // Modifier unless: find parent statement.
+        let mut_stmt: Option<fuz.mainspring.StatementSite> = .None
+        for body in ctx.syntax.bodies {
+            for st in body.statements {
+                if st.span.start <= unless_s && st.span.end > unless_s && st.expression.end <= unless_s {
+                    if mut_stmt is .None { mut_stmt = .Some(st) }
+                }
+            }
+        }
+        let .Some(st) = mut_stmt else { mut_i += 1; continue }
+        if sm_end(ctx, model, mut_i) > st.span.end { mut_i += 1; continue }
+        let cond_from = mut_i + 1
+        let limit_pos = ctx.syntax.significant_at_or_after(st.span.end)
+        let mut_cond_to = limit_pos
+        let depth: u64 = 0
+        let mut_k = cond_from
+        while mut_k < limit_pos {
+            let kt = sm_text(ctx, model, mut_k)
+            if kt == "(" || kt == "[" || kt == "{" { depth += 1 }
+            else if (kt == ")" || kt == "]" || kt == "}") && depth > 0 { depth -= 1 }
+            else if depth == 0 && (kt == "if" || kt == "unless" || kt == "while" || kt == "until" || kt == "rescue") {
+                if sm_kind(ctx, model, mut_k) is .Keyword {
+                    mut_cond_to = mut_k
+                    break
+                }
+            }
+            mut_k += 1
+        }
+        if cond_from >= mut_cond_to { mut_i += 1; continue }
+        let cond_src = sm_slice(ctx, model, cond_from, mut_cond_to)
+        let res = smx_invert_range(ctx, model, cond_from, mut_cond_to, inv[..])
+        if !res.ok { mut_i += 1; continue }
+        let node_s = st.expression.start
+        let node_e = sm_end(ctx, model, mut_cond_to - 1)
+        let prefer = "if ${res.prefer}"
+        let current = "unless ${cond_src}"
+        let message = "Prefer `${prefer}` over `${current}`."
+        let mut_edits: Vec<SmEdit> = []
+        mut_edits = smx_add_edits(move mut_edits, res.edits[..])
+        mut_edits.push(SmEdit { start: unless_s, end: unless_e, replacement: "if" })
+        out.push(sm_combined_diag(code, message, node_s, node_e, ctx.source, mut_edits, false))
+        mut_i += 1
+    }
+}

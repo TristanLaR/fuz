@@ -1,85 +1,29 @@
 namespace fuz
 
-// ---------- shared expression scanners ----------
-
-priv fn alignment_binary_cross_text(text: str) -> bool {
-    match text {
-        "&&" | "||" | "and" | "or" | "+" | "-" | "*" | "/" | "%" | "**"
-        | "==" | "!=" | "===" | "=~" | "!~" | "<" | ">" | "<=" | ">=" | "<=>"
-        | "<<" | ">>" | "&" | "|" | "^" | ".." | "..." => true,
-        _ => false,
-    }
-}
-
-priv fn alignment_op_precedence(text: str) -> u64 {
-    match text {
-        "and" | "or" => 1,
-        "||" => 2,
-        "&&" => 3,
-        ".." | "..." => 4,
-        "==" | "!=" | "===" | "=~" | "!~" | "<" | ">" | "<=" | ">=" | "<=>" => 5,
-        "|" => 6,
-        "^" => 7,
-        "&" => 8,
-        "<<" | ">>" => 9,
-        "+" | "-" => 10,
-        "*" | "/" | "%" => 11,
-        "**" => 12,
-        _ => 0,
-    }
-}
-
-// Whether a `*`, `**` or `&` is an argument prefix. Binary operators are
-// recorded with their operands.
-priv fn alignment_is_splat(ctx: RuleContext, model: alignment_Model, si: u64) -> bool {
-    let text = alignment_text(ctx, model, si)
-    if text != "*" && text != "**" && text != "&" { return false }
-    for site in ctx.syntax.operators {
-        if site.operator.start == model.sig[si].start { return false }
-    }
-    true
-}
-
-// Whether an unparenthesized call's arguments contain an offset. Its commas
-// separate arguments rather than the elements of an implicit array.
-priv fn alignment_command_contains(ctx: RuleContext, from: u64, at: u64) -> bool {
-    for call in ctx.syntax.calls {
-        if call.parenthesized || call.arguments.is_empty() || call.kind is .Index { continue }
-        if from <= call.span.start && call.arguments[0].start <= at && at < call.span.end { return true }
-    }
-    false
-}
-
 // The innermost assignment whose value contains an expression, as operator
 // and value tokens. Conditionals, loops, arrays, begin blocks and block
 // bodies between them make the expression independent of the assignment.
-priv fn alignment_find_assignment_back(ctx: RuleContext, model: alignment_Model,
+priv fn alignment_enclosing_assignment(ctx: RuleContext, model: alignment_Model,
                                         container: u64, from_sig: u64) -> Option<(u64, u64)> {
     let at = model.sig[from_sig].start
-    let found: Option<fuz.mainspring.AssignmentSite> = .None
-    for site in ctx.syntax.assignments {
-        if at < site.value.start || at >= site.value.end { continue }
-        if found is .Some(inner) && inner.value.start >= site.value.start { continue }
-        found = .Some(site)
-    }
-    let .Some(site) = found else { return .None }
+    let span = fuz.mainspring.Span { start: at, end: model.sig[from_sig].end }
+    let index = for context in ctx.syntax.contexts(span) {
+        if context is .Ternary { return .None }
+        if context is .Assignment(id) && ctx.syntax.assignments[id].value.contains(span) { break id }
+    } else { return .None }
+    let site = ctx.syntax.assignments[index]
     let op = alignment_sig_at(model, site.operator.start)
     let rhs = alignment_sig_at(model, site.value.start)
     let b = container
     while b != 0 && model.blocks[b].open_sig >= rhs {
         match model.blocks[b].kind {
             .Paren | .HashBrace | .Case => {},
-            .Bracket => { if alignment_bracket_is_array(ctx, model, b) { return .None } },
+            .Bracket => { if model.blocks[b].contents is .Collection { return .None } },
             _ => { return .None },
         }
         b = model.blocks[b].parent
     }
-    for ternary in ctx.syntax.ternaries {
-        if site.value.start <= ternary.span.start && ternary.span.start <= at && at < ternary.span.end { return .None }
-    }
-    let end = alignment_sig_at(model, site.value.end)
-    if alignment_split_items(ctx, model, b, rhs, end).len() > 1
-        && !alignment_command_contains(ctx, site.value.start, at) { return .None }
+    if site.value_count() > 1 { return .None }
     .Some((op, rhs))
 }
 
@@ -112,67 +56,35 @@ priv struct alignment_KwCtx {
 // The innermost keyword whose condition, collection or first return value
 // contains an expression. Block bodies inside a condition remain part of it.
 priv fn alignment_find_kw_context(ctx: RuleContext, model: alignment_Model,
-                                   container: u64, expr_start_sig: u64,
-                                   expr_end_sig: u64) -> Option<alignment_KwCtx> {
-    let start = model.sig[expr_start_sig].start
-    let end = model.sig[expr_end_sig - 1].end
-    let keyword: Option<fuz.mainspring.Span> = .None
-    let inner = fuz.mainspring.Span { start: 0, end: 0 }
-    let special = true
-    for condition in ctx.syntax.conditions {
-        let span = condition.predicate
-        if span.start > start || end > span.end || (keyword.is_some() && span.start < inner.start) { continue }
-        let word = ctx.text(condition.keyword)
-        if word == "?" { continue }
-        let loops = word == "while" || word == "until"
-        // `begin ... end while x` is a different node from `work while x`.
-        if loops && condition.modified is .Some(body) {
-            let first = alignment_sig_at(model, body.start)
-            let block = alignment_block_opening_at(model, first)
-            if block != alignment_none() && model.blocks[block].kind is .Begin && model.blocks[block].close_sig < model.sig.len()
-                && model.sig[model.blocks[block].close_sig].end == body.end { continue }
+                                   expr_start_sig: u64, expr_end_sig: u64) -> Option<alignment_KwCtx> {
+    let expr = fuz.mainspring.Span { start: model.sig[expr_start_sig].start, end: model.sig[expr_end_sig - 1].end }
+    for context in ctx.syntax.contexts(expr) {
+        let (keyword, operand, special) = match context {
+            .Condition(id) => {
+                let condition = ctx.syntax.conditions[id]
+                let word = ctx.text(condition.keyword)
+                if word == "?" { continue }
+                let loops = word == "while" || word == "until"
+                // A postfix loop on a begin block is a post-test loop.
+                if loops && condition.modified is .Some(body) && ctx.syntax.body_opened_at(body.start) is .Some(b)
+                    && ctx.text(ctx.syntax.bodies[b].opener) == "begin" && ctx.syntax.body_end(b).end == body.end { continue }
+                (condition.keyword, condition.predicate, loops || !condition.modifier)
+            },
+            .Return(id) => {
+                let site = ctx.syntax.returns[id]
+                if site.arguments.is_empty() || !site.arguments[0].contains(expr) { continue }
+                (site.keyword, site.arguments[0], true)
+            },
+            .ForCollection(id) => {
+                let body = ctx.syntax.bodies[id]
+                (body.opener, body.for_collection ?? continue, true)
+            },
+            _ => continue,
         }
-        keyword = .Some(condition.keyword)
-        inner = span
-        special = loops || !condition.modifier
+        return .Some(alignment_KwCtx { kw_sig: alignment_sig_at(model, keyword.start),
+            cond_start_sig: alignment_sig_at(model, operand.start), special })
     }
-    for site in ctx.syntax.returns {
-        if site.arguments.is_empty() { continue }
-        let span = site.arguments[0]
-        if span.start > start || end > span.end || (keyword.is_some() && span.start < inner.start) { continue }
-        keyword = .Some(site.keyword)
-        inner = span
-        special = true
-    }
-    let b = container
-    while b != 0 {
-        if model.blocks[b].kind is .For && model.blocks[b].segments.len() > 0 && model.blocks[b].segments[0].body_start > 0 {
-            let open = model.blocks[b].open_sig
-            let term = model.blocks[b].segments[0].body_start - 1
-            let in_sig = alignment_find_token_in(ctx, model, open + 1, term, "in")
-            if in_sig != alignment_none() {
-                let collection = alignment_next_code(model, in_sig + 1)
-                if collection <= expr_start_sig && expr_end_sig <= term
-                    && (keyword.is_none() || inner.start < model.sig[collection].start) {
-                    return .Some(alignment_KwCtx { kw_sig: open, cond_start_sig: collection, special: true })
-                }
-            }
-        }
-        b = model.blocks[b].parent
-    }
-    let .Some(word) = keyword else { return .None }
-    .Some(alignment_KwCtx { kw_sig: alignment_sig_at(model, word.start),
-        cond_start_sig: alignment_sig_at(model, inner.start), special })
-}
-
-priv fn alignment_find_token_in(ctx: RuleContext, model: alignment_Model,
-                                 lo: u64, hi: u64, text: str) -> u64 {
-    let i = lo
-    while i < hi && i < model.sig.len() {
-        if alignment_is(ctx, model, i, text) { return i }
-        i += 1
-    }
-    alignment_none()
+    .None
 }
 
 priv fn alignment_kw_message_tail(ctx: RuleContext, model: alignment_Model, kw_sig: u64) -> str {
@@ -195,37 +107,23 @@ priv fn alignment_body_start(model: alignment_Model, container: u64) -> u64 {
     0
 }
 
-// Command-call argument context (for aligned operation indentation). An index
-// takes arguments too. A block or definition starts a separate expression, and
-// safe navigation, super and yield are distinct from a method send.
-priv fn alignment_in_command_args(ctx: RuleContext, model: alignment_Model,
-                                   from: u64, at: u64, end: u64) -> bool {
-    for call in ctx.syntax.calls {
-        if call.span.start < from || call.span.start > at || call.span.end <= at
-            || call.parenthesized || call.kind is .SafeSend { continue }
-        if call.receiver.is_none() {
-            let selector = alignment_sig_at(model, call.selector.start)
-            if alignment_is(ctx, model, selector, "super") || alignment_is(ctx, model, selector, "yield") { continue }
-        }
-        for arg in call.arguments {
-            if arg.start <= at && end <= arg.end { return true }
-        }
-    }
-    false
-}
-
-// ---------- MultilineOperationIndentation ----------
-
-// Binary sends take their right operand as an argument.
+// Binary sends and indexes take arguments too. An enclosing command
+// outside the current definition or block cannot own this operation.
 priv fn alignment_operation_argument(ctx: RuleContext, model: alignment_Model,
                                       container: u64, lhs: u64, rhs_end: u64) -> bool {
     let from = alignment_body_start(model, container)
-    let start = model.sig[lhs].start
-    let end = model.sig[rhs_end].end
-    if alignment_in_command_args(ctx, model, from, start, end) { return true }
-    for site in ctx.syntax.operators {
-        if site.argument is .Some(argument) && site.operator.start >= from
-            && argument.start <= start && end <= argument.end { return true }
+    let span = fuz.mainspring.Span { start: model.sig[lhs].start, end: model.sig[rhs_end].end }
+    for context in ctx.syntax.contexts(span) {
+        if context is .Operator(id) {
+            let site = ctx.syntax.operators[id]
+            if site.operator.start >= from && site.argument is .Some(arg) && arg.contains(span) { return true }
+        }
+        if context is .Call(id) {
+            let call = ctx.syntax.calls[id]
+            if call.span.start < from || call.parenthesized || call.kind is .SafeSend { continue }
+            if call.receiver.is_none() && ctx.text(call.selector) is "super" | "yield" { continue }
+            for arg in call.arguments { if arg.contains(span) { return true } }
+        }
     }
     false
 }
@@ -261,11 +159,11 @@ priv fn check_alignment_multiline_operation(ctx: RuleContext, model: alignment_M
         let lhs_start = alignment_sig_at(model, site.span.start)
         let rhs_start = alignment_sig_at(model, site.right.start)
         let rhs_end = alignment_prev_code(model, alignment_sig_at(model, site.right.end))
-        let kw = alignment_find_kw_context(ctx, model, container, lhs_start, rhs_end + 1)
+        let kw = alignment_find_kw_context(ctx, model, lhs_start, rhs_end + 1)
         let assign = if text == "and" || text == "or" {
             Option<(u64, u64)>.None
         } else {
-            alignment_find_assignment_back(ctx, model, container, lhs_start)
+            alignment_enclosing_assignment(ctx, model, container, lhs_start)
         }
         let assignment_exists = assign.is_some()
         let assignment_begins_line = if assign is .Some(a) {
@@ -320,26 +218,13 @@ priv fn check_alignment_multiline_operation(ctx: RuleContext, model: alignment_M
 priv fn alignment_find_enclosing_pair(ctx: RuleContext, model: alignment_Model,
                                        target_sig: u64) -> Option<(alignment_Pair, u64)> {
     let b = alignment_block_containing(model, target_sig)
-    if b == 0 || !(model.blocks[b].kind is .HashBrace | .Paren) {
-        // Pairs of a command call have no delimiter of their own.
-        let at = model.sig[target_sig].start
-        let from = model.sig[model.blocks[b].open_sig].start
-        for key in ctx.syntax.keys {
-            let .Some(value) = key.expression else { continue }
-            if key.span.start < from || at < value.start || at >= value.end { continue }
-            let start = alignment_sig_at(model, key.span.start)
-            let p = alignment_empty_pair(start, alignment_sig_at(model, value.end))
-            p.val_start = alignment_sig_at(model, value.start)
-            return .Some((p, b))
-        }
-        return .None
-    }
-    let block = model.blocks[b]
-    for item in alignment_split_items(ctx, model, b, block.open_sig + 1, block.close_sig) {
-        if item.start_sig > target_sig || target_sig >= item.end_sig { continue }
-        if alignment_parse_pair(ctx, model, b, item) is .Some(p) {
-            if !p.kwsplat && p.val_start <= target_sig { return .Some((p, b)) }
-        }
+    let at = model.sig[target_sig].start
+    let from = if b == 0 { 0 } else { model.sig[model.blocks[b].open_sig].start }
+    for context in ctx.syntax.contexts(fuz.mainspring.Span { start: at, end: at + 1 }) {
+        let .PairValue(id) = context else { continue }
+        let key = ctx.syntax.keys[id]
+        if key.span.start < from { continue }
+        if alignment_key_pair(ctx, model, key) is .Some(pair) { return .Some((pair, b)) }
     }
     .None
 }
@@ -350,16 +235,11 @@ priv fn alignment_pair_in_broken_chain(ctx: RuleContext, model: alignment_Model,
                                        pair: alignment_Pair, block: u64) -> bool {
     let braced = block != 0 && model.blocks[block].kind is .HashBrace
     let at = model.sig[if braced { model.blocks[block].open_sig } else { pair.start_sig }].start
-    for call in ctx.syntax.calls {
-        let .Some(receiver) = call.receiver else { continue }
-        if !(call.kind is .Send | .SafeSend) || call.span.start > at || at >= call.span.end { continue }
-        for arg in call.arguments {
-            if arg.start == at {
-                return alignment_line_of(model.starts, receiver.start) != alignment_line_of(model.starts, call.selector.start)
-            }
-        }
-    }
-    false
+    let .Some(.Argument(id, _)) = model.owners.get_cloned(at) else { return false }
+    let call = ctx.syntax.calls[id]
+    let receiver = call.receiver ?? return false
+    (call.kind is .Send | .SafeSend) &&
+        fuz.mainspring.line_number(model.starts, receiver.start) != fuz.mainspring.line_number(model.starts, call.selector.start)
 }
 
 // Keep the chain compact. The call index gives access to the original
@@ -432,16 +312,16 @@ priv fn alignment_first_dotted(chain: [alignment_Link]) -> u64 {
 }
 
 priv fn alignment_last_line(model: alignment_Model, span: fuz.mainspring.Span) -> u64 {
-    alignment_line_of(model.starts, span.end - 1)
+    fuz.mainspring.line_number(model.starts, span.end - 1)
 }
 
 priv fn alignment_dot_line(model: alignment_Model, call: alignment_Link) -> u64 {
     let .Some(op) = call.operator else { return 0 }
-    alignment_line_of(model.starts, op.start)
+    fuz.mainspring.line_number(model.starts, op.start)
 }
 
 priv fn alignment_multiline_span(model: alignment_Model, span: fuz.mainspring.Span) -> bool {
-    alignment_line_of(model.starts, span.start) != alignment_last_line(model, span)
+    fuz.mainspring.line_number(model.starts, span.start) != alignment_last_line(model, span)
 }
 
 // Whether a whole range is one parenthesized expression.
@@ -462,7 +342,7 @@ priv fn alignment_is_array(ctx: RuleContext, model: alignment_Model, span: fuz.m
 
 // The outermost of the leftmost blocks in the arguments of a call or its
 // receiver, with the start of the expression that owns the block.
-priv fn alignment_first_nested_block(ctx: RuleContext, model: alignment_Model, chain: [alignment_Link])
+priv fn alignment_first_nested_block(ctx: RuleContext, chain: [alignment_Link])
     -> Option<(u64, fuz.mainspring.Span)> {
     for k in 1..chain.len() {
         let site = ctx.syntax.calls[chain[k].call]
@@ -481,18 +361,16 @@ priv fn alignment_first_nested_block(ctx: RuleContext, model: alignment_Model, c
         if found is .Some(best) && (best.0 < site.span.start || (best.0 == site.span.start && best.1.end >= block.end)) { continue }
         found = .Some((site.span.start, block))
     }
-    let i = alignment_sig_at(model, node.start)
-    let limit = alignment_sig_at(model, node.end)
-    while i < limit {
-        let start = model.sig[i].start
-        if found is .Some(best) && best.0 <= start { break }
-        if alignment_is(ctx, model, i, "->") {
-            let body = alignment_lambda_body(model, alignment_block_containing(model, i), i, limit)
-            if body == alignment_none() { break }
-            return .Some((start, fuz.mainspring.Span { start: model.sig[model.blocks[body].open_sig].start,
-                end: model.sig[model.blocks[body].close_sig].end }))
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if !body.lambda { continue }
+        let start = ctx.syntax.scopes[body.scope].span.start
+        if start < node.start || start >= node.end { continue }
+        if found is .Some(best) && best.0 <= start { continue }
+        let end = ctx.syntax.body_end(i).end
+        if end <= node.end {
+            found = .Some((start, fuz.mainspring.Span { start: body.opener.start, end }))
         }
-        i += 1
     }
     found
 }
@@ -515,7 +393,7 @@ priv fn alignment_semantic_base(ctx: RuleContext, model: alignment_Model, chain:
             if alignment_dot_line(model, chain[1]) > alignment_last_line(model, inner) { return .Some(chain[1]) }
         }
     }
-    if ctx.syntax.calls[node.call].block.is_none() && alignment_first_nested_block(ctx, model, chain) is .Some(nested) {
+    if ctx.syntax.calls[node.call].block.is_none() && alignment_first_nested_block(ctx, chain) is .Some(nested) {
         let (start, block) = nested
         if alignment_multiline_span(model, block) {
             // A chain after a multiline block is its own base.
@@ -524,12 +402,11 @@ priv fn alignment_semantic_base(ctx: RuleContext, model: alignment_Model, chain:
                 if ctx.syntax.calls[receiver.call].block.is_some() { return .Some(chain[0]) }
                 if receiver.dispatched { return .Some(receiver) }
             }
-            for k in 0..ctx.syntax.calls.len() {
+            let span = fuz.mainspring.Span { start, end: block.end }
+            for context in ctx.syntax.contexts(span) {
+                let .Call(k) = context else { continue }
                 let site = ctx.syntax.calls[k]
-                if site.receiver is .Some(r) && r.start == start && r.end == block.end { return .Some(alignment_link(ctx, model, k)) }
-                for arg in site.arguments {
-                    if arg.start == start && arg.end == block.end { return .Some(alignment_link(ctx, model, k)) }
-                }
+                if site.receiver == .Some(span) || site.arguments.contains(span) { return .Some(alignment_link(ctx, model, k)) }
             }
             return .None
         }
@@ -540,7 +417,7 @@ priv fn alignment_semantic_base(ctx: RuleContext, model: alignment_Model, chain:
         if alignment_is_array(ctx, model, base) { return .Some(first) }
         if alignment_is_grouped(model, base) { return .None }
     }
-    if line != alignment_line_of(model.starts, node.start) { return .None }
+    if line != fuz.mainspring.line_number(model.starts, node.start) { return .None }
     .Some(first)
 }
 
@@ -556,12 +433,15 @@ priv fn alignment_dot_directly_above(ctx: RuleContext, model: alignment_Model, c
         if site.selector.start < floor { break }
         let .Some(op) = site.operator else { continue }
         let end = site.expression().end
-        if op.start < start && dot.end <= end && alignment_line_of(model.starts, op.start) + 1 == dot.line
+        if op.start < start && dot.end <= end && fuz.mainspring.line_number(model.starts, op.start) + 1 == dot.line
             && alignment_col(ctx.source, model.starts, op.start) == dot.col { return true }
     }
     // A setter such as `a.b = value` has its receiver's dot before the name.
-    for site in ctx.syntax.assignments {
-        if site.value.start > start || dot.end > site.value.end || site.target.start < floor { continue }
+    let range = fuz.mainspring.Span { start, end: dot.end }
+    for context in ctx.syntax.contexts(range) {
+        let .Assignment(id) = context else { continue }
+        let site = ctx.syntax.assignments[id]
+        if !site.value.contains(range) || site.target.start < floor { continue }
         let name = alignment_prev_code(model, alignment_sig_at(model, site.operator.start))
         if name == alignment_none() || !(ctx.text(site.operator) == "=") { continue }
         let setter = alignment_prev_code(model, name)
@@ -574,21 +454,19 @@ priv fn alignment_dot_directly_above(ctx: RuleContext, model: alignment_Model, c
 
 // The innermost binary operand or first index argument containing a receiver.
 priv fn alignment_operator_argument(ctx: RuleContext, receiver: fuz.mainspring.Span) -> Option<fuz.mainspring.Span> {
-    let found: Option<fuz.mainspring.Span> = .None
-    for site in ctx.syntax.operators {
-        let .Some(argument) = site.argument else { continue }
-        if argument.start > receiver.start || receiver.end > argument.end { continue }
-        if found is .Some(inner) && inner.end - inner.start <= argument.end - argument.start { continue }
-        found = .Some(argument)
+    for context in ctx.syntax.contexts(receiver) {
+        let argument = match context {
+            .Operator(id) => ctx.syntax.operators[id].argument ?? continue,
+            .Call(id) => {
+                let call = ctx.syntax.calls[id]
+                if !(call.kind is .Index) || call.arguments.is_empty() { continue }
+                call.arguments[0]
+            },
+            _ => continue,
+        }
+        if argument.contains(receiver) { return .Some(argument) }
     }
-    for call in ctx.syntax.calls {
-        if !(call.kind is .Index) || call.arguments.is_empty() { continue }
-        let argument = call.arguments[0]
-        if argument.start > receiver.start || receiver.end > argument.end { continue }
-        if found is .Some(inner) && inner.end - inner.start <= argument.end - argument.start { continue }
-        found = .Some(argument)
-    }
-    found
+    .None
 }
 
 priv struct alignment_Base {
@@ -599,7 +477,7 @@ priv struct alignment_Base {
 
 // The first source line of a range identifies it in a message.
 priv fn alignment_range_base(ctx: RuleContext, model: alignment_Model, start: u64, end: u64) -> alignment_Base {
-    let line = alignment_line_of(model.starts, start)
+    let line = fuz.mainspring.line_number(model.starts, start)
     let stop = std.num.min(end, alignment_line_end_in(ctx.source, model.starts, line))
     alignment_Base { col: alignment_col(ctx.source, model.starts, start), line, text: ctx.source[start..stop].clone() }
 }
@@ -621,22 +499,19 @@ priv fn alignment_pair_base(ctx: RuleContext, model: alignment_Model, chain: [al
         && chain[k - 1].operator.is_some() {
         return alignment_selector_base(ctx, model, chain[k - 1])
     }
-    if alignment_dot_line(model, chain[k]) != alignment_line_of(model.starts, first.start) { return .None }
+    if alignment_dot_line(model, chain[k]) != fuz.mainspring.line_number(model.starts, first.start) { return .None }
     alignment_selector_base(ctx, model, chain[k])
 }
 
 // Width of the splat applied directly to a call. A longer chain is the
 // operand of its last call, and a multiplication sign is not a splat.
 priv fn alignment_splat_width(ctx: RuleContext, model: alignment_Model, link: alignment_Link, chain_start: u64) -> u64 {
-    let before = alignment_prev_code(model, chain_start)
-    if before == alignment_none() { return 0 }
-    let text = alignment_text(ctx, model, before)
-    if text == "&" || !alignment_is_splat(ctx, model, before) { return 0 }
+    let before = alignment_splat_prefix(ctx, model, chain_start) ?? return 0
     let end = ctx.syntax.calls[link.call].expression().end
     let after = alignment_next_code(model, alignment_sig_at(model, end))
     if after < model.sig.len() && (alignment_is(ctx, model, after, ".") || alignment_is(ctx, model, after, "&.")
         || (alignment_is(ctx, model, after, "[") && model.sig[after].start == end)) { return 0 }
-    text.len()
+    model.sig[before].end - model.sig[before].start
 }
 
 // In "runner\n  .send build(x)\n  .finish", the argument of .send is
@@ -645,31 +520,18 @@ priv fn alignment_splat_width(ctx: RuleContext, model: alignment_Model, link: al
 priv fn alignment_command_lhs(ctx: RuleContext, model: alignment_Model, node: alignment_Link,
                               chain_start: u64) -> u64 {
     let line = model.sig[chain_start].line
-    let before = alignment_prev_code(model, chain_start)
-    if before == alignment_none() || (!(model.sig[before].kind is .Identifier) && !alignment_is(ctx, model, before, ",")) {
-        return line
-    }
     let child = ctx.syntax.calls[node.call]
     if child.block.is_some() || child.assignment.is_some() { return line }
-    let .Some(statement) = ctx.syntax.statement_containing(child.span) else { return line }
     let span = child.span
-    let k = ctx.syntax.selector_at_or_after(span.start)
-    while k > 0 {
-        k -= 1
-        let parent = ctx.syntax.calls[k]
-        if parent.selector.start < statement.start { break }
-        if parent.span.end < span.end || parent.selector.start >= span.start { continue }
+    while model.owners.get_cloned(span.start) is .Some(.Argument(id, index)) {
+        let parent = ctx.syntax.calls[id]
         if parent.operator.is_none() || parent.parenthesized || parent.assignment.is_some() { break }
-        for arg in parent.arguments {
-            if arg.start != span.start || arg.end < span.end { continue }
-            // A longer argument must itself be a send. An operator or a
-            // block around this chain ends the direct parent relationship.
-            if arg.end != span.end && ctx.syntax.call_for(arg).is_none() { return line }
-            span = parent.span
-            line = alignment_line_of(model.starts, span.start)
-            if parent.block.is_some() { return line }
-            break
-        }
+        let arg = parent.arguments[index]
+        // An operator or block wrapping the chain ends direct call ownership.
+        if arg.end < span.end || (arg.end != span.end && ctx.syntax.call_for(arg).is_none()) { break }
+        span = parent.span
+        line = fuz.mainspring.line_number(model.starts, span.start)
+        if parent.block.is_some() { break }
     }
     line
 }
@@ -713,15 +575,15 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
             if parent != 0 && model.blocks[parent].kind is .Paren {
                 let call = alignment_prev_code(model, model.blocks[parent].open_sig)
                 if call != alignment_none() {
-                    outer_assignment = alignment_find_assignment_back(ctx, model, model.blocks[parent].parent, call).is_some()
+                    outer_assignment = alignment_enclosing_assignment(ctx, model, model.blocks[parent].parent, call).is_some()
                 }
             }
         }
         let rhs_col = model.sig[rhs_start_sig].col
         let rhs_source = ctx.source[rhs_start_byte..rhs_end_byte].clone()
         // Contexts.
-        let kw = alignment_find_kw_context(ctx, model, container, chain_start, selector + 1)
-        let assign = alignment_find_assignment_back(ctx, model, container, chain_start)
+        let kw = alignment_find_kw_context(ctx, model, chain_start, selector + 1)
+        let assign = alignment_enclosing_assignment(ctx, model, container, chain_start)
         let assignment_exists = assign.is_some() || outer_assignment
 
         // Determine whether base exists for this style.
@@ -732,7 +594,7 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
                 // The first dot's column is always accepted on the receiver's line.
                 let k = alignment_first_dotted(chain)
                 if leading_dot && !hash && (k > 1 || (k == 1 && ctx.syntax.calls[chain[1].call].block.is_some()))
-                    && chain[k].operator is .Some(op) && alignment_line_of(model.starts, op.start) == chain_tok.line
+                    && chain[k].operator is .Some(op) && fuz.mainspring.line_number(model.starts, op.start) == chain_tok.line
                     && alignment_col(ctx.source, model.starts, op.start) == rhs_col { continue }
                 base = alignment_pair_base(ctx, model, chain, leading_dot, hash)
                 if base.is_none() { base = .Some(alignment_range_base(ctx, model, receiver.start, ctx.source.len())) }
@@ -803,7 +665,7 @@ priv fn check_alignment_multiline_method_call(ctx: RuleContext, model: alignment
         // For an ordinary call the selector range is the first anchor.
         let edit_start = rhs_start_byte
         let edit_end = rhs_end_byte
-        if ctx.syntax.calls[node.call].block is .Some(block) && alignment_line_of(model.starts, block.start) == model.sig[selector].line {
+        if ctx.syntax.calls[node.call].block is .Some(block) && fuz.mainspring.line_number(model.starts, block.start) == model.sig[selector].line {
             edit_start = alignment_line_start(model.starts, model.sig[rhs_start_sig].line)
             edit_end = block.end
         }

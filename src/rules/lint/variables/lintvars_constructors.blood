@@ -1,0 +1,292 @@
+namespace fuz
+
+priv fn check_lintvars_erb_new_arguments(
+    ctx: RuleContext, scan: LintvarsScan, mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_ERB_NEW_ARGUMENTS
+    if !ctx.enabled(code) { return }
+    let ver = lintvars_target_version(ctx)
+    if ver.0 < 2 || (ver.0 == 2 && ver.1 < 6) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && tok.text == "ERB" && !lint_label_at(tokens, sig, p) {
+            // Receiver must be plain ERB or ::ERB.
+            let ok = !lint_member_before(tokens, sig, p)
+            if p > 0 && tokens[sig[p - 1]].text == "::" {
+                ok = !(p >= 2 && (tokens[sig[p - 2]].kind is .Identifier
+                    || tokens[sig[p - 2]].text == ")"))
+            }
+            if ok && p + 2 < sig.len() && tokens[sig[p + 1]].text == "."
+                && tokens[sig[p + 2]].text == "new" {
+                let new_pos = p + 2
+                let parsed = lintvars_call_args(ctx, scan, new_pos)
+                let args = parsed.0
+                if !args.is_empty() {
+                    let correct = args.len() == 1
+                        || (args.len() == 2 && args[1].hash)
+                    if !correct {
+                        let i: u64 = 1
+                        let last_index = std.num.min(args.len() - 1, 3)
+                        while i <= last_index {
+                            if !args[i].hash {
+                                let arg_src = ctx.source[args[i].byte_start..args[i].byte_end].clone()
+                                let msg = lintvars_erb_message(i, arg_src)
+                                let (edit_start, edit_end, replacement) =
+                                    lintvars_erb_correction(ctx, tokens, scan, args)
+                                out.push(Diagnostic.edit(
+                                    code, msg, args[i].byte_start, args[i].byte_end,
+                                    edit_start, edit_end, replacement,
+                                ))
+                            }
+                            i += 1
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn lintvars_erb_message(positional_index: u64, arg_value: str) -> str {
+    if positional_index == 1 {
+        return "Passing safe_level with the 2nd argument of `ERB.new` is deprecated. Do not use it, and specify other arguments as keyword arguments."
+    }
+    if positional_index == 2 {
+        return "Passing trim_mode with the 3rd argument of `ERB.new` is deprecated. Use keyword argument like `ERB.new(str, trim_mode: $arg_value)` instead.".clone()
+    }
+    if positional_index == 3 {
+        return "Passing eoutvar with the 4th argument of `ERB.new` is deprecated. Use keyword argument like `ERB.new(str, eoutvar: $arg_value)` instead.".clone()
+    }
+    ""
+}
+
+priv fn lintvars_erb_pair_value(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], sig: [u64], a: u64, b: u64, key: str
+) -> Option<str> {
+    if a >= b { return .None }
+    let first = tokens[sig[a]]
+    if first.text != key { return .None }
+    if !lint_label_at(tokens, sig, a) { return .None }
+    if a + 2 >= b { return .None }
+    let start = tokens[sig[a + 2]].span.start
+    let end = tokens[sig[b - 1]].span.end
+    .Some(ctx.source[start..end].clone())
+}
+
+priv fn lintvars_erb_correction(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], scan: LintvarsScan, args: [LintvarsArg]
+) -> (u64, u64, str) {
+    let sig = scan.sig
+    let str_arg = ctx.source[args[0].byte_start..args[0].byte_end].clone()
+    let trim_mode: Option<str> = .None
+    let eoutvar: Option<str> = .None
+    let last = args.len() - 1
+    if args[last].hash {
+        let a = args[last].start
+        let b = args[last].end
+        if args[last].braced && a < b {
+            // Strip the surrounding braces for pair splitting.
+            a += 1
+            if b > a { b -= 1 }
+        }
+        let pairs = lintvars_raw_segments(tokens, scan, a, b)
+        for pair in pairs {
+            if lintvars_erb_pair_value(ctx, tokens, sig, pair.start, pair.end, "trim_mode") is .Some(v) {
+                trim_mode = .Some("trim_mode: $v".clone())
+            }
+            if lintvars_erb_pair_value(ctx, tokens, sig, pair.start, pair.end, "eoutvar") is .Some(v) {
+                eoutvar = .Some("eoutvar: $v".clone())
+            }
+        }
+    }
+    if args.len() > 2 && !args[2].hash {
+        let v = ctx.source[args[2].byte_start..args[2].byte_end].clone()
+        trim_mode = .Some("trim_mode: $v".clone())
+    }
+    if args.len() > 3 && !args[3].hash {
+        let v = ctx.source[args[3].byte_start..args[3].byte_end].clone()
+        eoutvar = .Some("eoutvar: $v".clone())
+    }
+    let good = str_arg
+    if trim_mode is .Some(tv) {
+        good.push(", ")
+        good.push(tv)
+    }
+    if eoutvar is .Some(ev) {
+        good.push(", ")
+        good.push(ev)
+    }
+    (args[0].byte_start, args[last].byte_end, good)
+}
+
+priv fn lintvars_pair_count(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, arg: LintvarsArg
+) -> u64 {
+    let a = arg.start
+    let b = arg.end
+    if arg.braced && a < b {
+        a += 1
+        if b > a { b -= 1 }
+    }
+    let pairs = lintvars_raw_segments(tokens, scan, a, b)
+    pairs.len()
+}
+
+priv fn lintvars_single_pair_is_capacity(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], scan: LintvarsScan, arg: LintvarsArg
+) -> bool {
+    let a = arg.start
+    let b = arg.end
+    let sig = scan.sig
+    if a >= b { return false }
+    let first = tokens[sig[a]]
+    if first.text == "**" { return false }
+    // Label form: capacity: ...
+    if lint_label_at(tokens, sig, a) {
+        if first.kind is .Identifier && first.text == "capacity" { return true }
+        if first.kind is .String && first.value == "capacity" { return true }
+        return false
+    }
+    // Symbol rocket form: :capacity => ...
+    if first.kind is .Symbol && first.value == "capacity" {
+        let q = a + 1
+        while q < b {
+            if tokens[sig[q]].text == "=>" { return true }
+            q += 1
+        }
+    }
+    false
+}
+
+priv fn check_lintvars_hash_new_keyword(
+    ctx: RuleContext, scan: LintvarsScan, mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_HASH_NEW_KEYWORD_DEFAULT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        if tok.kind is .Identifier && tok.text == "Hash" && !lint_label_at(tokens, sig, p) {
+            let ok = !lint_member_before(tokens, sig, p)
+            if p > 0 && tokens[sig[p - 1]].text == "::" {
+                ok = !(p >= 2 && (tokens[sig[p - 2]].kind is .Identifier
+                    || tokens[sig[p - 2]].text == ")"))
+            }
+            if ok && p + 2 < sig.len() && tokens[sig[p + 1]].text == "."
+                && tokens[sig[p + 2]].text == "new" {
+                let new_pos = p + 2
+                let parsed = lintvars_call_args(ctx, scan, new_pos)
+                let args = parsed.0
+                let parenthesized = parsed.1
+                if args.len() == 1 && args[0].hash && !args[0].braced {
+                    // Only a pure keyword-pair hash, not a bare kwsplat.
+                    let first = tokens[sig[args[0].start]]
+                    let has_pairs = first.text != "**"
+                    let pair_count = lintvars_pair_count(tokens, scan, args[0])
+                    if has_pairs && pair_count > 0 {
+                        let capacity_only = pair_count == 1
+                            && lintvars_single_pair_is_capacity(ctx, tokens, scan, args[0])
+                        if !capacity_only {
+                            let hash_end = args[0].byte_end
+                            if !parenthesized {
+                                for j in args[0].start..args[0].end {
+                                    if j > args[0].start && tokens[sig[j]].text == "do" {
+                                        hash_end = tokens[sig[j - 1]].span.end
+                                        break
+                                    }
+                                }
+                            }
+                            let hash_src = ctx.source[args[0].byte_start..hash_end].clone()
+                            let msg = "Use a hash literal instead of keyword arguments."
+                            if parenthesized {
+                                out.push(Diagnostic.fix(
+                                    code, msg, args[0].byte_start, hash_end,
+                                    "{$hash_src}",
+                                ))
+                            } else {
+                                let sel_end = tokens[sig[new_pos]].span.end
+                                out.push(Diagnostic.edit(
+                                    code, msg, args[0].byte_start, hash_end,
+                                    sel_end, hash_end, "({$hash_src})",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn check_lintvars_useless_default_value(ctx: RuleContext, scan: LintvarsScan, mut out: Vec<Diagnostic>) {
+    let code = LINTVARS_USELESS_DEFAULT_VALUE
+    if !ctx.enabled(code) { return }
+    let allowed = ctx.values(code, "AllowedReceivers")
+    for call in ctx.syntax.calls {
+        if call.block.is_none() || call.implicit_hash.is_some() || call.arguments.len() != 2 { continue }
+        let name = ctx.text(call.selector)
+        if name != "fetch" && name != "new" { continue }
+        let receiver = call.receiver ?? continue
+        let raw = ctx.text(receiver)
+        let target = if raw.starts_with("::") { raw[2..].clone() } else { raw.to_owned() }
+        if name == "new" && target != "Array" { continue }
+        if lintvars_list_contains(allowed, target) { continue }
+        let args = lintvars_arguments(ctx, scan, call)
+        if args.len() != 2 || args[0].hash { continue }
+        let default = args[1]
+        out.push(lintvars_unsafe_edit(
+            code, "Block supersedes default value argument.", default.byte_start, default.byte_end,
+            args[0].byte_end, default.byte_end, "",
+        ))
+    }
+}
+
+priv fn check_lintvars_disjunctive_constructor(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_DISJUNCTIVE_ASSIGNMENT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let di: u64 = 0
+    while di < defs.len() {
+        let d = defs[di]
+        if d.name == "initialize" && d.receiver_kind is .None {
+            let p = d.body_start
+            let end = d.body_end
+            let stop = false
+            while p < end && !stop {
+                // Skip statement separators.
+                while p < end && (tokens[sig[p]].kind is .Newline || tokens[sig[p]].text == ";") {
+                    p += 1
+                }
+                if p >= end { break }
+                let stmt_end = lintvars_stmt_end(tokens, scan, p, end)
+                let expr_end = lintvars_value_end(tokens, scan, p, false)
+                let first = tokens[sig[p]]
+                let is_ivar = lintvars_ivar_ident(first)
+                let is_or = p + 1 < end && tokens[sig[p + 1]].text == "||="
+                let clean_stmt = expr_end >= stmt_end
+                if is_ivar && is_or && clean_stmt {
+                    let op = tokens[sig[p + 1]]
+                    out.push(Diagnostic.unsafe_fix(
+                        code,
+                        "Unnecessary disjunctive assignment. Use plain assignment.",
+                        op.span.start, op.span.end, "=",
+                    ))
+                    p = stmt_end
+                } else {
+                    stop = true
+                }
+            }
+        }
+        di += 1
+    }
+}

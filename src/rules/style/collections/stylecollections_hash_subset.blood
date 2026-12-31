@@ -1,0 +1,214 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/HashExcept and Style/HashSlice
+// ---------------------------------------------------------------------------
+
+priv struct ScSubsetMatch {
+    start: u64
+    end: u64
+    key_source: str
+    method: str
+    negated: bool
+    call_method: str
+}
+
+priv fn sc_subset_key_source(ctx: RuleContext, m: ScModel, span: fuz.mainspring.Span) -> str {
+    let text = ctx.source[span.start..span.end].trim()
+    if text.starts_with("%") {
+        if text.len() < 4 || !text.is_char_boundary(3) || !text.is_char_boundary(text.len() - 1) { return text.clone() }
+        let out = ""
+        let symbols = text.starts_with("%i") || text.starts_with("%I")
+        let inside = text[3..text.len() - 1].clone()
+        for part in inside.split(" ") {
+            if part.is_empty() { continue }
+            if !out.is_empty() { out.push(", ") }
+            if symbols { out.push(":") }
+            if part.contains("#{") { out.push("\"$part\"") }
+            else if symbols { out.push(part) }
+            else { out.push("'"); out.push(part.replace("'", "\\'")); out.push("'") }
+        }
+        return out.clone()
+    }
+    if text.starts_with("[") && text.ends_with("]") {
+        let elems = sc_array_elements(ctx, m, span)
+        let out = ""
+        for i in 0..elems.len() {
+            if i > 0 { out.push(", ") }
+            out.push(elems[i].clone())
+        }
+        return out.clone()
+    }
+    if text.starts_with(":") || text.starts_with("\"") || text.starts_with("'")
+        || sc_is_int_text(text) || text == "nil" || text == "true" || text == "false" {
+        return text.clone()
+    }
+    "*$text".clone()
+}
+
+priv fn sc_subset_match(ctx: RuleContext, m: ScModel, call: fuz.mainspring.CallSite) -> Option<ScSubsetMatch> {
+    let name = sc_call_name(ctx, call)
+    if name != "reject" && name != "select" && name != "filter" { return .None }
+    if !call.arguments.is_empty() { return .None }
+    let .Some(block_span) = call.block else { return .None }
+    let .Some(b) = collection_block(ctx, block_span) else { return .None }
+    let parts = b.parts
+    if parts.len() != 2 { return .None }
+    let key_arg = ctx.source[parts[0].start..parts[0].end].trim()
+    let val_arg = ctx.source[parts[1].start..parts[1].end].trim()
+    if key_arg.contains("(") || val_arg.contains("(") { return .None }
+    let (bf, bt) = (b.body_from, b.body_to)
+    if bf >= bt { return .None }
+    let negated = false
+    if sc_tok_text(ctx, m, bf) == "!" { negated = true; bf += 1 }
+    if bf >= bt { return .None }
+    let body_start = sc_tok_start(ctx, m, bf)
+    let body_end = sc_tok_end(ctx, m, bt - 1)
+    // Method call form.
+    let method = ""
+    let lhs = ""
+    let rhs = ""
+    let is_method_call = false
+    let ci_opt = sc_find_call_span(ctx, fuz.mainspring.Span { start: body_start, end: body_end }, "")
+    let ci_found = ci_opt ?? SC_NONE
+    if ci_found != SC_NONE {
+        let inner = ctx.syntax.calls[ci_found]
+        let iname = sc_call_name(ctx, inner)
+        if (iname == "eql?" || iname == "include?" || iname == "exclude?" || iname == "in?") && inner.arguments.len() == 1 {
+            let .Some(irecv) = inner.receiver else { return .None }
+            method = iname.clone()
+            lhs = ctx.source[irecv.start..irecv.end].trim().clone()
+            rhs = ctx.argument(inner, 0).trim().clone()
+            is_method_call = true
+        }
+    }
+    if !is_method_call {
+        // Operator form: lhs == rhs / lhs != rhs
+        let depth: u64 = 0
+        let op = SC_NONE
+        let i = bf
+        while i < bt {
+            let t = sc_tok_text(ctx, m, i)
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+            else if depth == 0 && (t == "==" || t == "!=") {
+                if op != SC_NONE { return .None }
+                op = i
+            }
+            i += 1
+        }
+        if op == SC_NONE || op == bf || op + 1 >= bt { return .None }
+        method = sc_tok_text(ctx, m, op).to_owned()
+        lhs = ctx.source[sc_tok_start(ctx, m, bf)..sc_tok_end(ctx, m, op - 1)].trim().clone()
+        rhs = ctx.source[sc_tok_start(ctx, m, op + 1)..sc_tok_end(ctx, m, bt - 1)].trim().clone()
+    }
+    if method.is_empty() { return .None }
+    let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
+    if (method == "in?" || method == "exclude?") && !active_support { return .None }
+    if method != "==" && method != "!=" && method != "eql?" && method != "include?" && method != "in?" && method != "exclude?" {
+        return .None
+    }
+    // Determine key side.
+    let key_text = ""
+    if lhs == key_arg {
+        key_text = rhs.clone()
+    } else if rhs == key_arg {
+        key_text = lhs.clone()
+    } else { return .None }
+    if method == "include?" || method == "exclude?" {
+        // receiver (lhs) must be the non-key side, argument (rhs) must be key_arg.
+        if rhs != key_arg { return .None }
+        if lhs == val_arg { return .None }
+        if key_text.contains("..") { return .None }
+    } else if method == "in?" {
+        if lhs != key_arg { return .None }
+        if rhs == val_arg { return .None }
+        if key_text.contains("..") { return .None }
+    } else {
+        // == / != / eql?: key must be a static symbol or string literal.
+        if method != "eql?" && !(key_text.starts_with(":") || key_text.starts_with("\"") || key_text.starts_with("'")) { return .None }
+    }
+    // Find the key span for source generation.
+    let key_span = fuz.mainspring.Span { start: 0, end: 0 }
+    let found_key = false
+    if is_method_call {
+        let ci = sc_find_call_span(ctx, fuz.mainspring.Span { start: body_start, end: body_end }, "") ?? return .None
+        let inner = ctx.syntax.calls[ci]
+        if method == "include?" || method == "exclude?" {
+            if inner.receiver is .Some(irecv) {
+                key_span = irecv
+                found_key = true
+            }
+        } else if method == "in?" {
+            if inner.arguments.len() == 1 {
+                key_span = inner.arguments[0]
+                found_key = true
+            }
+        } else if method == "eql?" {
+            if inner.arguments.len() == 1 {
+                key_span = inner.arguments[0]
+                found_key = true
+            }
+        }
+    } else {
+        let depth: u64 = 0
+        let op = SC_NONE
+        let i = bf
+        while i < bt {
+            let t = sc_tok_text(ctx, m, i)
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+            else if depth == 0 && (t == "==" || t == "!=") { op = i; break }
+            i += 1
+        }
+        if op != SC_NONE {
+            if lhs == key_arg {
+                key_span = fuz.mainspring.Span { start: sc_tok_start(ctx, m, op + 1), end: sc_tok_end(ctx, m, bt - 1) }
+            } else {
+                key_span = fuz.mainspring.Span { start: sc_tok_start(ctx, m, bf), end: sc_tok_end(ctx, m, op - 1) }
+            }
+            found_key = true
+        }
+    }
+    if !found_key { return .None }
+    let key_source = if method == "eql?" { ctx.source[key_span.start..key_span.end].clone() } else { sc_subset_key_source(ctx, m, key_span) }
+    .Some(ScSubsetMatch { start: call.selector.start, end: block_span.end, key_source,
+                          method, negated, call_method: name })
+}
+
+priv fn sc_subset_is_except(sub: ScSubsetMatch) -> bool {
+    let included = if sub.negated { sub.method == "exclude?" }
+                   else { sub.method == "include?" || sub.method == "in?" }
+    let not_included = if !sub.negated { sub.method == "exclude?" }
+                       else { sub.method == "include?" || sub.method == "in?" }
+    if sub.call_method == "reject" {
+        sub.method == "==" || sub.method == "eql?" || included
+    } else {
+        sub.method == "!=" || not_included
+    }
+}
+
+priv fn sc_check_hash_subset(ctx: RuleContext, m: ScModel, code: str, prefer: str, want_except: bool,
+                             mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        let .Some(sub) = sc_subset_match(ctx, m, call) else { continue }
+        let is_except = sc_subset_is_except(sub)
+        if is_except != want_except { continue }
+        let preferred = "$prefer(${sub.key_source})"
+        let start = sub.start
+        let end = sub.end
+        let msg = "Use `$preferred` instead."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: preferred.clone(), safe: false })
+        out.push(d)
+    }
+}
+
+priv fn sc_check_hash_except(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    sc_check_hash_subset(ctx, m, "Style/HashExcept", "except", true, mut out)
+}
+
+priv fn sc_check_hash_slice(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    sc_check_hash_subset(ctx, m, "Style/HashSlice", "slice", false, mut out)
+}

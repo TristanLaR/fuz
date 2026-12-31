@@ -35,7 +35,9 @@ class FuzSafeFixesTest < Minitest::Test
     out, err, status = Open3.capture3(BINARY, "check", *flags, "--no-cache", "--format", "json",
                                       "--only", cop, "sample.rb", chdir: @dir)
     assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
-    JSON.parse(out).fetch("diagnostics")
+    report = JSON.parse(out)
+    assert report.fetch("complete"), out
+    report.fetch("diagnostics")
   end
 
   def execute(source)
@@ -519,6 +521,35 @@ class FuzSafeFixesTest < Minitest::Test
     assert_untouched("Layout/SpaceAfterNot", "x = true\np x.!\np false\n")
   end
 
+  def test_combined_corrections_keep_effects_return_values_and_comments
+    source = <<~'RUBY'
+      def sample(unused)
+        dropped = puts("café")  # preserve
+        return 42
+      end
+      p sample(nil)
+    RUBY
+    expected = <<~'RUBY'
+      def sample(_unused)
+        puts("café")  # preserve
+        42
+      end
+      p sample(nil)
+    RUBY
+    rules = [ASSIGNMENT, METHOD_ARGUMENT, "Style/RedundantReturn"]
+    # A correction normalizes the source buffer to LF, including across passes.
+    [rules, rules.reverse].each do |order|
+      assert_correction(order.join(","), source.gsub("\n", "\r\n"), expected, output: "café\n42\n")
+    end
+  end
+
+  def rubocop_autocorrect(cop)
+    out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
+                                     "--only", cop, "sample.rb", chdir: @dir)
+    assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
+    assert_equal 1, JSON.parse(out).dig("summary", "inspected_file_count")
+  end
+
   # Some of these edits can be made safe by grouping an expression. Others
   # must be withheld. Either way the program must still run, produce the same
   # output and reach a fixed point with both safe entry points.
@@ -529,10 +560,15 @@ class FuzSafeFixesTest < Minitest::Test
     check(cop, "--fix")
     fixed = File.read(@path)
     assert_equal original, execute(fixed), "#{cop} changed behavior:\n#{fixed}"
-    out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
-                                     "--only", cop, "sample.rb", chdir: @dir)
-    assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
-    assert_equal fixed, File.read(@path), "rubocop -a must reach the same fixed point"
+    check(cop, "--fix")
+    assert_equal fixed, File.read(@path), "A second check --fix changed the result"
+
+    # Exercise the compatibility entry point independently on the original input.
+    File.write(@path, source)
+    rubocop_autocorrect(cop)
+    assert_equal fixed, File.read(@path), "rubocop -a and check --fix disagreed"
+    rubocop_autocorrect(cop)
+    assert_equal fixed, File.read(@path), "A second rubocop -a changed the result"
   end
 
   {
@@ -605,7 +641,7 @@ class FuzSafeFixesTest < Minitest::Test
       p <<~A + <<~'B'
         first
       A
-        second
+      second
       B
     RUBY
     rescue_names: ["Naming/RescuedExceptionsVariableName", <<~'RUBY'],

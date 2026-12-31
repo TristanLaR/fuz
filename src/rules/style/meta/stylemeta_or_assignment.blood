@@ -1,0 +1,144 @@
+namespace fuz
+
+// --- OrAssignment ----------------------------------------------------------
+
+priv fn smm_var_kind(text: str) -> str {
+    if text.is_empty() { return "" }
+    if text.starts_with("@@") && text.len() > 2 { return "cvar" }
+    if text.starts_with("@") && text.len() > 1 { return "ivar" }
+    if text.starts_with("$") && text.len() > 1 { return "gvar" }
+    let b = text.byte(0)
+    if sm_is_ascii_lower(b) || b == '_' { return "lvar" }
+    ""
+}
+
+priv fn smm_else_if_negative_skip(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let first = sm_text(ctx, model, from)
+    if (first == "if" || first == "unless") && sm_kind(ctx, model, from) is .Keyword { return true }
+    sm_find_top_level(ctx, model, from, to, "?") != SM_NONE
+}
+
+priv fn smm_block_first_expr(ctx: RuleContext, body_idx: u64) -> str {
+    let b = ctx.syntax.bodies[body_idx]
+    if b.statements.len() == 1 { return smm_stmt_src(ctx, b.statements[0]) }
+    if b.statements.len() > 1 {
+        let s = b.statements[0].span.start
+        let e = b.statements[b.statements.len() - 1].span.end
+        return ctx.source[s..e].trim().clone()
+    }
+    ""
+}
+
+priv fn smm_find_ternary(ctx: RuleContext, start: u64, end: u64) -> Option<u64> {
+    for i in 0..ctx.syntax.ternaries.len() {
+        let span = ctx.syntax.ternaries[i].span
+        if span.start == start && span.end == end { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: [(u64, u64)], writes: Map<u64, u64>, mut out: Vec<Diagnostic>) {
+    let code = "Style/OrAssignment"
+    if !ctx.enabled(code) { return }
+    let message = "Use the double pipe equals operator `||=` instead."
+    let next: u64 = 0
+    for body in ctx.syntax.bodies {
+        for stmt in body.statements {
+            let (from, to) = ranges[next]
+            next += 1
+            let .Some(index) = sm_statement_write(ctx, writes, stmt.expression, false) else { continue }
+            let site = ctx.syntax.assignments[index]
+            if site.value_list || from + 2 >= to || sm_end(ctx, model, from) != site.target.end { continue }
+            let target = ctx.text(site.target)
+            if smm_var_kind(target).is_empty() { continue }
+            // Only a single modifier can be replaced without losing a guard.
+            if stmt.span.end > stmt.expression.end {
+                let limit = ctx.syntax.significant_at_or_after(stmt.span.end)
+                if limit == to + 2 && sm_text(ctx, model, to) == "unless" &&
+                    sm_text(ctx, model, to + 1) == target {
+                    let default = ctx.text(site.value)
+                    out.push(Diagnostic.fix(code, message, stmt.span.start, stmt.span.end, "${target} ||= ${default}"))
+                }
+                continue
+            }
+            let rhs_from = from + 2
+            let rhs_start_byte = site.value.start
+            let rhs_end_byte = site.value.end
+            if sm_text(ctx, model, rhs_from) == "if" {
+                let .Some(primary) = ctx.syntax.body_opened_at(rhs_start_byte) else { continue }
+                let if_body = ctx.syntax.bodies[primary]
+                let .Some(other) = if_body.next_branch else { continue }
+                let else_body = ctx.syntax.bodies[other]
+                if else_body.next_branch is .Some(_) { continue }
+                if ctx.source[else_body.header.start..else_body.header.end] != "else" { continue }
+                if if_body.statements.len() != 1 || else_body.statements.len() == 0 { continue }
+                let cond_end = if_body.statements[0].span.start
+                let (cf, ct) = smm_cond_range(ctx, model, rhs_start_byte + 2, cond_end)
+                if cf >= ct { continue }
+                // Condition source must be the single variable (may be parenthesized? pattern lvar direct; no).
+                if ct != cf + 1 { continue }
+                let cond_src = sm_text(ctx, model, cf).to_owned()
+                if target != cond_src { continue }
+                let then_src = smm_stmt_src(ctx, if_body.statements[0])
+                if then_src != target { continue }
+                let default_src = smm_block_first_expr(ctx, other)
+                // Skip nested if else branch.
+                let (ef, et) = (else_body.statements[0].expression.start, else_body.statements[else_body.statements.len() - 1].expression.end)
+                let (efp, etp) = smo_sig_range(ctx, model, ef, et)
+                if smm_else_if_negative_skip(ctx, model, efp, etp) { continue }
+                let replacement = "${target} ||= ${default_src}"
+                out.push(Diagnostic.fix(code, message, stmt.expression.start, stmt.expression.end, replacement))
+            } else {
+                // Ternary assignment.
+                let .Some(id) = smm_find_ternary(ctx, rhs_start_byte, rhs_end_byte) else { continue }
+                let tern = ctx.syntax.ternaries[id]
+                let pred = ctx.source[tern.predicate.start..tern.predicate.end].trim().clone()
+                let pos = ctx.source[tern.positive.start..tern.positive.end].trim().clone()
+                if pred != target || pos != target { continue }
+                let (nf, nt) = smo_sig_range(ctx, model, tern.negative.start, tern.negative.end)
+                if nf >= nt { continue }
+                if smm_else_if_negative_skip(ctx, model, nf, nt) { continue }
+                let default_src = ctx.source[tern.negative.start..tern.negative.end].trim().clone()
+                let replacement = "${target} ||= ${default_src}"
+                out.push(Diagnostic.fix(code, message, stmt.expression.start, stmt.expression.end, replacement))
+            }
+        }
+    }
+    // Block unless: `unless name ... name = default ... end`
+    for mut_primary in 0..ctx.syntax.bodies.len() {
+        let body0 = ctx.syntax.bodies[mut_primary]
+        if body0.primary != mut_primary { continue }
+        let t = ctx.text(body0.header)
+        if t != "unless" && t != "if" { continue }
+        let header_s = body0.header.start
+        let branch = mut_primary
+        let cond_end = body0.closing.start
+        if t == "if" {
+            if !body0.statements.is_empty() { continue }
+            let .Some(other) = body0.next_branch else { continue }
+            branch = other
+            cond_end = ctx.syntax.bodies[other].header.start
+            if ctx.text(ctx.syntax.bodies[other].header) != "else" { continue }
+        }
+        let selected = ctx.syntax.bodies[branch]
+        if selected.next_branch is .Some(_) || selected.statements.len() != 1 { continue }
+        let stmt = selected.statements[0]
+        if stmt.span.end != stmt.expression.end { continue }
+        if t == "unless" { cond_end = stmt.span.start }
+        let (cf, ct) = smm_cond_range(ctx, model, body0.header.end, cond_end)
+        if cf >= ct || ct != cf + 1 { continue }
+        let .Some(index) = sm_statement_write(ctx, writes, stmt.expression, false) else { continue }
+        let site = ctx.syntax.assignments[index]
+        let target = ctx.text(site.target)
+        if site.value_list || target != sm_text(ctx, model, cf) { continue }
+        let kind = smm_var_kind(target)
+        if kind.is_empty() { continue }
+        // A bare name before its first declaration is a method call.
+        if kind == "lvar" && ctx.syntax.visible_local(target, header_s) is .None { continue }
+        let default = ctx.text(site.value)
+        let replacement = "${target} ||= ${default}"
+        let node_end = fuz.mainspring.RubySyntax.body_end(ctx.syntax, mut_primary).end
+        out.push(Diagnostic.fix(code, message, header_s, node_end, replacement))
+    }
+}

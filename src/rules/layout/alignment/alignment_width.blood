@@ -1,0 +1,273 @@
+namespace fuz
+
+// IndentationWidth
+
+@derive(Copy)
+priv struct alignment_BaseLoc {
+    line: u64
+    col: u64
+}
+
+priv fn alignment_indent_width_check(ctx: RuleContext, model: alignment_Model,
+                                      base: alignment_BaseLoc, st: alignment_Item,
+                                      style_name: str, body_starts_access_mod: bool,
+                                      mut shifted: Vec<fuz.mainspring.Span>, mut out: Vec<Diagnostic>) {
+    if body_starts_access_mod { return }
+    let body = model.sig[st.start_sig]
+    if body.line == base.line { return }
+    if body.col != alignment_line_indent_width(ctx.source, model.starts, body.line) { return }
+    let indentation = body.col.to_i64() - base.col.to_i64()
+    let width = ctx.number("Layout/IndentationWidth", "Width", 2)
+    let delta = width.to_i64() - indentation
+    if delta == 0 { return }
+    if alignment_line_allowed(ctx, model.starts, "Layout/IndentationWidth", base.line) { return }
+    let using_tabs = alignment_indentation_style_tabs(ctx)
+    // Offending range.
+    let begin_pos = body.start
+    let range_start = begin_pos
+    let range_end = begin_pos
+    let extension: u64 = 0
+    if using_tabs {
+        let line_a = alignment_line_start(model.starts, body.line)
+        range_start = line_a
+        range_end = begin_pos
+    } else {
+        let ind_signed = begin_pos.to_i64() - indentation
+        if ind_signed <= begin_pos.to_i64() {
+            range_start = if ind_signed < 0 { 0 } else { ind_signed.to_u64() }
+            range_end = begin_pos
+        } else {
+            // Negative indentation highlights characters of the statement.
+            // Diagnostic offsets are bytes, so advance by whole code points.
+            let remaining = (-indentation).to_u64()
+            while remaining > 0 && range_end < ctx.source.len() {
+                range_end += 1
+                if ctx.source.byte(range_end - 1) == '\r' && range_end < ctx.source.len() &&
+                    ctx.source.byte(range_end) == '\n' { range_end += 1 }
+                while range_end < ctx.source.len() && !ctx.source.is_char_boundary(range_end) {
+                    range_end += 1
+                }
+                remaining -= 1
+            }
+            // The reported width can extend beyond an interpolation, even
+            // when its editor range and corrections stay within the fragment.
+            extension = remaining
+        }
+    }
+    let name = if style_name == "normal" || style_name.is_empty() { "" } else { " $style_name" }
+    let msg = if using_tabs {
+        let actual = indentation.to_u64() / std.num.max(width, 1)
+        "Use 1 (not $actual) tabs for$name indentation."
+    } else {
+        "Use $width (not $indentation) spaces for$name indentation."
+    }
+    let st_span = alignment_span_of_item(model, st)
+    let d = Diagnostic.new("Layout/IndentationWidth", msg, range_start, range_end)
+    d.report_extension = extension
+    if ctx.correcting {
+        // RuboCop defers changes inside a statement already being moved by
+        // this cop. Its diagnostic range alone only covers the leading spaces.
+        for span in shifted {
+            if span.start <= st_span.start && st_span.end <= span.end {
+                out.push(move d)
+                return
+            }
+        }
+        shifted.push(st_span)
+    }
+    out.push(alignment_shift(ctx, model, move d, st_span.start, st_span.end, delta))
+}
+
+priv fn alignment_indent_width_segment(ctx: RuleContext, model: alignment_Model,
+                                        block: u64, seg: u64, base: alignment_BaseLoc,
+                                        style_name: str, mut shifted: Vec<fuz.mainspring.Span>, mut out: Vec<Diagnostic>) {
+    let stmts = model.blocks[block].segments[seg].statements
+    if stmts.is_empty() { return }
+    if alignment_is(ctx, model, stmts[0].start_sig, "then") { return }
+    let skip = stmts.len() >= 2 && alignment_stmt_is_bare_modifier(ctx, model, stmts[0])
+    let body = stmts[0]
+    // A rescue or ensure wraps the body expression. Shift the whole wrapper
+    // before correcting the individual branches on subsequent passes.
+    if seg == 0 && model.blocks[block].segments.len() > 1
+        && model.blocks[block].segments[1].kind is .Rescue | .Ensure {
+        let close = model.blocks[block].close_sig
+        let last = alignment_prev_code(model, close)
+        if last != alignment_none() && last >= body.start_sig { body.end_sig = last + 1 }
+    }
+    alignment_indent_width_check(ctx, model, base, body, style_name, skip, mut shifted, mut out)
+}
+
+priv fn alignment_col_of_sig(ctx: RuleContext, model: alignment_Model, si: u64) -> alignment_BaseLoc {
+    let t = model.sig[si]
+    alignment_BaseLoc { line: t.line, col: t.col }
+}
+
+priv fn alignment_check_member_indent(ctx: RuleContext, model: alignment_Model, base: alignment_BaseLoc,
+                                       stmts: Vec<alignment_Item>,
+                                       consistency_style: str, mut shifted: Vec<fuz.mainspring.Span>, mut out: Vec<Diagnostic>) {
+    if stmts.is_empty() { return }
+    let access_style = ctx.option("Layout/AccessModifierIndentation", "EnforcedStyle", "indent")
+    // select_check_member for the first member.
+    let first = stmts[0]
+    if alignment_stmt_is_bare_modifier(ctx, model, first) {
+        if access_style != "outdent" {
+            alignment_indent_width_check(ctx, model, base, first, "normal", false, mut shifted, mut out)
+        }
+    } else {
+        let skip = stmts.len() >= 2 && alignment_stmt_is_bare_modifier(ctx, model, stmts[0])
+        alignment_indent_width_check(ctx, model, base, first, "normal", skip, mut shifted, mut out)
+    }
+    if consistency_style == "indented_internal_methods" {
+        let prev_mod: u64 = alignment_none()
+        for st in stmts {
+            if alignment_stmt_is_bare_modifier(ctx, model, st) {
+                prev_mod = st.start_sig
+                continue
+            }
+            if prev_mod != alignment_none() {
+                let m = model.sig[prev_mod]
+                let mbase = alignment_BaseLoc { line: m.line, col: m.col }
+                alignment_indent_width_check(ctx, model, mbase, st,
+                    "indented_internal_methods", false, mut shifted, mut out)
+                prev_mod = alignment_none()
+            }
+        }
+    } else {
+        // normal style: every member except bare access modifiers. The first
+        // member was already checked above.
+        let idx: u64 = 0
+        for st in stmts {
+            if alignment_stmt_is_bare_modifier(ctx, model, st) {
+                idx += 1
+                continue
+            }
+            if idx > 0 {
+                alignment_indent_width_check(ctx, model, base, st, "normal", false, mut shifted, mut out)
+            }
+            idx += 1
+        }
+    }
+}
+
+priv fn check_alignment_indentation_width(ctx: RuleContext, model: alignment_Model,
+                                           mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/IndentationWidth") { return }
+    let shifted: Vec<fuz.mainspring.Span> = []
+    let consistency_style = ctx.option("Layout/IndentationConsistency", "EnforcedStyle", "normal")
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        let open_sig = model.blocks[b].open_sig
+        let kw = model.sig[open_sig]
+        let close = model.blocks[b].close_sig
+        let segs = model.blocks[b].segments.len()
+        if kind is .Begin {
+            // on_kwbegin: body relative to end keyword if end begins line.
+            if close < model.sig.len() && alignment_begins_line(ctx.source, model.starts, model.sig[close].start) {
+                let end_tok = model.sig[close]
+                let base = alignment_BaseLoc { line: end_tok.line, col: end_tok.col }
+                alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+            }
+            // rescue/else/ensure branches
+            for s in 1..segs {
+                let seg = model.blocks[b].segments[s]
+                let base = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                alignment_indent_width_segment(ctx, model, b, s, base, "normal", mut shifted, mut out)
+            }
+        } else if kind is .Def | .Class | .Module | .SClass {
+            if kind is .Def {
+                let style = ctx.option("Layout/DefEndAlignment", "EnforcedStyleAlignWith", "start_of_line")
+                let start = if style == "def" { open_sig } else { alignment_def_modifier_start(ctx, model, b) }
+                let base = alignment_col_of_sig(ctx, model, start)
+                alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+                // rescue/else/ensure branches in def
+                for s in 1..segs {
+                    let seg = model.blocks[b].segments[s]
+                    let base = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                    alignment_indent_width_segment(ctx, model, b, s, base, "normal", mut shifted, mut out)
+                }
+            } else {
+                // An inline class/module body starts after the constant path.
+                if !(kind is .SClass) && open_sig + 2 < model.sig.len()
+                    && !alignment_is(ctx, model, open_sig + 1, "::")
+                    && model.sig[open_sig + 2].line == kw.line && model.sig[open_sig + 2].kind is .Identifier { continue }
+                // class/module/sclass check_members
+                let base = alignment_BaseLoc { line: kw.line, col: kw.col }
+                let stmts = model.blocks[b].segments[0].statements
+                if !stmts.is_empty() {
+                    let first_tok = model.sig[stmts[0].start_sig]
+                    if first_tok.line != kw.line {
+                        alignment_check_member_indent(ctx, model, base, stmts,
+                            consistency_style, mut shifted, mut out)
+                    }
+                }
+                for s in 1..segs {
+                    let seg = model.blocks[b].segments[s]
+                    let bcol = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                    alignment_indent_width_segment(ctx, model, b, s, bcol, "normal", mut shifted, mut out)
+                }
+            }
+        } else if kind is .If | .Unless {
+            // Base for main body depends on assignment context and EndAlignment style.
+            let base = alignment_col_of_sig(ctx, model, alignment_body_anchor(ctx, model, b))
+            alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+            for s in 1..segs {
+                let seg = model.blocks[b].segments[s]
+                let bcol = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                alignment_indent_width_segment(ctx, model, b, s, bcol, "normal", mut shifted, mut out)
+            }
+        } else if kind is .While | .Until {
+            // Only when the condition is on the keyword line.
+            let cstart = alignment_next_code(model, open_sig + 1)
+            if cstart < model.sig.len() && model.sig[cstart].line == kw.line {
+                let base = alignment_col_of_sig(ctx, model, alignment_body_anchor(ctx, model, b))
+                alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+            }
+        } else if kind is .For {
+            let base = alignment_BaseLoc { line: kw.line, col: kw.col }
+            alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+        } else if kind is .Case {
+            let last_branch_sig: u64 = alignment_none()
+            for s in 1..segs {
+                let seg = model.blocks[b].segments[s]
+                if seg.kind is .When | .In {
+                    last_branch_sig = seg.kw_sig
+                    let base = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                    alignment_indent_width_segment(ctx, model, b, s, base, "normal", mut shifted, mut out)
+                } else if seg.kind is .Else {
+                    if last_branch_sig != alignment_none() {
+                        let base = alignment_col_of_sig(ctx, model, last_branch_sig)
+                        alignment_indent_width_segment(ctx, model, b, s, base, "normal", mut shifted, mut out)
+                    }
+                }
+            }
+        } else if kind is .DoBlock | .BraceBlock {
+            if close < model.sig.len() && alignment_begins_line(ctx.source, model.starts, model.sig[close].start) {
+                let end_tok = model.sig[close]
+                let style = ctx.option("Layout/IndentationWidth", "EnforcedStyleAlignWith", "start_of_line")
+                let base = alignment_BaseLoc { line: end_tok.line, col: end_tok.col }
+                if style == "relative_to_receiver" && alignment_block_dispatch(ctx, model, b) is .Some((dot, selector)) {
+                    let receiver = alignment_prev_code(model, dot)
+                    if receiver != alignment_none() {
+                        let line = model.sig[receiver].end_line
+                        if line < model.sig[dot].line { base = alignment_col_of_sig(ctx, model, dot) }
+                        else if line < model.sig[selector].line { base = alignment_col_of_sig(ctx, model, selector) }
+                    }
+                }
+                alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+            }
+            // rescue/else/ensure branches in block
+            for s in 1..segs {
+                let seg = model.blocks[b].segments[s]
+                let bcol = alignment_col_of_sig(ctx, model, seg.kw_sig)
+                alignment_indent_width_segment(ctx, model, b, s, bcol, "normal", mut shifted, mut out)
+            }
+        } else if model.blocks[b].contents is .Group {
+            if close < model.sig.len() && alignment_begins_line(ctx.source, model.starts, model.sig[close].start) {
+                let line = kw.line
+                let ind = alignment_line_indent_width(ctx.source, model.starts, line)
+                let base = alignment_BaseLoc { line: line, col: ind }
+                alignment_indent_width_segment(ctx, model, b, 0, base, "normal", mut shifted, mut out)
+            }
+        }
+    }
+}

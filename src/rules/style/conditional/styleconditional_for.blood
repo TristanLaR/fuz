@@ -1,0 +1,224 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/For
+// ---------------------------------------------------------------------------
+
+priv fn sic_for_parts(ctx: RuleContext, model: SicModel, seg: SicSegment) -> (u64, u64, u64) {
+    // Returns (vars_start, collection_start, collection_end_exclusive).
+    let collection = seg.cond_start
+    if sic_top_token(ctx, model, seg.cond_start, seg.cond_end, ["in"], false) is .Some(pos) {
+        collection = pos + 1
+    }
+    (seg.cond_start, collection, seg.cond_end)
+}
+
+// The call owning the block that ends at each offset.
+priv fn sic_calls_by_block_end(ctx: RuleContext) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for i in 0..ctx.syntax.calls.len() {
+        if ctx.syntax.calls[i].block is .Some(block) && !out.contains(block.end) { out.insert(block.end, i) }
+    }
+    out
+}
+
+priv fn sic_model_call_for_block(ctx: RuleContext, by_end: Map<u64, u64>, call_start_byte: u64, block_end_byte: u64) -> Option<u64> {
+    let .Some(i) = by_end.lookup(block_end_byte) else { return .None }
+    if ctx.syntax.calls[i].block is .Some(block) && block.start >= call_start_byte { return .Some(i) }
+    .None
+}
+
+priv fn sic_loop_parameters(ctx: RuleContext, model: SicModel, lo: u64, hi: u64, to_each: bool) -> str {
+    if lo >= hi { return "" }
+    let out = ""
+    let cursor = sic_start_byte(ctx, model, lo)
+    for pos in lo..hi {
+        let word = sic_mtext(ctx, model, pos)
+        if to_each && word == "," && ((pos + 1 < hi && sic_mtext(ctx, model, pos + 1) == ")") || (pos + 1 == hi && pos > lo + 1)) {
+            out.push(ctx.source[cursor..sic_start_byte(ctx, model, pos)])
+            cursor = sic_end_byte(ctx, model, pos)
+        } else if !to_each && word == ")" && pos >= lo + 2 && sic_mtext(ctx, model, pos - 2) == "(" {
+            let at = sic_start_byte(ctx, model, pos)
+            out.push(ctx.source[cursor..at])
+            out.push(",")
+            cursor = at
+        }
+    }
+    out.push(ctx.source[cursor..sic_end_byte(ctx, model, hi - 1)])
+    out
+}
+
+priv fn sic_has_implicit_parameter(ctx: RuleContext, model: SicModel, lo: u64, hi: u64) -> bool {
+    for pos in lo..hi {
+        let word = sic_mtext(ctx, model, pos)
+        if (word == "it" || (word.len() == 2 && word.byte(0) == '_' && word.byte(1) >= '1' && word.byte(1) <= '9'))
+            && !sic_member_before(ctx, model.sig, pos) {
+            let parent = sic_enclosing_block(model, pos)
+            if parent != SIC_NONE && model.blocks[parent].open >= lo && (model.blocks[parent].kind is .BraceBlock | .DoBlock) { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn styleconditional_check_for(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/For"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "each")
+    let by_end: Map<u64, u64> = if style == "for" { sic_calls_by_block_end(ctx) } else { Map.new() }
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        if kind is .For && style == "each" {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let segs = sic_segments(ctx, model, i)
+                if segs.len() > 0 {
+                    let seg = segs[0]
+                    let parts = sic_for_parts(ctx, model, seg)
+                    if parts.1 <= seg.cond_start + 1 || parts.1 >= parts.2 { i += 1; continue }
+                    let vars_text = sic_loop_parameters(ctx, model, seg.cond_start, parts.1 - 1, true)
+                    let coll_start_byte = sic_start_byte(ctx, model, parts.1)
+                    let coll_end_byte = sic_end_byte(ctx, model, parts.2 - 1)
+                    let kw_tok = ctx.syntax.tokens[model.sig[b.open]]
+                    let edits: Vec<SicEdit> = []
+                    let convertible = true
+                    for pos in seg.cond_start..parts.1 - 1 {
+                        let tok = ctx.syntax.tokens[model.sig[pos]]
+                        if tok.text == "," || tok.text == "*" || tok.text == "(" || tok.text == ")" { continue }
+                        if !(tok.kind is .Identifier) || tok.text.starts_with("@") || tok.text.starts_with("$") { convertible = false }
+                    }
+                    if sic_has_implicit_parameter(ctx, model, seg.body_start, seg.body_end)
+                        || sic_mtext(ctx, model, parts.1) == "for" { convertible = false }
+                    if convertible {
+                        // Indexing is an operator send, unlike an array literal.
+                        let wrap = sic_mtext(ctx, model, parts.2 - 1) == "]"
+                            && (ctx.syntax.index.matching_open(parts.2 - 1) ?? 0) > parts.1
+                        wrap = wrap || sic_top_token(ctx, model, parts.1, parts.2,
+                            ["..", "...", "+", "-", "*", "/", "|", "&", "&&", "||", "and", "or", "%", "**", "<<", ">>"], false).is_some()
+                        let prefix = if wrap { "(" } else { "" }
+                        let suffix = if wrap { ")." } else if sic_expr_has_top_token(ctx, model, parts.1, parts.2, "&.") { "&." } else { "." }
+                        let finish = if b.header_do != SIC_NONE { sic_end_byte(ctx, model, b.header_do) } else { coll_end_byte }
+                        edits.push(sic_edit(kw_tok.span.start, coll_start_byte, prefix))
+                        edits.push(sic_edit(coll_end_byte, finish, "${suffix}each do |$vars_text|"))
+                    }
+                    // A nested collection and its outer loop must change together.
+                    if b.parent != SIC_NONE && model.blocks[b.parent].kind is .For {
+                        let parent = model.blocks[b.parent]
+                        if parent.header_do != SIC_NONE && parent.header_do == b.close + 1 {
+                            let outer = sic_segments(ctx, model, b.parent)
+                            if !outer.is_empty() {
+                                let header = outer[0]
+                                let collection = sic_for_parts(ctx, model, header)
+                                if collection.1 == b.open && b.open == header.cond_start + 2
+                                    && ctx.syntax.tokens[model.sig[header.cond_start]].kind is .Identifier
+                                    && !sic_has_implicit_parameter(ctx, model, header.body_start, header.body_end) && !edits.is_empty() {
+                                    let name = sic_mtext(ctx, model, header.cond_start).to_owned()
+                                    edits.push(sic_edit(parent.span_start, b.span_start, ""))
+                                    edits.push(sic_edit(b.span_end, sic_end_byte(ctx, model, parent.header_do), ".each do |$name|"))
+                                } else { edits.clear() }
+                            }
+                        }
+                    }
+                    let span = sic_block_span(ctx, model, i)
+                    out.push(sic_diag(code, "Prefer `each` over `for`.", span.0, span.1, ctx.source, edits))
+                }
+            }
+        } else if (kind is .DoBlock || kind is .BraceBlock) && style == "for" {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let block_start_byte = b.span_start
+                let block_end_byte = b.span_end
+                let call_opt = sic_model_call_for_block(ctx, by_end, block_start_byte, block_end_byte)
+                if call_opt is .Some(ci) {
+                    let call = ctx.syntax.calls[ci]
+                    if ctx.selector(call) == "each" && call.receiver is .Some(recv)
+                        && call.arguments.is_empty() && call.block is .Some(block) {
+                        // Does the receiver contain a keyword do/end block?
+                        let recv_text = ctx.source[recv.start..recv.end].clone()
+                        let receiver_has_block = recv_text.contains(" do ")
+                        if !receiver_has_block {
+                            // Extract block parameters.
+                            let open_sig = b.open
+                            let params = ""
+                            if open_sig + 1 < model.sig.len() && sic_mtext(ctx, model, open_sig + 1) == "|" {
+                                let ps = open_sig + 2
+                                let pe = ps
+                                while pe < b.close && sic_mtext(ctx, model, pe) != "|" { pe += 1 }
+                                params = sic_loop_parameters(ctx, model, ps, pe, false)
+                            } else if open_sig + 1 < model.sig.len()
+                                && sic_mtext(ctx, model, open_sig + 1) == "||" {
+                                params = ""
+                            }
+                            // Check for `rescue`/`ensure` in body and leaked variable use later.
+                            let body_start_byte = sic_start_byte(ctx, model, b.body_start)
+                            let body_end_byte = sic_start_byte(ctx, model, b.close)
+                            let body_text = ctx.source[body_start_byte..body_end_byte].clone()
+                            let has_rescue = body_text.contains("rescue") || body_text.contains("ensure")
+                            let leaked = false
+                            let limit = if b.parent != SIC_NONE { model.blocks[b.parent].span_end } else { ctx.source.len() }
+                            let names: Set<str> = Set.new()
+                            if !params.is_empty() {
+                                for pos in open_sig + 2..b.body_start {
+                                    let _ = names.insert(sic_mtext(ctx, model, pos).to_owned())
+                                }
+                            }
+                            for assignment in ctx.syntax.assignments {
+                                if assignment.target.start >= body_start_byte && assignment.target.end <= body_end_byte {
+                                    let _ = names.insert(ctx.source[assignment.target.start..assignment.target.end].clone())
+                                }
+                            }
+                            for later in ctx.syntax.calls {
+                                if later.span.start < b.span_end || later.span.start >= limit
+                                    || later.receiver.is_some() || later.parenthesized || later.local.is_some() { continue }
+                                if !names.contains(ctx.selector(later)) { continue }
+                                if later.scope < ctx.syntax.scopes.len() && call.scope < ctx.syntax.scopes.len()
+                                    && ctx.syntax.scopes[later.scope].definition != ctx.syntax.scopes[call.scope].definition { continue }
+                                leaked = true
+                                break
+                            }
+                            let convertible_params = sic_line_of(model, recv.start) != model.lines[b.close]
+                                && !params.contains("=") && !params.contains(":") && !params.contains("&")
+                                && !params.contains("**") && !params.contains(";")
+                                && !(params.starts_with("*") && !params.contains(","))
+                                && !(params.is_empty() && sic_has_implicit_parameter(ctx, model, b.body_start, b.close))
+                            if params.is_empty() { params = "_" }
+                            if convertible_params && !has_rescue && !leaked {
+                                // Range for the `each do |params|` suffix.
+                                let header_end_byte = if b.body_start > 0 {
+                                    let prev = b.body_start - 1
+                                    if sic_mtext(ctx, model, prev) == "|" {
+                                        sic_end_byte(ctx, model, prev)
+                                    } else if b.header_do != SIC_NONE {
+                                        sic_end_byte(ctx, model, b.header_do)
+                                    } else {
+                                        sic_end_byte(ctx, model, open_sig)
+                                    }
+                                } else { sic_end_byte(ctx, model, open_sig) };
+                                let off_start = recv.start
+                                let selector_line = sic_line_of(model, call.selector.start)
+                                if sic_line_of(model, recv.start) != selector_line {
+                                    off_start = sic_line_start(model, selector_line)
+                                    while off_start < call.selector.start && (ctx.source.byte(off_start) == ' ' || ctx.source.byte(off_start) == '\t') { off_start += 1 }
+                                }
+                                let off_end = b.span_end;
+                                let edits: Vec<SicEdit> = [
+                                    sic_edit(recv.start, recv.start, "for $params in "),
+                                    sic_edit(recv.end, header_end_byte, if header_end_byte == body_start_byte { " do " } else { " do" }),
+                                ];
+                                if kind is .BraceBlock {
+                                    let close = ctx.syntax.tokens[model.sig[b.close]]
+                                    let pad = sic_end_byte(ctx, model, b.close - 1) == close.span.start
+                                    edits.push(sic_edit(close.span.start, close.span.end, if pad { " end" } else { "end" }))
+                                }
+                                out.push(sic_diag(code, "Prefer `for` over `each`.",
+                                    off_start, off_end, ctx.source, edits))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

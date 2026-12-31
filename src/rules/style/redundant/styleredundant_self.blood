@@ -1,0 +1,289 @@
+namespace fuz
+
+// Style/RedundantSelf
+
+priv fn sr_operator_method_name(name: str) -> bool {
+    match name {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<"
+        | ">>" | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "+@" | "-@" | "!@" | "~@"
+        | "[]" | "[]=" | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_self_keyword(name: str) -> bool {
+    match name {
+        "alias" | "and" | "begin" | "break" | "case" | "class" | "def" | "defined?"
+        | "do" | "else" | "elsif" | "end" | "ensure" | "false" | "for" | "if" | "in"
+        | "module" | "next" | "nil" | "not" | "or" | "redo" | "rescue" | "retry"
+        | "return" | "self" | "super" | "then" | "true" | "undef" | "unless" | "until"
+        | "when" | "while" | "yield" | "__FILE__" | "__LINE__" | "__ENCODING__" => true,
+        _ => false,
+    }
+}
+
+priv fn sr_self_it_in_empty_block(ctx: RuleContext, pos: u64) -> bool {
+    for b in ctx.syntax.bodies {
+        if b.block_call is .Some(_) && b.opener.start < pos && pos < b.closing.end {
+            if b.lambda { continue }
+            let .Some(open_idx) = ctx.syntax.single_token(b.opener) else { continue }
+            let next = sr_next_sig(ctx.syntax.tokens, open_idx)
+            if next != SR_NONE {
+                let text = ctx.syntax.tokens[next].text
+                if text == "|" || text == "||" { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// A local that RuboCop does not see when it decides that self is redundant.
+// Offsets are absolute, even for a declaration inside an interpolation.
+priv struct SrHiddenLocal {
+    name: str
+    declaration: u64
+}
+
+priv fn sr_self_hidden_locals(ctx: RuleContext) -> Vec<SrHiddenLocal> {
+    let out: Vec<SrHiddenLocal> = []
+    if !ctx.source.contains("self") { return out }
+    sr_self_named_captures(ctx.syntax.tokens, 0, mut out)
+    for child in ctx.fragments {
+        for local in child.syntax.locals {
+            if !(local.kind is .Assignment | .Rescue | .Pattern) { continue }
+            if !(child.syntax.scopes[local.scope].kind is .File) { continue }
+            out.push(SrHiddenLocal { name: local.name.clone(), declaration: child.span.start + local.declaration.start })
+        }
+        sr_self_named_captures(child.syntax.tokens, child.span.start, mut out)
+    }
+    out
+}
+
+// A regexp literal on the left of =~ assigns its named groups to locals.
+priv fn sr_self_named_captures(tokens: [fuz.mainspring.Token], origin: u64, mut out: Vec<SrHiddenLocal>) {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if !(t.kind is .String) || !(t.text.starts_with("/") || t.text.starts_with("%r")) { continue }
+        let next = sr_next_sig(tokens, i)
+        while next != SR_NONE && tokens[next].text == ")" { next = sr_next_sig(tokens, next) }
+        if next == SR_NONE || tokens[next].text != "=~" { continue }
+        for (open, close) in [("(?<", ">"), ("(?'", "'")] {
+            let at = t.text.find(open) ?? SR_NONE
+            while at != SR_NONE {
+                let start = at + open.len()
+                let end = t.text.find_from(close, start) ?? break
+                out.push(SrHiddenLocal { name: t.text[start..end].clone(), declaration: origin + t.span.start })
+                at = t.text.find_from(open, start) ?? SR_NONE
+            }
+        }
+    }
+}
+
+// Blocks read the locals around them. Methods and classes do not.
+priv fn sr_self_sees(syntax: fuz.mainspring.RubySyntax, declaration: u64, used: u64) -> bool {
+    let from = syntax.expression_offset(declaration)
+    let to = syntax.expression_offset(used)
+    if to < from || (to == from && used <= declaration) { return false }
+    let owner = syntax.scope_at(from)
+    let scope = syntax.scope_at(to)
+    while scope != owner {
+        if !(syntax.scopes[scope].kind is .Block | .Lambda) { return false }
+        scope = syntax.scopes[scope].parent ?? return false
+    }
+    true
+}
+
+priv fn check_styleredundant_self(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelf"
+    if !ctx.enabled(code) { return }
+    // Fragment contexts lack the enclosing Ruby scope. Check them here
+    // so a bare replacement cannot turn into a read of an outer local.
+    if ctx.flag("Fuz", "Interpolation", false) { return }
+    let hidden = sr_self_hidden_locals(ctx)
+    sr_self_calls(ctx, ctx, .None, hidden, mut out)
+    for child in ctx.fragments {
+        let span = child.span
+        if !ctx.source[span.start..span.end].contains("self") { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: ctx.source[span.start..span.end].clone(),
+                                  syntax: child.syntax.clone(), selected: ctx.selected.clone(),
+                                  options: ctx.options.clone() }
+        let rows: Vec<Diagnostic> = []
+        sr_self_calls(inner, ctx, .Some(span), hidden, mut rows)
+        for d in move rows {
+            shift_diagnostic(mut d, span.start)
+            out.push(move d)
+        }
+    }
+}
+
+priv fn sr_self_in_condition(ctx: RuleContext, pos: u64, declaration: u64) -> bool {
+    // A write in either branch also disambiguates a same-name send in
+    // the condition, including the predicate of a statement modifier.
+    for condition in ctx.syntax.conditions {
+        // In a modifier the predicate executes before the statement.
+        if condition.modified is .Some(statement) && statement.start <= pos && pos < statement.end &&
+            condition.predicate.start <= declaration && declaration < condition.predicate.end { return true }
+        if pos < condition.predicate.start || pos >= condition.predicate.end { continue }
+        if condition.modified is .Some(statement) {
+            if statement.start <= declaration && declaration < statement.end { return true }
+        } else {
+            for body in ctx.syntax.bodies {
+                if body.opener == condition.keyword && body.header.start <= declaration &&
+                    declaration < body.closing.start { return true }
+            }
+        }
+    }
+    false
+}
+
+// File and class assignments guard their own RHS. For a send with
+// arguments RuboCop associates the local only with those arguments.
+priv fn sr_self_in_rhs(ctx: RuleContext, name: str, pos: u64) -> bool {
+    for write in ctx.syntax.assignments {
+        if pos < write.value.start || pos >= write.value.end { continue }
+        if write.multiple {
+            let match_name = for t in ctx.tokens_in(write.target) {
+                if t.kind is .Identifier && t.text == name { break true }
+            } else { false }
+            if match_name { return true }
+        }
+        if ctx.text(write.target) != name { continue }
+        for call in ctx.syntax.calls {
+            if call.span != write.value || call.arguments.is_empty() { continue }
+            for arg in call.arguments {
+                if arg.start <= pos && pos < arg.end { return true }
+            }
+            return false
+        }
+        for op in ctx.syntax.operators {
+            if op.span == write.value && op.argument is .Some(arg) {
+                return arg.start <= pos && pos < arg.end
+            }
+        }
+        return true
+    }
+    false
+}
+
+// RuboCop shares the surrounding method's or block's list of argument
+// names with its nested blocks. This is a correction policy, independent
+// of the lexical visibility of the parameter in Ruby.
+priv fn sr_prior_block_parameter(ctx: RuleContext, scope: u64, at: u64) -> bool {
+    let current = scope
+    while ctx.syntax.scopes[current].parent is .Some(parent) {
+        let owner = ctx.syntax.scopes[parent]
+        if !(owner.kind is .Block | .Lambda | .Method) { return false }
+        if owner.span.start <= at && at < owner.span.end { return true }
+        if owner.kind is .Method { return false }
+        current = parent
+    }
+    false
+}
+
+priv fn sr_self_calls(ctx: RuleContext, outer: RuleContext, fragment: Option<fuz.mainspring.Span>,
+                       hidden: Vec<SrHiddenLocal>, mut out: Vec<Diagnostic>) {
+    let code = "Style/RedundantSelf"
+    let msg = "Redundant `self` detected."
+    let tokens = ctx.syntax.tokens
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if ctx.source[recv.start..recv.end] != "self" { continue }
+        let .Some(op) = call.operator else { continue }
+        if ctx.source[op.start..op.end] != "." { continue }
+        let sel = ctx.selector(call).to_owned()
+        if sel.is_empty() { continue }
+        if sr_operator_method_name(sel) { continue }
+        if sr_self_keyword(sel) { continue }
+        if sel.ends_with("=") { continue }
+        if sel.starts_with("@") { continue }
+        if std.text.is_ascii_upper(sel.byte(0)) { continue }
+        // Assignment operator targets are allowed.
+        if sr_next_sig_offset(ctx, call.span.end) is .Some(ni) {
+            let nt = tokens[ni]
+            if fuz.mainspring.assignment_op(nt.text) { continue }
+            if nt.text == "," {
+                let target = for context in ctx.syntax.contexts(call.span) {
+                    let .Assignment(id) = context else { continue }
+                    let site = ctx.syntax.assignments[id]
+                    if site.multiple && site.target.contains(call.span) { break true }
+                } else { false }
+                if target { continue }
+            }
+        }
+        let ambiguous = false
+        let bound = for local in ctx.syntax.locals {
+            if local.name != sel { continue }
+            let scope = ctx.syntax.scopes[local.scope]
+            // RuboCop records assignments encountered in a block for the
+            // surrounding method, but a later block cannot shadow this send.
+            if scope.span.start > recv.start || scope.span.end < recv.end {
+                if !(scope.kind is .Block | .Lambda) || local.declaration.start >= recv.start { continue }
+                if local.kind is .Parameter && sr_prior_block_parameter(ctx, local.scope, recv.start) { break true }
+                if !(local.kind is .Assignment) { continue }
+                let owner = sr_enclosing_def(ctx, recv.start) ?? continue
+                if sr_enclosing_def(ctx, local.declaration.start) is .Some(other) && owner == other { break true }
+                continue
+            }
+            if local.kind is .Assignment {
+                if sr_self_in_condition(ctx, recv.start, local.declaration.start) { break true }
+                if local.declaration.start > recv.start { continue }
+                if !(scope.kind is .File | .ClassBody) || sr_self_in_rhs(ctx, sel, recv.start) { break true }
+                ambiguous = true
+                continue
+            }
+            if local.kind is .Pattern {
+                let same_branch = for branch in ctx.syntax.bodies {
+                    if branch.header.start <= local.declaration.start && local.declaration.start < branch.closing.start && branch.closing.start >= recv.end
+                        && ctx.text(branch.header) == "in" { break true }
+                } else { false }
+                if !same_branch {
+                    if local.declaration.start < recv.start { ambiguous = true }
+                    continue
+                }
+            }
+            break true
+        } else { false }
+        if bound { continue }
+        if fragment is .Some(span) {
+            if outer.syntax.visible_local(sel, span.start) is .Some(index) {
+                let local = outer.syntax.locals[index]
+                if !(local.kind is .Assignment) || !(outer.syntax.scopes[local.scope].kind is .File | .ClassBody) ||
+                    sr_self_in_condition(outer, span.start, local.declaration.start) ||
+                    sr_self_in_rhs(outer, sel, span.start) { continue }
+                ambiguous = true
+            }
+            let shadowed = for parent in outer.fragments {
+                if parent.span.start < span.start && span.end <= parent.span.end
+                    && parent.syntax.visible_local(sel, span.start - parent.span.start).is_some() { break true }
+            } else { false }
+            if shadowed { continue }
+        }
+        if sel == "it" && call.arguments.is_empty() && call.block is .None {
+            if sr_self_it_in_empty_block(ctx, call.span.start) { continue }
+            // In Ruby 3.4 a bare it conflicts with explicit block parameters.
+            // Preserve the diagnostic without proposing an invalid correction.
+            let version = sr_version_tuple(ctx)
+            if !call.parenthesized && (version.0 > 3 || (version.0 == 3 && version.1 >= 4))
+                && ctx.syntax.scopes[call.scope].kind is .Block | .Lambda {
+                out.push(Diagnostic.new(code, msg, recv.start, recv.end))
+                continue
+            }
+        }
+        if SR_KERNEL_METHODS.contains(" $sel ") { continue }
+        let used = if fragment is .Some(span) { span.start + recv.start } else { recv.start }
+        for local in hidden {
+            if local.name == sel && sr_self_sees(outer.syntax, local.declaration, used) { ambiguous = true; break }
+        }
+        let edit_end = op.end
+        let gap = ctx.source[recv.end..op.start].clone()
+        // Keep the diagnostic, but a bare name can read the existing
+        // local instead of calling its method. Require unsafe corrections
+        // for that change. Explicit parentheses disambiguate a call.
+        let safe = !ambiguous || call.parenthesized || call.block.is_some()
+        let d = sr_diag_fix(code, msg, recv.start, recv.end,
+                            recv.start, edit_end, gap, safe)
+        out.push(d)
+    }
+}

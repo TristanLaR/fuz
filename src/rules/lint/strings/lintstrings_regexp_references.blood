@@ -1,0 +1,233 @@
+namespace fuz
+
+// ---- Lint/OutOfRangeRegexpRef ----
+
+@derive(Copy)
+priv struct LintRefEvent {
+    pos: u64
+    value: i64 // -1 means nil/unknown
+    // A read ends after its start. A match updates the count at pos.
+    end: u64 = 0
+}
+
+// A LintScan keeps one entry for every syntax token, then appends Eof.
+// Share the parser's lower bound and inspect just the first argument.
+priv fn lintstrings_ref_basic(scan: LintScan, first: u64, end: u64) -> bool {
+    let basic = false
+    for i in first..scan.tokens.len() {
+        let token = scan.tokens[i]
+        if token.start >= end { break }
+        if token.end > end || token.kind is .Whitespace | .Newline | .Comment | .Data | .Eof { continue }
+        if basic { return false }
+        basic = token.kind is .Number | .Symbol ||
+            (token.kind is .Keyword && token.text is "true" | "false" | "nil")
+        if !basic { return false }
+    }
+    basic
+}
+
+priv fn lintstrings_ref_capture_count(source: str, tok: LintToken, interps: [fuz.mainspring.Span])
+    -> i64 {
+    if tok.kind is .Regexp {
+        if tok.interp { return -1 }
+        let extents = lintstrings_regex_extents(source, interps, tok.content_start, tok.content_end)
+        let counts = lintstrings_regexp_counts(source, tok.content_start, tok.content_end, extents, source[tok.content_end..tok.end].contains("x"))
+        if counts.interpolated { return -1 }
+        if counts.named > 0 { return counts.named.to_i64() }
+        return counts.numbered.to_i64()
+    }
+    -1
+}
+
+priv fn lintstrings_ref_arg_method(name: str) -> bool {
+    match name {
+        "=~" | "match" | "grep" | "gsub" | "gsub!" | "sub" | "sub!" | "[]" | "slice"
+        | "slice!" | "index" | "rindex" | "scan" | "partition" | "rpartition"
+        | "start_with?" | "end_with?" => true,
+        _ => false,
+    }
+}
+
+priv fn lintstrings_ref_on_match_with_lvasgn_or_send(source: str, ctx: RuleContext,
+    scan: LintScan, mut events: Vec<LintRefEvent>) {
+    let interps = ctx.syntax.interpolations
+    for call in ctx.syntax.calls {
+        let name: view str = if call.kind is .Index { "[]" } else { source[call.selector.start..call.selector.end] }
+        let arg_method = lintstrings_ref_arg_method(name)
+        if !arg_method && name != "===" { continue }
+        let value: i64 = -1
+        let receiver = false
+        if call.receiver is .Some(recv) {
+            let tok = scan.tokens[ctx.syntax.token_at(recv.start)]
+            if tok.start == recv.start && tok.end == recv.end && tok.kind is .Regexp {
+                receiver = true
+                value = lintstrings_ref_capture_count(source, tok, interps)
+            }
+        }
+        if !call.arguments.is_empty() {
+            let arg = call.arguments[0]
+            let first = ctx.syntax.token_at(arg.start)
+            let tok = scan.tokens[first]
+            if arg_method && tok.start == arg.start && tok.end <= arg.end && tok.kind is .Regexp {
+                value = lintstrings_ref_capture_count(source, tok, interps)
+            } else if !receiver && lintstrings_ref_basic(scan, first, arg.end) {
+                continue
+            }
+        }
+        events.push(LintRefEvent { pos: call.span.end, value })
+    }
+    // Binary =~ / === operators are not CallSites in Mainspring.
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let p: u64 = 1
+    while p + 1 < sig.len() {
+        let op = tokens[sig[p]]
+        if op.kind is .Punct && (op.text == "=~" || op.text == "===") {
+            let prev = tokens[sig[p - 1]]
+            let next = tokens[sig[p + 1]]
+            let arg_re = next.kind is .Regexp
+            let recv_re = prev.kind is .Regexp
+            let basic = next.kind is .Symbol || next.kind is .Number
+                || (next.kind is .Keyword && (next.text == "true" || next.text == "false" || next.text == "nil"))
+            let value: i64 = -1
+            if !(basic && !recv_re) {
+                if arg_re && lintstrings_ref_arg_method(op.text) {
+                    value = lintstrings_ref_capture_count(source, next, interps)
+                } else if recv_re {
+                    value = lintstrings_ref_capture_count(source, prev, interps)
+                }
+            } else {
+                p += 1
+                continue
+            }
+            events.push(LintRefEvent { pos: std.num.max(next.end, op.end), value })
+        }
+        p += 1
+    }
+    // when branches: only direct regexp conditions contribute.
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .Keyword && tok.text == "when" {
+            let best: i64 = -1
+            let depth: u64 = 0
+            let j = i + 1
+            while j < tokens.len() {
+                let t = tokens[j]
+                if t.kind is .Newline && depth == 0 { break }
+                if t.kind is .Punct {
+                    if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                    else if t.text == ")" || t.text == "]" || t.text == "}" {
+                        if depth == 0 { break }
+                        depth -= 1
+                    } else if depth == 0 && t.text == ";" { break }
+                }
+                if depth == 0 && t.kind is .Keyword && (t.text == "then" || t.text == "end" || t.text == "else") { break }
+                if depth == 0 && t.kind is .Regexp {
+                    let c = lintstrings_ref_capture_count(source, t, interps)
+                    if c >= 0 && c > best { best = c }
+                }
+                j += 1
+            }
+            events.push(LintRefEvent { pos: tok.start, value: best })
+        }
+        if tok.kind is .Keyword && tok.text == "in" {
+            // Only treat line-leading `in` patterns, not `for x in`.
+            let at_line_start = i == 0 || tokens[i - 1].kind is .Newline
+                || (tokens[i - 1].kind is .Punct && tokens[i - 1].text == ";")
+            if at_line_start {
+                let best: i64 = -1
+                let j = i + 1
+                while j < tokens.len() {
+                    let t = tokens[j]
+                    if t.kind is .Newline { break }
+                    if t.kind is .Keyword && t.text == "then" { break }
+                    if t.kind is .Regexp {
+                        let c = lintstrings_ref_capture_count(source, t, interps)
+                        if c >= 0 && c > best { best = c }
+                    }
+                    j += 1
+                }
+                events.push(LintRefEvent { pos: tok.start, value: best })
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn lintstrings_ref_events(ctx: RuleContext, scan: LintScan, base: u64, mut events: Vec<LintRefEvent>) {
+    let first = events.len()
+    lintstrings_ref_on_match_with_lvasgn_or_send(ctx.source, ctx, scan, mut events)
+    if base != 0 {
+        for i in first..events.len() { events[i].pos += base }
+    }
+    for tok in scan.tokens {
+        if !(tok.kind is .Identifier) || tok.text.len() < 2 || tok.text.byte(0) != '$'
+            || !std.text.is_ascii_digit(tok.text.byte(1)) { continue }
+        let num = std.num.parse_i64(tok.text[1..]) ?? continue
+        if num <= 0 { continue }
+        events.push(LintRefEvent { pos: tok.start + base, end: tok.end + base, value: num })
+    }
+}
+
+// A match can affect a later read in any nested interpolation. Check the
+// whole source before building events, leaving strings and comments to the lexer.
+priv fn lintstrings_might_read_capture(source: str) -> bool {
+    let pos: u64 = 0
+    while pos < source.len() {
+        let offset = source[pos..].find("$") ?? return false
+        pos += offset + 1
+        if pos < source.len() && std.text.is_ascii_digit(source.byte(pos)) { return true }
+    }
+    false
+}
+
+priv fn check_lintstrings_out_of_range_regexp_ref(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    if !lintstrings_might_read_capture(ctx.source) { return }
+    let events: Vec<LintRefEvent> = []
+    lintstrings_ref_events(ctx, scan, 0, mut events)
+    // The last successful match is visible in interpolations. Merge each
+    // expression's events back into the file instead of resetting $1, $2, ...
+    // at the opening of every interpolated string.
+    for child in ctx.fragments {
+        if !child.syntax.issues.is_empty() { continue }
+        let inner = RuleContext { source: ctx.source[child.span.start..child.span.end].clone(),
+            file: ctx.file.clone(), syntax: child.syntax.clone(), selected: Set.new(), options: Map.new() }
+        lintstrings_ref_events(inner, lintstrings_scan(inner), child.span.start, mut events)
+    }
+    events.sort_by { (a: LintRefEvent, b: LintRefEvent) -> Ordering =>
+        if a.pos == b.pos { a.end.cmp(b.end) } else { a.pos.cmp(b.pos) }
+    }
+    // Ruby evaluates a modifier predicate before its statement. Rotate
+    // events in that statement while retaining the original source spans.
+    for condition in ctx.syntax.conditions {
+        if !condition.modifier { continue }
+        let start = condition.keyword.start
+        for stmt in ctx.syntax.statements {
+            if stmt.start >= condition.keyword.start { break }
+            if stmt.end >= condition.predicate.end { start = stmt.start }
+        }
+        if start == condition.keyword.start { continue }
+        let first: u64 = 0
+        while first < events.len() && events[first].pos < start { first += 1 }
+        let mid = first
+        while mid < events.len() && events[mid].pos < condition.keyword.start { mid += 1 }
+        if first == mid { continue }
+        let after = mid
+        while after < events.len() && events[after].pos <= condition.predicate.end { after += 1 }
+        if after == mid { continue }
+        let ordered: Vec<LintRefEvent> = []
+        for i in mid..after { ordered.push(events[i]) }
+        for i in first..mid { ordered.push(events[i]) }
+        for i in first..after { events[i] = ordered[i - first] }
+    }
+    let valid: i64 = 0
+    for event in events {
+        if event.end == 0 { valid = event.value; continue }
+        if valid < 0 || event.value <= valid { continue }
+        let count = if valid == 0 { "no" } else { "${valid}" }
+        let group = if valid == 1 { "group" } else { "groups" }
+        let msg = "$$${event.value} is out of range (${count} regexp capture ${group} detected)."
+        out.push(Diagnostic.new(LINTSTRINGS_OUT_OF_RANGE_REF, msg, event.pos, event.end))
+    }
+}

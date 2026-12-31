@@ -1,0 +1,221 @@
+namespace fuz
+
+// Width-related cop option helpers.
+priv fn alignment_width_option(ctx: RuleContext, code: str) -> u64 {
+    let own = ctx.option(code, "IndentationWidth", "")
+    if !own.is_empty() {
+        return std.num.parse_u64(own) ?? 2
+    }
+    ctx.number("Layout/IndentationWidth", "Width", 2)
+}
+
+priv fn alignment_indentation_style_tabs(ctx: RuleContext) -> bool {
+    ctx.option("Layout/IndentationStyle", "EnforcedStyle", "spaces") == "tabs"
+}
+
+// structural context helpers
+
+priv fn alignment_trimmed_line_span(ctx: RuleContext, model: alignment_Model, line: u64) -> fuz.mainspring.Span {
+    let a = alignment_line_start(model.starts, line)
+    let b = alignment_line_end_in(ctx.source, model.starts, line)
+    let s = a
+    while s < b {
+        let c = ctx.source.byte(s)
+        if c == ' ' || c == '\t' || c == 11 || c == 12 { s += 1 } else { break }
+    }
+    let e = b
+    while e > s {
+        let c = ctx.source.byte(e - 1)
+        if c == ' ' || c == '\t' || c == 11 || c == 12 { e -= 1 } else { break }
+    }
+    fuz.mainspring.Span { start: s, end: e }
+}
+
+priv fn alignment_first_word(span_text: str) -> str {
+    let i: u64 = 0
+    while i < span_text.len() {
+        let c = span_text.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        i += 1
+    }
+    span_text[..i].clone()
+}
+
+// Last block opened before a token, or the root. Blocks are in source order.
+priv fn alignment_block_before(model: alignment_Model, i: u64) -> u64 {
+    let lo: u64 = 1
+    let hi: u64 = model.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if model.blocks[mid].open_sig < i { lo = mid + 1 } else { hi = mid }
+    }
+    lo - 1
+}
+
+// Any block around the token was still open when the last one before it
+// opened, so the innermost match is that block or one of its ancestors.
+priv fn alignment_block_containing(model: alignment_Model, i: u64) -> u64 {
+    let b = alignment_block_before(model, i)
+    while b != 0 && model.blocks[b].close_sig <= i { b = model.blocks[b].parent }
+    b
+}
+
+// A chain such as a = b = value shares its leftmost target until a
+// line break separates the assignments.
+priv fn alignment_assignment_target(ctx: RuleContext, model: alignment_Model,
+                                    site: fuz.mainspring.AssignmentSite) -> u64 {
+    let start = site.target.start
+    let line = fuz.mainspring.line_number(model.starts, start)
+    while model.owners.get_cloned(start) is .Some(.Assignment(id)) {
+        let outer = ctx.syntax.assignments[id]
+        if fuz.mainspring.line_number(model.starts, outer.target.start) != line { break }
+        start = outer.target.start
+    }
+    start
+}
+
+// A conditional can lead a grouped argument or the RHS of a write or
+// operator. The keyword itself wins when the owner starts on another line.
+priv fn alignment_keyword_anchor(ctx: RuleContext, model: alignment_Model, block: u64,
+                                 through_groups: bool) -> u64 {
+    let open = model.blocks[block].open_sig
+    let kind = model.blocks[block].kind
+    let start = model.sig[open].start
+    while through_groups && model.owners.get_cloned(start) is .Some(.Group(id)) {
+        start = ctx.syntax.groupings[id].span.start
+    }
+    let owner = model.owners.get_cloned(start) ?? return open
+    let outer = match owner {
+        .Assignment(id) => ctx.syntax.assignments[id].target.start,
+        .Operator(id) => {
+            let op = ctx.syntax.operators[id]
+            if !(kind is .If | .Unless | .Case) || op.argument.is_none() { return open }
+            op.receiver.start
+        },
+        .Argument(id, index) => {
+            if kind is .Class | .SClass | .Module { return open }
+            let call = ctx.syntax.calls[id]
+            if !(kind is .Case) && index + 1 != call.arguments.len() { return open }
+            call.span.start
+        },
+        _ => return open,
+    }
+    let anchor = alignment_sig_at(model, outer)
+    if model.sig[anchor].line == model.sig[open].line { anchor } else { open }
+}
+
+priv fn alignment_body_anchor(ctx: RuleContext, model: alignment_Model, block: u64) -> u64 {
+    if ctx.option("Layout/EndAlignment", "EnforcedStyleAlignWith", "keyword") == "keyword" {
+        return model.blocks[block].open_sig
+    }
+    alignment_keyword_anchor(ctx, model, block, false)
+}
+
+// An inline method modifier is a command taking the definition as its
+// first argument. Nested modifiers share a line with the definition.
+priv fn alignment_def_modifier_start(ctx: RuleContext, model: alignment_Model, block: u64) -> u64 {
+    let open = model.blocks[block].open_sig
+    let start = model.sig[open].start
+    while model.owners.get_cloned(start) is .Some(.Argument(id, 0)) {
+        let call = ctx.syntax.calls[id]
+        if call.parenthesized || call.kind is .Index { break }
+        if fuz.mainspring.line_number(model.starts, call.span.start) != model.sig[open].line { break }
+        start = call.span.start
+    }
+    alignment_sig_at(model, start)
+}
+
+// A preceding star belongs to the argument unless it dispatches a
+// binary operator whose right operand starts here.
+priv fn alignment_splat_prefix(ctx: RuleContext, model: alignment_Model, start: u64) -> Option<u64> {
+    let prev = alignment_prev_code(model, start)
+    if prev == alignment_none() || !(alignment_text(ctx, model, prev) is "*" | "**") { return .None }
+    if model.owners.get_cloned(model.sig[start].start) is .Some(.Operator(id))
+        && ctx.syntax.operators[id].operator.start == model.sig[prev].start { return .None }
+    .Some(prev)
+}
+
+priv fn alignment_block_body(ctx: RuleContext, model: alignment_Model, block: u64) -> Option<u64> {
+    ctx.syntax.body_opened_at(model.sig[model.blocks[block].open_sig].start)
+}
+
+priv fn alignment_block_call(ctx: RuleContext, model: alignment_Model, block: u64) -> Option<u64> {
+    let id = alignment_block_body(ctx, model, block) ?? return .None
+    ctx.syntax.bodies[id].block_call
+}
+
+// Dot and selector of the send owning a block. Arguments between the
+// selector and the opener do not affect the dispatch location.
+priv fn alignment_block_dispatch(ctx: RuleContext, model: alignment_Model, block: u64) -> Option<(u64, u64)> {
+    let id = alignment_block_call(ctx, model, block) ?? return .None
+    let call = ctx.syntax.calls[id]
+    let dot = call.operator ?? return .None
+    if ctx.text(dot) == "::" { return .None }
+    .Some((alignment_sig_at(model, dot.start), alignment_sig_at(model, call.selector.start)))
+}
+
+// The next call in a chain takes the completed block as its receiver.
+priv fn alignment_following_call(ctx: RuleContext, model: alignment_Model, block: u64) -> Option<u64> {
+    let close = model.blocks[block].close_sig
+    if close >= model.sig.len() { return .None }
+    let end = model.sig[close].end
+    let id = ctx.syntax.selector_at_or_after(end)
+    if id >= ctx.syntax.calls.len() { return .None }
+    let call = ctx.syntax.calls[id]
+    let receiver = call.receiver ?? return .None
+    if receiver.end != end || !(call.kind is .Send | .SafeSend) { return .None }
+    .Some(id)
+}
+
+// The parser binds do/end to the outer command and braces to the nearest
+// eligible send. A lambda starts at its arrow, before any parameters.
+priv fn alignment_block_expr_start(ctx: RuleContext, model: alignment_Model, block: u64) -> u64 {
+    let open = model.blocks[block].open_sig
+    let id = alignment_block_body(ctx, model, block) ?? return open
+    let body = ctx.syntax.bodies[id]
+    if body.lambda { return alignment_sig_at(model, ctx.syntax.scopes[body.scope].span.start) }
+    let call = body.block_call ?? return open
+    alignment_sig_at(model, ctx.syntax.calls[call].span.start)
+}
+
+@derive(Copy)
+priv struct alignment_BlockAnchor {
+    start: u64
+    assignment: Option<u64> = .None
+}
+
+// Follow only the ancestors that BlockAlignment treats as part of the
+// expression. A multiple assignment may start above its value.
+priv fn alignment_block_anchor(ctx: RuleContext, model: alignment_Model, block: u64) -> alignment_BlockAnchor {
+    let anchor = alignment_BlockAnchor { start: alignment_block_expr_start(ctx, model, block) }
+    loop {
+        let current = model.sig[anchor.start]
+        if alignment_splat_prefix(ctx, model, anchor.start) is .Some(prev)
+            && model.sig[prev].line == current.line && alignment_is(ctx, model, prev, "*") {
+            anchor.start = prev
+            break
+        }
+        let owner = model.owners.get_cloned(current.start) ?? break
+        let multiple = false
+        let offset = match owner {
+            .Assignment(id) => {
+                let site = ctx.syntax.assignments[id]
+                multiple = site.multiple
+                site.target.start
+            },
+            .Logical(id) => ctx.syntax.logical[id].left.start,
+            .Operator(id) => {
+                let op = ctx.syntax.operators[id]
+                if op.argument.is_some() && ctx.text(op.operator) != "<<" { break }
+                op.span.start
+            },
+            .EndlessMethod(id) => ctx.syntax.definitions[id].span.start,
+            _ => break,
+        }
+        let start = alignment_sig_at(model, offset)
+        if !multiple && model.sig[start].line != current.line { break }
+        anchor.start = start
+        anchor.assignment = if owner is .Assignment(id) { .Some(id) } else { .None }
+    }
+    anchor
+}

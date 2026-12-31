@@ -1,0 +1,146 @@
+namespace fuz
+
+// ---- Naming/BlockForwarding ----
+
+priv fn measures_name_used_as_local(
+    ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64, name: str
+) -> bool {
+    if body_start > body_end || body_end >= scan.sig.len() { return false }
+    let tokens = ctx.syntax.tokens
+    let i = body_start
+    while i <= body_end {
+        let tok = tokens[scan.sig[i]]
+        if tok.kind is .Identifier && tok.text == name {
+            let member = measures_member_before(tokens, scan.sig, i)
+            let label = measures_label_before_colon(tokens, scan.sig, i)
+            let prev_amp = i > 0 && tokens[scan.sig[i - 1]].text == "&"
+                && tokens[scan.sig[i - 1]].span.end == tok.span.start
+            let next_text = if i + 1 < scan.sig.len() { tokens[scan.sig[i + 1]].text } else { "" }
+            let next_adjacent = i + 1 < scan.sig.len()
+                && tokens[scan.sig[i + 1]].span.start == tok.span.end
+            let call_with_parens = next_text == "(" && next_adjacent
+            if !member && !label && !prev_amp && !call_with_parens {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn measures_check_block_forwarding(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/BlockForwarding"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "anonymous")
+    let explicit_name = ctx.option(code, "BlockForwardingName", "block")
+    let tokens = ctx.syntax.tokens
+    let defs = scan.defs
+    for d in defs {
+        if d.params.is_empty() { continue }
+        let last = d.params[d.params.len() - 1]
+        if !(last.kind is .BlockArg) { continue }
+        let named = last.named
+        if style == "anonymous" {
+            if !named { continue }
+            let has_kwarg = false
+            for p in d.params {
+                if p.kind is .KwArg || p.kind is .KwOptArg { has_kwarg = true }
+            }
+            // Reserved words are valid keyword labels but aren't identifier parameters.
+            for pos in d.name_sig_end..last.sig_start {
+                if (pos == d.name_sig_end + 1 || tokens[scan.sig[pos - 1]].text == ",")
+                    && tokens[scan.sig[pos]].kind is .Keyword && measures_label_before_colon(tokens, scan.sig, pos) {
+                    has_kwarg = true
+                }
+            }
+            if has_kwarg { continue }
+            // Interpolation reads may be absent from the outer token stream.
+            let used = false
+            for local in ctx.syntax.locals {
+                if local.declaration.start != last.name_start { continue }
+                if !local.heredoc_reads.is_empty() { used = true; break }
+                for read in local.reads {
+                    if read.start == 0 || ctx.source.byte(read.start - 1) != '&' { used = true }
+                }
+            }
+            if used { continue }
+            let body_start = if d.param_close < scan.sig.len() { d.param_close + 1 } else { d.body_start_sig }
+            let body_end = d.body_end_sig
+            if measures_name_used_as_local(ctx, scan, body_start, body_end, last.name) { continue }
+            // Find `&name` block-pass forwards inside the body.
+            let forward_offsets: Vec<(u64, u64)> = []
+            if body_start <= body_end && body_end < scan.sig.len() {
+                let i = body_start
+                while i <= body_end {
+                    let t = tokens[scan.sig[i]]
+                    if t.text == "&" && i + 1 < scan.sig.len() {
+                        let nt = tokens[scan.sig[i + 1]]
+                        if nt.kind is .Identifier && nt.text == last.name
+                            && nt.span.start == t.span.end {
+                            forward_offsets.push((t.span.start, nt.span.end))
+                        }
+                    }
+                    i += 1
+                }
+            }
+            let message = "Use anonymous block forwarding."
+            for f in forward_offsets {
+                let edit = Diagnostic.fix(code, message, f.0, f.1, "&")
+                for call in ctx.syntax.calls {
+                    if call.parenthesized || call.arguments.is_empty() || call.span.end != f.1 { continue }
+                    let first = call.arguments[0].start
+                    if first > f.0 || first <= call.selector.end || ctx.source[call.selector.end..first].trim() != "" { continue }
+                    let args = ctx.source[first..f.0]
+                    edit = Diagnostic.edit(code, message, f.0, f.1, call.selector.end, f.1, "(${args}&)")
+                    break
+                }
+                out.push(edit)
+            }
+            if d.param_open == std.u64.MAX && d.params[0].source_start >= d.name_end {
+                let args = ctx.source[d.params[0].source_start..last.source_start]
+                out.push(Diagnostic.edit(code, message, last.source_start, last.source_end,
+                    d.name_end, last.source_end, "(${args}&)"))
+            } else {
+                out.push(Diagnostic.fix(code, message, last.source_start, last.source_end, "&"))
+            }
+        } else {
+            if named { continue }
+            let msg = "Use explicit block forwarding."
+            let used = measures_name_used_as_local(ctx, scan, d.body_start_sig, d.body_end_sig, explicit_name)
+            // Anonymous block passes in the body also match the anonymous arg.
+            let body_start = d.body_start_sig
+            let body_end = d.body_end_sig
+            if body_start <= body_end && body_end < scan.sig.len() {
+                let i = body_start
+                while i <= body_end {
+                    let t = tokens[scan.sig[i]]
+                    if t.text == "&" {
+                        let is_pass = false
+                        if i + 1 <= body_end && i + 1 < scan.sig.len() {
+                            let nt = tokens[scan.sig[i + 1]]
+                            if nt.text == ")" || nt.text == "," || nt.text == ";" || nt.text == "end"
+                                || scan.lines[i + 1] != scan.lines[i] {
+                                is_pass = true
+                            }
+                        }
+                        if is_pass {
+                            if used {
+                                out.push(Diagnostic.new(code, msg, t.span.start, t.span.end))
+                            } else {
+                                out.push(Diagnostic.fix(code, msg, t.span.start, t.span.end, "&${explicit_name}"))
+                            }
+                        }
+                    }
+                    i += 1
+                }
+            }
+            let start = last.source_start
+            let end = last.source_end
+            if used {
+                out.push(Diagnostic.new(code, msg, start, end))
+            } else {
+                out.push(Diagnostic.fix(code, msg, start, end, "&${explicit_name}"))
+            }
+        }
+    }
+}

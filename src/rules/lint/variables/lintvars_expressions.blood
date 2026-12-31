@@ -1,0 +1,304 @@
+namespace fuz
+
+// End (exclusive sig position) of the expression starting at `from`.
+// Handles nested brackets and attached blocks, statement separators and
+// trailing modifier keywords.
+priv fn lintvars_expr_end(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64
+) -> u64 {
+    lintvars_value_end(tokens, scan, from, false)
+}
+
+// End of a statement at top level of a block body (commas and modifiers kept).
+priv fn lintvars_stmt_end(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64, limit: u64
+) -> u64 {
+    let n = std.num.min(limit, scan.sig.len())
+    let i = from
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let t = tok.text
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+            let c = scan.blocks[bi].close
+            i = if c < n { c + 1 } else { n }
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.brackets[i]
+            if m != std.u64.MAX && m < n {
+                i = m + 1
+                continue
+            }
+        }
+        if tokens[scan.sig[i]].kind is .Newline { break }
+        if t == ";" { break }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_is_const_name(s: str) -> bool {
+    !s.is_empty() && s.byte(0) < 128 && std.text.is_ascii_upper(s.byte(0))
+}
+
+priv fn lintvars_is_local_ident(tok: fuz.mainspring.Token) -> bool {
+    if !(tok.kind is .Identifier) { return false }
+    let t = tok.text
+    if t.is_empty() { return false }
+    let b = t.byte(0)
+    if b == '@' || b == '$' { return false }
+    if b < 128 && std.text.is_ascii_upper(b) { return false }
+    true
+}
+
+priv fn lintvars_ivar_ident(tok: fuz.mainspring.Token) -> bool {
+    tok.kind is .Identifier && tok.text.starts_with("@@") == false && tok.text.starts_with("@")
+}
+
+priv fn lintvars_operator_assign(text: str) -> bool {
+    text == "+=" || text == "-=" || text == "*=" || text == "**=" || text == "||="
+        || text == "&&=" || text == "|=" || text == "&=" || text == "^=" || text == ">>="
+}
+
+priv fn lintvars_all_assign_ops(text: str) -> bool {
+    text == "=" || lintvars_operator_assign(text)
+}
+
+priv fn lintvars_source_text(source: str, start: u64, end: u64) -> str {
+    if start >= end || end > source.len() { return "" }
+    source[start..end].clone()
+}
+
+priv fn lintvars_in_param_list(scan: LintvarsScan, pos: u64) -> bool {
+    pos < scan.in_params.len() && scan.in_params[pos]
+}
+
+priv fn lintvars_unsafe_edit(
+    code: str, message: str, start: u64, end: u64,
+    edit_start: u64, edit_end: u64, replacement: str
+) -> Diagnostic {
+    let d = Diagnostic.edit(code, message, start, end, edit_start, edit_end, replacement)
+    d.edit = .Some(Edit {
+        start: edit_start, end: edit_end, replacement: replacement.clone(), safe: false,
+    })
+    d
+}
+
+// Value expression end. Unlike lintvars_expr_end it can stop at a top-level
+// comma when the value sits inside a call's argument list.
+priv fn lintvars_value_end(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64, stop_comma: bool
+) -> u64 {
+    let n = scan.sig.len()
+    if from >= n { return from }
+    let i = from
+    let depth: u64 = 0
+    while i < n {
+        let tok = tokens[scan.sig[i]]
+        let t = tok.text
+        let bi = scan.open_block[i]
+        if bi != std.u64.MAX
+            && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock) {
+            let c = scan.blocks[bi].close
+            i = if c < n { c + 1 } else { n }
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.brackets[i]
+            if m != std.u64.MAX && m < n {
+                i = m + 1
+                continue
+            }
+            depth += 1
+            i += 1
+            continue
+        }
+        if t == ")" || t == "]" || t == "}" {
+            if depth == 0 { break }
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            if tok.kind is .Newline {
+                let .Some(dot) = fuz.mainspring.chain_after_newline(tokens, scan.sig[i]) else { break }
+                while i < n && scan.sig[i] < dot { i += 1 }
+                continue
+            }
+            if t == ";" || t == "then" || t == "end" || t == "else" || t == "elsif"
+                || t == "when" || t == "in" || t == "ensure" || t == "do" { break }
+            if stop_comma && t == "," { break }
+            if (t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue")
+                && i > from && lintvars_keyword_at(tokens, scan.sig, i)
+                && lintvars_prev_ending_token(tokens, scan.sig, i) {
+                break
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn lintvars_norm(tokens: [fuz.mainspring.Token], sig: [u64], a: u64, b: u64) -> str {
+    let out = ""
+    let i = a
+    let cap = std.num.min(b, sig.len())
+    while i < cap {
+        out.push(tokens[sig[i]].text)
+        i += 1
+    }
+    out
+}
+
+// Floor for the left-hand side of an assignment: returns (floor_sig,
+// enclosed_in_brackets).
+priv fn lintvars_assignment_floor(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, op: u64
+) -> (u64, bool) {
+    let i = op
+    while i > 0 {
+        let q = i - 1
+        let t = tokens[scan.sig[q]].text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m < q { i = m; continue }
+            i = q
+            continue
+        }
+        if t == "(" || t == "[" || t == "{" { return (q + 1, true) }
+        if tokens[scan.sig[q]].kind is .Newline { return (q + 1, false) }
+        if t == ";" || t == "then" || t == "do" || t == "else" || t == "elsif"
+            || t == "when" || t == "in" || t == "begin" || t == "ensure" || t == "rescue"
+            || t == "=>" || t == "=" || t == "||=" || t == "&&=" || t == "+=" || t == "-="
+            || t == "*=" || t == "**=" || t == "|=" || t == "&=" || t == "^=" || t == ">>="
+            || t == "&&" || t == "||" || t == "and" || t == "or" || t == "not"
+            || t == "+" || t == "-" || t == "*" || t == "?" || t == ":"
+            || tokens[scan.sig[q]].text == "return" || t == "break" || t == "next"
+            || t == "yield" {
+            return (q + 1, false)
+        }
+        i = q
+    }
+    (0, false)
+}
+
+priv fn lintvars_lhs_start(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, op: u64, floor: u64, allow_comma: bool
+) -> u64 {
+    let p = op
+    while p > floor {
+        let q = p - 1
+        let tok = tokens[scan.sig[q]]
+        let t = tok.text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m >= floor { p = m; continue }
+            break
+        }
+        if t == "." || t == "&." || t == "::" { p = q; continue }
+        if allow_comma && (t == "," || t == "*" || t == "**" || t == "&") { p = q; continue }
+        if !allow_comma && (t == "*" || t == "**" || t == "&") { p = q; continue }
+        if tok.kind is .Identifier | .Number | .String | .Symbol
+            || (tok.kind is .Keyword && (t == "self" || t == "true" || t == "false" || t == "nil")) {
+            p = q
+            continue
+        }
+        break
+    }
+    p
+}
+
+priv fn lintvars_range_has_top_comma(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+            && scan.brackets[i] < b {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        if t == "," { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_target_version(ctx: RuleContext) -> (u64, u64) {
+    let raw = ctx.option("AllCops", "TargetRubyVersion", "3.4")
+    let major: u64 = 3
+    let minor: u64 = 4
+    let text = raw.trim()
+    let dot = text.find(".") ?? std.u64.MAX
+    if dot != std.u64.MAX {
+        major = std.num.parse_u64(text[..dot]) ?? major
+        let rest = text[dot + 1..]
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+        if end > 0 { minor = std.num.parse_u64(rest[..end]) ?? minor }
+    } else {
+        major = std.num.parse_u64(text) ?? major
+        minor = 0
+    }
+    (major, minor)
+}
+
+// Index of the innermost containing def, or MAX.
+priv fn lintvars_enclosing_def(scan: LintvarsScan, pos: u64) -> u64 {
+    let bi = lintvars_enclosing(scan, pos)
+    while bi != 0 {
+        let b = scan.blocks[bi]
+        if b.kind is .Def || b.kind is .Defs { return scan.def_at[b.open] }
+        bi = b.parent
+    }
+    std.u64.MAX
+}
+
+// Split argument text into raw comma-separated segments (no keyword grouping).
+priv fn lintvars_raw_segments(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64, to: u64
+) -> Vec<LintvarsArg> {
+    let segs: Vec<LintvarsArg> = []
+    let n = std.num.min(to, scan.sig.len())
+    let seg_start = from
+    let i = from
+    while i <= n {
+        let split = if i == n {
+            true
+        } else {
+            let t = tokens[scan.sig[i]].text
+            if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+                && scan.brackets[i] < n {
+                i = scan.brackets[i] + 1
+                continue
+            }
+            t == ","
+        }
+        if split {
+            if i > seg_start {
+                let a = seg_start
+                let b = i
+                let first = tokens[scan.sig[a]].text
+                let braced = first == "{" && scan.brackets[a] != std.u64.MAX
+                segs.push(LintvarsArg {
+                    start: a, end: b,
+                    byte_start: tokens[scan.sig[a]].span.start,
+                    byte_end: tokens[scan.sig[b - 1]].span.end,
+                    hash: braced, braced,
+                })
+            }
+            if i == n { break }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    segs
+}
+
+priv fn lintvars_parse_u64(s: str) -> Option<u64> {
+    let value = std.num.parse_u64(s.trim()) ?? std.u64.MAX
+    if value == std.u64.MAX { return .None }
+    .Some(value)
+}

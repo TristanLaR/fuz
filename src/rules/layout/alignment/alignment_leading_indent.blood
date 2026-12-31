@@ -1,0 +1,331 @@
+namespace fuz
+
+// InitialIndentation
+
+priv fn alignment_first_code_token(ctx: RuleContext) -> Option<u64> {
+    for i in 0..ctx.syntax.tokens.len() {
+        let k = ctx.syntax.tokens[i].kind
+        if k is .Whitespace | .Comment | .Newline | .Data | .Other | .Eof { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn check_alignment_initial_indentation(ctx: RuleContext, model: alignment_Model,
+                                             mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/InitialIndentation") { return }
+    let tok_idx = alignment_first_code_token(ctx)
+    if tok_idx is .None { return }
+    let ti = tok_idx ?? 0
+    let tok = ctx.syntax.tokens[ti]
+    let at = tok.span.start
+    let line = fuz.mainspring.line_number(model.starts, at)
+    let line_a = alignment_line_start(model.starts, line)
+    if at == line_a { return }
+    // Find whitespace immediately before the token on this line.
+    let ws_start = at
+    while ws_start > line_a {
+        let c = ctx.source.byte(ws_start - 1)
+        if c == ' ' || c == '\t' { ws_start -= 1 } else { break }
+    }
+    if ws_start == at { return }
+    out.push(Diagnostic.edit(
+        "Layout/InitialIndentation", "Indentation of first line in file detected.",
+        tok.span.start, tok.span.end, ws_start, at, "",
+    ))
+}
+
+// IndentationStyle
+
+priv fn alignment_leading_match_len(line: str, spaces_style: bool) -> u64 {
+    if spaces_style {
+        // /\A\s*\t+/: leading whitespace up through the last tab before non-ws
+        let i: u64 = 0
+        let last_tab: u64 = 0
+        let seen_tab = false
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == ' ' || c == '\t' || c == 11 || c == 12 || c == '\r' {
+                if c == '\t' { seen_tab = true; last_tab = i + 1 }
+                i += 1
+            } else { break }
+        }
+        if seen_tab { last_tab } else { 0 }
+    } else {
+        let i: u64 = 0
+        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+        i
+    }
+}
+
+priv fn check_alignment_indentation_style(ctx: RuleContext, model: alignment_Model,
+                                          mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/IndentationStyle") { return }
+    let style = ctx.option("Layout/IndentationStyle", "EnforcedStyle", "spaces")
+    let spaces_style = style != "tabs"
+    let width = alignment_width_option(ctx, "Layout/IndentationStyle")
+    let lines = ctx.source.lines()
+    let line_no: u64 = 1
+    for line in lines {
+        if line == "__END__" { break }
+        let len = alignment_leading_match_len(line, spaces_style)
+        if len > 0 {
+            let line_start = alignment_line_start(model.starts, line_no)
+            let end = line_start + len
+            // Ignore tabs/spaces that are inside a string literal body.
+            if !alignment_in_string_body(ctx, line_start) {
+                // The range must not be covered by a string token either.
+                let inside = for h in model.heredocs {
+                    if h.body.start <= line_start && line_start < h.body.end { break true }
+                } else { false }
+                for i in 0..ctx.syntax.tokens.len() {
+                    let tok = ctx.syntax.tokens[i]
+                    if tok.kind is .String | .Symbol {
+                        if tok.span.start <= line_start && end <= tok.span.end { inside = true; break }
+                    }
+                }
+                if !inside {
+                    let matched = ctx.source[line_start..end].clone()
+                    let msg = if spaces_style { "Tab detected in indentation." }
+                              else { "Space detected in indentation." }
+                    let replacement = if spaces_style {
+                        matched.replace("\t", alignment_spaces(width))
+                    } else {
+                        let n = len / width
+                        alignment_tabs(n)
+                    }
+                    out.push(Diagnostic.edit(
+                        "Layout/IndentationStyle", msg,
+                        line_start, end, line_start, end, replacement,
+                    ))
+                }
+            }
+        }
+        line_no += 1
+    }
+}
+
+// CommentIndentation
+
+priv fn alignment_comment_own_line(ctx: RuleContext, model: alignment_Model, at: u64) -> bool {
+    let line = fuz.mainspring.line_number(model.starts, at)
+    let a = alignment_line_start(model.starts, line)
+    let i = a
+    while i < at {
+        let c = ctx.source.byte(i)
+        if c != ' ' && c != '\t' { return false }
+        i += 1
+    }
+    at < ctx.source.len() && ctx.source.byte(at) == '#'
+}
+
+priv fn alignment_comment_correct_indent(ctx: RuleContext, model: alignment_Model,
+                                         next_line: u64) -> u64 {
+    if next_line == 0 { return 0 }
+    let indent = alignment_line_indent_width(ctx.source, model.starts, next_line)
+    let line = alignment_line_text(ctx.source, model.starts, next_line)
+    let less = alignment_comment_less_indented(ctx, line)
+    if less { indent + alignment_width_option(ctx, "Layout/CommentIndentation") } else { indent }
+}
+
+priv fn alignment_line_is_end_or_close(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' { i += 1 } else { break }
+    }
+    if i >= line.len() { return false }
+    let b = line.byte(i)
+    if b == ')' || b == '}' || b == ']' { return true }
+    if rule_starts_at(line, i, "end") {
+        if i + 3 == line.len() { return true }
+        let nb = line.byte(i + 3)
+        if !(std.text.is_ascii_alnum(nb) || nb == '_' || nb >= 128) { return true }
+    }
+    false
+}
+
+priv fn alignment_comment_bare_modifier_line(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' { i += 1 } else { break }
+    }
+    for name in ["private", "protected", "public"] {
+        if rule_starts_at(line, i, name) {
+            let j = i + name.len()
+            while j < line.len() && (line.byte(j) == ' ' || line.byte(j) == '\t') { j += 1 }
+            if j == line.len() { return true }
+            if line.byte(j) == '#' { return true }
+            return false
+        }
+    }
+    false
+}
+
+priv fn alignment_comment_less_indented(ctx: RuleContext, line: str) -> bool {
+    if alignment_line_is_end_or_close(line) { return true }
+    let style = ctx.option("Layout/AccessModifierIndentation", "EnforcedStyle", "indent")
+    style == "outdent" && alignment_comment_bare_modifier_line(line)
+}
+
+priv fn alignment_comment_two_alternatives(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' { i += 1 } else { break }
+    }
+    for name in ["else", "elsif", "when", "in", "rescue", "ensure"] {
+        if rule_starts_at(line, i, name) {
+            if i + name.len() == line.len() { return true }
+            let nb = line.byte(i + name.len())
+            if !(std.text.is_ascii_alnum(nb) || nb == '_' || nb >= 128) { return true }
+        }
+    }
+    false
+}
+
+priv fn alignment_comment_allow_for_alignment(ctx: RuleContext, model: alignment_Model,
+                                              comment_index: u64, column: u64) -> bool {
+    // Walk preceding comments in reverse; inline comments are alignment targets.
+    let comments = ctx.syntax.comments
+    if comment_index == 0 { return false }
+    let idx = comment_index
+    while idx > 0 {
+        idx -= 1
+        let at = comments[idx].start
+        if alignment_comment_own_line(ctx, model, at) { continue }
+        return alignment_col(ctx.source, model.starts, at) == column
+    }
+    false
+}
+
+priv fn check_alignment_comment_indentation(ctx: RuleContext, model: alignment_Model,
+                                             mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/CommentIndentation") { return }
+    let width = alignment_width_option(ctx, "Layout/CommentIndentation")
+    let allow_align = ctx.flag("Layout/CommentIndentation", "AllowForAlignment", false)
+    let comments = ctx.syntax.comments
+    let comment_count = comments.len()
+    let ci: u64 = 0
+    while ci < comment_count {
+        let span = comments[ci]
+        if alignment_comment_own_line(ctx, model, span.start) {
+            let comment_line = fuz.mainspring.line_number(model.starts, span.start)
+            let column = alignment_col(ctx.source, model.starts, span.start)
+            // Find the next non-blank line.
+            let total = model.starts.len()
+            let next_line: u64 = 0
+            let l = comment_line + 1
+            while l <= total {
+                if !alignment_line_is_blank(ctx.source, model.starts, l) {
+                    next_line = l
+                    break
+                }
+                l += 1
+            }
+            let correct = alignment_comment_correct_indent(ctx, model, next_line)
+            let edit_column = correct
+            if correct != column {
+                if next_line != 0 {
+                    let ntext = alignment_line_text(ctx.source, model.starts, next_line)
+                    if alignment_comment_two_alternatives(ntext) {
+                        correct += width
+                    }
+                }
+                if correct != column {
+                    let aligned = false
+                    if allow_align {
+                        aligned = alignment_comment_allow_for_alignment(ctx, model, ci, column)
+                    }
+                    if !aligned {
+                        // Use explicit concatenation to avoid nested interpolation pitfalls.
+                        let m = "Incorrect indentation detected (column "
+                        std.text.push_u64(mut m, column)
+                        m.push(" instead of ")
+                        std.text.push_u64(mut m, correct)
+                        m.push(").")
+                        let delta = alignment_i64_delta(edit_column, column)
+                        let d = Diagnostic.new("Layout/CommentIndentation", m, span.start, span.end)
+                        out.push(alignment_comment_group(ctx, model, move d, ci, column, delta))
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+}
+
+// A run of own-line comments at the same column moves together. Only its
+// last member carries the offense, because the other lines already agree
+// with their immediate successor. Blank lines in a run stay untouched.
+priv fn alignment_comment_group(ctx: RuleContext, model: alignment_Model, move d: Diagnostic,
+                                 index: u64, column: u64, delta: i64) -> Diagnostic {
+    let comments = ctx.syntax.comments
+    let first = index
+    while first > 0 {
+        let previous = comments[first - 1]
+        if !alignment_comment_own_line(ctx, model, previous.start) ||
+            alignment_col(ctx.source, model.starts, previous.start) != column ||
+            !ctx.source[previous.end..comments[first].start].trim().is_empty() { break }
+        first -= 1
+    }
+    let parts: Vec<Edit> = []
+    for i in first..index + 1 {
+        let at = comments[i].start
+        if delta > 0 {
+            parts.push(Edit { start: at, end: at, replacement: alignment_spaces(delta.to_u64()) })
+        } else {
+            let remove = (-delta).to_u64()
+            if remove > column || remove > at { return d }
+            parts.push(Edit { start: at - remove, end: at, replacement: "" })
+        }
+    }
+    let start = parts[0].start
+    let end = parts[parts.len() - 1].end
+    alignment_parts(ctx.source, move d, move parts, start, end)
+}
+
+// AccessModifierIndentation
+
+priv fn alignment_stmt_is_bare_modifier(ctx: RuleContext, model: alignment_Model,
+                                        st: alignment_Item) -> bool {
+    if st.end_sig != st.start_sig + 1 { return false }
+    let text = alignment_text(ctx, model, st.start_sig)
+    text == "private" || text == "protected" || text == "public" || text == "module_function"
+}
+
+priv fn check_alignment_access_modifier(ctx: RuleContext, model: alignment_Model,
+                                        mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/AccessModifierIndentation") { return }
+    let style = ctx.option("Layout/AccessModifierIndentation", "EnforcedStyle", "indent")
+    let width = alignment_width_option(ctx, "Layout/AccessModifierIndentation")
+    let expected: i64 = if style == "outdent" { 0 } else { width.to_i64() }
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        if !(kind is .Class | .Module | .SClass | .DoBlock | .BraceBlock) { continue }
+        let stmts = model.blocks[b].segments[0].statements
+        if stmts.len() < 2 { continue }
+        let open_sig = model.blocks[b].open_sig
+        let close_sig = model.blocks[b].close_sig
+        let base_sig = if kind is .DoBlock | .BraceBlock {
+            if close_sig < model.sig.len() { close_sig } else { open_sig }
+        } else { open_sig }
+        let base_col = model.sig[base_sig].col
+        let open_line = model.sig[open_sig].line
+        for st in stmts {
+            if !alignment_stmt_is_bare_modifier(ctx, model, st) { continue }
+            let mod_sig = st.start_sig
+            let mod = model.sig[mod_sig]
+            if mod.line == open_line { continue }
+            let offset = mod.col.to_i64() - base_col.to_i64()
+            let delta = expected - offset
+            if delta == 0 { continue }
+            let text = alignment_text(ctx, model, mod_sig)
+            let style_word = if style == "outdent" { "Outdent" } else { "Indent" }
+            let msg = "$style_word access modifiers like `$text`."
+            let d = Diagnostic.new("Layout/AccessModifierIndentation", msg, mod.start, mod.end)
+            out.push(alignment_shift(ctx, model, move d, mod.start, mod.end, delta))
+        }
+    }
+}

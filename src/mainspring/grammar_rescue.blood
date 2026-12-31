@@ -1,0 +1,177 @@
+namespace fuz.mainspring
+
+priv fn parse_rescue_clause(tokens: [Token], mut st: ParseState, open: Span) fails { ParseIssue } {
+    let mark = tokens[st.pos].span
+    // Reserve the slot before descending into expressions so headers
+    // remain in source order even when a nested begin has its own rescue.
+    let index = st.rescue_headers.len()
+    st.rescue_headers.push(RescueHeader { keyword: mark, exceptions: [], target: .None })
+    advance(tokens, mut st)
+    let token = tokens[st.pos]
+    if !no_args_follows(token) && token.text != "then" && token.text != "=>" && token.text != "," {
+        loop {
+            let start = tokens[st.pos].span.start
+            let _ = list_value(tokens, mut st)?
+            st.rescue_headers[index].exceptions.push(Span { start, end: st.last_end })
+            if !consume(tokens, mut st, ",") { break }
+            skip_lines(tokens, mut st)
+            if tokens[st.pos].kind is .Eof {
+                fail malformed(mark, "Missing rescue exception class.")
+            }
+        }
+    }
+    if tokens[st.pos].text == "=>" {
+        let arrow = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        let target = tokens[st.pos]
+        if target.text == ";" || target.text == "then" {
+            fail malformed(arrow, "expected an exception variable after `=>` in a rescue statement")
+        }
+        if target.kind is .Eof || target.text == "end" || target.text == "ensure" || target.text == "rescue" {
+            st.related_issues.push(malformed(point_at(arrow.end), "expected a closing delimiter for the `rescue` clause"))
+            fail malformed(arrow, "expected an exception variable after `=>` in a rescue statement")
+        }
+        let next = if target.kind is .Eof { st.pos } else { next_significant(tokens, st.pos + 1) }
+        let suffix = tokens[next].text
+        if suffix == "::" || suffix == "." || suffix == "&." || suffix == "[" || target.text == "::" ||
+            (receiver_target(tokens, st.pos) is .Some(ahead) && !ahead.body) {
+            parse_massign_target(tokens, mut st, false)?
+        } else {
+            if !simple_target_token(target) { fail malformed(target.span, "Expected a rescue variable name.") }
+            if bare_name(target) {
+                if numbered(target.text) { fail malformed(target.span, "Cannot bind a numbered parameter in rescue.") }
+                if !constant_name(target) { bind_local(mut st, target.text, target.span, .Rescue) }
+            }
+            advance(tokens, mut st)
+        }
+        st.rescue_headers[index].target = .Some(Span { start: target.span.start, end: st.last_end })
+    }
+    if !clause_separator(tokens, mut st) {
+        // The absent delimiter belongs immediately after the header. The
+        // next token may still begin a body with its own diagnostic.
+        st.related_issues.push(malformed(point_at(st.last_end), "expected a closing delimiter for the `rescue` clause"))
+    }
+    st.retry_context = RetryContext { clause: .Rescue, scope: st.scope }
+    parse_body(tokens, mut st, "end", open, .ClauseBody)?
+}
+
+priv fn parse_clauses(tokens: [Token], mut st: ParseState, open: Span) fails { ParseIssue } {
+    let outer = st.retry_context
+    defer { st.retry_context = outer }
+    let seen_rescue = false
+    let seen_else = false
+    let seen_ensure = false
+    let primary = st.last_body
+    loop {
+        let prior = st.last_body
+        let header = tokens[st.pos].span
+        let keyword = tokens[st.pos].text
+        if keyword == "rescue" {
+            if seen_else || seen_ensure {
+                if seen_ensure && st.version.at_least(3, 3) {
+                    let end = st.pos + 1
+                    while end < tokens.len() && tokens[end].text != "end" {
+                        if tokens[end].text == "retry" {
+                            st.related_issues.push(malformed(tokens[end].span, "Invalid retry after ensure"))
+                        }
+                        end += 1
+                    }
+                }
+                fail malformed(tokens[st.pos].span, "unexpected token rescue")
+            }
+            seen_rescue = true
+            parse_rescue_clause(tokens, mut st, open)?
+        } else if keyword == "else" {
+            // Through Ruby 2.5 an else without rescue was a warning.
+            // Keep the branch so clients can report it and continue parsing.
+            if (!seen_rescue && st.version.at_least(2, 6)) || seen_else || seen_ensure {
+                let index = token_lower_bound(tokens, open.start)
+                let message = if !seen_rescue && !seen_ensure && index < tokens.len() &&
+                    (tokens[index].text == "begin" || !st.version.at_least(3, 3)) {
+                    "else without rescue is useless"
+                } else { "unexpected token else" }
+                fail malformed(header, message)
+            }
+            st.retry_context = RetryContext { clause: .Else, scope: st.scope }
+            st.bodies[primary].has_rescue_else = true
+            seen_else = true
+            advance(tokens, mut st)
+            parse_body(tokens, mut st, "end", open, .ClauseBody)?
+        } else if keyword == "ensure" {
+            if seen_ensure {
+                fail malformed(header, "unexpected token ensure")
+            }
+            st.retry_context = RetryContext { clause: .Ensure, scope: st.scope }
+            seen_ensure = true
+            advance(tokens, mut st)
+            parse_body(tokens, mut st, "end", open, .ClauseBody)?
+        } else {
+            break
+        }
+        link_branch(mut st, prior, header)
+    }
+}
+
+priv fn parse_begin_block(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    advance(tokens, mut st)
+    parse_body(tokens, mut st, "end", open, .ClauseBody)?
+    parse_clauses(tokens, mut st, open)?
+    if !consume(tokens, mut st, "end") {
+        fail malformed(open, "Missing 'end' after begin.")
+    }
+}
+
+priv fn parse_block(
+    tokens: [Token], mut st: ParseState, lambda: bool, has_params: bool, call: Option<u64>
+) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    if !lambda {
+        open_scope(mut st, .Block, open)
+        st.scopes[st.scope].block_call = call
+    }
+    defer { if !lambda { close_scope(mut st) } }
+    let brace = tokens[st.pos].text == "{"
+    let closer = if brace { "}" } else if tokens[st.pos].text == "do" { "end" } else {
+        fail malformed(open, "Expected a block.")
+    }
+    advance(tokens, mut st)
+    let outer = st.parameters
+    skip_lines(tokens, mut st)
+    st.parameters = if has_params { .Explicit } else { .Implicit }
+    let pipes: Option<Span> = .None
+    let parameters = ParameterList {}
+    if !lambda {
+        let start = tokens[st.pos].span.start
+        if consume(tokens, mut st, "|") {
+            let incomplete = true
+            defer {
+                if incomplete && tokens[st.pos].kind is .Eof {
+                    st.related_issues.push(unfinished_block(st, open, closer))
+                }
+            }
+            parameters = parameter_list(tokens, mut st, "|", false)?
+            pipes = .Some(Span { start, end: st.last_end })
+            incomplete = false
+            st.parameters = .Explicit
+        } else if consume(tokens, mut st, "||") {
+            pipes = .Some(Span { start, end: st.last_end })
+            st.parameters = .Explicit
+        }
+    }
+    if brace {
+        parse_body(tokens, mut st, closer, open, .BraceBlock)?
+        if !consume(tokens, mut st, "}") { fail malformed(open, "Unterminated block.") }
+    } else {
+        parse_body(tokens, mut st, closer, open, .EndBlock)?
+        parse_clauses(tokens, mut st, open)?
+        if !consume(tokens, mut st, "end") { fail malformed(open, "Unterminated block.") }
+    }
+    let first = st.bodies[st.last_body].primary
+    st.bodies[first].block_pipes = pipes
+    st.bodies[first].parameters = parameters
+    st.bodies[first].lambda = lambda
+    st.bodies[first].block_call = call
+    st.parameters = outer
+}

@@ -1,0 +1,166 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/RaiseArgs
+// ---------------------------------------------------------------------------
+
+priv fn sio_call_enclosing_open(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span) -> (str, u64) {
+    let pos = ctx.syntax.significant_at_or_after(span.start)
+    if pos == SIO_NONE || pos >= m.sig.len() { return ("", 0) }
+    let depth: u64 = 0
+    let i = pos
+    while i > 0 {
+        i -= 1
+        let t = sio_text(ctx, m, i)
+        if t == ")" || t == "]" || t == "}" { depth += 1; continue }
+        if t == "(" || t == "[" || t == "{" {
+            if depth == 0 { return (t.to_owned(), i) }
+            depth -= 1
+        }
+    }
+    ("", 0)
+}
+
+priv fn sio_raise_needs_parens(ctx: RuleContext, m: SioModel, call: fuz.mainspring.CallSite) -> bool {
+    if call.parenthesized { return true }
+    let (opener, open_pos) = sio_call_enclosing_open(ctx, m, call.span)
+    if opener == "[" { return true }
+    if opener == "{" {
+        for body in ctx.syntax.bodies {
+            if body.opener.start == sio_start_byte(ctx, m, open_pos) && body.block_call.is_some() { return false }
+        }
+        return true
+    }
+    if opener == "(" {
+        if open_pos > 0 {
+            let prev = ctx.syntax.tokens[m.sig[open_pos - 1]]
+            if prev.kind is .Identifier || prev.kind is .Keyword { return true }
+            if prev.text == ")" || prev.text == "]" || prev.text == "}" { return true }
+        }
+    }
+    let before = ctx.syntax.significant_at_or_after(call.span.start)
+    if before > 0 {
+        let p = sio_text(ctx, m, before - 1)
+        if p == "and" || p == "or" || p == "not" { return true }
+    }
+    for t in ctx.syntax.ternaries {
+        if call.span.start >= t.span.start && call.span.end <= t.span.end { return true }
+    }
+    // Endless def body.
+    for d in ctx.syntax.definitions {
+        if d.kind is .Method && d.endless && call.span.start >= d.span.start && call.span.end <= d.span.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sio_raise_acceptable_single_arg(ctx: RuleContext, m: SioModel, arg: fuz.mainspring.Span) -> bool {
+    let (lf, lt) = ctx.syntax.significant_range(arg.start, arg.end)
+    if lf >= lt { return false }
+    let first = sio_text(ctx, m, lf)
+    if first == "*" || first == "**" || first == "..." { return true }
+    if first == "{" { return true }
+    let tok = ctx.syntax.tokens[m.sig[lf]]
+    if (tok.kind is .Identifier || tok.kind is .String) && sio_label_before_colon(ctx, m, lf) {
+        return true
+    }
+    false
+}
+
+priv fn sio_check_raise_args(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/RaiseArgs"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "exploded")
+    let allowed_types = ctx.values(code, "AllowedCompactTypes")
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || call.receiver.is_some() { continue }
+        let method = sio_call_method(ctx, call).to_owned()
+        if method != "raise" && method != "fail" { continue }
+        if style == "exploded" {
+            if call.arguments.len() != 1 { continue }
+            let first_span = call.arguments[0]
+            let .Some(first) = sio_find_call_exact(ctx, first_span) else { continue }
+            if !(first.kind is .Send) || sio_call_method(ctx, first) != "new" { continue }
+            if first.receiver.is_none() { continue }
+            let acceptable = first.arguments.len() > 1 || (first.arguments.len() == 1 && sio_raise_acceptable_single_arg(ctx, m, first.arguments[0]))
+            if acceptable { continue }
+            let .Some(recv) = first.receiver else { continue }
+            let const_name = ctx.source[recv.start..recv.end].trim()
+            let allowed_type = allowed_types.contains(const_name)
+            if allowed_type { continue }
+            let msg = "Provide an exception class and message as arguments to `$method`."
+            if first.arguments.len() == 1 && sio_span_has_heredoc(ctx, first.span.start, first.span.end) && first.parenthesized {
+                let arg = first.arguments[0]
+                let line_end = sio_line_raw_end(ctx, m, sio_line_of(m, arg.end))
+                let data_end = sio_data_end(ctx, line_end)
+                let replacement = ", "
+                replacement.push(ctx.source[arg.start..arg.end])
+                if data_end > line_end && data_end <= first.span.end {
+                    replacement.push(ctx.source[sio_line_content_end(ctx, m, sio_line_of(m, arg.end))..data_end])
+                }
+                out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                      recv.end, first.span.end, replacement, false))
+                continue
+            }
+            let parens = sio_raise_needs_parens(ctx, m, call)
+            let args = if first.arguments.len() == 1 {
+                let ex = ctx.source[recv.start..recv.end]
+                let mspan = first.arguments[0]
+                let ms = ctx.source[mspan.start..mspan.end]
+                "$ex, $ms".clone()
+            } else {
+                ctx.source[recv.start..recv.end].clone()
+            }
+            let replacement = if parens { "$method($args)" } else { "$method $args" }
+            out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                  call.span.start, call.span.end, replacement, false))
+        } else {
+            if call.arguments.len() <= 1 { continue }
+            let exception_span = call.arguments[0]
+            let skip = false
+            let class_source = ctx.source[exception_span.start..exception_span.end].clone()
+            if sio_find_call_exact(ctx, exception_span) is .Some(exception_call) {
+                if exception_call.kind is .Send && sio_call_method(ctx, exception_call) == "new" && exception_call.receiver.is_some() {
+                    let .Some(r) = exception_call.receiver else { continue }
+                    class_source = ctx.source[r.start..r.end].clone()
+                    if !exception_call.arguments.is_empty() { skip = true }
+                    if !skip && exception_call.arguments.len() >= 1 {
+                        // `exception.first_argument&.hash_type?` (e.g. `Foo.new(a: 1)` as exception)
+                        let a0 = exception_call.arguments[0]
+                        let (lf, lt) = ctx.syntax.significant_range(a0.start, a0.end)
+                        if lf < lt {
+                            if sio_text(ctx, m, lf) == "{" { skip = true }
+                            let tok = ctx.syntax.tokens[m.sig[lf]]
+                            if (tok.kind is .Identifier || tok.kind is .String) && sio_label_before_colon(ctx, m, lf) {
+                                skip = true
+                            }
+                        }
+                    }
+                }
+            }
+            if skip { continue }
+            let msg = "Provide an exception object as an argument to `$method`."
+            let message_nodes = call.arguments.len() - 1
+            if message_nodes > 1 {
+                out.push(sio_diag(code, msg, call.span.start, call.span.end))
+                continue
+            }
+            let msg_span = call.arguments[1]
+            let argument = ctx.source[msg_span.start..msg_span.end].clone()
+            if call.parenthesized && sio_span_has_heredoc(ctx, msg_span.start, msg_span.end) {
+                out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                      exception_span.start, msg_span.end, "$class_source.new($argument)", false))
+                continue
+            }
+            let parens = sio_raise_needs_parens(ctx, m, call)
+            let replacement = if parens {
+                "$method($class_source.new($argument))".clone()
+            } else {
+                "$method $class_source.new($argument)".clone()
+            }
+            out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                                  call.span.start, call.span.end, replacement, false))
+        }
+    }
+}

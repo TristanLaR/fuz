@@ -1,0 +1,169 @@
+namespace fuz
+
+// An elsif shares its closing end with the outer if. Stop the edit at
+// the last non-whitespace token so the delimiter keeps its indentation.
+priv fn flow_elsif_end(ctx: RuleContext, closing: fuz.mainspring.Span) -> u64 {
+    let i = ctx.syntax.token_at(closing.start)
+    while i > 0 {
+        i -= 1
+        let token = ctx.syntax.tokens[i]
+        if !(token.kind is .Whitespace | .Newline) { return token.span.end }
+    }
+    closing.start
+}
+
+priv fn flow_inline_end(ctx: RuleContext, end: u64) -> u64 {
+    let i = ctx.syntax.token_at(end)
+    while i < ctx.syntax.tokens.len() {
+        let token = ctx.syntax.tokens[i]
+        if token.kind is .Comment { return token.span.end }
+        if !(token.kind is .Whitespace) { break }
+        i += 1
+    }
+    end
+}
+
+priv fn flow_literal_branch(ctx: RuleContext, site: fuz.mainspring.ConditionSite, id: u64,
+                            positive: bool, mut out: Vec<Diagnostic>) {
+    let body = ctx.syntax.bodies[id]
+    let closing = ctx.syntax.body_end(id)
+    let elsif = ctx.text(site.keyword) == "elsif"
+    let end = if elsif { flow_elsif_end(ctx, closing) } else { closing.end }
+    let whole = fuz.mainspring.Span { start: site.keyword.start, end }
+    let selected: Option<u64> = if positive { .Some(id) } else { body.next_branch }
+    if selected is .Some(branch) {
+        let arm = ctx.syntax.bodies[branch]
+        if !positive && ctx.text(arm.header) == "elsif" {
+            let kept = fuz.mainspring.Span { start: arm.header.start, end: flow_elsif_end(ctx, closing) }
+            let rest = ctx.source[arm.header.end..kept.end]
+            let text = if elsif { ctx.text(kept).to_owned() } else { "if$rest\nend" }
+            out.push(flow_literal_edit(ctx, site.predicate, whole, .Some(kept), text))
+            return
+        }
+        if flow_branch_span(arm) is .Some(kept) {
+            let text = if elsif {
+                let source = ctx.source[kept.start..flow_inline_end(ctx, kept.end)]
+                "else\n  $source"
+            } else { flow_branch_text(ctx, whole, kept, arm.statements.len() > 1) }
+            out.push(flow_literal_edit(ctx, site.predicate, whole, .Some(kept), text))
+            return
+        }
+    }
+    if !elsif && body.next_branch.is_none() {
+        out.push(flow_remove_condition(ctx, site.predicate, whole))
+    }
+}
+
+priv fn flow_literal_condition(ctx: RuleContext, site: fuz.mainspring.ConditionSite,
+                               truth: bool, mut out: Vec<Diagnostic>) {
+    let keyword = ctx.text(site.keyword)
+    let positive = if keyword is "unless" | "until" { !truth } else { truth }
+    if keyword is "while" | "until" {
+        flow_literal_loop(ctx, site, positive, mut out)
+    } else if site.modified is .Some(left) {
+        let whole = fuz.mainspring.Span { start: left.start, end: site.predicate.end }
+        if positive { out.push(flow_literal_edit(ctx, site.predicate, whole, .Some(left), ctx.text(left).to_owned())) }
+        else { out.push(flow_remove_condition(ctx, site.predicate, whole)) }
+    } else if keyword == "?" {
+        for ternary in ctx.syntax.ternaries {
+            if ternary.question != site.keyword { continue }
+            let kept = if truth { ternary.positive } else { ternary.negative }
+            out.push(flow_literal_edit(ctx, site.predicate, ternary.span, .Some(kept), ctx.text(kept).to_owned()))
+            break
+        }
+    } else if keyword is "if" | "unless" | "elsif" {
+        for i in 0..ctx.syntax.bodies.len() {
+            if ctx.syntax.bodies[i].header == site.keyword {
+                flow_literal_branch(ctx, site, i, positive, mut out)
+                break
+            }
+        }
+    }
+}
+
+priv fn flow_void_operand(ctx: RuleContext, right: fuz.mainspring.Span) -> bool {
+    let span = right
+    for group in ctx.syntax.groupings {
+        if group.span == span && !group.statements.is_empty() {
+            span = group.statements[group.statements.len() - 1]
+        }
+    }
+    for site in ctx.syntax.returns {
+        if site.span == span { return true }
+    }
+    for jump in ctx.syntax.jumps {
+        if jump.span == span { return true }
+    }
+    false
+}
+
+priv fn flow_negated_literal(ctx: RuleContext, index: FlowLiteralIndex, span: fuz.mainspring.Span,
+                             mut out: Vec<Diagnostic>) {
+    let pending: Vec<fuz.mainspring.Span> = [span]
+    while !pending.is_empty() {
+        let current = pending.pop() ?? break
+        if flow_literal(ctx, index, current) != .Other {
+            out.push(flow_literal_diagnostic(ctx, current))
+            continue
+        }
+        for group in ctx.syntax.groupings {
+            if group.span == current && group.statements.len() == 1 { pending.push(group.statements[0]) }
+        }
+        for logic in ctx.syntax.logical {
+            if logic.span != current { continue }
+            let conjunction = ctx.text(logic.operator) is "&&" | "and"
+            for operand in [logic.left, logic.right] {
+                if !conjunction || flow_literal(ctx, index, operand) == .Other { pending.push(operand) }
+            }
+        }
+    }
+}
+
+priv fn flow_literal_order(a: Diagnostic, b: Diagnostic) -> Ordering {
+    if a.edit is .Some(left) {
+        if b.edit is .Some(right) {
+            if left.start == right.start { return right.end.cmp(left.end) }
+            return left.start.cmp(right.start)
+        }
+        return .Less
+    }
+    if b.edit.is_some() { return .Greater }
+    a.start.cmp(b.start)
+}
+
+priv fn flow_check_literal_as_condition(ctx: RuleContext, index: FlowLiteralIndex, mut out: Vec<Diagnostic>) {
+    let rows: Vec<Diagnostic> = []
+    for site in ctx.syntax.conditions {
+        if flow_truth(flow_literal(ctx, index, site.predicate)) is .Some(truth) {
+            flow_literal_condition(ctx, site, truth, mut rows)
+        }
+    }
+    for logic in ctx.syntax.logical {
+        let .Some(truth) = flow_truth(flow_literal(ctx, index, logic.left)) else { continue }
+        let conjunction = ctx.text(logic.operator) is "&&" | "and"
+        if truth != conjunction { continue }
+        if flow_void_operand(ctx, logic.right) {
+            rows.push(flow_literal_diagnostic(ctx, logic.left))
+        } else {
+            rows.push(flow_literal_edit(ctx, logic.left, logic.span, .Some(logic.right), ctx.text(logic.right).to_owned()))
+        }
+    }
+    for op in ctx.syntax.operators {
+        if ctx.text(op.operator) is "!" | "not" { flow_negated_literal(ctx, index, op.receiver, mut rows) }
+    }
+    for call in ctx.syntax.calls {
+        if ctx.selector(call) == "!" && call.receiver is .Some(span) {
+            flow_negated_literal(ctx, index, span, mut rows)
+        }
+    }
+    flow_literal_cases(ctx, index, mut rows)
+    // Keep all diagnostics, but let the outermost rewrite take this pass.
+    rows.sort_by(flow_literal_order)
+    let end: u64 = 0
+    for row in move rows {
+        if row.edit is .Some(edit) {
+            if edit.start < end { row.edit = .None } else { end = edit.end }
+        }
+        out.push(move row)
+    }
+}

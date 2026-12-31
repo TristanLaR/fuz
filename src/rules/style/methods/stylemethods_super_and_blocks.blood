@@ -1,0 +1,686 @@
+namespace fuz
+
+// --- shared helpers for super / block-body rules ---------------------------
+
+priv fn stylemethods_enclosing_def(scan: StyleMethodsScan, pos: u64) -> u64 {
+    let found = std.u64.MAX
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < scan.regions.len() {
+        let r = scan.regions[i]
+        if r.kind == .Def && r.open < pos && (r.close == std.u64.MAX || pos < r.close) {
+            if r.open >= best {
+                best = r.open
+                found = i
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn stylemethods_inside_block_region(scan: StyleMethodsScan, pos: u64, def_open: u64) -> bool {
+    let i: u64 = 0
+    while i < scan.regions.len() {
+        let r = scan.regions[i]
+        if (r.kind == .DoBlock || r.kind == .BraceBlock) && def_open < r.open && r.open < pos
+            && (r.close == std.u64.MAX || pos < r.close) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stylemethods_super_args_bounds(
+    tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, i: u64
+) -> (u64, u64, u64, bool, bool) {
+    // Returns (arg_from_sig, arg_to_sig_exclusive, call_end_sig, has_args, block_attached)
+    let sig = scan.sig
+    if i + 1 >= sig.len() { return (i + 1, i + 1, i, false, false) }
+    let nxt = tokens[sig[i + 1]]
+    if nxt.text == "(" && nxt.span.start == tokens[sig[i]].span.end {
+        let close = stylemethods_closing(scan.pair, i + 1)
+        if close >= sig.len() { return (i + 1, i + 1, i, false, false) }
+        let block_attached = close + 1 < sig.len()
+            && (tokens[sig[close + 1]].text == "{" || tokens[sig[close + 1]].text == "do")
+        return (i + 2, close, close, close > i + 2, block_attached)
+    }
+    // Bare super followed by a block or terminator has no arguments.
+    let nt = nxt.text
+    let same_line = scan.lines[i + 1] == scan.lines[i]
+    if !same_line || nxt.kind is .Keyword || nt == ";" || nt == "}" || nt == "end" || nt == ")" {
+        let block_attached = nt == "{" || nt == "do" || nt == "end"
+        return (i + 1, i + 1, i, false, block_attached)
+    }
+    if nt == "{" || nt == "do" { return (i + 1, i + 1, i, false, true) }
+    // Command call.
+    let j = i + 1
+    let depth: u64 = 0
+    let last = i
+    while j < sig.len() {
+        if j > i + 1 && scan.lines[j] != scan.lines[j - 1] && depth == 0 && tokens[sig[j - 1]].text != "," { break }
+        let t = tokens[sig[j]].text
+        if depth == 0 && stylemethods_in_list([";", "do", "{", "if", "unless", "while", "until", "rescue"], t) { break }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        last = j
+        j += 1
+    }
+    let block_attached = last + 1 < sig.len()
+        && (tokens[sig[last + 1]].text == "{" || tokens[sig[last + 1]].text == "do")
+    (i + 1, last + 1, last, last >= i + 1, block_attached)
+}
+
+priv fn stylemethods_block_reassigned(
+    tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, idx: u64, name: str
+) -> bool {
+    let r = scan.regions[idx]
+    let j = r.body_start
+    while j < r.close {
+        let tok = tokens[scan.sig[j]]
+        if tok.kind is .Identifier && tok.text == name
+            && !stylemethods_is_member_or_label(tokens, scan.sig, j) {
+            if j + 1 < r.close {
+                let nt = tokens[scan.sig[j + 1]].text
+                if fuz.mainspring.assignment_op(nt) {
+                    return true
+                }
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+// --- SuperArguments --------------------------------------------------------
+
+priv fn check_stylemethods_super_arguments(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/SuperArguments"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let msg_identical = "Call `super` without arguments and parentheses when the signature is identical."
+    let msg_inline = "Call `super` without arguments and parentheses when all positional and keyword arguments are forwarded."
+    let i: u64 = 0
+    while i < sig.len() {
+        let tok = tokens[sig[i]]
+        if tok.text != "super" || !(tok.kind is .Keyword) { i += 1; continue }
+        if stylemethods_member_before(tokens, sig, i) || stylemethods_label_before_colon(tokens, sig, i) { i += 1; continue }
+        let def_idx = stylemethods_enclosing_def(scan, i)
+        if def_idx == std.u64.MAX || stylemethods_inside_block_region(scan, i, scan.regions[def_idx].open) { i += 1; continue }
+        let (afrom, ato, call_end, has_args, block_attached) = stylemethods_super_args_bounds(tokens, scan, i)
+        if i + 2 < sig.len() && tokens[sig[i + 1]].text == "(" && tokens[sig[i + 2]].text == ")" {
+            if !scan.regions[def_idx].has_params &&
+                !source[tok.span.end..tokens[sig[i + 2]].span.end].contains("#") {
+                out.push(Diagnostic.fix(code, msg_identical, tok.span.start, tokens[sig[i + 2]].span.end, "super"))
+            }
+            i += 1
+            continue
+        }
+        if !has_args { i += 1; continue }
+        let def_params = stylemethods_params(ctx.syntax, scan, def_idx)
+        if def_params.is_empty() { i += 1; continue }
+        let has_destructure = false
+        let has_blockarg = false
+        for p in def_params {
+            if p.kind == .Destructure { has_destructure = true }
+            if p.kind == .BlockArg { has_blockarg = true }
+        }
+        if has_destructure { i += 1; continue }
+        let segs = stylemethods_split_top_level(tokens, sig, afrom, ato)
+        if segs.is_empty() { i += 1; continue }
+        let effective_def_count = def_params.len() - (if has_blockarg && block_attached { 1 } else { 0 })
+        if effective_def_count != segs.len() { i += 1; continue }
+        // Compare each def parameter against the corresponding super argument segment.
+        let ok = true
+        let sk: u64 = 0
+        for p in def_params {
+            if p.kind == .BlockArg && block_attached {
+                continue
+            }
+            if sk >= segs.len() { ok = false; break }
+            let seg = segs[sk]
+            let seg_len = seg.1 - seg.0
+            let first = tokens[sig[seg.0]]
+            let ft = first.text
+            match p.kind {
+                .RestArg => {
+                    if ft != "*" { ok = false; break }
+                    if seg_len == 1 {
+                        if p.named { ok = false; break }
+                    } else if seg_len == 2 {
+                        let nt = tokens[sig[seg.0 + 1]]
+                        if !p.named || nt.kind != .Identifier || nt.text != p.name { ok = false; break }
+                    } else { ok = false; break }
+                },
+                .KwRestArg => {
+                    if ft != "**" { ok = false; break }
+                    if seg_len == 1 {
+                        if p.named { ok = false; break }
+                    } else if seg_len == 2 {
+                        let nt = tokens[sig[seg.0 + 1]]
+                        if !p.named || nt.kind != .Identifier || nt.text != p.name { ok = false; break }
+                    } else { ok = false; break }
+                },
+                .BlockArg => {
+                    if ft != "&" { ok = false; break }
+                    if seg_len == 1 {
+                        if p.named { ok = false; break }
+                    } else if seg_len == 2 {
+                        let nt = tokens[sig[seg.0 + 1]]
+                        if !p.named || nt.kind != .Identifier || nt.text != p.name { ok = false; break }
+                        if stylemethods_block_reassigned(tokens, scan, def_idx, p.name) { ok = false; break }
+                    } else { ok = false; break }
+                },
+                .Arg | .OptArg => {
+                    if seg_len != 1 || first.kind != .Identifier || first.text != p.name { ok = false; break }
+                },
+                .KwArg | .KwOptArg => {
+                    // `name: name`
+                    if seg_len == 3 && first.text == p.name && tokens[sig[seg.0 + 1]].text == ":"
+                        && tokens[sig[seg.0 + 2]].text == p.name { }
+                    else { ok = false; break }
+                },
+                .ForwardArg => {
+                    if !(seg_len == 1 && ft == "...") { ok = false; break }
+                },
+                _ => { ok = false; break }
+            }
+            sk += 1
+        }
+        if !ok { i += 1; continue }
+        let message = if def_params.len() == segs.len() { msg_identical } else { msg_inline }
+        let start = tok.span.start
+        let end = tokens[sig[call_end]].span.end
+        out.push(Diagnostic.fix(code, message, start, end, "super"))
+        i += 1
+    }
+}
+
+// --- SuperWithArgsParentheses ----------------------------------------------
+
+priv fn check_stylemethods_super_with_args_parentheses(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Style/SuperWithArgsParentheses"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let msg = "Use parentheses for `super` with arguments."
+    for call in ctx.syntax.calls {
+        if call.receiver.is_some() || call.parenthesized || call.arguments.is_empty() { continue }
+        let keyword = call.selector
+        if source[keyword.start..keyword.end] != "super" { continue }
+        // The call span can include an attached block. Only wrap the arguments.
+        let start = call.arguments[0].start
+        let end = call.arguments[call.arguments.len() - 1].end
+        if start < keyword.end || end <= start { continue }
+        out.push(Diagnostic.edit(code, msg, keyword.start, end,
+                                 keyword.end, end, "(${source[start..end]})"))
+    }
+}
+
+// --- Lambda ----------------------------------------------------------------
+
+priv fn check_stylemethods_lambda(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/Lambda"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let style = ctx.option(code, "EnforcedStyle", "line_count_dependent")
+    for idx in stylemethods_block_regions(scan) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX { continue }
+        let is_literal = r.lambda_literal
+        let selector = if is_literal {
+            let arrow = r.call_start
+            if arrow >= sig.len() || tokens[sig[arrow]].text != "->" { continue }
+            "->"
+        } else {
+            if r.selector == std.u64.MAX { continue }
+            let sel = tokens[sig[r.selector]].text.clone()
+            if sel != "lambda" { continue }
+            sel
+        }
+        let multiline = scan.lines[r.open] != scan.lines[r.close]
+        let offending = if style == "line_count_dependent" {
+            if multiline { "->" } else { "lambda" }
+        } else if style == "lambda" { "->" } else { "lambda" }
+        if selector != offending { continue }
+        let modifier = if style == "line_count_dependent" {
+            if multiline { "multiline" } else { "single line" }
+        } else { "all" }
+        let message = if selector == "->" {
+            "Use the `lambda` method for ${modifier} lambdas."
+        } else {
+            "Use the `-> { ... }` lambda literal syntax for ${modifier} lambdas."
+        }
+        let sel_start = if is_literal { tokens[sig[r.call_start]].span.start } else { tokens[sig[r.selector]].span.start }
+        let sel_end = if is_literal { tokens[sig[r.call_start]].span.end } else { tokens[sig[r.selector]].span.end }
+        let open = tokens[sig[r.open]]
+        let edits: Vec<(u64, u64, str)> = []
+        if selector == "lambda" {
+            if r.call_start != r.selector { continue }
+            let args = ""
+            // An empty list can be the single token ||, which a literal rejects.
+            if r.pipes_open <= r.pipes_close && r.pipes_close < r.close {
+                if !r.empty_pipes {
+                    let param_text = source[tokens[sig[r.pipes_open]].span.end..tokens[sig[r.pipes_close]].span.start].trim()
+                    if !param_text.is_empty() { args = "(${param_text})" }
+                }
+                let end = tokens[sig[r.pipes_close]].span.end
+                // Keep `do` apart from a body that touches the closing pipe.
+                let next = source.byte(end)
+                let gap = if open.text == "do" && next != ' ' && next != '\t' && next != '\n' && next != '\r' { " " } else { "" }
+                edits.push((open.span.end, end, gap))
+            }
+            edits.push((sel_start, sel_end, "->${args}"))
+        } else {
+            let j = r.call_start
+            let pattern = false
+            while j > 0 && scan.lines[j - 1] == scan.lines[r.call_start] {
+                j -= 1
+                if tokens[sig[j]].text == "^" || tokens[sig[j]].text == "if" { break }
+                if tokens[sig[j]].text == "in" && stylemethods_keyword_at(tokens, sig, j) { pattern = true; break }
+                if tokens[sig[j]].text == ";" { break }
+            }
+            if pattern { continue }
+            let from = r.call_start + 1
+            let to = r.open
+            if from < to && tokens[sig[from]].text == "(" && scan.pair[from] == to - 1 {
+                from += 1
+                to -= 1
+            }
+            let args = ""
+            for seg in stylemethods_split_top_level(tokens, sig, from, to) {
+                if seg.0 >= seg.1 { continue }
+                if !args.is_empty() { args.push(", ") }
+                let start = tokens[sig[seg.0]].span.start
+                let end = tokens[sig[seg.1 - 1]].span.end
+                let value = seg.0 + 2
+                let wrap = false
+                if value < seg.1 && (tokens[sig[value - 1]].text == "=" || tokens[sig[value - 1]].text == ":") &&
+                    tokens[sig[value]].text != "(" {
+                    let k = value
+                    while k < seg.1 {
+                        if stylemethods_in_list(["..", "...", "+", "-", "!", "?", "&&", "||", "*", "/", "%", "and", "or"], tokens[sig[k]].text) { wrap = true }
+                        k += 1
+                    }
+                }
+                if wrap {
+                    let pos = tokens[sig[value]].span.start
+                    args.push("${source[start..pos]}(${source[pos..end]})")
+                } else { args.push(source[start..end]) }
+            }
+            let delimiter = open.text.clone()
+            // A label inside a hash literal is separated from any outer command
+            // by the hash braces, even when the opening brace is many lines back.
+            let enclosed = r.parent < scan.regions.len() && scan.regions[r.parent].kind == .Hash &&
+                r.call_start > 0 && tokens[sig[r.call_start - 1]].text == ":"
+            let k = r.call_start
+            while k > 0 {
+                k -= 1
+                if tokens[sig[k]].text == "(" && scan.pair[k] > r.close && scan.pair[k] < sig.len() { enclosed = true; break }
+                if scan.lines[k] + 1 < scan.lines[r.call_start] { break }
+            }
+            if !enclosed && r.call_start > 0 && delimiter == "do" &&
+                stylemethods_in_list([",", ":"], tokens[sig[r.call_start - 1]].text) {
+                let close = tokens[sig[r.close]]
+                let body = source[open.span.end..close.span.start]
+                if body.contains("\nrescue") || body.contains("\nensure") { continue }
+                delimiter = "{"
+                edits.push((close.span.start, close.span.end, "}"))
+            }
+            let pipes = if args.is_empty() { "" } else { " |${args}|" }
+            if source[sel_end..open.span.start].contains("#") { continue }
+            let gap = if delimiter == "{" && r.open > 0 && tokens[sig[r.open - 1]].span.end == open.span.start { "" } else { " " }
+            edits.push((sel_start, open.span.end, "lambda${gap}${delimiter}${pipes}"))
+        }
+        out.push(stylemethods_replace_all_edits(source, edits, sel_start, sel_end, code, message, true))
+    }
+}
+
+// --- SymbolProc ------------------------------------------------------------
+
+priv fn stylemethods_single_call_on(
+    tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, idx: u64, recv: str
+) -> Option<str> {
+    let r = scan.regions[idx]
+    if r.close == std.u64.MAX { return .None }
+    let body: Vec<u64> = []
+    let j = r.body_start
+    while j < r.close {
+        if tokens[scan.sig[j]].text != ";" {
+            // No accepted body has more than five tokens. Reading further
+            // would cost the size of the block at every nesting level.
+            if body.len() == 5 { return .None }
+            body.push(j)
+        }
+        j += 1
+    }
+    if body.len() == 2 && tokens[scan.sig[body[1]]].text == recv {
+        let op = tokens[scan.sig[body[0]]].text
+        if op == "-" || op == "+" { return .Some("${op}@") }
+    }
+    if body.len() == 3 {
+        let a = tokens[scan.sig[body[0]]]
+        let b = tokens[scan.sig[body[1]]]
+        let c = tokens[scan.sig[body[2]]]
+        if a.kind is .Identifier && a.text == recv && b.text == "." && c.kind is .Identifier {
+            return .Some(c.text.clone())
+        }
+    } else if body.len() == 5 {
+        let a = tokens[scan.sig[body[0]]]
+        let b = tokens[scan.sig[body[1]]]
+        let c = tokens[scan.sig[body[2]]]
+        let d = tokens[scan.sig[body[3]]]
+        let e = tokens[scan.sig[body[4]]]
+        if a.kind is .Identifier && a.text == recv && b.text == "." && c.kind is .Identifier
+            && d.text == "(" && e.text == ")" {
+            return .Some(c.text.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_stylemethods_symbol_proc(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/SymbolProc"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let allow_methods_with_args = ctx.flag(code, "AllowMethodsWithArguments", false)
+    let allow_comments = ctx.flag(code, "AllowComments", false)
+    let allowed_fallback: Vec<str> = ["define_method"]
+    let allowed = stylemethods_list_option(ctx, code, "AllowedMethods", allowed_fallback)
+    let patterns = stylemethods_list_option(ctx, code, "AllowedPatterns", [])
+    let active_support = ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false)
+    let command_selectors = stylemethods_command_selectors(ctx.syntax.calls)
+    let closing: Vec<u64> = []
+    for idx in stylemethods_block_regions(scan) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX { continue }
+        // Determine the receiver variable and method name from a single-call body.
+        let method_name = ""
+        let is_lambda = r.lambda_literal
+        let selector = r.selector
+        let command = false
+        if r.kind == .DoBlock && !is_lambda {
+            if command_selectors.lookup(tokens[sig[r.open]].span.start) is .Some(start) {
+                selector = stylemethods_sig_of_byte(scan, tokens, start)
+                command = true
+            }
+        }
+        let block_method = if is_lambda {
+            "lambda"
+        } else {
+            if selector == std.u64.MAX { continue }
+            tokens[sig[selector]].text.clone()
+        }
+        if is_lambda {
+            let j = r.call_start
+            let pattern = false
+            while j > 0 && scan.lines[j - 1] == scan.lines[r.call_start] {
+                j -= 1
+                if tokens[sig[j]].text == "^" || tokens[sig[j]].text == "if" { break }
+                if tokens[sig[j]].text == "in" && stylemethods_keyword_at(tokens, sig, j) { pattern = true; break }
+            }
+            if pattern { continue }
+            let params = stylemethods_params(ctx.syntax, scan, idx)
+            if params.is_empty() {
+                if stylemethods_single_call_on(tokens, scan, idx, "_1") is .Some(m) { method_name = m }
+                else if stylemethods_single_call_on(tokens, scan, idx, "it") is .Some(m) { method_name = m }
+                else { continue }
+            } else {
+                if params.len() != 1 || params[0].kind != .Arg || params[0].name.is_empty() { continue }
+                if stylemethods_single_call_on(tokens, scan, idx, params[0].name) is .Some(m) {
+                    method_name = m
+                } else { continue }
+            }
+        } else if r.empty_pipes || (r.pipes_open != std.u64.MAX && r.pipes_close != std.u64.MAX) {
+            // Explicit block arguments: one simple arg, no destructuring comma.
+            if r.empty_pipes { continue }
+            let pipe_text = source[tokens[sig[r.pipes_open]].span.end..tokens[sig[r.pipes_close]].span.start].clone()
+            if pipe_text.contains(",") { continue }
+            let params = stylemethods_params(ctx.syntax, scan, idx)
+            if params.len() != 1 || params[0].kind != .Arg || params[0].name.is_empty() { continue }
+            if stylemethods_single_call_on(tokens, scan, idx, params[0].name) is .Some(m) {
+                method_name = m
+            } else { continue }
+        } else {
+            // Numblock `_1` or itblock `it` body.
+            let num_m = stylemethods_single_call_on(tokens, scan, idx, "_1")
+            let it_m = stylemethods_single_call_on(tokens, scan, idx, "it")
+            if num_m is .Some(m) { method_name = m }
+            else if it_m is .Some(m) { method_name = m }
+            else { continue }
+        }
+        if active_support {
+            if is_lambda || block_method == "lambda" || block_method == "proc" { continue }
+            // `Proc.new`
+            if block_method == "new" && selector != std.u64.MAX && selector >= 2 {
+                let before_sep = tokens[sig[selector - 2]].text
+                if before_sep == "Proc" { continue }
+            }
+        }
+        if stylemethods_method_allowed(block_method, allowed, patterns) { continue }
+        if !is_lambda && allow_methods_with_args && r.call_end > selector { continue }
+        let block_start = tokens[sig[r.open]].span.start
+        let block_end = tokens[sig[r.close]].span.end
+        if allow_comments && stylemethods_comment_overlaps(ctx.syntax.comments, block_start, block_end) {
+            continue
+        }
+        // Unsafe hash/array usage.
+        if selector != std.u64.MAX && selector >= 2 {
+            let sep_pos = selector - 1
+            let sep_text = tokens[sig[sep_pos]].text
+            if sep_text == "." || sep_text == "&." {
+                let recv_tok = tokens[sig[selector - 2]]
+                if recv_tok.text == "}" && (block_method == "reject" || block_method == "select") {
+                    if closing.is_empty() { closing = stylemethods_closing_regions(scan) }
+                    let receiver = closing[selector - 2]
+                    if receiver == std.u64.MAX || scan.regions[receiver].kind != .BraceBlock { continue }
+                }
+                if recv_tok.text == "]" && (block_method == "min" || block_method == "max") { continue }
+            }
+        }
+        if is_lambda {
+            let span_start = tokens[sig[r.call_start]].span.start
+            let span_end = tokens[sig[r.close]].span.end
+            let original = if scan.lines[r.open] == scan.lines[r.close] {
+                "`${source[span_start..span_end]}`"
+            } else { "a lambda literal with a block" }
+            let msg = "Use `lambda(&:${method_name})` instead of ${original}."
+            let replacement = "lambda(&:${method_name})"
+            out.push(stylemethods_unsafe_edit(code, msg, span_start, span_end, span_start, span_end, replacement))
+            continue
+        }
+        let msg = "Pass `&:${method_name}` as an argument to `${block_method}` instead of a block."
+        // Expand left over spaces/tabs for the block removal range.
+        let mut_ws = block_start
+        while mut_ws > 0 && (source.byte(mut_ws - 1) == ' ' || source.byte(mut_ws - 1) == '\t') {
+            mut_ws -= 1
+        }
+        let has_call_args = r.call_end > selector
+        if has_call_args {
+            let close_sig = r.call_end
+            let last_arg_sig = if !command && tokens[sig[close_sig]].text == ")" { close_sig - 1 } else { close_sig }
+            let last_arg_end = tokens[sig[last_arg_sig]].span.end
+            if tokens[sig[last_arg_sig]].text == "(" {
+                out.push(stylemethods_unsafe_edit(code, msg, block_start, block_end, last_arg_end, block_end, "&:${method_name})"))
+                continue
+            }
+            let after_comma = tokens[sig[last_arg_sig]].text == ","
+            let insert = if after_comma { " &:${method_name}" } else { ", &:${method_name}" }
+            let edits: Vec<(u64, u64, str)> = []
+            edits.push((last_arg_end, last_arg_end, insert))
+            edits.push((mut_ws, block_end, ""))
+            out.push(stylemethods_replace_all_edits(source, edits, block_start, block_end, code, msg, false))
+        } else {
+            let replacement = "(&:${method_name})"
+            out.push(stylemethods_unsafe_edit(code, msg, block_start, block_end, mut_ws, block_end, replacement))
+        }
+    }
+}
+
+// --- ItBlockParameter ------------------------------------------------------
+
+priv fn stylemethods_it_vars(
+    tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, idx: u64, name: str
+) -> (Vec<u64>, bool, bool) {
+    // Returns (bare usage sig positions outside inner scopes, used_inner, reassigned)
+    let r = scan.regions[idx]
+    let positions: Vec<u64> = []
+    let used_inner = false
+    let reassigned = false
+    if r.close == std.u64.MAX { return (positions, false, false) }
+    let j = r.body_start
+    while j < r.close {
+        let tok = tokens[scan.sig[j]]
+        if tok.kind is .Identifier && tok.text == name {
+            if stylemethods_is_member_or_label(tokens, scan.sig, j) { j += 1; continue }
+            if stylemethods_in_inner_scope(scan, j, idx) { used_inner = true; j += 1; continue }
+            let is_assign = false
+            if j + 1 < r.close {
+                let nt = tokens[scan.sig[j + 1]].text
+                if fuz.mainspring.assignment_op(nt) {
+                    is_assign = true
+                }
+            }
+            if is_assign { reassigned = true } else { positions.push(j) }
+        }
+        j += 1
+    }
+    (positions, used_inner, reassigned)
+}
+
+priv fn check_stylemethods_it_block_parameter(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/ItBlockParameter"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let style = ctx.option(code, "EnforcedStyle", "allow_single_line")
+    let msg_use = "Use `it` block parameter."
+    let msg_avoid = "Avoid using `it` block parameter."
+    let msg_avoid_multi = "Avoid using `it` block parameter for multi-line blocks."
+    // A selector named it can take arguments or a block even alongside a
+    // genuine implicit read. Attribute each read to its enclosing block.
+    let named: Vec<u64> = []
+    for id in 0..ctx.syntax.locals.len() {
+        let binding = ctx.syntax.locals[id]
+        if binding.name == "it" && !(binding.kind is .Implicit) { named.push(id) }
+    }
+    let groups: Map<u64, u64> = Map.new()
+    let reads: Vec<Vec<fuz.mainspring.Span>> = []
+    if style == "allow_single_line" || style == "disallow" {
+        for call in ctx.syntax.calls {
+            let .Some(id) = call.local else { continue }
+            let binding = ctx.syntax.locals[id]
+            if !(binding.kind is .Implicit) || binding.name != "it" { continue }
+            let start = ctx.syntax.scopes[call.scope].span.start
+            let group = groups.lookup(start) ?? {
+                let index = reads.len()
+                groups.insert(start, index)
+                reads.push([])
+                index
+            }
+            reads[group].push(call.selector)
+        }
+    }
+    for idx in stylemethods_block_regions(scan) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX { continue }
+        if r.lambda_literal { continue }
+        let open_byte = tokens[sig[r.open]].span.start
+        let close_byte = tokens[sig[r.close]].span.end
+        let conflict = for id in named {
+            let binding = ctx.syntax.locals[id]
+            let scope = ctx.syntax.scopes[binding.scope].span
+            if binding.declaration.start < close_byte && scope.start <= open_byte && scope.end >= close_byte {
+                break true
+            }
+        } else { false }
+        if conflict { continue }
+        let explicit = !r.empty_pipes && r.pipes_open != std.u64.MAX && r.pipes_close != std.u64.MAX
+        if explicit {
+            if style != "always" { continue }
+            let params = stylemethods_params(ctx.syntax, scan, idx)
+            if params.len() != 1 || params[0].kind != .Arg || params[0].name.is_empty() { continue }
+            let pname = params[0].name.clone()
+            if r.body_start + 1 == r.close && tokens[sig[r.body_start]].text == pname { continue }
+            let (positions, used_inner, reassigned) = stylemethods_it_vars(tokens, scan, idx, pname)
+            if used_inner || reassigned { continue }
+            let body = source[open_byte..close_byte]
+            if body.contains("(?<${pname}>") || body.contains("=>") { continue }
+            let edits: Vec<(u64, u64, str)> = []
+            edits.push((tokens[sig[r.pipes_open]].span.start, tokens[sig[r.pipes_close]].span.end, ""))
+            let uses: Vec<u64> = []
+            for pos in positions {
+                let tok = tokens[sig[pos]]
+                edits.push((tok.span.start, tok.span.end, "it"))
+                uses.push(pos)
+            }
+            let j = r.body_start
+            while j + 2 < r.close {
+                if tokens[sig[j]].text == pname && tokens[sig[j + 1]].text == ":" &&
+                    stylemethods_in_list([",", ")", "}"], tokens[sig[j + 2]].text) {
+                    let end = tokens[sig[j + 1]].span.end
+                    edits.push((end, end, " it"))
+                    uses.push(j)
+                }
+                j += 1
+            }
+            if uses.is_empty() { continue }
+            let fix = stylemethods_replace_all_edits(source, edits, tokens[sig[uses[0]]].span.start,
+                tokens[sig[uses[0]]].span.end, code, msg_use, true)
+            out.push(fix)
+            for n in 1..uses.len() {
+                let tok = tokens[sig[uses[n]]]
+                out.push(Diagnostic.new(code, msg_use, tok.span.start, tok.span.end))
+            }
+            continue
+        }
+        // No explicit parameters: numblock (`_1`) or itblock (`it`).
+        let (num_positions, _, _) = stylemethods_numbered_in_block(tokens, scan, idx, [])
+        let is_num = !num_positions.is_empty()
+        if is_num {
+            // Only a single numbered parameter `_1`.
+            let distinct: Vec<str> = []
+            let j = r.body_start
+            while j < r.close {
+                let tok = tokens[sig[j]]
+                if tok.kind is .Identifier && stylemethods_numbered_name(tok.text)
+                    && !stylemethods_is_member_or_label(tokens, sig, j)
+                    && !stylemethods_in_inner_scope(scan, j, idx) {
+                    if !distinct.contains(tok.text) { distinct.push(tok.text.clone()) }
+                }
+                j += 1
+            }
+            if distinct.len() != 1 || distinct[0] != "_1" { continue }
+            if style == "disallow" { continue }
+            let j2 = r.body_start
+            while j2 < r.close {
+                let tok = tokens[sig[j2]]
+                if tok.kind is .Identifier && tok.text == "_1"
+                    && !stylemethods_is_member_or_label(tokens, sig, j2)
+                    && !stylemethods_in_inner_scope(scan, j2, idx) {
+                    out.push(Diagnostic.fix(code, msg_use, tok.span.start, tok.span.end, "it"))
+                }
+                j2 += 1
+            }
+            continue
+        }
+        let group = groups.lookup(open_byte) ?? continue
+        if style == "allow_single_line" {
+            if scan.lines[r.open] != scan.lines[r.close] {
+                let (start, end) = stylemethods_block_node_span(scan, tokens, idx)
+                out.push(Diagnostic.new(code, msg_avoid_multi, start, end))
+            }
+        } else {
+            for read in reads[group] {
+                out.push(Diagnostic.new(code, msg_avoid, read.start, read.end))
+            }
+        }
+    }
+}

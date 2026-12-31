@@ -1,0 +1,599 @@
+namespace fuz
+
+// --- UselessAssignment -----------------------------------------------------
+
+priv fn lintvars_ref_between(model: LintvarsModel, var_id: u64, lo: u64, hi: u64) -> bool {
+    let i = model.vars[var_id].first_ref
+    while i != std.u64.MAX {
+        let r = model.refs[i]
+        if r.sig >= lo && r.sig < hi { return true }
+        i = r.next
+    }
+    false
+}
+
+priv fn lintvars_assignment_in_loop_used(
+    scan: LintvarsScan, model: LintvarsModel, var_id: u64, sig: u64, bound: u64
+) -> bool {
+    let bi = lintvars_enclosing(scan, sig)
+    let cur = bi
+    while cur != 0 && cur < scan.blocks.len() {
+        let k = scan.blocks[cur].kind
+        if k is .Def || k is .Defs { break }
+        if k is .While || k is .Until || k is .For {
+            let b = scan.blocks[cur]
+            let stop = if b.close < scan.sig.len() { b.close } else { b.body_end }
+            // A write after the loop cannot hide a read on the next iteration.
+            if bound <= stop { return false }
+            if lintvars_ref_between(model, var_id, b.open + 1, stop) { return true }
+        }
+        cur = scan.blocks[cur].parent
+        if cur == std.u64.MAX { break }
+    }
+    false
+}
+
+priv fn lintvars_assignment_in_loop_condition( scan: LintvarsScan, model: LintvarsModel,
+    var_id: u64, sig: u64
+) -> bool {
+    let bi = lintvars_enclosing(scan, sig)
+    let cur = bi
+    while cur != 0 && cur < scan.blocks.len() {
+        let k = scan.blocks[cur].kind
+        if k is .Def || k is .Defs { break }
+        if k is .While || k is .Until {
+            let b = scan.blocks[cur]
+            if sig > b.open && lintvars_ref_between(model, var_id, b.open + 1, b.body_start) { return true }
+        }
+        cur = scan.blocks[cur].parent
+        if cur == std.u64.MAX { break }
+    }
+    false
+}
+
+priv fn lintvars_assignment_is_scope_value(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef],
+    a: LintvarsAsgn
+) -> bool {
+    let bounds = lintvars_scope_body_bounds(scan, defs, a.scope)
+    if a.sig > bounds.0 {
+        let prev = tokens[scan.sig[a.sig - 1]]
+        if !(prev.kind is .Newline) && prev.text != ";" { return false }
+    }
+    let i = lintvars_skip_newlines(tokens, scan, a.rhs_end_sig)
+    while i < bounds.1 && i < scan.sig.len() {
+        let t = tokens[scan.sig[i]]
+        if t.kind is .Newline || t.text == ";" { i += 1; continue }
+        return false
+    }
+    true
+}
+
+priv fn lintvars_operator_without_eq(source: str, a: LintvarsAsgn) -> str {
+    if a.op_end <= a.op_start || a.op_end > source.len() { return "" }
+    let op = source[a.op_start..a.op_end].clone()
+    if op.ends_with("=") { op[..op.len() - 1].clone() } else { op }
+}
+
+priv fn lintvars_similar_name(
+    ctx: RuleContext,
+    model: LintvarsModel, var_id: u64
+) -> Option<str> {
+    let target = model.vars[var_id].name
+    let scope = model.vars[var_id].scope
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < model.vars.len() {
+        if model.vars[i].scope == scope && model.vars[i].name != target {
+            names.push(model.vars[i].name.clone())
+        }
+        i += 1
+    }
+    let owner = ctx.syntax.scope_at(model.vars[var_id].decl_start)
+    for call in ctx.syntax.calls {
+        if call.scope != owner || call.receiver.is_some() || call.local.is_some() ||
+            !call.arguments.is_empty() || call.assignment.is_some() { continue }
+        let name = ctx.selector(call)
+        if name != target { names.push(name.to_owned()) }
+    }
+    let matches = spelling_suggestions(target, names)
+    if !matches.is_empty() { return .Some(matches[0].clone()) }
+    .None
+}
+
+// Keep the expression untouched in the multipart edit, even when it
+// contains nested source ranges that another cop will also correct.
+priv fn lintvars_wrap_value(msg: str, a: LintvarsAsgn, rhs: str, open: str, close: str) -> Diagnostic {
+    let d = Diagnostic.edit(LINTVARS_USELESS_ASSIGNMENT, msg, a.start, a.end, a.start, a.expr_end, "$open$rhs$close")
+    d.parts.push(Edit { start: a.start, end: a.expr_start, replacement: open.clone() })
+    d.parts.push(Edit { start: a.expr_end, end: a.expr_end, replacement: close.clone() })
+    d
+}
+
+priv fn lintvars_useless_assignment_diag(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef],
+    model: LintvarsModel, var_id: u64, ai: u64
+) -> Diagnostic {
+    let code = LINTVARS_USELESS_ASSIGNMENT
+    let tokens = ctx.syntax.tokens
+    let a = model.assigns[ai]
+    let name = model.vars[var_id].name
+    let msg = "Useless assignment to variable - `$name`."
+    if a.exception_assign {
+        return Diagnostic.edit(
+            code, msg, a.start, a.end, a.aux_start, a.aux_end, "",
+        )
+    }
+    if a.for_assign {
+        if lintvars_similar_name(ctx, model, var_id) is .Some(similar) {
+            msg.push(" Did you mean `$similar`?")
+        }
+        return Diagnostic.fix(code, msg, a.start, a.end, "_")
+    }
+    if a.masgn {
+        msg.push(" Use `_` or `_$name` as a variable name to indicate that it won't be used.")
+        return Diagnostic.fix(code, msg, a.start, a.end, "_")
+    }
+
+    if a.compound {
+        if lintvars_assignment_is_scope_value(tokens, scan, defs, a) {
+            let op = lintvars_operator_without_eq(ctx.source, a)
+            let raw = ctx.source[a.op_start..a.op_end].clone()
+            msg.push(" Use `$op` instead of `$raw`.")
+        }
+        // RuboCop skips autocorrection for `||=` / `&&=` because removing
+        // the assignment can change whether the variable is defined.
+        if a.shorthand || a.op_end <= a.op_start {
+            return Diagnostic.new(code, msg, a.start, a.end)
+        }
+        if lintvars_wrap_operand(ctx, scan, a) {
+            let gap = ctx.source[a.op_end..a.expr_start]
+            let rhs = lintvars_value_text(ctx, model, a)
+            let d = Diagnostic.edit(code, msg, a.start, a.end, a.op_end - 1, a.expr_end, "$gap($rhs)")
+            d.parts.push(Edit { start: a.op_end - 1, end: a.expr_start, replacement: "$gap(" })
+            d.parts.push(Edit { start: a.expr_end, end: a.expr_end, replacement: ")" })
+            return d
+        }
+        return Diagnostic.edit(code, msg, a.start, a.end, a.op_end - 1, a.op_end, "")
+    }
+    if lintvars_similar_name(ctx, model, var_id) is .Some(similar) {
+        msg.push(" Did you mean `$similar`?")
+    }
+    // Simple assignment: remove `name = ` before the RHS.
+    let rhs = lintvars_value_text(ctx, model, a)
+    if a.value_list { return lintvars_wrap_value(msg, a, rhs, "[", "]") }
+    if lintvars_wrap_command(ctx, scan, a, rhs) { return lintvars_wrap_value(msg, a, rhs, "(", ")") }
+    if a.expr_start >= a.start {
+        return Diagnostic.edit(code, msg, a.start, a.end, a.start, a.expr_start, "")
+    }
+    Diagnostic.new(code, msg, a.start, a.end)
+}
+
+// Once the outer unused assignment to a send or another local assignment
+// is reported, RuboCop ignores its descendants in that scope on this pass.
+// Keep nested argument, block and method scopes independent.
+priv fn lintvars_ignore_chain(ctx: RuleContext, model: LintvarsModel, ai: u64, mut ignored: Set<u64>) {
+    let a = model.assigns[ai]
+    if a.compound || a.masgn || a.exception_assign || a.for_assign || a.value_list { return }
+    if ai + 1 >= model.assigns.len() { return }
+    let child = model.assigns[ai + 1]
+    if child.start >= a.expr_end { return }
+    let value = fuz.mainspring.Span { start: a.expr_start, end: a.expr_end }
+    let chain = child.start == value.start && child.expr_end == value.end && !child.compound
+    if !chain && ctx.syntax.call_for(value) is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        chain = !(call.kind is .SafeSend) && call.block.is_none()
+    }
+    if !chain {
+        for op in ctx.syntax.operators {
+            if op.span == value { chain = true; break }
+        }
+    }
+    if !chain { return }
+    for i in ai + 1..model.assigns.len() {
+        let item = model.assigns[i]
+        if item.start >= value.end { break }
+        if item.scope == a.scope && item.start >= value.start { let _ = ignored.insert(item.sig) }
+    }
+}
+
+priv fn check_lintvars_useless_assignment(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_USELESS_ASSIGNMENT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    // A postfix loop has no block in the lexical scan. Include its predicate
+    // and nested expressions, since either can read the previous iteration's value.
+    let loops: Vec<fuz.mainspring.Span> = []
+    for body in ctx.syntax.bodies {
+        for stmt in body.statements {
+            if stmt.repeated { loops.push(stmt.span) }
+        }
+    }
+    let paths: Vec<LintvarsPath> = []
+    let guards = lintvars_guards(ctx.syntax, ctx.source)
+    let markers = lintvars_path_markers(ctx, scan, guards)
+    for a in model.assigns { paths.push(lintvars_path(ctx, scan, a, guards, markers)) }
+    let modifier_reads = lintvars_modifier_reads(ctx, scan, model)
+    let ignored: Set<u64> = Set.new()
+    let vi: u64 = 0
+    while vi < model.vars.len() {
+        let v = model.vars[vi]
+        if v.name.is_empty() || v.name.byte(0) == '_' { vi += 1; continue }
+        let indices = lintvars_var_assigns(model, vi)
+        if indices.is_empty() { vi += 1; continue }
+        let captured = lintvars_var_captured(model, vi)
+        let any_ref = lintvars_var_has_refs(model, vi, false)
+        let binding_read = false
+        let last_read: u64 = 0
+        let next_ref = v.first_ref
+        while next_ref != std.u64.MAX {
+            let r = model.refs[next_ref]
+            next_ref = r.next
+            if !r.explicit && r.sig < scan.sig.len() && tokens[scan.sig[r.sig]].text == "binding" { binding_read = true }
+            if r.sig > last_read { last_read = r.sig }
+        }
+        // Assignments removed by a correction, and their findings in out.
+        let corrected: Set<u64> = Set.new()
+        let findings: Vec<(u64, u64)> = []
+        let k: u64 = 0
+        while k < indices.len() {
+            let ai = indices[k]
+            let a = model.assigns[ai]
+            if ignored.contains(a.sig) { k += 1; continue }
+            let path = paths[ai]
+            let used = modifier_reads[ai] || (path.retries && any_ref)
+            let predicates = lintvars_prior_predicates(ctx, scan, a)
+            let bound = std.u64.MAX
+            // A local can be rebound in several independent branches. Each
+            // hides the earlier write only up to its next sibling or end.
+            let blocked: Vec<u64> = []
+            let m = k + 1
+            while m < indices.len() {
+                let ni = indices[m]
+                let nxt = model.assigns[ni]
+                let next_path = paths[ni]
+                m += 1
+                if lintvars_in_ranges(predicates, nxt.sig) { continue }
+                if nxt.scope != a.scope || nxt.start < a.expr_end || next_path.guarded ||
+                    next_path.guard_start > a.start || next_path.protected_body { continue }
+                // The condition is evaluated before an arm is chosen. An
+                // assignment inside one arm shadows it only until that arm
+                // ends. On the other path the predicate's value survives.
+                if next_path.block == path.block && path.block != 0 {
+                    let block = scan.blocks[path.block]
+                    if block.kind is .If | .Unless | .Case && a.sig < block.body_start && nxt.sig >= block.body_start {
+                        blocked.push(ni)
+                        continue
+                    }
+                }
+                // A plain begin/end groups expressions without introducing a branch.
+                let grouped = next_path.block != 0 && scan.blocks[next_path.block].kind is .Begin
+                    && scan.blocks[next_path.block].parent == path.block && next_path.branch == scan.blocks[next_path.block].open
+                let same_arm = next_path.block == path.block && next_path.branch == path.branch
+                    && next_path.block != 0 && (next_path.branch != scan.blocks[path.block].open
+                    || scan.blocks[path.block].kind is .If | .Unless | .Case | .While | .Until)
+                if !nxt.conditional || ((same_arm || grouped) && !lintvars_modifier_follows(tokens, scan, nxt.rhs_end_sig)) {
+                    if lintvars_outer_handler(tokens, scan, markers, next_path.block, last_read) { continue }
+                    bound = nxt.rhs_end_sig
+                    break
+                }
+                if next_path.block != path.block && next_path.block < scan.blocks.len()
+                    && (nxt.exception_assign || scan.blocks[next_path.block].kind is .If | .Unless | .Case)
+                    && !lintvars_modifier_follows(tokens, scan, nxt.rhs_end_sig) {
+                    blocked.push(ni)
+                }
+            }
+            // A raised exception can transfer control before a later
+            // write. Only reads in or beyond the handler bypass that write.
+            if bound != std.u64.MAX && path.block != 0 {
+                let parent = scan.blocks[path.block].parent
+                while parent != 0 && parent < scan.blocks.len() {
+                    let b = scan.blocks[parent]
+                    if b.kind is .Begin | .Def | .Defs | .DoBlock {
+                        let marker = lintvars_first_from(scan.clauses, a.rhs_end_sig)
+                        if marker < scan.clauses.len() && scan.clauses[marker] < b.close
+                            && scan.clauses[marker] <= last_read { used = true }
+                    }
+                    if lintvars_is_scope_kind(b.kind) { break }
+                    parent = b.parent
+                }
+            }
+            if captured && any_ref && (bound == std.u64.MAX || a.scope != v.scope) { used = true }
+            if !used && any_ref && path.block != 0 {
+                // A retry nested in a conditional restarts the enclosing rescue body.
+                let parent = path.block
+                while parent != 0 && parent < scan.blocks.len() {
+                    let b = scan.blocks[parent]
+                    if b.kind is .Begin | .Def | .Defs | .DoBlock {
+                        if lintvars_block_clause_rescue(tokens, scan, parent, a.sig) {
+                            for q in a.sig..std.num.min(b.close, scan.sig.len()) {
+                                if tokens[scan.sig[q]].text == "retry" { used = true; break }
+                            }
+                        }
+                    }
+                    if lintvars_is_scope_kind(b.kind) { break }
+                    parent = b.parent
+                }
+            }
+            let sibling_read = false
+            let skipped_alternative = false
+            next_ref = v.first_ref
+            while next_ref != std.u64.MAX {
+                let r = model.refs[next_ref]
+                next_ref = r.next
+                if r.sig < a.rhs_end_sig || r.sig >= bound { continue }
+                if r.sig >= path.split && r.sig < path.close {
+                    sibling_read = true
+                    continue
+                }
+                let shadowed = for ni in blocked {
+                    let write = model.assigns[ni]
+                    if r.sig < write.rhs_end_sig || r.sig >= paths[ni].split { continue }
+                    // RuboCop stops at a write in the same branch. Reads in
+                    // a nested arm or modifier still visit earlier writes.
+                    if (lintvars_guard_start(guards, r.start) ?? 0) > write.start { continue }
+                    if lintvars_enclosing(scan, r.sig) == paths[ni].block {
+                        if lintvars_skippable_match_write(ctx, a.start, write.start) { skipped_alternative = true }
+                        break true
+                    }
+                } else { false }
+                if shadowed { continue }
+                if lintvars_in_ranges(predicates, r.sig) { continue }
+                used = true
+                break
+            }
+            if !used {
+                used = lintvars_assignment_in_loop_used(scan, model, vi, a.sig, bound)
+            }
+            if !used && any_ref {
+                for span in loops {
+                    if a.start < span.start || a.start >= span.end { continue }
+                    if lintvars_ref_between(model, vi, lintvars_sig_at(ctx, scan, span.start),
+                        lintvars_sig_at(ctx, scan, span.end)) {
+                        used = true
+                        break
+                    }
+                }
+            }
+            if k > 0 {
+                let prior = model.assigns[indices[k - 1]]
+                if prior.expr_start == a.start && prior.expr_end == a.expr_end {
+                    used = binding_read && path.protected_body
+                }
+            }
+            let in_loop_cond = lintvars_assignment_in_loop_condition( scan, model, vi, a.sig,
+            )
+            if !used && !in_loop_cond {
+                lintvars_ignore_chain(ctx, model, ai, mut ignored)
+                let finding = lintvars_useless_assignment_diag(ctx, scan, defs, model, vi, ai)
+                if a.sequential {
+                    finding.edit = .None
+                    finding.parts = []
+                }
+                // Even an unexecuted branch can introduce the local read in
+                // its sibling. Dropping every write there turns it into a send.
+                let declares_here = v.decl is .Assignment && v.decl_sig >= path.branch
+                let escapes = sibling_read && (declares_here || lintvars_in_case_test(ctx, a.start))
+                // Ruby treats _ as a real local. A discard must not overwrite
+                // another binding or shadow an existing bare method call.
+                let capture = (a.masgn || a.for_assign) && lintvars_captures_name(ctx, v, "_")
+                if capture || escapes || skipped_alternative || lintvars_later_target_reads(model, vi, a) ||
+                    (bound != std.u64.MAX && last_read >= bound &&
+                     lintvars_can_skip_write(ctx, scan, a, model.assigns[indices[m - 1]])) {
+                    require_unsafe_fix(mut finding)
+                }
+                if finding.edit.is_some() {
+                    let _ = corrected.insert(ai)
+                    findings.push((out.len(), a.sig))
+                }
+                out.push(move finding)
+            }
+            k += 1
+        }
+        let unbound = if findings.is_empty() { 0 } else { lintvars_last_unbound_read(model, vi, corrected) }
+        for item in findings {
+            if item.1 >= unbound { continue }
+            let guarded = out[item.0].clone()
+            require_unsafe_fix(mut guarded)
+            out[item.0] = move guarded
+        }
+        vi += 1
+    }
+}
+
+// --- UselessSetterCall -----------------------------------------------------
+
+priv fn lintvars_rhs_literal(tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+                             a: LintvarsAsgn) -> bool {
+    if a.rhs_start_sig >= a.rhs_end_sig || a.rhs_end_sig > scan.sig.len() { return false }
+    let first = tokens[scan.sig[a.rhs_start_sig]]
+    if a.rhs_start_sig + 1 == a.rhs_end_sig {
+        if first.kind is .Number || first.kind is .String || first.kind is .Symbol { return true }
+        let t = first.text
+        if t == "nil" || t == "true" || t == "false" { return true }
+    }
+    let t = first.text
+    if t == "[" || t == "{" {
+        let close = scan.brackets[a.rhs_start_sig]
+        if close != std.u64.MAX && close + 1 == a.rhs_end_sig { return true }
+    }
+    false
+}
+
+priv fn lintvars_rhs_is_new(tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+                            a: LintvarsAsgn) -> bool {
+    if a.rhs_start_sig >= a.rhs_end_sig || a.rhs_end_sig > scan.sig.len() { return false }
+    let sig = scan.sig
+    let i = a.rhs_start_sig
+    while i + 1 < a.rhs_end_sig {
+        if tokens[sig[i]].text == "." && tokens[sig[i + 1]].text == "new" {
+            // The rest must be an argument list or end of expression.
+            let after = i + 2
+            if after == a.rhs_end_sig { return true }
+            if tokens[sig[after]].text == "(" && scan.brackets[after] != std.u64.MAX
+                && scan.brackets[after] + 1 == a.rhs_end_sig { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_rhs_variable_name(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, a: LintvarsAsgn
+) -> Option<str> {
+    if a.rhs_end_sig != a.rhs_start_sig + 1 || a.rhs_start_sig >= scan.sig.len() { return .None }
+    let tok = tokens[scan.sig[a.rhs_start_sig]]
+    if tok.kind is .Identifier && lintvars_is_local_ident(tok)
+        && !lint_member_before(tokens, scan.sig, a.rhs_start_sig)
+        && !lint_label_at(tokens, scan.sig, a.rhs_start_sig) {
+        return .Some(tok.text.clone())
+    }
+    .None
+}
+
+priv fn lintvars_local_object_map(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, model: LintvarsModel,
+    scope: u64
+) -> Map<str, bool> {
+    let map: Map<str, bool> = Map.new()
+    let i: u64 = 0
+    while i < model.assigns.len() {
+        let a = model.assigns[i]
+        if a.scope != scope { i += 1; continue }
+        let name = model.vars[a.var_id].name
+        if a.compound && !a.shorthand {
+            map.insert(name.clone(), true)
+            i += 1
+            continue
+        }
+        if a.masgn && !a.for_assign {
+            let op = a.sig
+            while op < scan.sig.len() && tokens[scan.sig[op]].span.start < a.op_start { op += 1 }
+            let lhs = lintvars_raw_segments(tokens, scan, a.stmt_start_sig, op)
+            let lo = a.rhs_start_sig
+            let hi = a.rhs_end_sig
+            let array = lo < hi && tokens[scan.sig[lo]].text == "[" && scan.brackets[lo] == hi - 1
+            if array { lo += 1; hi -= 1 }
+            let rhs = lintvars_raw_segments(tokens, scan, lo, hi)
+            if array || rhs.len() > 1 {
+                map.insert(name.clone(), false)
+                for j in 0..std.num.min(lhs.len(), rhs.len()) {
+                    if lhs[j].start != a.sig || rhs[j].start >= rhs[j].end { continue }
+                    let value = tokens[scan.sig[rhs[j].start]]
+                    let local = if lintvars_is_local_ident(value) { map.lookup(value.text) ?? false }
+                        else { value.kind is .Number | .String | .Symbol || value.text == "[" || value.text == "{" }
+                    map.insert(name.clone(), local)
+                }
+                i += 1
+                continue
+            }
+        }
+        if a.masgn || a.for_assign || a.exception_assign {
+            map.insert(name.clone(), true)
+            i += 1
+            continue
+        }
+        if lintvars_rhs_literal(tokens, scan, a) || lintvars_rhs_is_new(tokens, scan, a) {
+            map.insert(name.clone(), true)
+        } else if lintvars_rhs_variable_name(tokens, scan, a) is .Some(src_name) {
+            let val = map.lookup(src_name) ?? false
+            map.insert(name.clone(), val)
+        } else {
+            map.insert(name.clone(), false)
+        }
+        i += 1
+    }
+    map
+}
+
+priv fn lintvars_last_stmt_range(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], d: LintvarsDef
+) -> (u64, u64) {
+    if d.block != std.u64.MAX {
+        let stmts = lintvars_body_stmts(tokens, scan, d.block)
+        if stmts.is_empty() { return (0, 0) }
+        let s = stmts[stmts.len() - 1]
+        return (s.start, s.end)
+    }
+    let s = lintvars_skip_newlines(tokens, scan, d.body_start)
+    (s, d.body_end)
+}
+
+priv fn lintvars_setter_receiver(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, start: u64, end: u64
+) -> (str, u64, u64, u64) {
+    // returns (receiver name, receiver start, receiver end, expression end byte)
+    if start >= end || end > scan.sig.len() { return ("", 0, 0, 0) }
+    let sig = scan.sig
+    let first = tokens[sig[start]]
+    if !(first.kind is .Identifier) || !lintvars_is_local_ident(first) {
+        return ("", 0, 0, 0)
+    }
+    if start + 3 >= end { return ("", 0, 0, 0) }
+    let sep = tokens[sig[start + 1]].text
+    let eq_pos = start + 3
+    if sep == "[" {
+        let close = scan.brackets[start + 1]
+        if close >= end - 1 { return ("", 0, 0, 0) }
+        eq_pos = close + 1
+    } else if sep != "." && sep != "&." { return ("", 0, 0, 0) }
+    let method = tokens[sig[start + 2]]
+    if sep != "[" && !(method.kind is .Identifier || method.kind is .Keyword) { return ("", 0, 0, 0) }
+    let eq = tokens[sig[eq_pos]]
+    if eq.text != "=" { return ("", 0, 0, 0) }
+    // A trailing modifier makes the statement an `if`/`unless` node rather
+    // than a setter call as the method's final expression.
+    let q = eq_pos + 1
+    while q < end {
+        let t = tokens[sig[q]]
+        if t.kind is .Keyword && (t.text == "if" || t.text == "unless"
+            || t.text == "while" || t.text == "until" || t.text == "rescue")
+            && lintvars_keyword_at(tokens, sig, q) {
+            return ("", 0, 0, 0)
+        }
+        q += 1
+    }
+    let expr_end = tokens[sig[end - 1]].span.end
+    (first.text.clone(), first.span.start, first.span.end, expr_end)
+}
+
+priv fn check_lintvars_useless_setter_call(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], model: LintvarsModel,
+    mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_USELESS_SETTER_CALL
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let di: u64 = 0
+    while di < defs.len() {
+        let d = defs[di]
+        if d.span_end <= d.span_start { di += 1; continue }
+        let skip = d.name.ends_with("=")
+        if !skip && d.receiver_kind is .None && d.name == "initialize" { skip = true }
+        if skip { di += 1; continue }
+        if lintvars_scope_body_empty(tokens, scan, defs, lintvars_scope_for_def(scan, defs, di)) {
+            di += 1
+            continue
+        }
+        let stmt = lintvars_last_stmt_range(tokens, scan, defs, d)
+        if stmt.0 >= stmt.1 { di += 1; continue }
+        let info = lintvars_setter_receiver(tokens, scan, stmt.0, stmt.1)
+        let receiver = info.0
+        if receiver.is_empty() { di += 1; continue }
+        let map = lintvars_local_object_map(tokens, scan, model, lintvars_scope_for_def(scan, defs, di))
+        let holds = map.lookup(receiver) ?? false
+        if !holds { di += 1; continue }
+        let indent_start = lintvars_line_start(scan.lines, lintvars_line_at(scan.lines, info.1))
+        let indent = ctx.source[indent_start..info.1].clone()
+        let insert_at = info.3
+        let repl = "\n$indent$receiver"
+        let msg = "Useless setter call to local variable `$receiver`."
+        out.push(lintvars_unsafe_edit(
+            code, msg, info.1, info.2, insert_at, insert_at, repl,
+        ))
+        di += 1
+    }
+}

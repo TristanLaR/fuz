@@ -1,0 +1,195 @@
+namespace fuz
+
+// Line counting and folding for length metrics.
+
+priv fn measures_line_of_byte(starts: [u64], source: str, byte: u64) -> u64 {
+    let n = starts.len()
+    if n == 0 { return 1 }
+    let at = std.num.min(byte, source.len())
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo + 1
+}
+
+priv fn measures_count_span_lines(
+    source: str, starts: [u64], start_byte: u64, end_byte: u64, count_comments: bool
+) -> u64 {
+    if end_byte <= start_byte { return 0 }
+    let l1 = measures_line_of_byte(starts, source, start_byte)
+    let l2 = measures_line_of_byte(starts, source, end_byte - 1)
+    let out: u64 = 0
+    let line = l1
+    while line <= l2 {
+        let text = measures_line_text(source, starts, line)
+        if !measures_line_irrelevant(text, count_comments) { out += 1 }
+        line += 1
+    }
+    out
+}
+
+priv fn measures_sort_spans(mut spans: Vec<(u64, u64)>) {
+    let n = spans.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a = spans[j - 1]
+            let b = spans[j]
+            if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) {
+                spans.swap(j - 1, j)
+                j -= 1
+            } else { break }
+        }
+        i += 1
+    }
+}
+
+priv fn measures_topmost_spans(spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let items = spans.clone()
+    measures_sort_spans(mut items)
+    let out: Vec<(u64, u64)> = []
+    let max_end: u64 = 0
+    for s in items {
+        if s.0 >= max_end {
+            out.push(s)
+            max_end = s.1
+        }
+    }
+    out
+}
+
+priv fn measures_is_expr_end_token(tok: fuz.mainspring.Token) -> bool {
+    if tok.kind is .Identifier || tok.kind is .Number || tok.kind is .String || tok.kind is .Symbol {
+        return true
+    }
+    let t = tok.text
+    t == ")" || t == "]" || t == "}" || t == "self" || t == "true" || t == "false" || t == "nil"
+        || t == "end" || t == "super" || t == "yield" || t == "__LINE__" || t == "__FILE__" || t == "__ENCODING__"
+}
+
+priv fn measures_call_expr_start_sig(
+    tokens: [fuz.mainspring.Token], sig: [u64], name_pos: u64, lower_bound: u64
+) -> u64 {
+    let i = name_pos
+    loop {
+        if i <= lower_bound { break }
+        if i >= 2 {
+            let sep = tokens[sig[i - 1]].text
+            if sep == "." || sep == "&." || sep == "::" {
+                let r = i - 2
+                if tokens[sig[r]].text == ")" || tokens[sig[r]].text == "]" || tokens[sig[r]].text == "}" {
+                    let op = measures_matching_open(tokens, sig, r, tokens[sig[r]].text.clone())
+                    let before = if op > lower_bound { op - 1 } else { op }
+                    if op > lower_bound && (tokens[sig[before]].kind is .Identifier || tokens[sig[before]].kind is .Keyword)
+                        && tokens[sig[r]].text == ")" {
+                        // call on a parenthesized call
+                        let close = measures_matching_close(tokens, sig, before + 1, "(")
+                        if close == r {
+                            i = before
+                            continue
+                        }
+                    }
+                    i = op
+                    continue
+                }
+                i = r
+                continue
+            }
+        }
+        break
+    }
+    i
+}
+
+priv fn measures_collect_foldables(
+    ctx: RuleContext, scan: MeasuresScan, from: u64, to: u64,
+    fold_array: bool, fold_hash: bool, fold_call: bool,
+    skip_classlike: bool
+) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    if from > to || to >= sig.len() { return spans }
+    let i = from
+    while i <= to {
+        let tok = tokens[sig[i]]
+        let t = tok.text
+        if t == "[" && fold_array {
+            let prev_is_expr = i > from && measures_is_expr_end_token(tokens[sig[i - 1]])
+            if !prev_is_expr {
+                let close = measures_matching_close(tokens, sig, i, "[")
+                if close <= to {
+                    spans.push((tok.span.start, tokens[sig[close]].span.end))
+                }
+            }
+        } else if t == "{" && fold_hash {
+            if !measures_brace_is_block(tokens, sig, i) {
+                let close = measures_matching_close(tokens, sig, i, "{")
+                if close <= to {
+                    spans.push((tok.span.start, tokens[sig[close]].span.end))
+                }
+            }
+        } else if fold_call && tok.kind is .Identifier && !measures_label_before_colon(tokens, sig, i) {
+            if i + 1 <= to && tokens[sig[i + 1]].text == "(" {
+                let close = measures_matching_close(tokens, sig, i + 1, "(")
+                if close <= to {
+                    let start_sig = measures_call_expr_start_sig(tokens, sig, i, from)
+                    spans.push((tokens[sig[start_sig]].span.start, tokens[sig[close]].span.end))
+                }
+            }
+        }
+        i += 1
+    }
+    if skip_classlike {
+        // Drop foldables inside nested class/module blocks.
+        let filtered: Vec<(u64, u64)> = []
+        let bi: u64 = 0
+        for s in spans {
+            let inner = false
+            while bi < scan.blocks.len() {
+                let b = scan.blocks[bi]
+                bi += 1
+                if (b.kind is .Class || b.kind is .Module) && b.close != std.u64.MAX {
+                    if s.0 >= b.span_start && s.1 <= b.span_end {
+                        inner = true
+                    }
+                }
+            }
+            if !inner { filtered.push(s) }
+        }
+        return filtered
+    }
+    spans
+}
+
+priv fn measures_fold_types(ctx: RuleContext, code: str) -> (bool, bool, bool, bool) {
+    let arr = false
+    let hash = false
+    let heredoc = false
+    let call = false
+    for raw in ctx.values(code, "CountAsOne") {
+        if raw == "array" { arr = true }
+        if raw == "hash" { hash = true }
+        if raw == "heredoc" { heredoc = true }
+        if raw == "method_call" { call = true }
+    }
+    (arr, hash, heredoc, call)
+}
+
+priv fn measures_apply_fold(
+    ctx: RuleContext, scan: MeasuresScan, length: u64, from: u64, to: u64,
+    count_comments: bool, fold_array: bool, fold_hash: bool, fold_call: bool, skip_classlike: bool
+) -> u64 {
+    let mut_len = length
+    let spans = measures_collect_foldables(ctx, scan, from, to, fold_array, fold_hash, fold_call, skip_classlike)
+    let tops = measures_topmost_spans(spans)
+    for s in tops {
+        let desc = measures_count_span_lines(ctx.source, scan.line_starts, s.0, s.1, count_comments)
+        mut_len = mut_len - std.num.min(desc, mut_len) + 1
+    }
+    mut_len
+}

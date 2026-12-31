@@ -1,0 +1,130 @@
+namespace fuz
+
+priv fn flow_rnil_matches(ctx: RuleContext, site: fuz.mainspring.ReturnSite) -> bool {
+    site.arguments.len() == 1 && ctx.text(site.arguments[0]) == "nil"
+}
+
+priv fn flow_rnil_in_scope(ctx: RuleContext, body: u64, bare: bool) -> bool {
+    let id = body
+    let nested = false
+    while id < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[ctx.syntax.bodies[id].primary]
+        if b.lambda || ctx.text(b.opener) == "def" { return true }
+        if b.block_call is .Some(index) {
+            nested = true
+            let call = ctx.syntax.calls[index]
+            if ctx.selector(call) is "lambda" | "define_method" | "define_singleton_method" { return true }
+            if call.receiver.is_some() && !b.parameters.parts.is_empty() { return false }
+        }
+        let .Some(parent) = b.parent else { break }
+        id = parent
+    }
+    !bare || nested
+}
+
+priv fn flow_rnil_requires_parens(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for op in ctx.syntax.logical {
+        if (op.left == span || op.right == span) && (ctx.text(op.operator) is "&&" | "||") { return true }
+    }
+    for t in ctx.syntax.ternaries {
+        if t.positive == span || t.negative == span || t.predicate == span { return true }
+    }
+    false
+}
+
+priv fn flow_check_return_nil(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let bare = ctx.option("Style/ReturnNil", "EnforcedStyle", "return") == "return_nil"
+    for site in ctx.syntax.returns {
+        if bare {
+            if !site.arguments.is_empty() { continue }
+        } else if !flow_rnil_matches(ctx, site) { continue }
+        if !flow_rnil_in_scope(ctx, site.body, bare) { continue }
+        let span = site.span
+        if bare {
+            let repl = if flow_rnil_requires_parens(ctx, span) { "(return nil)" } else { "return nil" }
+            out.push(Diagnostic.fix("Style/ReturnNil", "Use `return nil` instead of `return`.",
+                span.start, span.end, repl))
+        } else {
+            out.push(Diagnostic.fix("Style/ReturnNil", "Use `return` instead of `return nil`.",
+                span.start, span.end, "return"))
+        }
+    }
+}
+
+priv fn flow_pred_allowed(ctx: RuleContext, name: str) -> bool {
+    let methods = ctx.values("Style/ReturnNilInPredicateMethodDefinition", "AllowedMethods")
+    if methods.contains(name) { return true }
+    let patterns = ctx.values("Style/ReturnNilInPredicateMethodDefinition", "AllowedPatterns")
+    for pattern in patterns {
+        if flow_regex_match(pattern, name, false) { return true }
+    }
+    false
+}
+
+priv fn flow_pred_fix(span: fuz.mainspring.Span, repl: str, mut out: Vec<Diagnostic>) {
+    out.push(Diagnostic.unsafe_fix("Style/ReturnNilInPredicateMethodDefinition",
+        "Return `false` instead of `nil` in predicate methods.", span.start, span.end, repl))
+}
+
+priv fn flow_pred_implicit(ctx: RuleContext, span: fuz.mainspring.Span, mut out: Vec<Diagnostic>) {
+    if ctx.text(span) == "nil" {
+        flow_pred_fix(span, "false", mut out)
+        return
+    }
+    if ctx.syntax.body_opened_at(span.start) is .Some(first) {
+        if !(ctx.text(ctx.syntax.bodies[first].opener) is "if" | "unless") { return }
+        if ctx.syntax.body_end(first).end != span.end { return }
+        let id = first
+        loop {
+            let branch = ctx.syntax.bodies[id]
+            if branch.tail() is .Some(tail) { flow_pred_implicit(ctx, tail.span, mut out) }
+            let .Some(next) = branch.next_branch else { break }
+            id = next
+        }
+        return
+    }
+    for t in ctx.syntax.ternaries {
+        if t.span != span { continue }
+        flow_pred_implicit(ctx, t.positive, mut out)
+        flow_pred_implicit(ctx, t.negative, mut out)
+        return
+    }
+    for condition in ctx.syntax.conditions {
+        if !condition.modifier || condition.predicate.end != span.end { continue }
+        if !(ctx.text(condition.keyword) is "if" | "unless") { continue }
+        if condition.modified is .Some(value) {
+            if value.start == span.start { flow_pred_implicit(ctx, value, mut out); return }
+        }
+    }
+}
+
+priv fn flow_check_return_nil_predicate(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for site in ctx.syntax.returns {
+        if !site.arguments.is_empty() && !flow_rnil_matches(ctx, site) { continue }
+        let scope = ctx.syntax.bodies[site.body].scope
+        while ctx.syntax.scopes[scope].kind is .Block {
+            let .Some(parent) = ctx.syntax.scopes[scope].parent else { break }
+            scope = parent
+        }
+        let .Some(index) = ctx.syntax.scopes[scope].definition else { continue }
+        let defn = ctx.syntax.definitions[index]
+        if !(defn.kind is .Method) { continue }
+        let name = ctx.text(defn.name)
+        if !name.ends_with("?") || flow_pred_allowed(ctx, name) { continue }
+        let .Some(id) = ctx.syntax.body_opened_at(defn.span.start) else { continue }
+        let body = ctx.syntax.bodies[id]
+        // A lone return is the method body itself, not a descendant.
+        if body.next_branch.is_none() && body.statements.len() == 1 && body.statements[0].span == site.span { continue }
+        let repl = if flow_rnil_requires_parens(ctx, site.span) { "(return false)" } else { "return false" }
+        flow_pred_fix(site.span, repl, mut out)
+    }
+    for defn in ctx.syntax.definitions {
+        if !(defn.kind is .Method) { continue }
+        let name = ctx.text(defn.name)
+        if !name.ends_with("?") || flow_pred_allowed(ctx, name) { continue }
+        let .Some(id) = ctx.syntax.body_opened_at(defn.span.start) else { continue }
+        let body = ctx.syntax.bodies[id]
+        if body.next_branch.is_some() { continue }
+        if body.tail() is .Some(tail) { flow_pred_implicit(ctx, tail.span, mut out) }
+    }
+}

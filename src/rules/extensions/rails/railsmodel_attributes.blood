@@ -1,0 +1,224 @@
+namespace fuz
+
+priv fn railsmodel_read_write_matches(ctx: RuleContext, call: fuz.mainspring.CallSite) -> bool {
+    if call.receiver is .Some(_) || call.local is .Some(_) { return false }
+    let sel = ctx.selector(call).to_owned()
+    if sel == "read_attribute" { return call.arguments.len() == 1 }
+    if sel == "write_attribute" { return call.arguments.len() == 2 }
+    false
+}
+
+priv fn railsmodel_first_arg_literal_value(ctx: RuleContext, span: fuz.mainspring.Span) -> Option<str> {
+    if railsmodel_single_literal_token(ctx, span)  is .Some(tok) {
+        if tok.kind is .Symbol || tok.kind is .String { return .Some(tok.value.clone()) }
+        if tok.kind is .Number { return .Some(tok.value.clone()) }
+    }
+    .None
+}
+
+priv fn railsmodel_shadowed(ctx: RuleContext, call: fuz.mainspring.CallSite) -> bool {
+    if call.arguments.is_empty() { return false }
+    let .Some(val) = railsmodel_first_arg_literal_value(ctx, call.arguments[0]) else { return false }
+    let sel = ctx.selector(call).to_owned()
+    let node_name = if sel == "write_attribute" { "$val=" } else { val.clone() }
+    let defs = ctx.syntax.definitions
+    let best: u64 = npos()
+    let best_width: u64 = npos()
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if (d.kind is .Method) && d.span.start <= call.span.start && d.span.end >= call.span.end {
+            let w = d.span.end - d.span.start
+            if w < best_width { best_width = w; best = mut_i }
+        }
+        mut_i += 1
+    }
+    if best == npos() { return false }
+    let d = defs[best]
+    ctx.source[d.name.start..d.name.end] == node_name
+}
+
+priv fn railsmodel_check_read_write(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Rails/ReadWriteAttribute"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !railsmodel_read_write_matches(ctx, call) { continue }
+        if railsmodel_shadowed(ctx, call) { continue }
+        let sel = ctx.selector(call).to_owned()
+        let a0 = ctx.argument(call, 0).to_owned()
+        let replacement = if sel == "read_attribute" {
+            "self[$a0]"
+        } else {
+            let a1 = ctx.argument(call, 1).to_owned()
+            "self[$a0] = $a1"
+        }
+        let prefer = if railsmodel_span_is_single_line(ctx, call.span) {
+            replacement.clone()
+        } else if sel == "read_attribute" { "self[:attr]" }
+        else { "self[:attr] = val" }
+        let message = "Prefer `$prefer`."
+        let nested = false
+        let mut_i: u64 = 0
+        while mut_i < ctx.syntax.calls.len() {
+            let d = ctx.syntax.calls[mut_i]
+            if d.span.start >= call.span.start && d.span.end <= call.span.end &&
+                !(d.span.start == call.span.start && d.span.end == call.span.end) &&
+                railsmodel_read_write_matches(ctx, d) && !railsmodel_shadowed(ctx, d) {
+                nested = true
+                break
+            }
+            mut_i += 1
+        }
+        if nested {
+            out.push(Diagnostic.new(code, message, call.span.start, call.span.end))
+        } else {
+            out.push(Diagnostic.fix(code, message, call.span.start, call.span.end, replacement))
+        }
+    }
+}
+
+// ---- UnusedIgnoredColumns ----
+
+priv struct RailsmodelTable {
+    name: str
+    columns: Vec<str>
+}
+
+priv fn railsmodel_schema_column(text: str, syntax: fuz.mainspring.RubySyntax,
+                                 body: u64, expr: fuz.mainspring.Span) -> Option<str> {
+    // A chained declaration starts with the column call. Keep the first
+    // matching site even when the statement continues past its arguments.
+    for i in syntax.selector_at_or_after(expr.start)..syntax.calls.len() {
+        let call = syntax.calls[i]
+        if call.selector.start > expr.end { break }
+        if call.body != body || call.span.start != expr.start || call.span.end > expr.end ||
+            call.arguments.is_empty() { continue }
+        if text[call.selector.start..call.selector.end] == "index" { return .None }
+        let .Some(t) = syntax.single_token(call.arguments[0]) else { return .None }
+        let token = syntax.tokens[t]
+        if token.kind is .String && !token.dynamic { return .Some(token.value.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn railsmodel_parse_schema(text: str) -> Vec<RailsmodelTable> {
+    let out: Vec<RailsmodelTable> = []
+    let syntax = fuz.mainspring.parse_ruby(text)
+    if !syntax.issues.is_empty() { return out }
+    for i in 0..syntax.calls.len() {
+        let call = syntax.calls[i]
+        if call.receiver.is_some() || call.arguments.is_empty() { continue }
+        let .Some(block) = call.block else { continue }
+        if text[call.selector.start..call.selector.end] != "create_table" { continue }
+        let arg = call.arguments[0]
+        let (start, end) = syntax.significant_range(arg.start, arg.end)
+        if start == end { continue }
+        let token = syntax.tokens[syntax.index.significant[start]]
+        if !(token.kind is .String | .Symbol) || token.dynamic { continue }
+        let columns: Vec<str> = []
+        if syntax.body_opened_at(block.start) is .Some(body) && syntax.bodies[body].block_call is .Some(owner) && owner == i {
+            for stmt in syntax.bodies[body].statements {
+                let .Some(column) = railsmodel_schema_column(text, syntax, body, stmt.expression) else { continue }
+                if !columns.contains(column) { columns.push(column) }
+            }
+        }
+        out.push(RailsmodelTable { name: token.value.clone(), columns })
+    }
+    out
+}
+
+priv fn railsmodel_pluralize(word: str) -> str {
+    if word.ends_with("ch") || word.ends_with("sh") || word.ends_with("s") ||
+        word.ends_with("x") || word.ends_with("z") {
+        let out = word.clone()
+        out.push("es")
+        return out
+    }
+    if word.ends_with("y") && word.len() > 1 {
+        let prev = word.byte(word.len() - 2)
+        if !(prev == 'a' || prev == 'e' || prev == 'i' || prev == 'o' || prev == 'u') {
+            let out = word[0..word.len() - 1].clone()
+            out.push("ies")
+            return out
+        }
+    }
+    let out = word.clone()
+    out.push("s")
+    out
+}
+
+priv fn railsmodel_tableize_class(ctx: RuleContext, class_i: u64) -> str {
+    let d = ctx.syntax.definitions[class_i]
+    // Last self.table_name assignment inside the class wins.
+    let last_name = ""
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.span.start >= d.span.start && c.span.end <= d.span.end &&
+            ctx.selector(c) == "table_name" && ctx.receiver(c) == "self" &&
+            c.assignment is .Some(assign) {
+            if c.assignment  is .Some(assign) {
+                if railsmodel_ama_operator_is_eq(ctx, c, assign) {
+                    let rhs = fuz.mainspring.Span { start: assign.start, end: assign.end }
+                    if railsmodel_single_literal_token(ctx, rhs)  is .Some(tok) {
+                        if (tok.kind is .String && !tok.dynamic) || tok.kind is .Symbol {
+                            last_name = tok.value.clone()
+                        }
+                    }
+                }
+            }
+        }
+        mut_c += 1
+    }
+    if !last_name.is_empty() { return last_name }
+    let parent = railsmodel_parent_module_name(ctx, fuz.mainspring.Span {
+        start: d.span.start, end: d.span.start })
+    let flat = parent.replace("::", "_")
+    let snake = railsmodel_snake_case(flat)
+    railsmodel_pluralize(snake)
+}
+
+priv fn railsmodel_check_unused_ignored_columns(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Rails/UnusedIgnoredColumns"
+    if !ctx.enabled(code) { return }
+    let schema_text = ctx.option("Fuz", "DbSchema", "")
+    if schema_text.is_empty() { return }
+    let tables = railsmodel_parse_schema(schema_text)
+    if tables.len() == 0 { return }
+    for call in ctx.syntax.calls {
+        if ctx.selector(call) != "ignored_columns" || ctx.receiver(call) != "self" { continue }
+        if call.assignment is .None { continue }
+        if call.assignment  is .Some(assign) {
+            let .Some(op_i) = railsmodel_first_sig(ctx, call.span.end, assign.start) else { continue }
+            let op = ctx.syntax.tokens[op_i].text.clone()
+            if !(op == "=" || op == "+=") { continue }
+            let rhs = fuz.mainspring.Span { start: assign.start, end: assign.end }
+            if !railsmodel_is_array(ctx, rhs) { continue }
+            let .Some(class_i) = railsmodel_enclosing_class(ctx, call.span) else { continue }
+            let table_name = railsmodel_tableize_class(ctx, class_i)
+            let mut_t: u64 = 0
+            let found_table: u64 = npos()
+            while mut_t < tables.len() {
+                if tables[mut_t].name == table_name { found_table = mut_t; break }
+                mut_t += 1
+            }
+            if found_table == npos() { continue }
+            let elems = railsmodel_enum_array_values(ctx, rhs)
+            let mut_i: u64 = 0
+            while mut_i < elems.len() {
+                let e = elems[mut_i]
+                if railsmodel_single_literal_token(ctx, e)  is .Some(tok) {
+                    if (tok.kind is .String && !tok.dynamic) || tok.kind is .Symbol {
+                        let col = tok.value.clone()
+                        if !tables[found_table].columns.contains(col.clone()) {
+                            let message = "Remove `$col` from `ignored_columns` because the column does not exist."
+                            out.push(Diagnostic.new(code, message, e.start, e.end))
+                        }
+                    }
+                }
+                mut_i += 1
+            }
+        }
+    }
+}

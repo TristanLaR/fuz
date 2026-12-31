@@ -1,0 +1,181 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Performance/RedundantSortBlock and Performance/SortReverse
+// ---------------------------------------------------------------------------
+
+priv fn pe_sort_block_body(ctx: RuleContext, m: PeModel, block_span: fuz.mainspring.Span,
+                           reverse: bool) -> (bool, str, str, str) {
+    // returns (ok, dot, left_param, right_param)
+    let .Some(b) = collection_block(ctx, block_span) else { return (false, "", "", "") }
+    let left = ""
+    let right = ""
+    if b.pipes.is_some() {
+        let params = b.parameter_texts(ctx.source)
+        if params.len() != 2 { return (false, "", "", "") }
+        if !pe_simple_ident(params[0]) || !pe_simple_ident(params[1]) { return (false, "", "", "") }
+        left = params[0].clone()
+        right = params[1].clone()
+    } else {
+        // Numbered parameters _1, _2 (numblock), when the body references them.
+        left = "_1"
+        right = "_2"
+    }
+    let .Some(body_span) = pe_block_single_expr(ctx, block_span) else { return (false, "", "", "") }
+    let (from, to) = ctx.syntax.significant_range(body_span.start, body_span.end)
+    if to - from != 3 { return (false, "", "", "") }
+    let a = pe_tok_text(ctx, m, from)
+    let op = pe_tok_text(ctx, m, from + 1)
+    let btxt = pe_tok_text(ctx, m, from + 2)
+    if op != "<=>" { return (false, "", "", "") }
+    if b.pipes.is_none() {
+        if reverse {
+            if a != "_2" || btxt != "_1" { return (false, "", "", "") }
+        } else {
+            if a != "_1" || btxt != "_2" { return (false, "", "", "") }
+        }
+        return (true, "", left, right)
+    }
+    if reverse {
+        if a != right || btxt != left { return (false, "", "", "") }
+    } else {
+        if a != left || btxt != right { return (false, "", "", "") }
+    }
+    (true, "", left, right)
+}
+
+priv fn pe_sort_call_dot(ctx: RuleContext, call: fuz.mainspring.CallSite) -> str {
+    if call.operator is .Some(op) { return ctx.source[op.start..op.end].clone() }
+    "."
+}
+
+priv fn pe_check_redundant_sort_block(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/RedundantSortBlock"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(call) { continue }
+        if !pe_call_is(ctx, call, "sort") { continue }
+        let .Some(block_span) = call.block else { continue }
+        let (ok, _, _, _) = pe_sort_block_body(ctx, m, block_span, false)
+        if !ok { continue }
+        let start = call.selector.start
+        let end = block_span.end
+        out.push(pe_fix(code, "Use `sort` without block.", start, end, "sort"))
+    }
+}
+
+priv fn pe_check_sort_reverse(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/SortReverse"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(call) { continue }
+        if !pe_call_is(ctx, call, "sort") { continue }
+        let .Some(block_span) = call.block else { continue }
+        let (ok, _, _, _) = pe_sort_block_body(ctx, m, block_span, true)
+        if !ok { continue }
+        let prefer = "sort${pe_sort_call_dot(ctx, call)}reverse"
+        let message = "Use `$prefer` instead."
+        let start = call.selector.start
+        let end = block_span.end
+        out.push(pe_fix(code, message, start, end, prefer))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/ReverseEach
+// ---------------------------------------------------------------------------
+
+priv fn pe_call_has_ancestor_send_or_assignment(ctx: RuleContext,
+                                                 call_span: fuz.mainspring.Span,
+                                                 call: fuz.mainspring.CallSite) -> bool {
+    for i in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[i]
+        if c.span.start == call.span.start && c.span.end == call.span.end { continue }
+        let full_start = c.span.start
+        let full_end = c.expression().end
+        if full_start <= call_span.start && full_end >= call_span.end &&
+            pe_call_is_send_like(c) {
+            return true
+        }
+    }
+    let full_end = call.expression().end
+    let full_span = fuz.mainspring.Span { start: call_span.start, end: full_end }
+    let .Some(site) = pe_statement_site_for(ctx, full_span) else { return false }
+    let body = ctx.syntax.bodies[site.0]
+    let st = body.statements[site.1]
+    if st.expression.start < full_span.start || st.expression.end > full_span.end {
+        let pre = ctx.source[st.expression.start..full_span.start].trim()
+        let post = ctx.source[full_span.end..st.expression.end].trim()
+        if pre == "(" && post == ")" { return false }
+        return true
+    }
+    false
+}
+
+priv fn pe_check_reverse_each(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/ReverseEach"
+    if !ctx.enabled(code) { return }
+    let checked: Vec<(u64, u64)> = []
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(outer) { continue }
+        if !pe_call_is(ctx, outer, "each") { continue }
+        if !outer.arguments.is_empty() { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let .Some(inner_idx) = ctx.syntax.site_for_expression(recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        if !pe_call_is(ctx, inner, "reverse") { continue }
+        if !inner.arguments.is_empty() || inner.block is .Some(_) { continue }
+        // Avoid processing the same call twice if iteration finds nested calls.
+        let dup = false
+        for c in checked { if c.0 == outer.span.start && c.1 == outer.span.end { dup = true } }
+        if dup { continue }
+        checked.push((outer.span.start, outer.span.end))
+        if pe_call_has_ancestor_send_or_assignment(ctx, outer.span, outer) { continue }
+        let message = "Use `reverse_each` instead of `reverse.each`."
+        let start = inner.selector.start
+        let end = outer.selector.end
+        out.push(pe_fix(code, message, start, end, "reverse_each"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/ReverseFirst
+// ---------------------------------------------------------------------------
+
+priv fn pe_check_reverse_first(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/ReverseFirst"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(outer) { continue }
+        if !pe_call_is(ctx, outer, "first") { continue }
+        if outer.arguments.len() > 1 { continue }
+        if outer.arguments.len() == 1 {
+            if pe_int_literal(ctx, m, outer.arguments[0]).is_none() { continue }
+        }
+        let .Some(recv) = outer.receiver else { continue }
+        let .Some(inner_idx) = ctx.syntax.site_for_expression(recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        if !pe_call_is(ctx, inner, "reverse") { continue }
+        if !inner.arguments.is_empty() || inner.block is .Some(_) { continue }
+        let start = inner.selector.start
+        let end = outer.span.end
+        let bad = ctx.source[start..end].clone()
+        let good = "last"
+        if outer.arguments.len() == 1 {
+            let arg = ctx.source[outer.arguments[0].start..outer.arguments[0].end].clone()
+            let dot = if outer.operator is .Some(op) { ctx.source[op.start..op.end].clone() } else { "." }
+            good = "last($arg)${dot}reverse"
+        }
+        let message = "Use `$good` instead of `$bad`."
+        out.push(pe_fix(code, message, start, end, good))
+    }
+}

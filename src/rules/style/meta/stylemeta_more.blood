@@ -2,195 +2,92 @@ namespace fuz
 
 // --- ComparableClamp -------------------------------------------------------
 
-priv fn smm_count_top_commas(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
-    let depth: u64 = 0
-    let count: u64 = 0
-    let i = from
-    while i < to {
-        let t = sm_text(ctx, model, i)
-        if t == "(" || t == "[" || t == "{" { depth += 1 }
-        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-        else if depth == 0 && t == "," { count += 1 }
-        i += 1
-    }
-    count
-}
-
-priv fn smm_call_index_by_span(ctx: RuleContext, start: u64, end: u64) -> u64 {
-    let i: u64 = 0
-    while i < ctx.syntax.calls.len() {
-        if ctx.syntax.calls[i].span.start == start && ctx.syntax.calls[i].span.end == end { return i }
-        i += 1
-    }
-    SM_NONE
-}
-
-priv fn smm_is_outer_array_call(ctx: RuleContext, model: SmModel, call: fuz.mainspring.CallSite) -> bool {
-    if call.kind != .Send || !call.arguments.is_empty() || call.block.is_some() { return false }
+priv fn smm_clamp_pair(ctx: RuleContext, arrays: Map<u64, u64>, call: fuz.mainspring.CallSite) -> Option<u64> {
+    if call.kind != .Send || !call.arguments.is_empty() || call.block.is_some() { return .None }
     let sel = ctx.selector(call)
-    if sel != "min" && sel != "max" { return false }
-    let .Some(recv) = call.receiver else { return false }
-    if recv.start >= recv.end { return false }
-    if ctx.source.byte(recv.start) != '[' || ctx.source.byte(recv.end - 1) != ']' { return false }
-    let (rf, rt) = smo_sig_range(ctx, model, recv.start, recv.end)
-    if rf >= rt { return false }
-    if sm_text(ctx, model, rf) != "[" || sm_text(ctx, model, rt - 1) != "]" { return false }
-    smm_count_top_commas(ctx, model, rf + 1, rt - 1) == 1
+    if sel != "min" && sel != "max" { return .None }
+    let .Some(recv) = call.receiver else { return .None }
+    let .Some(i) = arrays.get_cloned(recv.start) else { return .None }
+    let array = ctx.syntax.collections[i]
+    if array.span != recv || array.elements.len() != 2 { return .None }
+    for item in array.elements {
+        if ctx.text(item).starts_with("*") { return .None }
+    }
+    .Some(i)
 }
 
 priv fn check_stylemeta_comparable_clamp(ctx: RuleContext, model: SmModel, mut out: Vec<Diagnostic>) {
     let code = "Style/ComparableClamp"
     if !ctx.enabled(code) { return }
-    // [[x, low].max, high].min and friends.
+    let arrays = sm_positional_arrays(ctx)
     for call in ctx.syntax.calls {
-        if !smm_is_outer_array_call(ctx, model, call) { continue }
-        let sel = ctx.selector(call).to_owned()
-        let .Some(recv) = call.receiver else { continue }
-        let (rf, rt) = smo_sig_range(ctx, model, recv.start, recv.end)
-        let parts = sm_split_top_level(ctx, model, rf + 1, rt - 1, ",")
-        if parts.len() != 2 { continue }
-        let want_inner = if sel == "min" { "max" } else { "min" }
-        let mut_found = false
-        for part in parts {
-            let ps = sm_start(ctx, model, part.0)
-            let pe = sm_end(ctx, model, part.1 - 1)
-            let inner_idx = smm_call_index_by_span(ctx, ps, pe)
-            if inner_idx != SM_NONE {
-                let inner = ctx.syntax.calls[inner_idx]
-                if inner.kind == .Send && ctx.selector(inner) == want_inner && inner.arguments.is_empty() && inner.block.is_none() {
-                    if inner.receiver is .Some(irecv) {
-                        if irecv.start < irecv.end && ctx.source.byte(irecv.start) == '[' && ctx.source.byte(irecv.end - 1) == ']' {
-                            let (irf, irt) = smo_sig_range(ctx, model, irecv.start, irecv.end)
-                            if irf < irt && sm_text(ctx, model, irf) == "[" && sm_text(ctx, model, irt - 1) == "]" {
-                                if smm_count_top_commas(ctx, model, irf + 1, irt - 1) == 1 { mut_found = true }
-                            }
-                        }
-                    }
-                }
-            }
+        let .Some(pair) = smm_clamp_pair(ctx, arrays, call) else { continue }
+        for part in ctx.syntax.collections[pair].elements {
+            let .Some(id) = ctx.syntax.call_for(part) else { continue }
+            let inner = ctx.syntax.calls[id]
+            if ctx.selector(inner) == ctx.selector(call) || smm_clamp_pair(ctx, arrays, inner) is .None { continue }
+            out.push(Diagnostic.new(code, "Use `Comparable#clamp` instead.", call.span.start, call.span.end))
+            break
         }
-        if !mut_found { continue }
-        out.push(Diagnostic.new(code, "Use `Comparable#clamp` instead.", call.span.start, call.span.end))
     }
-    // if/elsif/else form.
-    let i: u64 = 0
-    while i < model.sig.len() {
-        let t = sm_text(ctx, model, i)
-        if t != "if" && t != "elsif" { i += 1; continue }
-        if sm_preceded_by_member(ctx, model, i) { i += 1; continue }
-        // Find branch body starting at this header token.
-        let header_s = sm_start(ctx, model, i)
-        let mut_primary: u64 = SM_NONE
-        let mut_branch: u64 = SM_NONE
-        for bi in 0..ctx.syntax.bodies.len() {
-            let b = ctx.syntax.bodies[bi]
-            if b.header.start == header_s && b.header.end == sm_end(ctx, model, i) {
-                mut_primary = b.primary
-                mut_branch = bi
-                break
-            }
-        }
-        if mut_branch == SM_NONE { i += 1; continue }
-        if ctx.syntax.bodies[mut_branch].header.start != header_s { i += 1; continue }
-        // Only first branch of conditional (`if`) or an elsif branch is an if-node root.
-        let opener_id = mut_primary
-        let branches: Vec<u64> = []
-        let mut_cur = opener_id
-        loop {
-            branches.push(mut_cur)
-            if ctx.syntax.bodies[mut_cur].next_branch is .Some(nb) { mut_cur = nb } else { break }
-        }
-        // For an if keyword require first branch; for elsif start from this branch.
-        let start_index: u64 = 0
-        if mut_branch != opener_id {
-            // Locate mut_branch in the chain; only chains up to exactly 3 branches work.
-            let mut_idx: u64 = 0
-            let mut_found_idx = for bi in 0..branches.len() {
-                if branches[bi] == mut_branch { mut_idx = bi; break true }
-            } else { false }
-            if !mut_found_idx { i += 1; continue }
-            start_index = mut_idx
-        }
-        if branches.len() < start_index + 3 { i += 1; continue }
-        // Must have exactly three branches from start: if/elsif, elsif, else.
-        if branches.len() != start_index + 3 { i += 1; continue }
-        let b0 = ctx.syntax.bodies[branches[start_index]]
-        let b1 = ctx.syntax.bodies[branches[start_index + 1]]
-        let b2 = ctx.syntax.bodies[branches[start_index + 2]]
-        let h0 = ctx.source[b0.header.start..b0.header.end].clone()
-        let h1 = ctx.source[b1.header.start..b1.header.end].clone()
-        let h2 = ctx.source[b2.header.start..b2.header.end].clone()
-        if h1 != "elsif" || h2 != "else" { i += 1; continue }
-        if h0 != "if" && h0 != "elsif" { i += 1; continue }
-        if b0.statements.len() != 1 || b1.statements.len() != 1 || b2.statements.len() != 1 { i += 1; continue }
-        // Conditions: from header end to first body statement (or closing).
-        let cond1_end_byte = if b0.statements.len() > 0 { b0.statements[0].span.start } else { b0.closing.start }
-        let cond2_end_byte = if b1.statements.len() > 0 { b1.statements[0].span.start } else { b1.closing.start }
-        let (cf1, ct1) = smm_cond_range(ctx, model, b0.header.end, cond1_end_byte)
-        let (cf2, ct2) = smm_cond_range(ctx, model, b1.header.end, cond2_end_byte)
-        if cf1 >= ct1 || cf2 >= ct2 { i += 1; continue }
+    // A suffix of an if chain can also implement a clamp.
+    for b0 in ctx.syntax.bodies {
+        let h0 = ctx.text(b0.header)
+        if h0 != "if" && h0 != "elsif" { continue }
+        let .Some(second) = b0.next_branch else { continue }
+        let b1 = ctx.syntax.bodies[second]
+        let .Some(third) = b1.next_branch else { continue }
+        let b2 = ctx.syntax.bodies[third]
+        if ctx.text(b1.header) != "elsif" || ctx.text(b2.header) != "else" || b2.next_branch is .Some(_) { continue }
+        if b0.statements.len() != 1 || b1.statements.len() != 1 || b2.statements.len() != 1 { continue }
+        let (cf1, ct1) = smm_cond_range(ctx, model, b0.header.end, b0.statements[0].span.start)
+        let (cf2, ct2) = smm_cond_range(ctx, model, b1.header.end, b1.statements[0].span.start)
+        if cf1 >= ct1 || cf2 >= ct2 { continue }
         let body1 = smm_stmt_src(ctx, b0.statements[0])
         let body2 = smm_stmt_src(ctx, b1.statements[0])
         let else_body = smm_stmt_src(ctx, b2.statements[0])
         // Parse comparisons.
         let root1 = smo_root_op(ctx, model, cf1, ct1)
         let root2 = smo_root_op(ctx, model, cf2, ct2)
-        if root1 == SM_NONE || root2 == SM_NONE { i += 1; continue }
+        if root1 == SM_NONE || root2 == SM_NONE { continue }
         let op1 = sm_text(ctx, model, root1)
         let op2 = sm_text(ctx, model, root2)
-        if (op1 != "<" && op1 != ">") || (op2 != "<" && op2 != ">") { i += 1; continue }
+        if (op1 != "<" && op1 != ">") || (op2 != "<" && op2 != ">") { continue }
         let l1 = sm_slice(ctx, model, cf1, root1)
         let r1 = sm_slice(ctx, model, root1 + 1, ct1)
         let l2 = sm_slice(ctx, model, cf2, root2)
         let r2 = sm_slice(ctx, model, root2 + 1, ct2)
-        let mut_value_src = ""
-        let mut_bound1 = ""
-        if l1 == body1 && r1 != body1 { mut_value_src = r1.clone(); mut_bound1 = l1.clone() }
-        else if r1 == body1 && l1 != body1 { mut_value_src = l1.clone(); mut_bound1 = r1.clone() }
-        else { i += 1; continue }
-        let mut_bound2 = ""
-        if l2 == body2 && r2 != body2 {
-            if r2 != mut_value_src { i += 1; continue }
-            mut_bound2 = l2.clone()
-        } else if r2 == body2 && l2 != body2 {
-            if l2 != mut_value_src { i += 1; continue }
-            mut_bound2 = r2.clone()
-        } else { i += 1; continue }
-        let _ = mut_bound1
-        let _ = mut_bound2
-        if mut_value_src != else_body { i += 1; continue }
+        if body1 == else_body || body2 == else_body { continue }
+        if !((l1 == body1 && r1 == else_body) || (r1 == body1 && l1 == else_body)) { continue }
+        if !((l2 == body2 && r2 == else_body) || (r2 == body2 && l2 == else_body)) { continue }
         let min_condition = (l1 == else_body && op1 == "<") || (r1 == else_body && op1 == ">")
-        let mut_min = ""
-        let mut_max = ""
-        if min_condition { mut_min = body1.clone(); mut_max = body2.clone() }
-        else { mut_min = body2.clone(); mut_max = body1.clone() }
+        let max_condition = (l2 == else_body && op2 == ">") || (r2 == else_body && op2 == "<")
+        if min_condition != max_condition { continue }
+        let mut_min = if min_condition { body1.clone() } else { body2.clone() }
+        let mut_max = if min_condition { body2.clone() } else { body1.clone() }
         let mut_prefer_base = else_body.clone()
         if smm_needs_clamp_parens(ctx, model, b2.statements[0].expression) {
             mut_prefer_base = "(${else_body})"
         }
         let prefer = "${mut_prefer_base}.clamp(${mut_min}, ${mut_max})"
         let message = "Use `${prefer}` instead of `if/elsif/else`."
-        // Node span: for top-level if from if start through last end; elsif from elsif start.
-        let node_start = if start_index == 0 { b0.header.start } else { b0.header.start }
-        let last_body_id = branches[branches.len() - 1]
-        let node_end = ctx.syntax.bodies[last_body_id].closing.end
-        let _ = opener_id
-        if start_index == 0 {
+        let node_start = b0.header.start
+        let node_end = b2.closing.end
+        if h0 == "if" {
             out.push(Diagnostic.fix(code, message, node_start, node_end, prefer))
         } else {
             // The final end belongs to the enclosing if.
             let last = b2.statements[0].span.end
-            let line = sm_line_of(model.line_starts, node_start)
+            let line = fuz.mainspring.line_number(model.line_starts, node_start)
             let indent = ctx.source[sm_line_start(model.line_starts, line)..node_start]
             out.push(Diagnostic.fix(code, message, node_start, last, "else\n${indent}  ${prefer}"))
         }
-        i += 1
     }
 }
 
 priv fn smm_cond_range(ctx: RuleContext, model: SmModel, after_header: u64, before_body: u64) -> (u64, u64) {
-    let from = sm_pos_at_or_after(ctx, model, after_header)
-    let to = sm_pos_at_or_after(ctx, model, before_body)
+    let from = ctx.syntax.significant_at_or_after(after_header)
+    let to = ctx.syntax.significant_at_or_after(before_body)
     if from >= to { return (from, from) }
     let mut_to = to
     // Trim trailing then/semicolon tokens.
@@ -201,10 +98,6 @@ priv fn smm_cond_range(ctx: RuleContext, model: SmModel, after_header: u64, befo
         break
     }
     (from, mut_to)
-}
-
-priv fn smm_span_src(ctx: RuleContext, s: fuz.mainspring.Span) -> str {
-    return ctx.source[s.start..s.end].trim().clone()
 }
 
 priv fn smm_stmt_src(ctx: RuleContext, stmt: fuz.mainspring.StatementSite) -> str {
@@ -237,371 +130,6 @@ priv fn smm_needs_clamp_parens(ctx: RuleContext, model: SmModel, span: fuz.mains
     if (first == "!" || first == "~" || first == "+" || first == "-") && from + 1 < to { return true }
     if sm_kind(ctx, model, from) is .Keyword && (first == "if" || first == "unless" || first == "case") { return true }
     false
-}
-
-// --- SwapValues ------------------------------------------------------------
-
-priv struct SmmAssign {
-    ok: bool = false
-    lhs: str = ""
-    rhs: str = ""
-    lhs_s: u64 = 0
-    lhs_e: u64 = 0
-    rhs_s: u64 = 0
-    rhs_e: u64 = 0
-    kind: str = ""
-}
-
-priv fn smm_parse_simple_assign(ctx: RuleContext, model: SmModel, span: fuz.mainspring.Span) -> SmmAssign {
-    let bad = SmmAssign { ok: false }
-    let (from, to) = smo_sig_range(ctx, model, span.start, span.end)
-    if from + 2 >= to { return bad }
-    let eq = SM_NONE
-    let depth: u64 = 0
-    let i = from
-    while i < to {
-        let t = sm_text(ctx, model, i)
-        if t == "(" || t == "[" || t == "{" { depth += 1 }
-        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-        else if depth == 0 && t == "=" && eq == SM_NONE { eq = i }
-        i += 1
-    }
-    if eq == SM_NONE || eq == from || eq + 1 >= to { return bad }
-    // No other top-level assignment/compound op.
-    let lhs_src = sm_slice(ctx, model, from, eq).trim().clone()
-    let rhs_src = sm_slice(ctx, model, eq + 1, to).trim().clone()
-    // Valid simple target: local/ivar/cvar/gvar or constant path.
-    let mut_kind = ""
-    let first = sm_text(ctx, model, from)
-    if eq != from + 1 {
-        // Constant path may have multiple tokens; otherwise reject.
-        if sm_is_const_text(lhs_src) { mut_kind = "casgn" }
-        else { return bad }
-    } else {
-        if sm_is_const_text(lhs_src) { mut_kind = "casgn" }
-        else if first.starts_with("@@") { mut_kind = "cvasgn" }
-        else if first.starts_with("@") { mut_kind = "ivasgn" }
-        else if first.starts_with("$") { mut_kind = "gvasgn" }
-        else {
-            let b = lhs_src.byte(0)
-            if sm_is_ascii_lower(b) || b == '_' {
-                if lhs_src.ends_with("?") || lhs_src.ends_with("!") { return bad }
-                mut_kind = "lvasgn"
-            } else { return bad }
-        }
-    }
-    // LHS source for casgn uses normalized constant name; source spelling has same
-    // text except rooted constants where RuboCop preserves ::.
-    return SmmAssign { ok: true, lhs: lhs_src, rhs: rhs_src,
-        lhs_s: sm_start(ctx, model, from), lhs_e: sm_end(ctx, model, eq - 1),
-        rhs_s: sm_start(ctx, model, eq + 1), rhs_e: sm_end(ctx, model, to - 1),
-        kind: mut_kind }
-}
-
-priv fn smm_range_has_comment(ctx: RuleContext, start: u64, end: u64) -> bool {
-    for c in ctx.syntax.comments {
-        if c.start >= start && c.end <= end { return true }
-    }
-    // Heredoc end tokens are not comments; approximate with a heredoc opener in the range.
-    let text = ctx.source[start..end]
-    if sm_contains_str(text, "<<~") || sm_contains_str(text, "<<-") || sm_contains_str(text, "<<") {
-        // Avoid treating shift operators as heredocs when there is no heredoc-looking token.
-    }
-    false
-}
-
-priv fn check_stylemeta_swap_values(ctx: RuleContext, model: SmModel, mut out: Vec<Diagnostic>) {
-    let code = "Style/SwapValues"
-    if !ctx.enabled(code) { return }
-    for body in ctx.syntax.bodies {
-        let n = body.statements.len()
-        if n < 3 { continue }
-        let j: u64 = 0
-        while j + 2 < n {
-            let s1 = body.statements[j]
-            let s2 = body.statements[j + 1]
-            let s3 = body.statements[j + 2]
-            let a1 = smm_parse_simple_assign(ctx, model, s1.expression)
-            let a2 = smm_parse_simple_assign(ctx, model, s2.expression)
-            let a3 = smm_parse_simple_assign(ctx, model, s3.expression)
-            if !a1.ok || !a2.ok || !a3.ok { j += 1; continue }
-            if a2.lhs == a1.rhs && a3.lhs == a2.rhs && a3.rhs == a1.lhs {
-                let x = a2.lhs.clone()
-                let y = a2.rhs.clone()
-                let replacement = "${x}, ${y} = ${y}, ${x}"
-                let x_line = sm_line_of(model.line_starts, sm_start(ctx, model, smo_sig_range(ctx, model, s2.expression.start, s2.expression.end).0))
-                let y_line = sm_line_of(model.line_starts, sm_start(ctx, model, smo_sig_range(ctx, model, s3.expression.start, s3.expression.end).0))
-                let message = "Replace this and assignments at lines ${x_line} and ${y_line} with `$replacement`."
-                let diag_s = s1.expression.start
-                let diag_e = s1.expression.end
-                let edit_s = diag_s
-                let edit_e = s3.expression.end
-                if smm_range_has_comment(ctx, edit_s, edit_e) {
-                    out.push(Diagnostic.new(code, message, diag_s, diag_e))
-                } else {
-                    out.push(sm_unsafe_edit(code, message, diag_s, diag_e, edit_s, edit_e, replacement))
-                }
-            }
-            j += 1
-        }
-    }
-}
-
-// --- OrAssignment ----------------------------------------------------------
-
-priv fn smm_var_kind(text: str) -> str {
-    if text.is_empty() { return "" }
-    if text.starts_with("@@") && text.len() > 2 { return "cvar" }
-    if text.starts_with("@") && text.len() > 1 { return "ivar" }
-    if text.starts_with("$") && text.len() > 1 { return "gvar" }
-    let b = text.byte(0)
-    if sm_is_ascii_lower(b) || b == '_' { return "lvar" }
-    ""
-}
-
-priv fn smm_single_var(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
-    if to != from + 1 { return "" }
-    let t = sm_text(ctx, model, from)
-    let k = smm_var_kind(t)
-    if k.is_empty() { return "" }
-    t.to_owned()
-}
-
-priv fn smm_assignment_at(ctx: RuleContext, model: SmModel, span: fuz.mainspring.Span) -> (bool, u64, u64, str, str) {
-    // Returns (ok, eq_pos, rhs_from, target, target_kind) for `target = rhs`.
-    let (from, to) = smo_sig_range(ctx, model, span.start, span.end)
-    if from + 2 >= to { return (false, 0, 0, "", "") }
-    if sm_text(ctx, model, from + 1) != "=" { return (false, 0, 0, "", "") }
-    let target = sm_text(ctx, model, from)
-    let kind = smm_var_kind(target)
-    if kind.is_empty() { return (false, 0, 0, "", "") }
-    (true, from + 1, from + 2, target.to_owned(), kind)
-}
-
-priv fn smm_same_var_kind(target: str, other: str) -> bool {
-    let k1 = smm_var_kind(target)
-    let k2 = smm_var_kind(other)
-    return k1 == k2 && target == other
-}
-
-priv fn smm_else_if_negative_skip(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
-    if from >= to { return false }
-    let first = sm_text(ctx, model, from)
-    if (first == "if" || first == "unless") && sm_kind(ctx, model, from) is .Keyword { return true }
-    // Nested ternary counts as an if node.
-    let depth: u64 = 0
-    let i = from
-    while i < to {
-        let t = sm_text(ctx, model, i)
-        if t == "(" || t == "[" || t == "{" { depth += 1 }
-        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-        else if depth == 0 && t == "?" { return true }
-        i += 1
-    }
-    false
-}
-
-priv fn smm_block_first_expr(ctx: RuleContext, body_idx: u64) -> str {
-    let b = ctx.syntax.bodies[body_idx]
-    if b.statements.len() == 1 { return smm_stmt_src(ctx, b.statements[0]) }
-    if b.statements.len() > 1 {
-        let s = b.statements[0].span.start
-        let e = b.statements[b.statements.len() - 1].span.end
-        return ctx.source[s..e].trim().clone()
-    }
-    ""
-}
-
-priv fn smm_find_ternary(ctx: RuleContext, start: u64, end: u64) -> (bool, fuz.mainspring.TernarySite) {
-    for t in ctx.syntax.ternaries {
-        if t.span.start == start && t.span.end == end { return (true, t) }
-    }
-    (false, fuz.mainspring.TernarySite { span: fuz.mainspring.Span { start: 0, end: 0 },
-        question: fuz.mainspring.Span { start: 0, end: 0 }, colon: fuz.mainspring.Span { start: 0, end: 0 },
-        predicate: fuz.mainspring.Span { start: 0, end: 0 }, positive: fuz.mainspring.Span { start: 0, end: 0 },
-        negative: fuz.mainspring.Span { start: 0, end: 0 } })
-}
-
-priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: [(u64, u64)], mut out: Vec<Diagnostic>) {
-    let code = "Style/OrAssignment"
-    if !ctx.enabled(code) { return }
-    let message = "Use the double pipe equals operator `||=` instead."
-    let next: u64 = 0
-    for body in ctx.syntax.bodies {
-        for stmt in body.statements {
-            let (from, to) = ranges[next]
-            next += 1
-            // Modifier form: `name = default unless name`
-            if stmt.span.end > stmt.expression.end {
-                let (uf, ut) = smo_sig_range(ctx, model, stmt.span.start, stmt.span.end)
-                if to >= uf && to < ut {
-                    // Modifier tokens start where the expression ends.
-                    let mut_k = to
-                    while mut_k < ut {
-                        let mt = sm_text(ctx, model, mut_k)
-                        if mt == "unless" && sm_kind(ctx, model, mut_k) is .Keyword {
-                            // condition should run to end of statement (or next modifier)
-                            let cond_s = if mut_k + 1 < ut { mut_k + 1 } else { SM_NONE }
-                            if cond_s != SM_NONE {
-                                let mut_ce = ut
-                                while mut_ce > cond_s {
-                                    let last = sm_text(ctx, model, mut_ce - 1)
-                                    if last == "if" || last == "unless" || last == "while" || last == "until" || last == "rescue" {
-                                        mut_ce -= 1
-                                    } else { break }
-                                }
-                                if mut_ce == cond_s + 1 {
-                                    let cond_var = smm_single_var(ctx, model, cond_s, mut_ce)
-                                    let (ok, _eq, rhs_from, target, kind) = smm_assignment_at(ctx, model, stmt.expression)
-                                    if ok && !cond_var.is_empty() && smm_same_var_kind(target, cond_var) {
-                                        let (rf, rt) = smo_sig_range(ctx, model, sm_start(ctx, model, rhs_from), stmt.expression.end)
-                                        let default = sm_slice(ctx, model, rf, rt)
-                                        let replacement = "${target} ||= ${default}"
-                                        let ns = stmt.expression.start
-                                        let ne = if cond_s < mut_ce { sm_end(ctx, model, mut_ce - 1) } else { stmt.span.end }
-                                        out.push(Diagnostic.fix(code, message, ns, ne, replacement))
-                                        let _ = kind
-                                    }
-                                }
-                            }
-                            break
-                        }
-                        mut_k += 1
-                    }
-                }
-                continue
-            }
-            // Assignment form: `name = name ? name : default` or `name = if name ... end`
-            if from + 2 >= to { continue }
-            if sm_text(ctx, model, from + 1) != "=" { continue }
-            let target = sm_text(ctx, model, from).to_owned()
-            let kind = smm_var_kind(target)
-            if kind.is_empty() { continue }
-            // Ensure single-token target.
-            if from + 2 >= to { continue }
-            let rhs_from = from + 2
-            let rhs_to = to
-            let rhs_start_byte = sm_start(ctx, model, rhs_from)
-            let rhs_end_byte = sm_end(ctx, model, rhs_to - 1)
-            let rhs_first = sm_text(ctx, model, rhs_from)
-            let mut_handled = false
-            if sm_kind(ctx, model, rhs_from) is .Keyword && rhs_first == "if" {
-                // Find conditional body starting at this if token.
-                let mut_primary: u64 = SM_NONE
-                for bi in 0..ctx.syntax.bodies.len() {
-                    if ctx.syntax.bodies[bi].opener.start == rhs_start_byte && ctx.syntax.bodies[bi].header.start == rhs_start_byte {
-                        mut_primary = ctx.syntax.bodies[bi].primary
-                        break
-                    }
-                }
-                if mut_primary == SM_NONE { continue }
-                let chain: Vec<u64> = []
-                let mut_cur = mut_primary
-                loop {
-                    chain.push(mut_cur)
-                    if ctx.syntax.bodies[mut_cur].next_branch is .Some(nb) { mut_cur = nb } else { break }
-                }
-                if chain.len() != 2 { continue }
-                let if_body = ctx.syntax.bodies[chain[0]]
-                let else_body = ctx.syntax.bodies[chain[1]]
-                if ctx.source[else_body.header.start..else_body.header.end] != "else" { continue }
-                if if_body.statements.len() != 1 || else_body.statements.len() == 0 { continue }
-                let cond_end = if_body.statements[0].span.start
-                let (cf, ct) = smm_cond_range(ctx, model, rhs_start_byte + 2, cond_end)
-                if cf >= ct { continue }
-                // Condition source must be the single variable (may be parenthesized? pattern lvar direct; no).
-                if ct != cf + 1 { continue }
-                let cond_src = sm_text(ctx, model, cf).to_owned()
-                if !smm_same_var_kind(target, cond_src) { continue }
-                let then_src = smm_stmt_src(ctx, if_body.statements[0])
-                if then_src != target { continue }
-                let default_src = smm_block_first_expr(ctx, chain[1])
-                // Skip nested if else branch.
-                let (ef, et) = (else_body.statements[0].expression.start, else_body.statements[else_body.statements.len() - 1].expression.end)
-                let (efp, etp) = smo_sig_range(ctx, model, ef, et)
-                if smm_else_if_negative_skip(ctx, model, efp, etp) { continue }
-                let replacement = "${target} ||= ${default_src}"
-                out.push(Diagnostic.fix(code, message, stmt.expression.start, stmt.expression.end, replacement))
-                mut_handled = true
-            } else {
-                // Ternary assignment.
-                let mut_t = smm_find_ternary(ctx, rhs_start_byte, rhs_end_byte)
-                if !mut_t.0 { continue }
-                let tern = mut_t.1
-                let pred = ctx.source[tern.predicate.start..tern.predicate.end].trim().clone()
-                let pos = ctx.source[tern.positive.start..tern.positive.end].trim().clone()
-                if !smm_same_var_kind(target, pred) || pred != target || pos != target { continue }
-                let (nf, nt) = smo_sig_range(ctx, model, tern.negative.start, tern.negative.end)
-                if nf >= nt { continue }
-                if smm_else_if_negative_skip(ctx, model, nf, nt) { continue }
-                let default_src = ctx.source[tern.negative.start..tern.negative.end].trim().clone()
-                let replacement = "${target} ||= ${default_src}"
-                out.push(Diagnostic.fix(code, message, stmt.expression.start, stmt.expression.end, replacement))
-                mut_handled = true
-            }
-            let _ = mut_handled
-        }
-    }
-    // Block unless: `unless name ... name = default ... end`
-    let i: u64 = 0
-    while i < model.sig.len() {
-        let t = sm_text(ctx, model, i)
-        if (t != "unless" && t != "if") || !(sm_kind(ctx, model, i) is .Keyword) { i += 1; continue }
-        let header_s = sm_start(ctx, model, i)
-        let mut_primary: u64 = SM_NONE
-        for bi in 0..ctx.syntax.bodies.len() {
-            if ctx.syntax.bodies[bi].opener.start == header_s && ctx.syntax.bodies[bi].header.start == header_s {
-                mut_primary = ctx.syntax.bodies[bi].primary
-                break
-            }
-        }
-        if mut_primary == SM_NONE { i += 1; continue }
-        let body0 = ctx.syntax.bodies[mut_primary]
-        let branch = mut_primary
-        let cond_end = body0.closing.start
-        if t == "if" {
-            if !body0.statements.is_empty() { i += 1; continue }
-            let .Some(other) = body0.next_branch else { i += 1; continue }
-            branch = other
-            cond_end = ctx.syntax.bodies[other].header.start
-            if ctx.text(ctx.syntax.bodies[other].header) != "else" { i += 1; continue }
-        }
-        let selected = ctx.syntax.bodies[branch]
-        if selected.next_branch is .Some(_) || selected.statements.len() != 1 { i += 1; continue }
-        let stmt = selected.statements[0]
-        if stmt.span.end != stmt.expression.end { i += 1; continue }
-        if t == "unless" { cond_end = stmt.span.start }
-        let (cf, ct) = smm_cond_range(ctx, model, sm_end(ctx, model, i), cond_end)
-        if cf >= ct || ct != cf + 1 { i += 1; continue }
-        let cond_var = sm_text(ctx, model, cf).to_owned()
-        let (ok, _eq, _rf, target, kind) = smm_assignment_at(ctx, model, stmt.expression)
-        if !ok || !smm_same_var_kind(target, cond_var) { i += 1; continue }
-        // Local variables assigned only in the body are parsed as a method call before
-        // the assignment is seen; mirror Parser's scope behavior for block unless.
-        if kind == "lvar" {
-            let before = ctx.source[0..header_s]
-            let mut_seen = false
-            let needle = "${target} ="
-            if sm_contains_str(before, needle) { mut_seen = true }
-            let needle2 = "${target}="
-            if sm_contains_str(before, needle2) { mut_seen = true }
-            if !mut_seen { i += 1; continue }
-        }
-        // Assignment RHS.
-        let (ef, et) = smo_sig_range(ctx, model, stmt.expression.start, stmt.expression.end)
-        let mut_eq: u64 = SM_NONE
-        let mut_k = ef
-        while mut_k < et {
-            if sm_text(ctx, model, mut_k) == "=" { mut_eq = mut_k; break }
-            mut_k += 1
-        }
-        if mut_eq == SM_NONE || mut_eq + 1 >= et { i += 1; continue }
-        let default = sm_slice(ctx, model, mut_eq + 1, et)
-        let replacement = "${target} ||= ${default}"
-        let node_end = fuz.mainspring.RubySyntax.body_end(ctx.syntax, mut_primary).end
-        out.push(Diagnostic.fix(code, message, header_s, node_end, replacement))
-        i += 1
-    }
 }
 
 // --- Semicolon -------------------------------------------------------------
@@ -639,18 +167,6 @@ priv fn smm_semicolon_position(ctx: RuleContext, model: SmModel, from: u64, to: 
     if to >= from + 4 && sm_text(ctx, model, from + 1) == "->" && sm_text(ctx, model, from + 2) == "{" && sm_text(ctx, model, from + 3) == ";" { return from + 3 }
     if to >= from + 3 && sm_text(ctx, model, from + 1) == "{" && sm_text(ctx, model, from + 2) == ";" { return from + 2 }
     SM_NONE
-}
-
-priv fn smm_heredoc_before(ctx: RuleContext, model: SmModel, line: u64, pos: u64) -> bool {
-    for tok in ctx.syntax.tokens {
-        if tok.kind is .Whitespace | .Newline | .Comment | .Data | .Eof { continue }
-        if tok.span.start >= pos { break }
-        let line_of = sm_line_of(model.line_starts, tok.span.start)
-        if line_of == line && (tok.text.starts_with("<<~") || tok.text.starts_with("<<-") || tok.text.starts_with("<<")) {
-            if tok.kind is .String { return true }
-        }
-    }
-    false
 }
 
 // Offsets of the semicolons that open a block-local list, e.g. |x; y|.
@@ -730,7 +246,7 @@ priv fn check_stylemeta_semicolon(ctx: RuleContext, model: SmModel, mut out: Vec
                body.header.start == body.opener.start && !body.next_branch.is_some() { continue }
             let previous: u64 = 0
             for stmt in body.statements {
-                let line = sm_line_of(model.line_starts, stmt.span.end - 1)
+                let line = fuz.mainspring.line_number(model.line_starts, stmt.span.end - 1)
                 if line == previous { shared.insert(line, true) }
                 previous = line
             }
@@ -740,7 +256,7 @@ priv fn check_stylemeta_semicolon(ctx: RuleContext, model: SmModel, mut out: Vec
             if group.statements.len() < 2 { continue }
             let previous: u64 = 0
             for span in group.statements {
-                let line = sm_line_of(model.line_starts, span.end - 1)
+                let line = fuz.mainspring.line_number(model.line_starts, span.end - 1)
                 if line == previous { shared.insert(line, true) }
                 previous = line
             }
@@ -750,7 +266,7 @@ priv fn check_stylemeta_semicolon(ctx: RuleContext, model: SmModel, mut out: Vec
             if tok.text != ";" || !shared.get_view(model.lines[raw]).is_some() { continue }
             let s = tok.span.start
             let e = tok.span.end
-            let editable = !block_locals.contains(s) && !smm_heredoc_before(ctx, model, model.lines[raw], s)
+            let editable = !block_locals.contains(s) && !sm_has_heredoc(ctx, fuz.mainspring.Span { start: sm_line_start(model.line_starts, model.lines[raw]), end: s })
             items = smm_semi_push(items, SmmSemi { start: s, end: e, has_edit: editable,
                 edit_start: s, edit_end: e, replacement: "\n" })
         }
@@ -834,8 +350,8 @@ priv fn check_stylemeta_nil_lambda(ctx: RuleContext, model: SmModel, mut out: Ve
         let body_e = stmt.expression.end
         let mut_braces = false
         if b.opener.start < b.opener.end && ctx.source.byte(b.opener.start) == '{' { mut_braces = true }
-        let node_line_1 = sm_line_of(starts, mut_node_s)
-        let node_line_2 = sm_line_of(starts, if mut_node_e > mut_node_s { mut_node_e - 1 } else { mut_node_s })
+        let node_line_1 = fuz.mainspring.line_number(starts, mut_node_s)
+        let node_line_2 = fuz.mainspring.line_number(starts, if mut_node_e > mut_node_s { mut_node_e - 1 } else { mut_node_s })
         let mut_es: u64 = 0
         let mut_ee: u64 = 0
         let mut_repl = ""
@@ -943,7 +459,7 @@ priv fn check_stylemeta_empty_class_definition(ctx: RuleContext, model: SmModel,
             }
             if mut_l > 0 && (sm_text(ctx, model, mut_l - 1) == "." || sm_text(ctx, model, mut_l - 1) == "&." || sm_text(ctx, model, mut_l - 1) == "::") { continue }
             // The Class.new call must be the whole RHS expression.
-            let after_pos = sm_pos_at_or_after(ctx, model, call.span.end)
+            let after_pos = ctx.syntax.significant_at_or_after(call.span.end)
             if after_pos < model.sig.len() {
                 let nt = sm_text(ctx, model, after_pos)
                 if nt == "." || nt == "&." || nt == "[" || nt == "::" || sm_is_binary_op(nt) || nt == "?" { continue }
@@ -952,7 +468,7 @@ priv fn check_stylemeta_empty_class_definition(ctx: RuleContext, model: SmModel,
             let node_e = call.span.end
             let lhs_e = sm_end(ctx, model, eqpos - 1)
             let class_name = ctx.source[node_s..lhs_e].trim().clone()
-            let line = sm_line_of(model.line_starts, node_s)
+            let line = fuz.mainspring.line_number(model.line_starts, node_s)
             let ls = sm_line_start(model.line_starts, line)
             let col = node_s - ls
             let indent = ""
@@ -1090,11 +606,11 @@ priv fn check_stylemeta_magic_comment_format(ctx: RuleContext, mut out: Vec<Diag
     for tok in ctx.syntax.tokens {
         if tok.kind is .Whitespace | .Newline | .Eof { continue }
         if tok.kind is .Comment { continue }
-        mut_first_line = sm_line_of(starts, tok.span.start)
+        mut_first_line = fuz.mainspring.line_number(starts, tok.span.start)
         break
     }
     for span in ctx.syntax.comments {
-        let line = sm_line_of(starts, span.start)
+        let line = fuz.mainspring.line_number(starts, span.start)
         if mut_first_line != SM_NONE && line >= mut_first_line { continue }
         let text = ctx.source[span.start..span.end].clone()
         if !text.starts_with("#") { continue }
@@ -1199,7 +715,7 @@ priv fn check_stylemeta_empty_case_condition(ctx: RuleContext, model: SmModel, m
         }
         let last_body_id = branches[branches.len() - 1]
         let case_end_byte = ctx.syntax.bodies[last_body_id].closing.end
-        let after_case = sm_pos_at_or_after(ctx, model, case_end_byte)
+        let after_case = ctx.syntax.significant_at_or_after(case_end_byte)
         if after_case < model.sig.len() && sm_text(ctx, model, after_case) == "." { mut_i += 1; continue }
         let mut_call_parent = false
         for call in ctx.syntax.calls {
@@ -1220,22 +736,22 @@ priv fn check_stylemeta_empty_case_condition(ctx: RuleContext, model: SmModel, m
             mut_k += 1
         }
         if mut_has_return { mut_i += 1; continue }
-        let has_parent = mut_i > 0 || sm_pos_at_or_after(ctx, model, case_end_byte) < model.sig.len()
+        let has_parent = mut_i > 0 || ctx.syntax.significant_at_or_after(case_end_byte) < model.sig.len()
         let edits: Vec<SmEdit> = []
         // First when keyword.
         let first_body = ctx.syntax.bodies[branches[0]]
         let first_when_s = first_body.header.start
         let first_when_e = first_body.header.end
         // Comments on lines before the first when keyword line.
-        let first_line = sm_line_of(model.line_starts, case_s)
-        let when_line = sm_line_of(model.line_starts, first_when_s)
+        let first_line = fuz.mainspring.line_number(model.line_starts, case_s)
+        let when_line = fuz.mainspring.line_number(model.line_starts, first_when_s)
         let case_col = case_s - sm_line_start(model.line_starts, first_line)
         let indent = ""
         let mut_cc: u64 = 0
         while mut_cc < case_col { indent.push(" "); mut_cc += 1 }
         let comment_insert = ""
         for c in ctx.syntax.comments {
-            let cl = sm_line_of(model.line_starts, c.start)
+            let cl = fuz.mainspring.line_number(model.line_starts, c.start)
             if cl >= first_line && cl < when_line {
                 comment_insert.push(indent)
                 comment_insert.push(ctx.source[c.start..c.end].clone())
@@ -1291,6 +807,3 @@ priv fn check_stylemeta_empty_case_condition(ctx: RuleContext, model: SmModel, m
         mut_i += 1
     }
 }
-
-// SM_MORE_APPEND
-
