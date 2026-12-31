@@ -70,6 +70,7 @@ ruby tests/literal_preservation.rb
 ruby tests/parser_stress.rb
 ruby tests/file_writes.rb
 ruby tests/concurrent_save.rb
+ruby tests/release_bundle.rb
 ruby benchmarks/compatibility/full_bench_test.rb
 ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/resource_report_test.rb
@@ -118,10 +119,9 @@ are available as workflow artifacts for seven days.
 Every release needs both full suites to pass on the exact commit you plan to
 ship. Select **Actions → CI → Run workflow**, then **Run both full suites
 and save packages and checksums for review**. This overrides the Mac
-selection and saves each platform’s gem, archive and checksums for seven days.
-Verify that **Required CI** passed before using either artifact. If one
-platform fails, do not ship the other platform’s package. CI does not
-publish releases.
+selection and checks that both platforms built the same revision. Verify
+that **Required CI** passed, then use the [verified release bundle](releasing.md#build-the-release-bundle)
+within seven days. CI does not publish releases.
 
 To check macOS without preparing a release, leave that option off and choose
 **targeted** or **full**. This runs only the Mac checks and does not replace
