@@ -336,6 +336,30 @@ class FuzFileWritesTest < Minitest::Test
     end
   end
 
+  def test_an_unchanged_symlink_protects_only_its_own_target
+    write(".rubocop.yml", CONFIG + <<~YAML)
+      Layout/TrailingWhitespace:
+        Exclude: ['other.rb']
+    YAML
+    write("pending.rb")
+    write("one.rb", mode: 0o750)
+    File.symlink("one.rb", path("other.rb"))
+    %w[one.rb other.rb].permutation.each do |files|
+      out = fuz(*FIX, "pending.rb", *files, status: 2)
+      assert_includes out, "conflicting"
+      assert_includes out, "one.rb"
+      assert_includes out, "other.rb"
+      assert_equal "one.rb", File.readlink(path("other.rb"))
+      assert_equal 0o750, File.stat(path("one.rb")).mode & 0o7777
+      assert_source SOURCE, "one.rb"
+      assert_source SOURCE, "pending.rb"
+    end
+    fuz(*FIX, "pending.rb", "other.rb")
+    assert_source FORMATTED, "pending.rb"
+    assert_source SOURCE, "one.rb"
+    assert_equal "one.rb", File.readlink(path("other.rb"))
+  end
+
   # Interrupt after the first write to exercise restoration, not just
   # cancellation during the inspection or backup phase.
   def test_interrupted_parallel_correction_rolls_back
