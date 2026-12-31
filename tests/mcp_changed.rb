@@ -66,6 +66,24 @@ class FuzCliTest
     assert_mcp_selection(".", files, %w[lib/main.rb lib/main.foo lib/control.foo], changed: true)
   end
 
+  def test_mcp_directory_apply_confines_custom_includes
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/.rubocop.yml", "AllCops:\n  Include: ['**/*.foo']\n")
+    write("lib/main.foo", "run  \n")
+    write("hidden.foo", "run  \n")
+    File.symlink("../hidden.foo", File.join(@dir, "lib/link.foo"))
+    args = { path: "lib", only: ["Layout/TrailingWhitespace"], safety: true, apply: true }
+    result = changed_call("autocorrection", **args)
+    assert_equal ["lib/main.foo"], result.fetch("files").map { |file| file.fetch("path") }
+    assert_equal "run\n", read_output("lib/main.foo")
+    assert_equal "run  \n", read_output("hidden.foo")
+    write("lib/main.foo", "run  \n")
+    File.rename(File.join(@dir, "lib/.rubocop.yml"), File.join(@dir, "config.yml"))
+    File.symlink("../config.yml", File.join(@dir, "lib/.rubocop.yml"))
+    assert_includes changed_call("autocorrection", **args, error: true), "Unsafe configuration path"
+    assert_equal "run  \n", read_output("lib/main.foo")
+  end
+
   def test_mcp_script_permission_is_disk_only_and_report_only
     path = File.join(@dir, "script.rb")
     source = "#!/usr/bin/env ruby\nrun\n"
