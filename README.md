@@ -2,30 +2,27 @@
 
 **A lightning-fast Ruby linter and formatter.**
 
-- ⚡ **1,000 Ruby files in under a second** on macOS and Linux, even with an empty cache.
-- 💎 **One native binary** for linting, formatting and autofixes. Install it with `gem install fuz`.
-- 📏 **1,037 built-in rules**, including native ports of Rails, RSpec and Performance checks.
-- 🛠️ **Preview fixes** with `--diff` or apply safe fixes with `--fix`.
-- 🎯 **Check just your changes** with `--changed`, including untracked files.
-- 📦 **Built-in caching** skips analysis when your code and settings stay the same.
-- 🤝 **RuboCop compatibility** lets you keep your rule names, configuration and inline directives.
+Fuz brings linting, autofixes and formatting together in one native binary.
+Run it on the files you’ve touched, then check the whole project in CI.
 
-Fuz aims to make a full project check quick enough to run before every push.
-The same command works in CI, even on a fresh runner without your app’s gems.
+- 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
+- 🎯 **Check your changes** with `--changed`, including untracked files.
+- 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
+- 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
 
 ## Benchmarks
 
-Fuz ran **18.6–22.6× faster than RuboCop** across three samples on two
-platforms. Both tools reported the same findings, including all **42,099**
-in GitLab’s `app/` directory.
+Fuz linted the same code **18.6–22.6× faster than RuboCop**\*
+and reported the same findings.
 
 ![macOS lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
-On the 1,000-file macOS run, Fuz used **38 MiB** of peak memory across
-all processes. RuboCop used **714 MiB**.
+For a repeatable memory test, we used a fixed sample of 1,000 Ruby files
+from two gems, RuboCop and Rack. On macOS, peak memory across all processes
+was **38 MiB for Fuz** and **714 MiB for RuboCop**.
 
 <details>
-<summary>Timings and methodology for macOS and Linux</summary>
+<summary>* Benchmark results and methodology for macOS and Linux</summary>
 
 | Platform | Sample | Fuz | RuboCop | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -58,12 +55,20 @@ fuz check .
 > [!IMPORTANT]
 > Fuz is in alpha. Commit your changes or keep a backup before applying fixes or formatting files.
 
-The gem supports Apple Silicon on macOS 15+ and x86-64 Linux with glibc 2.36+.
+Prebuilt gems are available for macOS (Apple Silicon) and Linux (x86-64).
+
+<details>
+<summary>System requirements</summary>
+
+- Ruby 2.6+ to install the gem
+- macOS 15+ on Apple Silicon or Linux with glibc 2.36+ on x86-64
+
+</details>
 
 > [!TIP]
-> For the fastest startup, use the latest RubyGems with plugins enabled
-> (tested with 4.1.4). With one Fuz version installed, the plugin can run
-> the binary directly. Other setups use a Ruby launcher.
+> For the fastest startup, use RubyGems **3.5.19+** with plugins enabled.
+> With one Fuz version installed, `gem install fuz` can link directly to
+> the native binary. Older RubyGems versions use a Ruby launcher.
 
 ## Usage
 
@@ -77,13 +82,11 @@ fuz fmt lib                # Format files in lib/
 fuz check --format json .  # Get machine-readable results
 ```
 
-By default, `fuz check` exits with `0` for a clean run, `1` for findings and `2`
-for an error or incomplete check.
-
 ## Why it’s fast
 
-Fuz compiles to native code and checks files in parallel in one process.
-The linter doesn’t need to boot Ruby, load your application or keep a server running.
+**🩸 Written in [Blood](https://blood-lang.org/).** Fuz compiles to native code
+and checks files in parallel within a single process. The linter runs without
+loading your app’s gems or starting a background server.
 
 **Rules share the parser’s work.** Fuz indexes method calls, definitions
 and source locations as it parses Ruby. A rule that checks method calls can
