@@ -3,6 +3,11 @@
 require "timeout"
 
 class FuzCliTest
+  VERSIONED_CLIENT = {
+    workspace: { workspaceEdit: { documentChanges: true } },
+    textDocument: { publishDiagnostics: { versionSupport: true } }
+  }.freeze
+
   def test_rubocop_mode_does_not_report_chmod_as_a_source_edit
     project_config("Lint/ScriptPermission:\n  Enabled: true\n")
     source = "#!/usr/bin/env ruby\nputs 1\n"
@@ -120,6 +125,25 @@ class FuzCliTest
     end
     assert_equal SAMPLE, File.read(path)
   end
+
+  def test_language_server_versions_code_actions_for_capable_clients
+    uri = "file://#{File.join(@dir, "edit.rb")}"
+    doc = { uri: }
+    with_language_server do |send_message, receive|
+      send_message.call("initialize", { capabilities: VERSIONED_CLIENT }, 1)
+      receive.call
+      send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 4, text: "puts 1  \n") })
+      finding = receive.call.dig("params", "diagnostics", 0)
+      send_message.call("textDocument/codeAction", { textDocument: doc, range: finding["range"], context: { diagnostics: [] } }, 2)
+      edits = receive.call.fetch("result").map { |action| action.fetch("edit") }
+      assert_equal 2, edits.size
+      edits.each do |edit|
+        refute edit.key?("changes")
+        assert_equal({ "uri" => uri, "version" => 4 }, edit.dig("documentChanges", 0, "textDocument"))
+      end
+    end
+  end
+
   def test_rubocop_lsp_returns_only_buffer_edits
     path = File.join(@dir, "edit.rb")
     uri = "file://#{path}"
@@ -170,11 +194,66 @@ class FuzCliTest
       assert_equal(-32601, receive.call.dig("error", "code"))
       send_message.call("workspace/executeCommand", { command: commands.first }, 7)
       assert_equal(-32602, receive.call.dig("error", "code"))
-      send_message.call("textDocument/didChange", { textDocument: doc.merge(version: 1), contentChanges: [{ text: "puts 1\n" }] })
+      send_message.call("textDocument/didChange", { textDocument: doc, contentChanges: [{ text: "puts 1\n" }] })
       assert_equal [], receive.call.dig("params", "diagnostics")
       send_message.call("textDocument/didClose", { textDocument: doc })
+      assert_equal({ "uri" => uri, "diagnostics" => [] }, receive.call.fetch("params"))
       send_message.call("textDocument/formatting", format, 8)
       assert_equal [], receive.call.fetch("result")
+    end
+    assert_equal SAMPLE, File.read(path)
+  end
+
+  def test_rubocop_lsp_rejects_stale_versions_and_resets_on_reopen
+    path = File.join(@dir, "edit.rb")
+    uri = "file://#{path}"
+    doc = { uri: }
+    format = { textDocument: doc, options: {} }
+    command = "rubocop.formatAutocorrects"
+    with_language_server("--lsp") do |send_message, receive|
+      sync = lambda do |version, *changes|
+        send_message.call("textDocument/didChange", { textDocument: doc.merge(version:), contentChanges: changes })
+      end
+      # A dropped change publishes nothing, so the next message is this reply.
+      formatted = lambda do |id|
+        send_message.call("textDocument/formatting", format, id)
+        reply = receive.call
+        assert_equal id, reply["id"]
+        reply.dig("result", 0, "newText")
+      end
+      send_message.call("initialize", { capabilities: VERSIONED_CLIENT }, 1)
+      receive.call
+      send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 1, text: "puts 'one'  \n") })
+      assert_equal 1, receive.call.dig("params", "version")
+      sync.call(3, { text: "puts '🎉 three'  \n" })
+      params = receive.call.fetch("params")
+      assert_equal 3, params.fetch("version")
+      action = params.dig("diagnostics", 0, "data", "code_actions", 0)
+      assert_equal({ "uri" => uri, "version" => 3 }, action.dig("edit", "documentChanges", 0, "textDocument"))
+      sync.call(2, { text: "puts 'two'  \n" })
+      assert_equal "puts '🎉 three'\n", formatted.call(2)
+
+      # The emoji is two UTF-16 units, so "three" spans characters 9 to 14.
+      range = { start: { line: 0, character: 9 }, end: { line: 0, character: 14 } }
+      sync.call(4, { range:, text: "four" })
+      assert_equal 4, receive.call.dig("params", "version")
+      assert_equal "puts '🎉 four'\n", formatted.call(3)
+      send_message.call("workspace/executeCommand", { command:, arguments: [doc.merge(version: 4)] }, 4)
+      edit = receive.call.dig("params", "edit", "documentChanges", 0)
+      assert_equal({ "uri" => uri, "version" => 4 }, edit.fetch("textDocument"))
+      assert_equal "puts '🎉 four'\n", edit.dig("edits", 0, "newText")
+      send_message.call("workspace/executeCommand", { command:, arguments: [doc.merge(version: 5)] }, 5)
+      assert_equal(-32801, receive.call.dig("error", "code"))
+
+      send_message.call("textDocument/didClose", { textDocument: doc })
+      assert_equal({ "uri" => uri, "diagnostics" => [] }, receive.call.fetch("params"))
+      sync.call(5, { text: "puts 'late'  \n" })
+      assert_nil formatted.call(6)
+      send_message.call("textDocument/didOpen", { textDocument: doc.merge(version: 1, text: "puts 'again'  \n") })
+      assert_equal 1, receive.call.dig("params", "version")
+      sync.call(2, { text: "puts 'newest'  \n" })
+      assert_equal 2, receive.call.dig("params", "version")
+      assert_equal "puts 'newest'\n", formatted.call(7)
     end
     assert_equal SAMPLE, File.read(path)
   end

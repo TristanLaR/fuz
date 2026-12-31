@@ -90,6 +90,16 @@ priv fn inspect_files(ws: Workspace, registry: Registry, opts: CheckOptions, pla
     }
 }
 
+// A missing input stops the scan before any write, including one a preview
+// would project. Replace those corrections so no report can claim them.
+priv fn withhold_corrections(mut files: Vec<CheckedFile>) {
+    for i in 0..files.len() {
+        if files[i].updated.is_none() { continue }
+        files[i] = failed_file(files[i].file, "CorrectionError", "changes withheld because the check was incomplete")
+        files[i].withheld = true
+    }
+}
+
 // RuboCop starts formatters with the full target count, then finishes only
 // files preceding the missing argument. Never route partial reports to disk.
 priv fn missing_report(opts: CheckOptions, files: Vec<CheckedFile>, total: u64, path: str, ruby: str) -> Outcome {
@@ -132,6 +142,16 @@ priv fn check_workspace(original: Workspace, registry: Registry, opts: CheckOpti
     check_resolved_workspace(original, registry, opts, phase, guard)
 }
 
+// Source writes finish before any report is published and are not undone
+// when publication fails. Name the files so the caller can review them.
+priv fn committed_notice(files: [CheckedFile]) -> str {
+    let message = "fuz: corrections were committed before report output failed:\n"
+    for file in files {
+        if file.updated.is_some() { message.push("  ${file.file}\n") }
+    }
+    message
+}
+
 priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckOptions, phase: TodoPhase,
                                  guard: Option<std.sys.SignalWatcher>) -> Outcome
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Signals } {
@@ -141,6 +161,10 @@ priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckO
     let severities = ""
     let invalid = false
     let pending = false
+    let writes = !(opts.fixes is .None) && !opts.stdin && !opts.dry_run && !opts.diff
+    // Stopping early would commit corrections beside files never inspected.
+    // Only passes that leave the sources alone may fail fast.
+    let fail_fast = opts.fail_fast && !writes
     let ruby = opts.target_ruby.clone()
     let plans = cache_plans(ws, opts)
     if opts.debug {
@@ -151,7 +175,7 @@ priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckO
             }
         }
     }
-    let concurrent = opts.parallel && ws.targets.len() > 1 && !opts.stdin && !opts.fail_fast && !opts.debug
+    let concurrent = opts.parallel && ws.targets.len() > 1 && !opts.stdin && !fail_fast && !opts.debug
     let batch = cache_batch(ws.targets, plans, concurrent)
     if concurrent {
         let inspections = inspect_files(ws, registry, opts, plans, batch)
@@ -197,10 +221,11 @@ priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckO
         filter_report(mut files[index].diagnostics, opts, project.fail_level, mut limit)
         annotate_findings(mut files[index].diagnostics, project, opts)
         annotate_findings(mut files[index].corrected, project, opts)
-        if status != 0 && opts.fail_fast { break }
+        if status != 0 && fail_fast { break }
     }
     cache_flush(batch, concurrent)
     if ws.missing_argument.is_some() {
+        withhold_corrections(mut files)
         let partial = missing_report(opts, files, ws.targets.len() + 1, absolute_path(ws.cwd, ws.errors[0].file), ruby)
         partial.stderr = "$severities${partial.stderr}"
         return partial
@@ -210,7 +235,7 @@ priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckO
         todo.stderr = "$severities${todo.stderr}"
         return todo
     }
-    let writes = !(opts.fixes is .None) && !opts.stdin && !opts.dry_run && !opts.diff
+    let committed = false
     // A single-file compatibility report can describe a syntax offense.
     // A project rewrite cannot commit partial edits around a broken file.
     if writes && invalid && pending { status = 2 }
@@ -219,21 +244,19 @@ priv fn check_resolved_workspace(ws: Workspace, registry: Registry, opts: CheckO
             let index = problem.0
             files[index] = failed_file(files[index].file, "IOError", problem.1)
             status = 2
-        }
+        } else { committed = true }
     }
-    if writes && status == 2 {
-        // No writes on a partial project scan. Discard projected corrections.
-        for i in 0..files.len() {
-            if files[i].updated.is_some() {
-                files[i] = failed_file(files[i].file, "CorrectionError", "changes withheld because the check was incomplete")
-                files[i].withheld = true
-            }
-        }
-    }
+    if writes && status == 2 { withhold_corrections(mut files) }
     let outcome = render_reports(opts, ws, files, status, ruby)
     outcome.stderr = "$severities${outcome.stderr}"
     outcome.stderr.push(limit_warning(limit, opts.max_offenses))
     for warning in ws.warnings { outcome.stderr.push(warning) }
+    if committed {
+        outcome.committed = committed_notice(files)
+        // Status was not 2 when the sources were written, so only a report
+        // that could not be published can have raised it.
+        if outcome.exit_code == 2 { outcome.stderr.push(outcome.committed) }
+    }
     outcome
 }
 
@@ -450,6 +473,9 @@ priv fn write_outcome(move outcome: Outcome) -> u8 needs { std.sys.Stdio } {
         if !outcome.stderr.is_empty() { std.sys.Stdio.write_err_bytes(outcome.stderr)? }
         outcome.exit_code
     } catch {
-        std.sys.IoError { .. } => 2,
+        std.sys.IoError { .. } => {
+            if !outcome.committed.is_empty() { let _ = std.sys.Stdio.write_err_bytes(outcome.committed) ?? () }
+            2
+        },
     }
 }

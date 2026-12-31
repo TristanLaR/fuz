@@ -54,8 +54,8 @@ rewrites none, and an edit updates only the affected cache file. Small
 `MaxFilesInCache` limits below 256 use individual slots.
 
 Use `--debug` to see hits and misses, `--no-cache` for a one-off check, or
-`fuz clean` to remove recognized cache entries. Stdin, corrections and
-project-index checks bypass this cache. See the
+`fuz clean --dry-run` to count the results that `fuz clean` would remove.
+Stdin, corrections and project-index checks bypass this cache. See the
 [release measurements](compatibility.md#release-timings).
 
 `--changed` reads the local Git repository and includes untracked source
@@ -105,7 +105,8 @@ untouched. `--fix` or `-a` applies corrections classified as safe.
 Review the diff and run your tests before
 committing changes. **`-A` includes unsafe corrections** that can change
 behavior. `format` without a preview flag applies layout corrections.
-Some findings have no automatic fix.
+Some findings have no automatic fix. Source writes always require a complete scan,
+so `--fail-fast` only stops read-only inspections early.
 
 Fuz treats removing `self.` as unsafe when the bare name could read
 a local variable instead of calling the method. In Ruby 3.4 it also
@@ -114,6 +115,19 @@ explicit parameters invalid.
 
 Fuz reparses after each batch of edits. An incomplete scan, invalid
 rewritten source, or a correction cycle prevents a successful write.
+
+Corrections and reports are separate transactions. Fuz commits all source
+corrections as one batch, restoring earlier files if a later one fails, and
+only then publishes reports. If a report cannot be written, Fuz exits 2,
+keeps the corrections and lists the corrected files on standard error.
+Each report file is replaced atomically and independently. A failed report
+keeps its previous contents, while other reports from the same run may
+already be updated. Review the listed files before running the command again.
+
+Fuz refuses read-only report files and preserves the existing Unix permission
+bits on replacement. The new file can have a different owner, group or ACL.
+Use a private output directory for reports containing sensitive information.
+
 For a gradual rollout, `--auto-gen-config` and `--regenerate-todo` manage
 RuboCop TODO exclusions. These commands write project configuration.
 

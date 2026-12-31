@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Restore partial writes and earlier corrections when a process file-size
+  limit interrupts the batch. Check every source before applying fixes,
+  even with `--fail-fast`.
+- Preserve report permission bits and reject read-only destinations.
+  Incomplete scans no longer count uncommitted changes as corrections.
+- Preview cache cleanup with `fuz clean --dry-run`.
+- Report malformed inline MCP corrections and discard stale versioned LSP
+  changes. Clear editor diagnostics when a document closes.
+- Verify both platforms' release packages against the same commit and run.
+- List corrected files on standard error when a report cannot be written
+  after source corrections were committed.
+- Activate a generated `.rubocop_todo.yml` when the configuration already
+  inherits a similarly named file such as `team.rubocop_todo.yml`.
 - Match RuboCop diagnostics for malformed operands and its legacy parser
   behavior for Ruby targets through 3.2.
 - Check that corrections preserve declared encodings and `__END__` data,

@@ -56,7 +56,8 @@ blood lint --dead
 
 The black-box test driver uses Ruby with Minitest. It copies the executable
 into a temporary directory and runs it with an empty `PATH`. It does not
-need the reference gems.
+need the reference gems. Use Ruby 3.4, as CI does. The behavior checks run
+samples with syntax that older versions reject.
 
 ```sh
 ruby tests/cli.rb
@@ -67,6 +68,8 @@ ruby tests/cache.rb
 ruby tests/safe_fixes.rb
 ruby tests/parser_stress.rb
 ruby tests/file_writes.rb
+ruby tests/concurrent_save.rb
+ruby tests/release_bundle.rb
 ruby benchmarks/compatibility/full_bench_test.rb
 ruby benchmarks/compatibility/full_report_test.rb
 ruby benchmarks/compatibility/resource_report_test.rb
@@ -91,6 +94,18 @@ including the release notes, still trigger Linux tests.
   It builds Fuz once, tests the executable, verifies its signature and checks
   offline installation. A Blood toolchain change runs the full Mac suite too.
 
+Both platforms run these checks before packaging, in targeted and full suites.
+A failure stops the job before it builds or uploads a package.
+
+| Test | What it protects |
+| --- | --- |
+| [safe_fixes.rb](../tests/safe_fixes.rb) | Ruby output is the same before and after safe corrections |
+| [file_writes.rb](../tests/file_writes.rb) | Failed or interrupted batches, including file size limits, restore the originals |
+| [concurrent_save.rb](../tests/concurrent_save.rb) | Rollback keeps an editor's newer version and a copy of the original |
+
+Most rule changes run only on Linux in a pull request. The release checks
+below cover them on macOS.
+
 Linux CI fails on lint findings and dead definitions. Check the group
 dispatcher locally with `ruby benchmarks/compatibility/register.rb --check`.
 With the [reference bundle](../benchmarks/README.md) active, run
@@ -99,15 +114,16 @@ core catalog and defaults. Neither command writes files. To regenerate
 stale tables, omit `--check` and review the diff. Compatibility reports
 are available as workflow artifacts for seven days.
 
-For a release, reuse passing checks on the exact commit you plan to ship.
-If it still needs Mac testing, select **Actions → CI → Run workflow**.
-Choose **targeted** for a routine release or **full** for a compiler upgrade
-or major release. By default this runs only the Mac checks. To prepare
-packages, select **Run both full suites and save packages and checksums
-for review**. This overrides the Mac selection, runs both full suites
-and saves each platform’s gem, archive and checksums for seven days.
-Verify both jobs passed for the same commit before using either artifact.
-CI does not publish releases.
+Every release needs both full suites to pass on the exact commit you plan to
+ship. Select **Actions → CI → Run workflow**, then **Run both full suites
+and save packages and checksums for review**. This overrides the Mac
+selection and checks that both platforms built the same revision. Verify
+that **Required CI** passed, then use the [verified release bundle](releasing.md#build-the-release-bundle)
+within seven days. CI does not publish releases.
+
+To check macOS without preparing a release, leave that option off and choose
+**targeted** or **full**. This runs only the Mac checks and does not replace
+the release run.
 
 ## Source layout
 
@@ -218,6 +234,12 @@ each original beside the file, locks and rechecks it before writing, and
 restores earlier files if a subsequent write fails. New configs and TODOs
 use exclusive creation. If another process saves a different version,
 Fuz reports the conflict and leaves any needed recovery copy in place.
+
+Before starting workers, Fuz calls the platform's `sigignore` for
+`SIGXFSZ` so a process file-size limit returns an I/O error to the writer.
+That lets the same recovery code handle partial writes and restore earlier
+files. Both supported targets use signal number 25. Check the target ABI
+before adding a new platform.
 
 A power loss or forced kill can bypass rollback. Check your working tree
 and look for hidden sibling files containing `.blood-tmp-` in their names.

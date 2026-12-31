@@ -23,6 +23,49 @@ priv fn overlaps_input(targets: [Target], path: str, report: Option<std.sys.Stat
     false
 }
 
+// Renaming over a file bypasses its own permissions, so a report must refuse
+// a read-only destination itself. Virtual files have no mode to preserve.
+priv fn existing_report_mode(path: str) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        },
+    }
+    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    if stat.mode == 0 { return .None }
+    if (stat.mode & 0o222) == 0 { fail std.sys.io(.Denied, path) }
+    .Some(stat.mode.to_u32() & 0o777)
+}
+
+// Opening the report also honors ownership, ACLs and immutable flags. The
+// empty sibling proves that the directory will accept the replacement.
+priv fn check_report_access(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if existing_report_mode(path)?.is_some() {
+        std.sys.close_quiet(std.sys.Fs.open(path, .WriteOnlyNoFollow)?)
+    }
+    std.sys.AtomicFile.abort(std.sys.AtomicFile.create(path, 0o600)?)
+}
+
+// The umask narrows the mode at creation, so the staged file is never more
+// accessible than the report it replaces. Restore the exact mode afterwards.
+priv fn stage_report(path: str, text: str) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = existing_report_mode(path)?
+    let staged = std.sys.AtomicFile.create(path, existing ?? 0o644)?
+    let (saved, handle) = std.sys.AtomicFile.into_parts(move staged)
+    defer std.sys.close_quiet(move handle)
+    errdefer { let _ = std.sys.Fs.remove_os(saved) ?? () }
+    std.sys.Fs.write_all(handle, text)?
+    if existing is .Some(mode) { std.sys.set_file_mode(handle, mode)? }
+    saved
+}
+
+priv fn publish_report(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = stage_report(path, text)?
+    errdefer { let _ = std.sys.Fs.remove_os(saved) ?? () }
+    std.sys.Fs.rename_os(saved, std.path.OsPath.from_str(path))?
+}
+
 // Resolve directory links before the scan so a report cannot overwrite a
 // source or configuration via another spelling of its path. Never follow
 // the final link when deciding whether a report may replace an existing file.
@@ -87,13 +130,21 @@ priv fn check_output_path(opts: CheckOptions, ws: Workspace) -> Option<str> need
             }
         }
     }
+    // Every path is known to be safe before the first one is probed.
+    for path in seen.keys_view() {
+        try { check_report_access(path)? } catch {
+            std.sys.IoError { kind, .. } => {
+                return .Some("cannot write report: $path: ${std.sys.IoKind.message(kind)}")
+            },
+        }
+    }
     .None
 }
 
 priv fn route_output(opts: CheckOptions, move result: Outcome) -> Outcome needs { std.sys.Fs } {
     if !opts.output.is_empty() && opts.output != "-" {
         try {
-            std.sys.Fs.write_atomic(opts.output, result.stdout)?
+            publish_report(opts.output, result.stdout)?
             result.stdout = ""
         } catch {
             std.sys.IoError { kind, .. } => {

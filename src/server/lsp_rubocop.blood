@@ -2,15 +2,17 @@ namespace fuz
 
 priv const RUBOCOP_LSP_CAPABILITIES: str = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":2},"codeActionProvider":{"codeActionKinds":["quickfix"]},"documentFormattingProvider":true,"executeCommandProvider":{"commands":["rubocop.formatAutocorrects","rubocop.formatAutocorrectsAll"]}}}"#
 
-priv fn rubocop_action(uri: str, title: str, range: LspRange, replacement: str, preferred: bool) -> str {
+priv fn rubocop_action(target: LspEditTarget, title: str, range: LspRange, replacement: str, preferred: bool) -> str {
     let text = "{\"title\":${lsp_json_quote(title)},\"kind\":\"quickfix\","
     if preferred { text.push("\"isPreferred\":true,") }
-    text.push("\"edit\":{\"documentChanges\":[{\"textDocument\":{\"version\":null,\"uri\":${lsp_json_quote(uri)}},")
-    text.push("\"edits\":[{\"range\":${lsp_range_json(range)},\"newText\":${lsp_json_quote(replacement)}}]}]}}")
+    let edits = "[{\"range\":${lsp_range_json(range)},\"newText\":${lsp_json_quote(replacement)}}]"
+    text.push("\"edit\":${lsp_workspace_edit(target, edits)}}")
     text
 }
 
-priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument) -> str {
+priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument, edit_version: Option<i64>) -> str {
+    // RuboCop always sends documentChanges, with a null version when unversioned.
+    let target = LspEditTarget { uri: doc.uri.clone(), version: edit_version, versioned: true }
     let code = d.code.clone()
     let message = d.message.clone()
     let range = lsp_range_for_offsets(doc.source, starts, d.start, d.end)
@@ -30,7 +32,7 @@ priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument) 
     if d.edit is .Some(edit) {
         if valid_offsets(doc.source, edit.start, edit.end) {
             let span = lsp_range_for_offsets(doc.source, starts, edit.start, edit.end)
-            actions.push(rubocop_action(doc.uri, "Autocorrect $code", span, edit.replacement, true))
+            actions.push(rubocop_action(target, "Autocorrect $code", span, edit.replacement, true))
         }
     }
     let correctable = !actions.is_empty()
@@ -43,7 +45,7 @@ priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument) 
     if range.end.line != range.start.line || range.end.character > end.character { range.end = end }
     let line = doc.source[starts[range.start.line]..eol]
     let comment = if line.contains(" # rubocop:disable ") { ",$code" } else { " # rubocop:disable $code" }
-    actions.push(rubocop_action(doc.uri, "Disable $code for this line", LspRange { start: end, end: end },
+    actions.push(rubocop_action(target, "Disable $code for this line", LspRange { start: end, end: end },
                                 comment, false))
     let fixes = std.text.join(actions, ",")
     let span = lsp_range_json(range)
@@ -103,10 +105,11 @@ priv fn rubocop_format(opts: CheckOptions, registry: Registry, state: LspState, 
     "[{\"newText\":${lsp_json_quote(text)},\"range\":${lsp_range_json(span)}}]"
 }
 
-priv fn rubocop_command_uri(params: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+priv fn rubocop_command_target(params: std.json.Cursor) -> Option<(str, Option<i64>)> fails { std.json.Bad } {
     let .Some(args) = params.opt_field("arguments")? else { return .None }
     let .Some(doc) = args.next_elem()? else { return .None }
-    doc.opt_str("uri")?
+    let .Some(uri) = doc.opt_str("uri")? else { return .None }
+    .Some((uri, doc.opt_i64("version") ?? .None))
 }
 
 priv fn rubocop_command(opts: CheckOptions, registry: Registry, state: LspState, incoming: LspIncoming)
@@ -118,30 +121,39 @@ priv fn rubocop_command(opts: CheckOptions, registry: Registry, state: LspState,
         "rubocop.formatAutocorrectsAll" => "Format all with RuboCop autocorrects",
         _ => return lsp_reply_error(incoming.id_raw, -32601, "Unsupported Method: $command"),
     }
-    let .Some(uri) = rubocop_command_uri(params) ?? .None else {
+    let .Some((uri, requested)) = rubocop_command_target(params) ?? .None else {
         return lsp_reply_error(incoming.id_raw, -32602, "Missing document URI in arguments for $command")
+    }
+    let version: Option<i64> = if state.documents.get_view(uri) is .Some(doc) { doc.version } else { .None }
+    // The edit replaces the whole document. If the client is ahead of this
+    // buffer, applying it would discard changes the server never received.
+    if requested.is_some() && version.is_some() && lsp_version_ok(version, requested) {
+        return lsp_reply_error(incoming.id_raw, -32801, "Document changed before $command could run")
     }
     let mode = if command.ends_with("All") { FixMode.Unsafe } else { FixMode.Safe }
     let edits = rubocop_format(opts, registry, state, uri, mode, true)
+    let target = LspEditTarget { uri: uri.clone(), version: version, versioned: state.versioned_edits }
     let body = "{\"jsonrpc\":\"2.0\",\"id\":${incoming.id_raw},\"method\":\"workspace/applyEdit\","
-    body.push("\"params\":{\"label\":${lsp_json_quote(label)},\"edit\":{\"changes\":{${lsp_json_quote(uri)}:$edits}}}}")
+    body.push("\"params\":{\"label\":${lsp_json_quote(label)},\"edit\":${lsp_workspace_edit(target, edits)}}}")
     if lsp_write_text(lsp_frame_encode(body)) { .Continue } else { .Stop { code: 1 } }
 }
 
-priv fn rubocop_sync(opts: CheckOptions, registry: Registry, mut state: LspState, uri: str, source: str)
+priv fn rubocop_sync(opts: CheckOptions, registry: Registry, mut state: LspState, uri: str, source: str,
+                     version: Option<i64>)
     -> LspAction needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(path) = lsp_uri_to_path(uri) else { return .Continue }
-    let doc = LspDocument { uri: uri.clone(), path: path.clone(), source: source.clone(), version: 0 }
+    let doc = LspDocument { uri: uri.clone(), path: path.clone(), source: source.clone(), version: version }
+    let edit_version: Option<i64> = if state.versioned_edits { version } else { .None }
     let result = lsp_inspect_buffer(opts, registry, path, source, .None, .QuickFix)
     let starts = lsp_line_starts(source)
     let items: Vec<str> = []
     for d in result.diagnostics {
         if opts.rules == ["Layout"] && (d.code == "Lint/Syntax" || d.code == "SyntaxError") { continue }
-        items.push(rubocop_lsp_item(d, starts, mut doc))
+        items.push(rubocop_lsp_item(d, starts, mut doc, edit_version))
     }
     state.documents.insert(uri.clone(), move doc)
-    let params = "{\"uri\":${lsp_json_quote(uri)},\"diagnostics\":[${std.text.join(items, ",")}]}"
-    if lsp_send_notification("textDocument/publishDiagnostics", params) { .Continue } else { .Stop { code: 1 } }
+    let published: Option<i64> = if state.versioned_diagnostics { version } else { .None }
+    if lsp_publish(uri, published, "[${std.text.join(items, ",")}]") { .Continue } else { .Stop { code: 1 } }
 }
 
 priv fn rubocop_dispatch(base: CheckOptions, registry: Registry, mut state: LspState, incoming: LspIncoming)
@@ -163,18 +175,30 @@ priv fn rubocop_dispatch(base: CheckOptions, registry: Registry, mut state: LspS
     match incoming.method {
         "textDocument/didOpen" => {
             let .Some(doc) = lsp_read_open(incoming.params, true) else { return .Continue }
-            return rubocop_sync(opts, registry, mut state, doc.uri, doc.text)
+            let _ = state.closed.remove(doc.uri)
+            return rubocop_sync(opts, registry, mut state, doc.uri, doc.text, doc.version)
         },
         "textDocument/didChange" => {
             let .Some(change) = lsp_read_change(incoming.params, true) else { return .Continue }
-            let source = if state.documents.get_view(change.uri) is .Some(doc) { doc.source.clone() }
-                         else if !change.changes.is_empty() && change.changes[0].range.is_none() { "" }
-                         else { return .Continue }
+            let source = ""
+            let version = change.version
+            if state.documents.get_view(change.uri) is .Some(doc) {
+                if !lsp_version_ok(doc.version, change.version) { return .Continue }
+                source = doc.source.clone()
+                // Keep the last known version so later stale changes are still caught.
+                if version.is_none() { version = doc.version }
+            } else if state.closed.contains(change.uri) || change.changes.is_empty() ||
+                change.changes[0].range.is_some() {
+                return .Continue
+            }
             let .Some(text) = lsp_apply_changes(source, change.changes) else { return .Continue }
-            return rubocop_sync(opts, registry, mut state, change.uri, text)
+            return rubocop_sync(opts, registry, mut state, change.uri, text, version)
         },
         "textDocument/didClose" => {
-            if lsp_parse_uri_params(incoming.params) is .Some(uri) { let _ = state.documents.remove(uri) }
+            let .Some(uri) = lsp_parse_uri_params(incoming.params) else { return .Continue }
+            if state.documents.remove(uri).is_none() { return .Continue }
+            state.closed.insert(uri.clone())
+            if !lsp_publish_clear(uri) { return .Stop { code: 1 } }
         },
         _ => (),
     }
