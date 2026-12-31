@@ -76,6 +76,42 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, "p(10 * (rand(1) + 2))\n", "p(10 * (rand(2..2)))\n", output: "20\n")
   end
 
+  def test_minmax_slice
+    assert_untouched("Style/MinMax", <<~RUBY, output: "[20, 30]\n")
+      data = [10, 20, 30]
+      limits = [1, 2]
+      result = data[limits.min, limits.max]
+      p result
+    RUBY
+  end
+
+  def test_minmax_repeated_calls
+    ["[batch.min, batch.max]", "return batch.min, batch.max"].each do |expression|
+      assert_untouched("Style/MinMax", <<~RUBY, output: "[[1, 9], []]\n")
+        @batches = [[1, 2], [8, 9]]
+        def batch
+          @batches.shift
+        end
+        def bounds
+          #{expression}
+        end
+        p [bounds, @batches]
+      RUBY
+    end
+  end
+
+  def test_minmax_adjacent_return
+    source = "def bounds(x)\n  return[x.min, x.max]\nend\np bounds([2, 1])\n"
+    fixed = "def bounds(x)\n  return x.minmax\nend\np bounds([2, 1])\n"
+    assert_correction("Style/MinMax", source, fixed, output: "[1, 2]\n")
+  end
+
+  def test_minmax_local
+    source = "values = [3, 1, 2]\nbounds = [values.min, values.max]\np bounds\n"
+    fixed = "values = [3, 1, 2]\nbounds = values.minmax\np bounds\n"
+    assert_correction("Style/MinMax", source, fixed, output: "[1, 3]\n")
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
