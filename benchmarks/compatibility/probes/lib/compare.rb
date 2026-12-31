@@ -332,9 +332,16 @@ module Probes
       expected_status = nil
       if fixture_record["valid"] == false
         ranges = rejection_ranges(fixture_record)
-        return classify_rejection(base, ranges, parsed) if ranges && parsed["ok"]
+        if ranges
+          base["expected_sha256"] = Digest::SHA256.hexdigest(JSON.generate(["rejection", ranges]))
+          return classify_rejection(base, ranges, parsed) if parsed["ok"]
+        end
 
         detail = fixture_record["error"] || Array(fixture_record["parse_errors"]).map { |e| e["message"] }.join("; ")
+        # Strip the absolute inspection path before truncation. The fixture
+        # identity already records which input crashed the reference.
+        detail = detail.to_s.lines.first.to_s.strip.sub(/ cop was inspecting .*/, " cop failed during inspection")
+        base["expected_sha256"] ||= Digest::SHA256.hexdigest(JSON.generate(["invalid", detail]))
         return base.merge(
           "bucket" => "invalid",
           "reason" => "oracle fixture invalid#{" (#{detail[0, 180]})" unless detail.to_s.empty?}",
@@ -344,6 +351,8 @@ module Probes
         )
       end
 
+      expected = normalize_expected_offenses(fixture_record)
+      base["expected_sha256"] = Digest::SHA256.hexdigest(JSON.generate(["offenses", expected]))
       unless parsed["ok"]
         return base.merge(
           "bucket" => "invalid",
@@ -354,7 +363,6 @@ module Probes
         )
       end
 
-      expected = normalize_expected_offenses(fixture_record)
       actual = parsed["diagnostics"]
       expected_status = expected.empty? ? 0 : 1
 

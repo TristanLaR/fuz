@@ -182,6 +182,26 @@ ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \
 
 The [runner](../benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes the known differences, reference failures and rejected inputs above. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
 
+### Reviewing a release candidate
+
+Keep the strict JSON alongside the candidate version, archive checksums and executable. Review every exception before adopting it as a baseline. Older totals-only reports lack the required inventory. Repeat the command with the same inputs, adding `--baseline reviewed.json` and redirecting output to a **different** file. Compare the new executable digest with the release artifact. The digest may change between releases.
+
+In gate mode, exit 0 allows unchanged outcomes and lists exceptions that became matches under `gate.resolved`. Exit 1 reports added, missing or changed cases under `gate.changes` with the run and both outcomes. A null side means the case was absent. Changes to the reference Ruby, plugin manifest, RuboCop version, target Ruby or corpus and fixture digests appear under `gate.input_changes` and also fail. A resolution requires unchanged reference expectations. Diagnostic cases fingerprint expected offenses or rejection ranges. Correction outcomes include the flag and byte digests. A missing corrected file has a null output digest. Exit 2 means verification failed, including malformed inventories. Review changes before replacing a baseline or updating published counts. Use the strict totals for the published breakdown and name the exact tested version.
+
+### Focused configuration checks
+
+With Ruby 3.4 and the benchmark core and plugin gems installed, run from the repository root.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+export GEM_PATH="$PWD/benchmarks/vendor/plugins:$PWD/benchmarks/vendor/gems:$(ruby -rrbconfig -e 'print File.join(RbConfig::CONFIG["libdir"], "ruby/gems", RbConfig::CONFIG["ruby_version"])')"
+ruby benchmarks/compatibility/config_parity.rb
+```
+
+The fixed projects compare target lists, selected effective `--show-cops` fields, JSON offenses, exit codes, warnings and file contents after `-A` on separate copies. Paired cases vary exclusion inheritance, heredoc whitespace and Ruby shorthand syntax. The plugin case uses rubocop-rspec 3.11.0. These checks cover only the named settings. For portable configs, vendor remote or home-relative imports as relative YAML, replace dynamic ERB with literal values and move custom Ruby cops to a separate RuboCop run. Fuz cannot execute project Ruby.
+
+A focused run with Fuz 0.5.5 (SHA-256 `4c560ba603d09240d8c1c6b4c60fc9dedbc675b4f4df6237dc0dcd88a24a590b`) and RuboCop 1.93.0 matched six of seven projects exactly. All seven produced identical files. With `AllowInHeredoc: false`, RuboCop reported two insertions around the trailing spaces and Fuz reported one replacement of those spaces. This differs in both lint and correction JSON, so the runner exits 1. Harness failures exit 2. Consumers comparing edits should check the resulting bytes as well.
+
 Run the standalone, encoding and project checks from the same directory.
 
 ```sh
