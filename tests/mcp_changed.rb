@@ -50,6 +50,13 @@ class FuzCliTest
     write(".rubocop_todo.yml", "AllCops:\n  Exclude: ['skip.rb']\n")
     files = %w[edit.rb skip.rb]
     files.each { |file| write(file, "run  \n") }
+    args = { path: "edit.rb", only: ["Layout/TrailingWhitespace"] }
+    cli = JSON.parse(invoke(1, "rubocop", "-f", "json", "--only", args[:only].first, "edit.rb").first)
+    mcp = changed_call("inspection", **args)
+    assert_equal cli.dig("files", 0, "offenses", 0, "location"), mcp.dig("files", 0, "offenses", 0, "location")
+    preview = changed_call("autocorrection", **args, safety: true, dry_run: true)
+    patch = invoke(1, "check", "--diff", "--only", args[:only].first, "edit.rb").first
+    assert_includes patch, preview.dig("files", 0, "diff")
     assert_mcp_selection(".", files, ["edit.rb"])
   end
 
