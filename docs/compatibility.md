@@ -81,9 +81,9 @@ projects counted as a clean scan.
   code and prose before inspection, filters reports and restores Markdown
   during correction. Rails enables invalid-snippet warnings and disables
   autodetection. Version 2.0.4 also adds a line-length ignore pattern.
-  Fuz now recognizes the plugin and both Markdown settings. Packaging
-  remains a separate dependency. The [Markdown fixture](../benchmarks/compatibility/markdown.rb)
-  checks two Rails guide excerpts, a spacing mutation, mixed languages,
+  Fuz supports both plugins and both Markdown settings. All eight cases
+  passed in the [Markdown fixture](../benchmarks/compatibility/markdown.rb)
+  covering two Rails guide excerpts, a spacing mutation, mixed languages,
   invalid syntax and a second correction pass. Run it with the benchmark
   bundle and set `FUZ_BIN` to compare an existing executable. Fuz uses
   Mainspring for autodetection, so syntax acceptance may differ from Ripper.
