@@ -71,5 +71,6 @@ Gem::Specification.new do |spec|
     Welcome to Fuz! Run `fuz check .` to lint your project.
     Preview fixes with `fuz check --diff` before applying them.
     Getting started → #{spec.homepage}#getting-started
+    Issues → #{spec.metadata["bug_tracker_uri"]}
   MESSAGE
 end
