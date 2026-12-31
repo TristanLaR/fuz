@@ -25,7 +25,9 @@ priv fn is_ruby_keyword(word: str) -> bool {
 }
 
 priv fn ident_end(source: str, start: u64) -> u64 {
-    let end = source.skip_bytes(start, is_ident_continue)
+    let bytes: [u8] = source
+    let end = start
+    while end < bytes.len() && is_ident_continue(bytes[end]) { end += 1 }
     if end < source.len() {
         let b = source.byte(end)
         if b == '?' { return end + 1 }
@@ -225,6 +227,31 @@ priv fn heredoc_can_start(source: str, state: LexState, had_space: bool) -> bool
 @derive(Copy)
 priv enum NameContext { None, AliasFirst, AliasLast, UndefName, UndefComma }
 
+priv fn identifier_token(source: str, start: u64, state: LexState) -> LexRawToken {
+    let end = ident_end(source, start)
+    let word: view str = source[start..end]
+    if is_ruby_keyword(word) {
+        let next_state = if state is .Dot { LexState.Arg } else { keyword_state(word) }
+        return LexRawToken { kind: .Keyword, end, next_state }
+    }
+    return LexRawToken { kind: .Identifier, end, next_state: .Arg }
+}
+
+priv fn inline_space_token(source: str, start: u64, state: LexState) -> LexRawToken {
+    let bytes: [u8] = source
+    let end = start + 1
+    while end < bytes.len() && is_inline_space(bytes[end]) { end += 1 }
+    LexRawToken { kind: .Whitespace, end, next_state: state }
+}
+
+priv fn keyword_names(word: str) -> NameContext {
+    match word {
+        "alias" => .AliasFirst,
+        "undef" => .UndefName,
+        _ => .None,
+    }
+}
+
 priv fn scan_token(
     source: str, start: u64, prev_kind: TokenKind,
     state: LexState, had_space: bool, mut names: NameContext,
@@ -268,11 +295,7 @@ priv fn scan_token(
             _ => .None,
         }
     } else if raw.kind is .Keyword && !(state is .Dot) {
-        names = match source[start..raw.end] {
-            "alias" => .AliasFirst,
-            "undef" => .UndefName,
-            _ => .None,
-        }
+        names = keyword_names(source[start..raw.end])
     }
     raw
 }
@@ -300,10 +323,7 @@ priv fn scan_code_token(
     if rest.starts_with("\\\r\n") {
         return LexRawToken { kind: .Whitespace, end: start + 3, next_state: state }
     }
-    if is_inline_space(b) {
-        let end = source.skip_bytes(start, is_inline_space)
-        return LexRawToken { kind: .Whitespace, end, next_state: state }
-    }
+    if is_inline_space(b) { return inline_space_token(source, start, state) }
     if start == 0 || source.byte(start - 1) == '\n' || (start == 3 && source.starts_with("\u{feff}")) {
         if block_marker(rest, "=begin") {
             let end = block_comment_end(source, start)?
@@ -357,15 +377,7 @@ priv fn scan_code_token(
             binary: lit.binary, dynamic: lit.dynamic, next_state,
         }
     }
-    if is_ident_start(b) {
-        let end = ident_end(source, start)
-        let word: view str = source[start..end]
-        if is_ruby_keyword(word) {
-            let next_state = if state is .Dot { LexState.Arg } else { keyword_state(word) }
-            return LexRawToken { kind: .Keyword, end, next_state }
-        }
-        return LexRawToken { kind: .Identifier, end, next_state: .Arg }
-    }
+    if is_ident_start(b) { return identifier_token(source, start, state) }
     if std.text.is_ascii_digit(b) {
         let number = scan_number(source, start)?
         return LexRawToken {
@@ -500,7 +512,12 @@ priv fn ternary_value_before(tokens: [Token]) -> bool {
 // An interpolation may end before the newline that starts a heredoc.
 // Only the enclosing lexer sees those bodies and validates their terminators.
 priv fn lex_source(source: str, fragment: bool, version: RubyVersion, outer: Set<str>) -> RubySyntax {
-    let syntax = RubySyntax { tokens: [], keys: [], comments: [], issues: [], statements: [], version }
+    // Bound the initial allocation for large literals and data sections.
+    let estimate = source.len() / 4 + 16
+    let capacity = if estimate < 32768 { estimate } else { 32768 }
+    let syntax = RubySyntax {
+        tokens: Vec.with_capacity<Token>(capacity), keys: [], comments: [], issues: [], statements: [], version,
+    }
     let literals = LiteralScan { version, interpolations: [] }
     let locals = local_resolver(source.len(), version, outer)
     let pending: Vec<HeredocOpen> = []
@@ -525,8 +542,25 @@ priv fn lex_source(source: str, fragment: bool, version: RubyVersion, outer: Set
             local_before_literal(mut locals, mut syntax.tokens, at) {
             state = .End
         }
+        // Skip literal lookahead for tokens that cannot open a literal. Leave
+        // alias/undef operands, __END__ and range operators to the full scanner.
+        let b = source.byte(at)
         let raw = try {
-            if had_space && source.byte(at) == ':' && state is .End | .Arg &&
+            if is_inline_space(b) {
+                inline_space_token(source, at, state)
+            } else if names is .None && b == '\n' {
+                LexRawToken { kind: .Newline, end: at + 1, next_state: .Beg }
+            } else if names is .None && (b == '(' || b == '[' || b == '{' || b == ',' || b == ';') {
+                LexRawToken { kind: .Punct, end: at + 1, next_state: .Beg }
+            } else if names is .None && (b == ')' || b == ']' || b == '}') {
+                LexRawToken { kind: .Punct, end: at + 1, next_state: .End }
+            } else if names is .None && b == '.' && (at + 1 == source.len() || source.byte(at + 1) != '.') {
+                LexRawToken { kind: .Punct, end: at + 1, next_state: .Dot }
+            } else if names is .None && b != '_' && is_ident_start(b) {
+                let word = identifier_token(source, at, state)
+                if word.kind is .Keyword && !(state is .Dot) { names = keyword_names(source[at..word.end]) }
+                word
+            } else if had_space && b == ':' && state is .End | .Arg &&
                 at + 1 < source.len() && source.byte(at + 1) != ':' &&
                 !std.text.is_ascii_space(source.byte(at + 1)) && ternary_value_before(syntax.tokens) {
                 LexRawToken { kind: .Punct, end: at + 1, next_state: .Beg }

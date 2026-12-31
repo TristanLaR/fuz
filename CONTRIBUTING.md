@@ -13,10 +13,10 @@ private code, paths and credentials before posting. Report suspected
 2. Find the owner in the [architecture guide](docs/architecture.md). For a
    rule change, [trace a duplicate hash key](docs/first-rule.md) and add a
    failing regression beside the affected check.
-3. Run the focused test, then `blood check`, `blood test` and `blood lint --dead`.
-   See [test commands](docs/development.md#run-the-tests) for Apple Silicon
-   settings and black-box suites. Rebuild the release executable before
-   testing CLI behavior.
+3. Run the focused test, then `script/check` locally with Ruby 3.4.
+   For CLI, packaging or native changes, use `script/check --full` to rebuild
+   and test the executable. See [test commands](docs/development.md#run-the-tests).
+   GitHub Actions runs only when preparing a release.
 
 ## Blood style
 

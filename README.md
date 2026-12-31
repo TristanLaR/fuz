@@ -16,33 +16,55 @@ for known differences and the [changelog](CHANGELOG.md) for recent changes.
 
 ## Benchmarks
 
-We benchmarked Fuz on two popular open-source Ruby projects, GitLab and
-Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
+On a Mac with an Apple M2 and little background activity, Fuz ran
+**over 30× as fast as RuboCop**<sup>*</sup> on all three samples.
+We linted the `app/` directories of GitLab and Mastodon and 1,000 files from
+the RuboCop and Rack gems. Both tools started with empty result caches and
+agreed on all 52,503 findings.
 
-Fuz matched **all 52,503 findings** RuboCop reported across the three samples.\*
+![Median lint time for Fuz versus RuboCop. GitLab 1.57 s vs 69.64 s (44.2×). Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
 
-![Lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
-
-![Median peak memory for Fuz versus RuboCop in MiB. GitLab 161 vs 1,143, Mastodon 40 vs 634, Ruby libraries 38 vs 714.](docs/assets/memory.svg)
+![Median peak memory for Fuz versus RuboCop. GitLab 166 MiB vs 1,148 MiB (86% less). Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
 
 <details>
-<summary>* How we measured speed, memory and accuracy</summary>
+<summary>* Benchmark results and methodology</summary>
 
-We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on macOS
-using an Apple M2.
-Both tools reported 42,099 findings in GitLab’s `app/` directory, 6,086 in
-Mastodon’s `app/` directory and 4,318 in the library test set.
+| Sample | Files | Fuz median | RuboCop median | Speedup | Pairs ≥30× |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GitLab | 6,882 | 1.57 s | 69.64 s | **44.2×** | 5 of 6 |
+| Mastodon | 1,301 | 218 ms | 7.33 s | **33.6×** | 5 of 6 |
+| Ruby libraries | 1,000 | 283 ms | 9.97 s | **35.3×** | 5 of 6 |
 
-Times are medians of four runs with empty result caches, from startup through
-JSON output. Each pair of bars is scaled to RuboCop’s time for that sample.
-For memory, we ran each tool four more times per sample with empty result
-caches, alternating which tool ran first. We sampled the combined physical
-memory of each tool and its workers every 5 ms and report the median peak.
-Both tools wrote JSON. RuboCop ran without its server.
+Speedup is RuboCop’s median wall time divided by Fuz’s, using unrounded
+times. Each bar pair uses RuboCop’s time for that sample as its scale.
 
-We compared each finding’s rule, file, source range, message, severity and
-correctability after normalizing paths and rule prefixes in messages.
-Raw results for [timing and findings](benchmarks/results/2026-12-30-large-projects.json) and [memory](benchmarks/results/2026-12-31-large-projects-memory.json).
+We timed six runs per tool per sample, alternating which tool ran first.
+Timing covered startup through JSON output and exit. Each run used an empty
+result cache and a warm filesystem cache. We paused Spotlight indexing
+(`corespotlightd`) and crash reporting (`ReportCrash`) and waited for at least
+85% idle CPU over one second before each command. Median estimated background CPU
+usage was 5.8% of total capacity for GitLab and 5.9% across the other two
+samples.
+
+We used release builds of Fuz 0.5.5 (`e42c28f` for GitLab and `26dd466` for
+the other samples) and RuboCop 1.93.0 with Ruby 3.4.3. Both tools used the
+same default core rules, their usual parallelism and JSON output. RuboCop
+ran without its server.
+
+We compared each finding’s file, rule, source range, message, severity and
+correctability before timing and on every run. We normalized paths and rule
+prefixes in messages. Both tools agreed on 42,099 findings in GitLab, 6,086
+in Mastodon and 4,318 in the libraries.
+
+For memory, we sampled each tool and its workers together every 5 ms and
+took the median peak across four separate runs. GitLab used the same build
+as its timing runs. The other two memory measurements came from an earlier
+Fuz 0.5.5 build with other workloads active.
+
+[GitLab timings and memory](benchmarks/results/2026-12-31-mac-m2-gitlab.json) ·
+[Mastodon and library timings](benchmarks/results/2026-12-31-mac-m2.json) ·
+[Earlier timings and memory results](benchmarks/results/2026-12-31-large-projects.json) ·
+[Run the benchmarks](benchmarks/README.md#repository-benchmarks)
 
 </details>
 
@@ -85,8 +107,8 @@ and checks files in parallel within a single process. The linter runs without
 loading your app’s gems or starting a background server.
 
 🗂️ **Rules share the parser’s work.** Fuz indexes method calls, definitions
-and source locations as it parses Ruby. A rule that checks method calls can
-go straight to that index instead of walking the entire syntax tree again.
+and matching delimiters as it parses Ruby. Layout and method rules can look
+up a closing parenthesis without scanning the same tokens again.
 
 ⚙️ **Your configuration determines the work.** Fuz selects the common set of
 rules once per configuration, then applies file-specific exclusions. It skips
