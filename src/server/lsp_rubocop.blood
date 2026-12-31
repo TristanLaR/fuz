@@ -115,7 +115,7 @@ priv fn rubocop_command_target(params: std.json.Cursor) -> Option<(str, Option<i
     .Some((uri, doc.opt_i64("version") ?? .None))
 }
 
-priv fn rubocop_command(opts: CheckOptions, registry: Registry, state: LspState, incoming: LspIncoming)
+priv fn rubocop_command(opts: CheckOptions, registry: Registry, mut state: LspState, incoming: LspIncoming)
     -> LspAction needs { std.sys.Fs, std.sys.Stdio } {
     let params = std.json.Cursor.new(incoming.params)
     let command = (params.opt_str("command") ?? .None) ?? ""
@@ -135,8 +135,14 @@ priv fn rubocop_command(opts: CheckOptions, registry: Registry, state: LspState,
     }
     let mode = if command.ends_with("All") { FixMode.Unsafe } else { FixMode.Safe }
     let edits = rubocop_format(opts, registry, state, uri, mode, true)
+    if edits == "[]" { return lsp_reply_result(incoming.id_raw, "null") }
+    // Client command IDs can be strings or numbers. Keep their JSON spelling
+    // and correlate replies using our own sequence, even across buffer changes.
+    state.next_edit_id += 1
+    let id = "fuz-edit-${state.next_edit_id}"
+    state.pending_edits.insert(id.clone(), incoming.id_raw.clone())
     let target = LspEditTarget { uri: uri.clone(), version: version, versioned: state.versioned_edits }
-    let body = "{\"jsonrpc\":\"2.0\",\"id\":${incoming.id_raw},\"method\":\"workspace/applyEdit\","
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":${lsp_json_quote(id)},\"method\":\"workspace/applyEdit\","
     body.push("\"params\":{\"label\":${lsp_json_quote(label)},\"edit\":${lsp_workspace_edit(target, edits)}}}")
     if lsp_write_text(lsp_frame_encode(body)) { .Continue } else { .Stop { code: 1 } }
 }
@@ -165,7 +171,7 @@ priv fn rubocop_dispatch(base: CheckOptions, registry: Registry, mut state: LspS
     if opts.rules.is_empty() { opts.rules = state.departments.clone() }
     if incoming.has_id {
         match incoming.method {
-            "workspace/executeCommand" => return rubocop_command(opts, registry, state, incoming),
+            "workspace/executeCommand" => return rubocop_command(opts, registry, mut state, incoming),
             "textDocument/formatting" => {
                 let uri = lsp_parse_uri_params(incoming.params) ?? ""
                 let edits = rubocop_format(opts, registry, state, uri, state.format_mode, false)
@@ -222,9 +228,27 @@ priv fn rubocop_initialize(mut state: LspState, params: str) fails { std.json.Ba
     }
 }
 
-// An applyEdit response has no method and must not elicit another reply.
+// Responses have no method, so the request parser routes them here.
 priv fn rubocop_ack(message: str) -> bool fails { std.json.Bad } {
     let cursor = std.json.Cursor.new(message)
     cursor.get_field("id")?.is_some() && cursor.get_field("method")?.is_none() &&
         (cursor.get_field("result")?.is_some() || cursor.get_field("error")?.is_some())
+}
+
+priv fn rubocop_finish_edit(mut state: LspState, message: str) -> LspAction needs { std.sys.Stdio } {
+    let cursor = std.json.Cursor.new(message)
+    let .Some(id) = cursor.opt_str("id") ?? .None else { return .Continue }
+    let .Some(command) = state.pending_edits.remove(id) else { return .Continue }
+    if (cursor.opt_field("error") ?? .None) is .Some(error) {
+        let reason = (error.opt_str("message") ?? .None) ?? "Workspace edit failed"
+        return lsp_reply_error(command, -32803, reason)
+    }
+    if (cursor.opt_field("result") ?? .None) is .Some(result) {
+        if (result.opt_field("applied") ?? .None) is .Some(applied) {
+            if applied.as_bool() ?? false { return lsp_reply_result(command, "null") }
+        }
+        let reason = (result.opt_str("failureReason") ?? .None) ?? "Workspace edit was not applied"
+        return lsp_reply_error(command, -32803, reason)
+    }
+    lsp_reply_error(command, -32803, "Invalid workspace edit response")
 }
