@@ -488,6 +488,55 @@ class FuzSafeFixesTest < Minitest::Test
     RUBY
   end
 
+  def test_a_skipped_write_in_the_reading_branch_keeps_the_fallback
+    source = <<~'RUBY'
+      def sample(receiver, flag)
+        v = 1
+        if flag
+          receiver&.call((v = 2))
+          p v
+        end
+      end
+      sample(nil, true)
+      sample(->(x) { x }, true)
+      sample(nil, false)
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "1\n2\n")
+  end
+
+  def test_break_can_skip_the_overwrite_and_the_only_read
+    [true, false].each do |read_after_loop|
+      source = <<~RUBY
+        def sample(stop)
+          while true
+            v = 1
+            if stop
+              break
+            end
+            v = 2
+            #{read_after_loop ? "break" : "break v"}
+          end
+          #{read_after_loop ? "v" : ""}
+        end
+        p [sample(true), sample(false)]
+      RUBY
+      edited = source.sub("v = 1", "1")
+      if read_after_loop
+        assert_unsafe_only(ASSIGNMENT, source, "[1, 2]\n")
+      else
+        assert_correction(ASSIGNMENT, source, edited, output: "[nil, 2]\n")
+      end
+
+      File.write(@path, source)
+      2.times do
+        out, err, status = Open3.capture3(BINARY, "rubocop", "-A", "--cache", "false",
+                                         "--only", ASSIGNMENT, "sample.rb", chdir: @dir)
+        assert status.success?, "#{out}\n#{err}"
+        assert_equal edited, File.read(@path)
+      end
+    end
+  end
+
   def test_loop_control_can_skip_the_later_write
     assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "[1, 2]\n")
       def f(b)
