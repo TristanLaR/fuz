@@ -113,6 +113,12 @@ a local variable instead of calling the method. In Ruby 3.4 it also
 preserves `self.it` when removing the receiver would make a block with
 explicit parameters invalid.
 
+Whitespace inside a literal is part of its value. `format` and `--fix`
+leave it alone in multiline strings, percent literals and regexps. In a
+heredoc they remove only the indentation `<<~` strips and wrap any other
+trailing spaces as `#{'  '}`. The remaining findings are reported, and `-A`
+applies RuboCop's edit where it has one.
+
 Fuz reparses after each batch of edits. An incomplete scan, invalid
 rewritten source, or a correction cycle prevents a successful write.
 
