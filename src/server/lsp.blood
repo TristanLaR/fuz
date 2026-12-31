@@ -2,7 +2,7 @@ namespace fuz
 
 // Native foreground LSP server for Fuz. It never writes to disk: edits are
 // offered back to the client as workspace edits, and only stdio is used.
-// lsp_document owns rule execution; this file owns framing and document state.
+// lsp_inspect_native owns rule execution; this file owns framing and document state.
 
 priv struct LspDocument {
     uri: str
@@ -13,6 +13,7 @@ priv struct LspDocument {
 }
 
 priv struct LspState {
+    index: LspIndex = LspIndex {}
     documents: Map<str, LspDocument>
     // Changes may open a RuboCop buffer implicitly, but not one the client closed.
     closed: Set<str> = Set.new()
@@ -69,7 +70,7 @@ priv enum LspSource {
 }
 
 priv fn lsp_initialize_result() -> str {
-    "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"diagnosticProvider\":{\"identifier\":\"fuz\",\"interFileDependencies\":false,\"workspaceDiagnostics\":false},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll.fuz\"],\"resolveProvider\":false},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"fuz\",\"version\":\"$FUZ_VERSION\"}}"
+    "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"diagnosticProvider\":{\"identifier\":\"fuz\",\"interFileDependencies\":true,\"workspaceDiagnostics\":false},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll.fuz\"],\"resolveProvider\":false},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"fuz\",\"version\":\"$FUZ_VERSION\"}}"
 }
 
 priv struct LspCapability {
@@ -384,9 +385,9 @@ priv fn lsp_send_notification(method: str, params_json: str) -> bool needs { std
     lsp_write_text(lsp_notification_frame(method, params_json))
 }
 
-priv fn lsp_publish_source(opts: CheckOptions, registry: Registry, uri: str, file: str,
+priv fn lsp_publish_source(opts: CheckOptions, registry: Registry, mut state: LspState, uri: str, file: str,
                            source: str, version: Option<i64>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
-    let result = lsp_document(opts, registry, file, source, .None)
+    let result = lsp_inspect_native(opts, registry, mut state, file, source, .None).result
     let items = lsp_diagnostics_json(result.diagnostics, result.source)
     lsp_publish(uri, version, items)
 }
@@ -431,7 +432,7 @@ priv fn lsp_handle_did_open(opts: CheckOptions, registry: Registry, mut state: L
         version: open.version,
     }
     state.documents.insert(path.clone(), move doc)
-    if lsp_publish_source(opts, registry, open.uri, path, open.text, open.version) {
+    if lsp_publish_source(opts, registry, mut state, open.uri, path, open.text, open.version) {
         LspAction.Continue
     } else {
         LspAction.Stop { code: 1 }
@@ -456,7 +457,7 @@ priv fn lsp_handle_did_change(opts: CheckOptions, registry: Registry, mut state:
         source: new_source.clone(),
         version: change.version,
     })
-    if lsp_publish_source(opts, registry, uri, path, new_source, change.version) {
+    if lsp_publish_source(opts, registry, mut state, uri, path, new_source, change.version) {
         LspAction.Continue
     } else {
         LspAction.Stop { code: 1 }
@@ -481,7 +482,7 @@ priv fn lsp_handle_did_save(opts: CheckOptions, registry: Registry, mut state: L
             version: doc.version,
         })
     }
-    if lsp_publish_source(opts, registry, uri, path, source, doc.version) {
+    if lsp_publish_source(opts, registry, mut state, uri, path, source, doc.version) {
         LspAction.Continue
     } else {
         LspAction.Stop { code: 1 }
@@ -502,15 +503,15 @@ priv fn lsp_handle_did_close(mut state: LspState, incoming: LspIncoming) -> LspA
     }
 }
 
-priv fn lsp_diagnostic_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+priv fn lsp_diagnostic_reply(opts: CheckOptions, registry: Registry, mut state: LspState, id_raw: str,
                              path: str, source: str) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
-    let result = lsp_document(opts, registry, path, source, .None)
+    let result = lsp_inspect_native(opts, registry, mut state, path, source, .None).result
     let items = lsp_diagnostics_json(result.diagnostics, result.source)
     let report = "{\"kind\":\"full\",\"items\":$items}"
     lsp_reply_result(id_raw, report)
 }
 
-priv fn lsp_handle_diagnostic(opts: CheckOptions, registry: Registry, state: LspState,
+priv fn lsp_handle_diagnostic(opts: CheckOptions, registry: Registry, mut state: LspState,
                               incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
     let uri_opt = lsp_parse_uri_params(incoming.params)
     let .Some(uri) = uri_opt else {
@@ -522,8 +523,8 @@ priv fn lsp_handle_diagnostic(opts: CheckOptions, registry: Registry, state: Lsp
     }
     let found = lsp_lookup_source(state, path)
     match found {
-        LspSource.Open { source, .. } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
-        LspSource.Disk { source } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Open { source, .. } => lsp_diagnostic_reply(opts, registry, mut state, incoming.id_raw, path, source),
+        LspSource.Disk { source } => lsp_diagnostic_reply(opts, registry, mut state, incoming.id_raw, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
 }
@@ -535,29 +536,31 @@ priv fn lsp_edit_failure(result: CheckedFile) -> Option<str> {
     .None
 }
 
-priv fn lsp_code_action_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+priv fn lsp_code_action_reply(opts: CheckOptions, registry: Registry, mut state: LspState, id_raw: str,
                               query: LspCodeActionQuery, target: LspEditTarget, path: str, source: str)
     -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
-    let result = lsp_document(opts, registry, path, source, .None)
-    let fixed: Option<str> = if lsp_kind_requested(query.only, "source.fixAll.fuz") {
-        let fix_result = lsp_document(opts, registry, path, source, .Safe)
-        if lsp_edit_failure(fix_result) is .Some(message) {
-            // Unfiltered discovery can still offer independent quick fixes.
-            if !query.only.is_empty() { return lsp_reply_error(id_raw, -32803, message) }
-            .None
-        } else { fix_result.updated }
-    } else {
-        .None
+    let quick = lsp_kind_requested(query.only, "quickfix")
+    let fix = lsp_kind_requested(query.only, "source.fixAll.fuz")
+    let diagnostics: Vec<Diagnostic> = []
+    let fixed: Option<str> = .None
+    if fix {
+        let inspection = lsp_inspect_native(opts, registry, mut state, path, source, .Safe, quick)
+        diagnostics = inspection.quick
+        if lsp_edit_failure(inspection.result) is .Some(message) {
+            // Mixed requests can still offer independent quick fixes.
+            if !quick { return lsp_reply_error(id_raw, -32803, message) }
+        } else { fixed = inspection.result.updated }
+    } else if quick {
+        diagnostics = lsp_inspect_native(opts, registry, mut state, path, source, .None).result.diagnostics
     }
-    let actions_opt = lsp_code_actions_json(source, target, result.diagnostics,
-                                            query.range, query.only, fixed)
+    let actions_opt = lsp_code_actions_json(source, target, diagnostics, query.range, query.only, fixed)
     let .Some(actions) = actions_opt else {
         return lsp_reply_error(id_raw, -32602, "invalid params: range is not inside the document")
     }
     lsp_reply_result(id_raw, actions)
 }
 
-priv fn lsp_handle_code_action(opts: CheckOptions, registry: Registry, state: LspState,
+priv fn lsp_handle_code_action(opts: CheckOptions, registry: Registry, mut state: LspState,
                                incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
     let query_opt = lsp_parse_code_action_query(incoming.params)
     let .Some(query) = query_opt else {
@@ -573,16 +576,16 @@ priv fn lsp_handle_code_action(opts: CheckOptions, registry: Registry, state: Ls
     match found {
         LspSource.Open { source, version } => {
             target.version = version
-            lsp_code_action_reply(opts, registry, incoming.id_raw, query, target, path, source)
+            lsp_code_action_reply(opts, registry, mut state, incoming.id_raw, query, target, path, source)
         },
-        LspSource.Disk { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, target, path, source),
+        LspSource.Disk { source } => lsp_code_action_reply(opts, registry, mut state, incoming.id_raw, query, target, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
 }
 
-priv fn lsp_formatting_reply(opts: CheckOptions, registry: Registry, id_raw: str,
+priv fn lsp_formatting_reply(opts: CheckOptions, registry: Registry, mut state: LspState, id_raw: str,
                              path: str, source: str) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
-    let result = lsp_document(opts, registry, path, source, .Layout)
+    let result = lsp_inspect_native(opts, registry, mut state, path, source, .Layout).result
     return lsp_formatting_result(id_raw, source, result)
 }
 
@@ -592,7 +595,7 @@ priv fn lsp_formatting_result(id_raw: str, source: str, result: CheckedFile) -> 
     lsp_reply_result(id_raw, edits)
 }
 
-priv fn lsp_handle_formatting(opts: CheckOptions, registry: Registry, state: LspState,
+priv fn lsp_handle_formatting(opts: CheckOptions, registry: Registry, mut state: LspState,
                               incoming: LspIncoming) -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
     let uri_opt = lsp_parse_uri_params(incoming.params)
     let .Some(uri) = uri_opt else {
@@ -604,8 +607,8 @@ priv fn lsp_handle_formatting(opts: CheckOptions, registry: Registry, state: Lsp
     }
     let found = lsp_lookup_source(state, path)
     match found {
-        LspSource.Open { source, .. } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
-        LspSource.Disk { source } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Open { source, .. } => lsp_formatting_reply(opts, registry, mut state, incoming.id_raw, path, source),
+        LspSource.Disk { source } => lsp_formatting_reply(opts, registry, mut state, incoming.id_raw, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
 }
@@ -655,13 +658,13 @@ priv fn lsp_dispatch(opts: CheckOptions, registry: Registry, mut state: LspState
         }
         if opts.rubocop { return rubocop_dispatch(opts, registry, mut state, incoming) }
         if method == "textDocument/diagnostic" {
-            return lsp_handle_diagnostic(opts, registry, state, incoming)
+            return lsp_handle_diagnostic(opts, registry, mut state, incoming)
         }
         if method == "textDocument/codeAction" {
-            return lsp_handle_code_action(opts, registry, state, incoming)
+            return lsp_handle_code_action(opts, registry, mut state, incoming)
         }
         if method == "textDocument/formatting" {
-            return lsp_handle_formatting(opts, registry, state, incoming)
+            return lsp_handle_formatting(opts, registry, mut state, incoming)
         }
         let message = "method not found: $method"
         return lsp_reply_error(incoming.id_raw, -32601, message)
