@@ -64,3 +64,75 @@ class VerifyExamplesTest < Minitest::Test
     assert_equal "mismatch", VerifyExamples.summarize(document).fetch("exceptions").first.fetch("bucket")
   end
 end
+
+class ExampleGateTest < Minitest::Test
+  def snapshot(failing: "one", bytes: "original", bucket: "mismatch", second: "two")
+    doc = VerifyExamplesTest.new("report").report
+    doc["oracle"].merge!("corpus_sha256" => Digest::SHA256.hexdigest("corpus"),
+                         "fixture_set_sha256" => Digest::SHA256.hexdigest("fixtures"))
+    doc["results"] = ["one", second].map do |id|
+      doc["results"].first.merge("fixture" => id, "bucket" => id == failing ? bucket : "match")
+    end
+    doc["summary"] = { "fixtures" => 2, "buckets" => doc["results"].map { |r| r["bucket"] }.tally }
+    doc["fix_results"].first.merge!("fix_flag" => "-A", "actual_sha256" => Digest::SHA256.hexdigest(bytes),
+                                    "expected_sha256" => Digest::SHA256.hexdigest("expected"), "bucket" => "mismatch")
+    doc["fixes"]["summary"]["buckets"] = { "mismatch" => 1 }
+    runs = VerifyExamples::RUNS.transform_values { VerifyExamples.summarize(doc) }
+    { "runs" => runs, "fuz_sha256" => Digest::SHA256.hexdigest("binary"),
+      "rubocop_version" => "1.93.0", "target_ruby" => "3.4", "config_mode" => "generated" }
+  end
+
+  def test_equal_totals_do_not_hide_replaced_failure
+    gate = ExampleGate.compare(snapshot, snapshot(failing: "two"))
+    refute gate["passed"]
+    assert_equal "two", gate["changes"].first.dig("after", "fixture")
+    assert_equal "one", gate["resolved"].first.dig("before", "fixture")
+  end
+
+  def test_known_and_resolved_exceptions_pass
+    assert ExampleGate.compare(snapshot, snapshot)["passed"]
+    assert ExampleGate.compare(snapshot, snapshot(failing: nil))["passed"]
+  end
+
+  def test_bytes_reference_and_inventory_changes_fail
+    [snapshot(bytes: "changed"), snapshot(bucket: "rejected"), snapshot(second: "replacement"),
+     snapshot.merge("target_ruby" => "3.5")].each do |current|
+      refute ExampleGate.compare(snapshot, current)["passed"]
+    end
+    assert_nil ExampleGate.compare(snapshot, snapshot(second: "replacement"))["changes"].first["after"]
+  end
+
+  def test_input_drift_names_the_run_and_preserves_both_digests
+    current = snapshot
+    run = current.fetch("runs").fetch("plugin_specs")
+    run["corpus_sha256"] = Digest::SHA256.hexdigest("changed")
+    gate = ExampleGate.compare(snapshot, current)
+    refute gate["passed"]
+    assert_equal [Digest::SHA256.hexdigest("corpus"), run["corpus_sha256"]],
+                 gate.fetch("input_changes").fetch("plugin_specs.corpus_sha256")
+  end
+
+  def test_cli_distinguishes_strict_gate_and_harness_failures
+    Dir.mktmpdir("example-gate-test-") do |dir|
+      path = File.join(dir, "baseline.json")
+      args = ["--core-specs", __FILE__, "--plugin-specs", dir, "--fuz-bin", RbConfig.ruby]
+      File.write(path, JSON.generate(snapshot))
+      capture_io do
+        VerifyExamples.stub(:compare, ->(*) { snapshot.merge("all_matched" => false) }) do
+          assert_equal 1, VerifyExamples.main(args.dup)
+          assert_equal 0, VerifyExamples.main(args + ["--baseline", path])
+        end
+        VerifyExamples.stub(:compare, ->(*) { snapshot(failing: "two") }) do
+          assert_equal 1, VerifyExamples.main(args + ["--baseline", path])
+        end
+        File.write(path, "{}")
+        assert_equal 2, VerifyExamples.main(args + ["--baseline", path])
+      end
+    end
+  end
+
+  def test_bad_inventory_is_a_harness_error
+    assert_raises(RuntimeError) { ExampleGate.compare(snapshot, snapshot(second: "one")) }
+    assert_raises(KeyError) { ExampleGate.compare({}, snapshot) }
+  end
+end

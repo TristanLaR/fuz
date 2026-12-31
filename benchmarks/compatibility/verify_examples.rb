@@ -6,6 +6,7 @@ require "digest"
 require "json"
 require "optparse"
 require "tmpdir"
+require_relative "example_gate"
 
 module VerifyExamples
   BUCKETS = %w[match mismatch unsupported invalid rejected].freeze
@@ -52,15 +53,13 @@ module VerifyExamples
     summary["cops"] = rows.map { |r| r.fetch("cop") }.uniq.size
     summary["diagnostics"] = counts(rows, report.fetch("summary"))
     summary["corrections"] = counts(fixes, report.fetch("fixes").fetch("summary"))
-    summary["exceptions"] = { "diagnostics" => rows, "corrections" => fixes }.flat_map do |kind, results|
-      results.filter_map do |result|
-        next if result.fetch("bucket") == "match"
-
+    summary["cases"] = { "diagnostics" => rows, "corrections" => fixes }.flat_map do |kind, results|
+      results.map do |result|
         bucket = invalid_reference?(result) ? "invalid_reference" : result.fetch("bucket")
-        result.slice("cop", "fixture", "fix_flag", "source_preserved", "unsafe_recheck")
-              .merge("kind" => kind, "bucket" => bucket)
+        ExampleGate.outcome(kind, result, bucket)
       end
     end
+    summary["exceptions"] = summary["cases"].reject { |row| row["bucket"] == "match" }
     summary
   end
 
@@ -112,6 +111,7 @@ module VerifyExamples
       o.on("--core-specs PATH") { |v| options[:core] = File.realpath(v) }
       o.on("--plugin-specs DIR") { |v| options[:plugins] = File.realpath(v) }
       o.on("--fuz-bin FILE") { |v| options[:binary] = v }
+      o.on("--baseline FILE", "Compare against a reviewed verification report") { |v| options[:baseline] = v }
       o.on("--jobs N", Integer) { |v| options[:jobs] = v }
       o.on("--no-build", "Require prepared reference data") { options[:no_build] = true }
       o.on("--results-dir DIR", "Keep detailed reports in a new directory") { |v| options[:dir] = File.expand_path(v) }
@@ -119,6 +119,8 @@ module VerifyExamples
     parser.parse!(argv)
     raise OptionParser::InvalidArgument, parser.to_s unless argv.empty? && options[:core] && options[:plugins] &&
                                                             options[:jobs].positive?
+    baseline = JSON.load_file(options[:baseline]) if options[:baseline]
+    ExampleGate.index(baseline) if baseline
     options[:binary] = File.realpath(options[:binary])
     result = if options[:dir]
                Dir.mkdir(options[:dir])
@@ -126,8 +128,10 @@ module VerifyExamples
              else
                Dir.mktmpdir("fuz-verification-") { |dir| compare(options, dir) }
              end
+    result["gate"] = ExampleGate.compare(baseline, result) if baseline
     puts JSON.pretty_generate(result)
-    result.fetch("all_matched") ? 0 : 1
+    passed = baseline ? result["gate"].fetch("passed") : result.fetch("all_matched")
+    passed ? 0 : 1
   rescue StandardError => e
     warn "verify_examples: #{e.message}"
     2
