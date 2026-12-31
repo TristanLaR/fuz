@@ -14,6 +14,42 @@ class FuzCliTest
     assert_equal authored, File.read(path)
   end
 
+  def test_fix_only_is_incompatible_with_todo_generation
+    source = "puts 1  \n"
+    write("edit.rb", source)
+    write(".rubocop.yml", "AllCops:\n  NewCops: disable\n")
+    todo = ".rubocop_todo.yml"
+    cop = "Layout/TrailingWhitespace"
+    args = ["--only", cop, "edit.rb"]
+    [false, true].each do |existing|
+      if existing
+        invoke(0, "check", "--auto-gen-config", *args)
+        assert_equal ["edit.rb"], YAML.safe_load(read_output(todo)).dig(cop, "Exclude")
+      end
+      config = read_output(".rubocop.yml")
+      baseline = read_output(todo) if existing
+      %w[--auto-gen-config --regenerate-todo].each do |command|
+        [command, "--fix-only"].permutation.each do |flags|
+          [[], ["--dry-run"]].each do |preview|
+            out, err = invoke(2, "check", *flags, *preview, *args)
+            assert_empty out
+            assert_includes err, "#{command} cannot be combined"
+            assert_includes err, "--fix-only"
+            assert_equal source, read_output("edit.rb")
+            assert_equal config, read_output(".rubocop.yml")
+            if existing
+              assert_equal baseline, read_output(todo)
+            else
+              refute File.exist?(File.join(@dir, todo))
+            end
+          end
+        end
+      end
+    end
+    invoke(0, "check", "--isolated", "--fix-only", *args)
+    assert_equal "puts 1\n", read_output("edit.rb")
+  end
+
   def test_todo_regeneration_replays_options_and_protects_hand_edits
     project_config
     todo = ".rubocop_todo.yml"

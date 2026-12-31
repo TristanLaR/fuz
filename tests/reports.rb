@@ -5,6 +5,106 @@ class FuzCliTest
     File.binread(File.join(@dir, path)).force_encoding("UTF-8")
   end
 
+  TIMING = /\AFinished in \d+\.\d{4} seconds\n\z/
+
+  def test_display_time_preserves_corrected_stdin_bytes
+    args = %w[check --stdin edit.rb --fix --only Layout/TrailingWhitespace]
+    ["puts 1  \n", "puts 1\n", "puts 1", "", "# coding: ISO-8859-1\nputs 'caf\xE9'  \n".b].each do |source|
+      plain, diagnostics = invoke(0, *args, input: source)
+      assert_equal source.b.sub(/  \n\z/, "\n"), plain.b
+      [[], ["--stderr"]].each do |flags|
+        out, err = invoke(0, *args, *flags, "--display-time", input: source)
+        assert_equal plain.b, out.b
+        assert_match TIMING, err.delete_prefix(diagnostics)
+      end
+    end
+  end
+
+  def test_display_time_keeps_empty_payloads_empty
+    write(".rubocop.yml", "AllCops:\n  Exclude:\n    - ignored.rb\n")
+    args = %w[check --stdin ignored.rb --fix --force-exclusion --only Layout/TrailingWhitespace]
+    out, err = invoke(0, *args, "--display-time", input: "puts 1  \n")
+    assert_empty out
+    assert_match TIMING, err
+    out, err = invoke(0, "check", "--diff", "--only", "Layout/TrailingWhitespace", "edit.rb", "--display-time")
+    assert_empty out
+    assert_match TIMING, err
+    [%w[--stdin edit.rb --fix], %w[--diff], %w[-f junit], %w[-f sarif]].each do |flags|
+      out, err = invoke(2, "check", *flags, "--only", "Unknown/MatrixCop", "--display-time")
+      assert_empty out
+      assert_includes err, "Unknown/MatrixCop"
+      assert_match TIMING, err.lines.last
+    end
+  end
+
+  def test_display_time_keeps_configuration_previews_intact
+    [%w[check --init --dry-run], ["check", "--auto-gen-config", "--dry-run", "--only", COP, "edit.rb"],
+     ["rule", COP]].each do |args|
+      plain, = invoke(0, *args)
+      out, err = invoke(0, *args, "--display-time")
+      assert_equal plain, out
+      assert_match TIMING, err
+    end
+  end
+
+  def test_display_time_preserves_structured_reports_and_diffs
+    write("edit.rb", "puts 1  \n")
+    args = %w[check --only Layout/TrailingWhitespace edit.rb]
+    [%w[-f json], %w[-f json-lines], %w[-f junit], %w[-f sarif], %w[--diff]].each do |flags|
+      plain, = invoke(1, *args, *flags)
+      [[], ["--stderr"]].each do |redirect|
+        streams = invoke(1, *args, *flags, *redirect, "--display-time")
+        payload, timing = redirect.empty? ? streams : streams.reverse
+        assert_match TIMING, timing
+        assert_equal plain, payload
+        case flags.last
+        when "junit" then assert_equal "testsuites", REXML::Document.new(payload).root.name
+        when "json-lines"
+          refute_empty payload
+          payload.each_line { |line| JSON.parse(line) }
+        when "--diff" then assert_includes payload, "diff --git"
+        else JSON.parse(payload)
+        end
+      end
+    end
+  end
+
+  def test_display_time_preserves_direct_json_responses
+    project_config
+    out, err = invoke(0, "rubocop", "-L", "-fj", "--display-time", "edit.rb")
+    assert_equal ["edit.rb"], JSON.parse(out)
+    assert_match TIMING, err
+    out, err = invoke(2, "rubocop", "-fj", "--only", "Unknown/MatrixCop", "--display-time", "edit.rb")
+    assert_empty JSON.parse(out).fetch("files")
+    assert_match TIMING, err.delete_prefix("Unrecognized cop or department: Unknown/MatrixCop.\n")
+  end
+
+  def test_display_time_respects_report_destinations
+    args = ["check", "--only", COP, "edit.rb", "--display-time"]
+    out, err = invoke(1, *args, "-f", "json", "-o", "report.json")
+    assert_match TIMING, out
+    assert_empty err
+    JSON.parse(read_output("report.json"))
+    out, err = invoke(1, *args, "-f", "json", "-o", "-", "-f", "simple", "-o", "report.txt")
+    JSON.parse(out)
+    assert_match TIMING, err
+    out, err = invoke(1, *args)
+    assert_includes out, COP
+    assert_match TIMING, out.lines.last
+    assert_empty err
+
+    out, err = invoke(2, "check", "--only", COP, "--stdin", "edit.rb", "--fix", "--stderr",
+                      "-f", "json", "-f", "human", "--display-time", input: SAMPLE)
+    assert_empty out
+    assert_includes err, "--out FILE"
+    out, err = invoke(0, "check", "--only", "Layout/TrailingWhitespace", "--stdin", "edit.rb", "--fix",
+                      "--stderr", "-f", "json", "--out", "fixed.json", "-f", "human", "--display-time",
+                      input: "puts 1  \n")
+    assert_equal "puts 1\n", out
+    assert_match TIMING, err
+    JSON.parse(read_output("fixed.json"))
+  end
+
   def test_simultaneous_report_formats_and_aliases
     project_config
     formats = %w[a c e fi fu g h j ju m o pa p q sa s t w]
