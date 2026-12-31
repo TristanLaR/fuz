@@ -14,33 +14,40 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 ## Benchmarks
 
-We benchmarked Fuz on two popular open-source Ruby projects, GitLab and
-Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
+With empty result caches, Fuz ran **21.7× as fast as RuboCop** on Mastodon’s
+`app/` directory and **25.4× as fast** on 1,000 files from the RuboCop and
+Rack gems. Both tools agreed on all 10,404 findings.
 
-Fuz matched **all 52,503 findings** RuboCop reported across the three samples.\*
+![Median lint time for Fuz versus RuboCop. Mastodon 491 ms vs 10.66 s (21.7×). Ruby libraries 852 ms vs 21.65 s (25.4×).](docs/assets/benchmarks.svg)
 
-![Lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
-
-![Median peak memory for Fuz versus RuboCop in MiB. GitLab 161 vs 1,143, Mastodon 40 vs 634, Ruby libraries 38 vs 714.](docs/assets/memory.svg)
+![Median peak memory for Fuz versus RuboCop. Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
 
 <details>
-<summary>* How we measured speed, memory and accuracy</summary>
+<summary>How we measured speed, memory and accuracy</summary>
 
-We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on macOS
-using an Apple M2.
-Both tools reported 42,099 findings in GitLab’s `app/` directory, 6,086 in
-Mastodon’s `app/` directory and 4,318 in the library test set.
+We ran a standard release build of Fuz 0.5.5 and RuboCop 1.93.0 on an Apple
+M2 with the same default core rules. Both tools used their usual parallelism
+and wrote JSON. RuboCop ran without its server.
 
-Times are medians of four runs with empty result caches, from startup through
-JSON output. Each pair of bars is scaled to RuboCop’s time for that sample.
-For memory, we ran each tool four more times per sample with empty result
-caches, alternating which tool ran first. We sampled the combined physical
-memory of each tool and its workers every 5 ms and report the median peak.
-Both tools wrote JSON. RuboCop ran without its server.
+We compared each finding’s file, rule, source range, message, severity and
+correctability before timing and on every run. We normalized paths and rule
+prefixes in messages. Both tools agreed on 6,086 findings in Mastodon and
+4,318 in the libraries.
 
-We compared each finding’s rule, file, source range, message, severity and
-correctability after normalizing paths and rule prefixes in messages.
-Raw results for [timing and findings](benchmarks/results/2026-12-30-large-projects.json) and [memory](benchmarks/results/2026-12-31-large-projects-memory.json).
+We also checked 6,882 files in GitLab’s `app/` directory. Both tools reported
+42,099 findings. They [differed on one](docs/engineering/performance.md#empty-result-caches)
+`Style/ExplicitBlockArgument` finding that only RuboCop marked as correctable.
+We excluded GitLab from the timing and memory comparisons.
+
+Times are medians of four runs from startup through JSON output and exit.
+Each pair of bars is scaled to RuboCop’s time for that sample. In four
+separate runs, we sampled the combined physical memory of each tool and its
+workers every 5 ms and took the median peak. We alternated which tool ran
+first and used empty result caches with a warm filesystem. Other workloads
+were active on the Mac, so times varied between runs.
+
+[Raw results](benchmarks/results/2026-12-31-large-projects.json) ·
+[Run the benchmarks](benchmarks/README.md#repository-benchmarks)
 
 </details>
 
@@ -81,8 +88,8 @@ and checks files in parallel within a single process. The linter runs without
 loading your app’s gems or starting a background server.
 
 🗂️ **Rules share the parser’s work.** Fuz indexes method calls, definitions
-and source locations as it parses Ruby. A rule that checks method calls can
-go straight to that index instead of walking the entire syntax tree again.
+and matching delimiters as it parses Ruby. Layout and method rules can look
+up a closing parenthesis without scanning the same tokens again.
 
 ⚙️ **Your configuration determines the work.** Fuz selects the common set of
 rules once per configuration, then applies file-specific exclusions. It skips
