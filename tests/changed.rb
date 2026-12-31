@@ -273,6 +273,23 @@ class FuzCliTest
     end
   end
 
+  def test_diff_resolves_directory_aliases_at_the_worktree_boundary
+    fixture_git("init", "-q")
+    write("inside.rb", "puts 1  \n")
+    args = %w[check --only Layout/TrailingWhitespace --diff]
+    Dir.mktmpdir("fuz-alias-") do |other|
+      File.symlink(@dir, File.join(other, "project"))
+      patch, = invoke(1, *args, File.join(other, "project", "inside.rb"))
+      assert_includes patch.lines, "diff --git a/inside.rb b/inside.rb\n"
+
+      File.binwrite(File.join(other, "outside.rb"), "puts 1  \n")
+      File.symlink(other, File.join(@dir, "linked"))
+      patch, error = invoke(2, *args, "linked/outside.rb")
+      assert_empty patch
+      assert_includes error, "cannot create a patch outside the working tree"
+    end
+  end
+
   def test_diff_encoded_output_routes
     source = "# encoding: iso-8859-1\nputs \"\xE9\"  \n".b
     write("latin.rb", source)
