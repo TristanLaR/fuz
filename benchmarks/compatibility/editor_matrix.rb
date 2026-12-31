@@ -7,6 +7,7 @@ require "open3"
 require "tmpdir"
 require "timeout"
 require "rubocop"
+require_relative "lsp_command"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 COMMANDS = {
@@ -35,6 +36,8 @@ BUFFERS = {
 }.freeze
 
 class Editor
+  include LspCommand
+
   attr_reader :steps
 
   def initialize(dir)
@@ -45,6 +48,7 @@ class Editor
   end
 
   def run(command, options)
+    @reference = command == COMMANDS[:reference]
     env = { "HOME" => @dir, "XDG_CONFIG_HOME" => @dir, "XDG_CACHE_HOME" => @dir,
             "RUBOCOP_OPTS" => nil, "RUBOCOP_CONFIG" => nil }
     @input, @output, wait = Open3.popen2(env, *command, "--lsp", chdir: @dir,
@@ -86,11 +90,13 @@ class Editor
 
   def request(label, method, params)
     notify(method, params, @id += 1)
+    if method == "workspace/executeCommand"
+      return @steps[label] = command_edits(@id, reference: @reference)
+    end
+
     frames = @steps[label] = []
     loop do
-      header = @output.readline("\r\n\r\n")
-      size = Integer(header[/^Content-Length: *(\d+)/i, 1])
-      frame = JSON.parse(@output.read(size) || raise(EOFError))
+      frame = read_lsp_frame
       frames << frame
       return frames if frame["id"] == @id
     end
