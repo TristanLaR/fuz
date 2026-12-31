@@ -57,6 +57,15 @@ priv fn mcp_project(opts: CheckOptions, registry: Registry, cwd: str, path: str)
     project
 }
 
+priv fn mcp_load_project(mut projects: Map<str, Project>, options: CheckOptions, registry: Registry,
+                         cwd: str, config: str) -> Option<str> needs { std.sys.Fs } {
+    if projects.contains(config) { return .None }
+    let project = mcp_project(options, registry, cwd, config)
+    if !project.issues.is_empty() { return .Some(mcp_content(std.text.join(project.issues, "\n"), true)) }
+    projects.insert(config.clone(), move project)
+    .None
+}
+
 priv struct McpReport {
     files: Vec<str> = []
     targets: u64 = 0
@@ -77,6 +86,8 @@ priv fn mcp_record(mut report: McpReport, args: McpArgs, result: CheckedFile) {
         report.counts.insert(item.cop_name.clone(), count)
         if count <= args.limit {
             let offense = item.clone()
+            // MCP never projects chmod changes, even when applying text fixes.
+            if item.cop_name == "Lint/ScriptPermission" { offense.correctable = false }
             offense.message = "${item.cop_name}: ${item.message}"
             offenses.push(std.json.encode(offense))
         }
@@ -172,13 +183,30 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
         }
         return mcp_content(body, response.exit_code != 0)
     }
+    let projects: Map<str, Project> = Map.new()
     let files: Vec<str> = [root.clone()]
     if !inline {
         let found = fuz.discovery.walk(files)
         if !found.errors.is_empty() { return mcp_content(std.text.join(found.errors, "\n"), true) }
+        let single = found.files.len() == 1 && found.files[0] == root
+        let anchor = if single { root.clone() } else { std.path.join(root, "placeholder.rb") }
+        let root_config = mcp_config_path(opts, cwd, anchor)
+        let pwd_config = if single { root_config.clone() } else { mcp_config_path(opts, cwd, cwd) }
+        for config in [pwd_config.clone(), root_config.clone()] {
+            if mcp_load_project(mut projects, options, registry, cwd, config) is .Some(error) { return error }
+        }
+        let .Some(pwd) = projects.get_view(pwd_config) else { return mcp_content("Missing workspace configuration.", true) }
+        let .Some(top) = projects.get_view(root_config) else { return mcp_content("Missing root configuration.", true) }
+        let basename = std.path.file_name(root) ?? ""
+        let hidden_root = basename.starts_with(".") && basename != "." && basename != ".."
         files.clear()
         for file in found.files {
-            if fuz.discovery.ruby_file(file) && mcp_confined(cwd, file, false) { files.push(file.clone()) }
+            // Check confinement before recognition can read an extensionless script.
+            if !mcp_confined(cwd, file, false) { continue }
+            if single {
+                if !fuz.discovery.ruby_file(file) && !recognized_file(top, file) && !configured_include(top, file) { continue }
+            } else if !eligible_in_directory(top, pwd, cwd, root, file, hidden_root) { continue }
+            files.push(file.clone())
         }
         // Use the same Git selector as find_targets, keeping MCP's confined
         // discovery and config loader and treating the revision literally.
@@ -188,15 +216,10 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
             files = files.filter { file => selection.paths.contains(file) }
         }
     }
-    let projects: Map<str, Project> = Map.new()
     let report = McpReport { counts: Map.new() }
     for absolute in files {
         let config = mcp_config_path(opts, cwd, absolute)
-        if !projects.contains(config) {
-            let project = mcp_project(options, registry, cwd, config)
-            if !project.issues.is_empty() { return mcp_content(std.text.join(project.issues, "\n"), true) }
-            projects.insert(config.clone(), move project)
-        }
+        if mcp_load_project(mut projects, options, registry, cwd, config) is .Some(error) { return error }
         let .Some(project) = projects.get_view(config) else { continue }
         if !inline && excluded_file(project, absolute) { continue }
         let file = std.path.relative(cwd, absolute)
@@ -204,6 +227,10 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
         let result = if args.source is .Some(source) {
             inspect_source(file, source.clone(), registry, policy, options.fixes)
         } else {
+            if policy.selected.contains("Lint/ScriptPermission") {
+                let mode = script_file_mode(absolute) ?? return mcp_content("Cannot stat $file", true)
+                policy.options.insert("Fuz.FileMode", [mode])
+            }
             let raw = std.sys.Fs.read(absolute) ?? return mcp_content("Cannot read $file", true)
             let directive = fuz.mainspring.encoding_directive(raw)
             let text = try { fuz.mainspring.decode_source(raw, directive)? } catch {
