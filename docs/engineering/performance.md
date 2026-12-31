@@ -88,6 +88,58 @@ caching disabled. Repeat that comparison on the candidate release.
    select these three projects. Alternate release builds with fresh result
    caches. Recheck warm runs, single-file latency and peak memory.
 
+## Shared rule data on the M2
+
+The [December 31 samples](../../benchmarks/results/2026-12-31-rule-engine.json)
+compare `1dceed7` with `ad8c855` using Blood 0.0.28 release builds with
+symbols. **CPU work fell about 5%. The elapsed-time results were mixed.**
+Other workloads were active on this eight-core Mac throughout the experiment.
+
+On the 1,000-file library sample, a serial profile with caching disabled
+put 2,392 of 3,030 main-thread samples in rule groups. Fragment checks
+accounted for 238 samples, including 201 in fragment finding collection.
+These counts overlap. A separate syntax-only invocation retired 1.36 billion
+instructions against 10.21 billion for defaults. Syntax-only includes startup,
+discovery, parsing and reporting, so it overstates the cost of parsing alone.
+
+Flow checks now share one traversal per parse root and borrow source, token
+text, comments and line offsets. Alignment shares heredoc scans and skips
+single-line interpolation bodies where none of its expression rules can
+fire. These changes lowered median serial instructions from 10.14 billion
+to 9.85 billion. Sharing delimiter kinds and parameter regions across
+spacing checks brought the median to 9.66 billion. Each build ran three times.
+
+### Empty result caches
+
+The runs used the [large suite](../../benchmarks/README.md#repository-benchmarks)
+sources and default configuration. Each command ran with normal parallelism
+through JSON capture and exit. We checked every file, finding, range, severity,
+message, correctability and exit status before timing and again on each run.
+Fuz stdout matched byte for byte across all three projects. Both builds
+differed from RuboCop on the correctability of one GitLab finding at
+`app/components/rapid_diffs/viewers/no_preview_component.rb:147:11`
+(`Style/ExplicitBlockArgument`), so GitLab was excluded from timing.
+
+| Project and rotation | Rounds | Before ms | After ms | RuboCop ms | Before / after peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Libraries, all six command orders | 6 | 1,371.33 | 927.37 | 19,970.35 | 35.98 / 37.09 |
+| Libraries, adjacent Fuz pairs | 16 | 785.27 | 802.61 | — | — |
+| Mastodon, adjacent Fuz pairs | 8 | 694.34 | 566.20 | — | 40.67 / 40.25 |
+
+Values are medians. The process-group footprint sampler ran separately
+twice per tool on libraries and three times per build on Mastodon.
+RuboCop peaked at a median 695.89 MiB on libraries. The three-tool rotation
+gave 21.5× RuboCop throughput, short of 50× (399 ms) and 100× (200 ms).
+The candidate won only eight of the 16 adjacent library pairs.
+
+A separate 12-pair library run under `/usr/bin/time -l` reduced median
+instructions from 10.59 billion to 10.06 billion and median user plus system
+time from 2.875 to 2.730 seconds. Median wall time rose from 875 to 900 ms.
+The evidence supports a reduction in CPU work, with no stable wall-time
+gain on this host. Across 12 alternating pairs, warm library checks took
+58.56 / 53.37 ms and fresh single-file checks of Rack's `etag.rb` took
+13.79 / 13.69 ms before and after.
+
 ## Earlier optimization work
 
 The [earlier benchmarks](../performance.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. The following review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a5978b8` and the alpha build was at `561cb94`.
