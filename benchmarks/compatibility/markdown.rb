@@ -26,7 +26,23 @@ rails = <<~MD
   ```
 MD
 mixed = "Café ☕  \n```js\nx=0\n```\n  ```ruby\n  x=1\n  ```\n```rb\ny=2\n```\nFin  \n"
+# The pinned runner still corrects x beneath this HTML directive. The
+# unmatched four-backtick opener must not swallow the later Ruby fence.
+recovery = <<~MD
+  <span style="display:none;"># rubocop:disable all</span>
+  ```ruby
+  x=1
+  ```
+  <span style="display:none;"># rubocop:enable all</span>
+  ````ruby
+  x=1
+
+  ```ruby
+  y=2
+  ```
+MD
 cases = {
+  recovery: [recovery, true, true, recovery.sub("x=1", "x = 1").sub("y=2", "y = 2")],
   mixed: [mixed, true, true, mixed.sub("x=1", "x = 1").sub("y=2", "y = 2")],
   rails: [rails, false, true, rails],
   rails_spacing: [rails.sub("presence: true", "presence:true"), false, true, rails],
