@@ -674,49 +674,35 @@ priv fn measures_check_block_nesting(ctx: RuleContext, scan: MeasuresScan, mut o
         }
         i += 1
     }
-    // Sort outer-first: start asc, end desc.
-    let n = constructs.len()
-    let a: u64 = 1
-    while a < n {
-        let j = a
-        while j > 0 {
-            let x = constructs[j - 1]
-            let y = constructs[j]
-            if x.start > y.start || (x.start == y.start && x.end < y.end) {
-                constructs.swap(j - 1, j)
-                j -= 1
-            } else { break }
-        }
-        a += 1
+    measures_report_nesting(mut constructs, max, mut out)
+}
+
+priv fn measures_report_nesting(mut constructs: Vec<MeasuresNest>, max: u64, mut out: Vec<Diagnostic>) {
+    constructs.sort_by { (a: MeasuresNest, b: MeasuresNest) -> Ordering =>
+        if a.start == b.start { b.end.cmp(a.end) } else { a.start.cmp(b.start) }
     }
-    let ignored = false
+    // Crossing spans can expire in any order. Retain all live increments,
+    // even inside a suppressed report, since they can extend past it.
+    let active: Vec<MeasuresNest> = []
     let ignored_end: u64 = 0
-    let i: u64 = 0
-    while i < constructs.len() {
-        let c = constructs[i]
-        if ignored {
-            if c.start < ignored_end { i += 1; continue }
-            ignored = false
-        }
-        // compute depth
+    for c in constructs {
         let depth: u64 = if c.increments { 1 } else { 0 }
-        let k: u64 = 0
-        while k < constructs.len() {
-            if k != i {
-                let o = constructs[k]
-                if o.increments && o.start <= c.start && c.end <= o.end
-                    && !(o.start == c.start && o.end == c.end) {
-                    depth += 1
-                }
+        let kept: u64 = 0
+        for i in 0..active.len() {
+            let outer = active[i]
+            if outer.end < c.start { continue }
+            if outer.end >= c.end && (outer.start != c.start || outer.end != c.end) {
+                depth += 1
             }
-            k += 1
+            if kept != i { active.swap(kept, i) }
+            kept += 1
         }
-        if c.considered && depth > max {
-            out.push(Diagnostic.new(code, "Avoid more than ${max} levels of block nesting.", c.start, c.end))
-            ignored = true
+        active.truncate(kept)
+        if c.increments { active.push(c) }
+        if c.start >= ignored_end && c.considered && depth > max {
+            out.push(Diagnostic.new("Metrics/BlockNesting", "Avoid more than ${max} levels of block nesting.", c.start, c.end))
             ignored_end = c.end
         }
-        i += 1
     }
 }
 
@@ -1494,7 +1480,6 @@ priv fn measures_rescue_count(ctx: RuleContext, scan: MeasuresScan, from: u64, t
     out
 }
 
-// Returns (score, counted_lvasgn_reset etc). cyclic=true for Cyclomatic, false for Perceived.
 // RuboCop excludes while_post and until_post from both complexity and ABC.
 priv fn measures_post_loop(scan: MeasuresScan, pos: u64) -> bool {
     if pos == 0 { return false }
@@ -1519,24 +1504,27 @@ priv fn measures_pattern_guard(ctx: RuleContext, scan: MeasuresScan, pos: u64, e
 
 priv fn measures_complexity_body(
     ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64,
-    cyclic: bool, implicit: MeasuresImplicit
-) -> u64 {
+    cyclic: bool, perceived: bool
+) -> (u64, u64) {
     let tokens = ctx.syntax.tokens
     let sig = scan.sig
-    if body_start > body_end || body_end >= sig.len() { return 1 }
-    let guards: Set<u64> = Set.new()
-    let mut_score: u64 = 1
+    let implicit = scan.implicit
+    let cyclic_guards: Set<u64> = Set.new()
+    let perceived_guards: Set<u64> = Set.new()
+    let shared: u64 = 1
     let end_byte = measures_body_end(tokens, sig[body_end])
     let repeated = measures_repeated_safe_calls(ctx, scan, tokens[sig[body_start]].span.start, end_byte, false)
-    if !cyclic { mut_score += measures_fragment_else_count(ctx, tokens[sig[body_start]].span.start, end_byte) }
+    let cyclomatic_score: u64 = 0
+    let perceived_score: u64 = 0
+    if perceived { perceived_score += measures_fragment_else_count(ctx, tokens[sig[body_start]].span.start, end_byte) }
     let conditions = scan.embedded_conditions
     for k in measures_first_from(conditions, tokens[sig[body_start]].span.start)..conditions.len() {
         let at = conditions[k]
         if at >= end_byte { break }
-        if !repeated.contains(at) && !implicit.blocks.contains(at) { mut_score += 1 }
+        if !repeated.contains(at) && !implicit.blocks.contains(at) { shared += 1 }
     }
-    mut_score += measures_rescue_count(ctx, scan, body_start, body_end)
-    mut_score += measures_count_between(scan.iterations, tokens[sig[body_start]].span.start, end_byte)
+    shared += measures_rescue_count(ctx, scan, body_start, body_end)
+    shared += measures_count_between(scan.iterations, tokens[sig[body_start]].span.start, end_byte)
     let i = body_start
     while i <= body_end {
         let tok = tokens[sig[i]]
@@ -1546,48 +1534,46 @@ priv fn measures_complexity_body(
         let kind = tok.kind
         if kind is .Keyword && !member && !label {
             if t == "if" || t == "unless" || t == "elsif" || t == "while" || t == "until" || t == "for" {
-                if ((t == "while" || t == "until") && measures_post_loop(scan, i)) || guards.contains(i) {
-                    // A guarded pattern already receives full branch weight.
-                } else if cyclic {
-                    mut_score += 1
-                } else if t == "elsif" {
-                    mut_score += 1
-                } else if t == "if" || t == "unless" {
-                    let has_else = false
-                    let bidx = scan.open_block[i]
-                    if bidx != std.u64.MAX {
-                        let b = scan.blocks[bidx]
-                        if b.close != std.u64.MAX {
-                            let k = b.body_start
-                            while k < b.close {
-                                let kt = tokens[sig[k]]
-                                if kt.kind is .Keyword && (kt.text == "else" || kt.text == "elsif")
-                                    && measures_enclosing(scan, k, true) == bidx {
-                                    has_else = true
-                                    break
+                if (t == "while" || t == "until") && measures_post_loop(scan, i) {
+                    i += 1
+                    continue
+                }
+                if !cyclic_guards.contains(i) { cyclomatic_score += 1 }
+                if perceived && !perceived_guards.contains(i) {
+                    perceived_score += 1
+                    if (t == "if" || t == "unless") && measures_statement_keyword(tokens, sig, scan.lines, i) {
+                        let has_else = false
+                        let bidx = scan.open_block[i]
+                        if bidx != std.u64.MAX {
+                            let b = scan.blocks[bidx]
+                            if b.close != std.u64.MAX {
+                                let k = b.body_start
+                                while k < b.close {
+                                    let kt = tokens[sig[k]]
+                                    if kt.kind is .Keyword && (kt.text == "else" || kt.text == "elsif")
+                                        && measures_enclosing(scan, k, true) == bidx {
+                                        has_else = true
+                                        break
+                                    }
+                                    k += 1
                                 }
-                                k += 1
                             }
                         }
+                        if has_else { perceived_score += 1 }
                     }
-                    if !measures_statement_keyword(tokens, sig, scan.lines, i) { mut_score += 1 }
-                    else if has_else { mut_score += 2 }
-                    else { mut_score += 1 }
-                } else {
-                    mut_score += 1
                 }
             } else if t == "when" {
-                if cyclic { mut_score += 1 }
+                if cyclic { cyclomatic_score += 1 }
             } else if t == "in" {
                 if cyclic {
                     let p = measures_enclosing(scan, i, true)
                     if p != std.u64.MAX && p < scan.blocks.len() && scan.blocks[p].kind is .Case {
-                        mut_score += 1
+                        cyclomatic_score += 1
                         let guard = measures_pattern_guard(ctx, scan, i, body_end)
-                        if guard != std.u64.MAX { let _ = guards.insert(guard) }
+                        if guard != std.u64.MAX { let _ = cyclic_guards.insert(guard) }
                     }
                 }
-            } else if t == "case" && !cyclic {
+            } else if t == "case" && perceived {
                 // Perceived weighted case/case_match
                 let bidx = scan.open_block[i]
                 if bidx != std.u64.MAX {
@@ -1629,7 +1615,7 @@ priv fn measures_complexity_body(
                                         let pt = tokens[sig[p2]]
                                         if pt.kind is .Keyword && (pt.text == "then") { break }
                                         if pt.kind is .Keyword && (pt.text == "if" || pt.text == "unless") {
-                                            let _ = guards.insert(p2)
+                                            let _ = perceived_guards.insert(p2)
                                             guard = true
                                             break
                                         }
@@ -1678,31 +1664,31 @@ priv fn measures_complexity_body(
                         let _ = k
                         if ins > 0 {
                             let tenths = simple_ins * 2 + (ins - simple_ins) * 10 + if has_else { 2 } else { 0 }
-                            mut_score += (tenths + 5) / 10
+                            perceived_score += (tenths + 5) / 10
                         } else {
                             let nb = whens + if has_else { 1 } else { 0 }
-                            if !has_cond { mut_score += nb }
-                            else { mut_score += (2 * nb + 13) / 10 }
+                            if !has_cond { perceived_score += nb }
+                            else { perceived_score += (2 * nb + 13) / 10 }
                         }
                     }
                 }
             } else if t == "&&" || t == "||" || t == "and" || t == "or" {
-                mut_score += 1
+                shared += 1
             }
         } else if (t == "&&" || t == "||") && !measures_empty_params(scan, i) {
-            mut_score += 1
+            shared += 1
         } else if t == "?" && !member && !label {
-            mut_score += 1
+            shared += 1
         } else if t == "&&=" || t == "||=" {
-            mut_score += 1
+            shared += 1
         } else if t == "&." {
-            if !repeated.contains(tok.span.start) { mut_score += 1 }
+            if !repeated.contains(tok.span.start) { shared += 1 }
         } else if t == "&" && !member && !label {
-            if scan.iterating_passes.contains(tok.span.start) { mut_score += 1 }
+            if scan.iterating_passes.contains(tok.span.start) { shared += 1 }
         }
         i += 1
     }
-    mut_score
+    (shared + cyclomatic_score, shared + perceived_score)
 }
 
 priv fn measures_method_name_for_block(
@@ -1762,92 +1748,67 @@ priv fn measures_block_param_names(ctx: RuleContext, scan: MeasuresScan, bidx: u
     out
 }
 
-priv fn measures_check_cyclomatic(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
-    let code = "Metrics/CyclomaticComplexity"
-    if !ctx.enabled(code) || !measures_defines_methods(ctx, scan) { return }
-    let max = ctx.number(code, "Max", 7)
-    let tokens = ctx.syntax.tokens
-    let defs = scan.defs
-    let allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
-    let sites = scan.sites
-    let implicit = scan.implicit
-    for d in defs {
-        if measures_list_has(allowed, d.name)
-            || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
-        let start = measures_metric_start(ctx, scan, d)
-        let b = scan.blocks[d.block_idx]
-        let mut_score = measures_complexity_body(ctx, scan, start, d.body_end_sig, true, implicit)
-        if start <= d.body_end_sig && d.body_end_sig < scan.sig.len()
-            && tokens[scan.sig[start]].text != "end" && mut_score > max {
-            out.push(Diagnostic.new(code,
-                "Cyclomatic complexity for `${d.name}` is too high. [${mut_score}/${max}]",
-                b.span_start, b.span_end))
-        }
+priv struct MeasuresComplexityRule {
+    code: str
+    enabled: bool
+    max: u64
+    allowed: Vec<str>
+}
+
+priv fn measures_complexity_rule(ctx: RuleContext, code: str, fallback: u64) -> MeasuresComplexityRule {
+    MeasuresComplexityRule { code: code.clone(), enabled: ctx.enabled(code), max: ctx.number(code, "Max", fallback),
+        allowed: measures_allowed_method_config(ctx, code, measures_empty_strs()) }
+}
+
+priv fn measures_scores_method(ctx: RuleContext, rule: MeasuresComplexityRule, name: str) -> bool {
+    rule.enabled && !measures_list_has(rule.allowed, name)
+        && !measures_allowed_patterns_ok(ctx, rule.code, name.clone())
+}
+
+priv fn measures_score_method(
+    ctx: RuleContext, scan: MeasuresScan, name: str, start: u64, end: u64, b: MeasuresBlock,
+    cyclo: MeasuresComplexityRule, perc: MeasuresComplexityRule,
+    mut out: Vec<Diagnostic>, mut later: Vec<Diagnostic>
+) {
+    if start > end || end >= scan.sig.len() || ctx.syntax.tokens[scan.sig[start]].text == "end" { return }
+    let cyclic = measures_scores_method(ctx, cyclo, name)
+    let perceived = measures_scores_method(ctx, perc, name)
+    if !cyclic && !perceived { return }
+    let (cc, pc) = measures_complexity_body(ctx, scan, start, end, cyclic, perceived)
+    if cyclic && cc > cyclo.max {
+        out.push(Diagnostic.new(cyclo.code.clone(),
+            "Cyclomatic complexity for `${name}` is too high. [${cc}/${cyclo.max}]",
+            b.span_start, b.span_end))
     }
-    let bi: u64 = 0
-    while bi < scan.blocks.len() {
-        let b = measures_block(ctx, scan, sites, bi)
-        if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
-            if ok {
-                if measures_list_has(allowed, mname)
-                    || measures_allowed_patterns_ok(ctx, code, mname.clone()) { bi += 1; continue }
-                let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
-                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, true, implicit)
-                if body_start <= b.body_end && b.body_end < scan.sig.len()
-                    && tokens[scan.sig[body_start]].text != "end" && score > max {
-                    out.push(Diagnostic.new(code,
-                        "Cyclomatic complexity for `${mname}` is too high. [${score}/${max}]",
-                        b.span_start, b.span_end))
-                }
-            }
-        }
-        bi += 1
+    if perceived && pc > perc.max {
+        later.push(Diagnostic.new(perc.code.clone(),
+            "Perceived complexity for `${name}` is too high. [${pc}/${perc.max}]",
+            b.span_start, b.span_end))
     }
 }
 
-priv fn measures_check_perceived(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
-    let code = "Metrics/PerceivedComplexity"
-    if !ctx.enabled(code) || !measures_defines_methods(ctx, scan) { return }
-    let max = ctx.number(code, "Max", 8)
-    let tokens = ctx.syntax.tokens
-    let defs = scan.defs
-    let allowed = measures_allowed_method_config(ctx, code, measures_empty_strs())
-    let sites = scan.sites
-    let implicit = scan.implicit
-    for d in defs {
-        if measures_list_has(allowed, d.name)
-            || measures_allowed_patterns_ok(ctx, code, d.name.clone()) { continue }
+priv fn measures_check_complexity(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let cyclo = measures_complexity_rule(ctx, "Metrics/CyclomaticComplexity", 7)
+    let perc = measures_complexity_rule(ctx, "Metrics/PerceivedComplexity", 8)
+    if (!cyclo.enabled && !perc.enabled) || !measures_defines_methods(ctx, scan) { return }
+    // Keep all cyclomatic findings ahead of perceived findings before sorting.
+    let later: Vec<Diagnostic> = []
+    for d in scan.defs {
         let start = measures_metric_start(ctx, scan, d)
-        let b = scan.blocks[d.block_idx]
-        let score = measures_complexity_body(ctx, scan, start, d.body_end_sig, false, implicit)
-        if start <= d.body_end_sig && d.body_end_sig < scan.sig.len()
-            && tokens[scan.sig[start]].text != "end" && score > max {
-            out.push(Diagnostic.new(code,
-                "Perceived complexity for `${d.name}` is too high. [${score}/${max}]",
-                b.span_start, b.span_end))
-        }
+        measures_score_method(ctx, scan, d.name, start, d.body_end_sig, scan.blocks[d.block_idx],
+            cyclo, perc, mut out, mut later)
     }
-    let bi: u64 = 0
-    while bi < scan.blocks.len() {
-        let b = measures_block(ctx, scan, sites, bi)
+    for bi in 0..scan.blocks.len() {
+        let b = measures_block(ctx, scan, scan.sites, bi)
         if b.kind is .DoBlock || b.kind is .BraceBlock {
-            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
+            let (ok, name) = measures_method_name_for_block(ctx, scan, scan.sites, bi)
             if ok {
-                if measures_list_has(allowed, mname)
-                    || measures_allowed_patterns_ok(ctx, code, mname.clone()) { bi += 1; continue }
-                let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
-                let score = measures_complexity_body(ctx, scan, body_start, b.body_end, false, implicit)
-                if body_start <= b.body_end && b.body_end < scan.sig.len()
-                    && tokens[scan.sig[body_start]].text != "end" && score > max {
-                    out.push(Diagnostic.new(code,
-                        "Perceived complexity for `${mname}` is too high. [${score}/${max}]",
-                        b.span_start, b.span_end))
-                }
+                let start = if b.body_start <= b.body_end { b.body_start } else { b.close }
+                measures_score_method(ctx, scan, name, start, b.body_end, b, cyclo, perc, mut out, mut later)
             }
         }
-        bi += 1
     }
+    for d in move later { out.push(d) }
 }
 
 // ---- Metrics/AbcSize ----
@@ -2478,4 +2439,30 @@ priv fn measures_check_abc_size(ctx: RuleContext, scan: MeasuresScan, mut out: V
         }
         bi += 1
     }
+}
+
+test "measures nesting preserves duplicate ancestors and suppressed crossings" {
+    let spans: Vec<MeasuresNest> = []
+    let bounds: Vec<(u64, u64)> = [(5, 6), (1, 4), (2, 9), (0, 4), (0, 4), (4, 8)]
+    for (start, end) in bounds {
+        spans.push(MeasuresNest { start, end, increments: true, considered: true })
+    }
+    let out: Vec<Diagnostic> = []
+    measures_report_nesting(mut spans, 2, mut out)
+    assert out.len() == 2
+    assert out[0].start == 1 && out[1].start == 5
+}
+
+test "measures combined complexity scores respect separate method exemptions" {
+    let source = "def first(x)\n  if x\n    one\n  else\n    two\n  end\nend\ndefine_method(:second) { a && b }"
+    let ctx = rule_test_context(source, ["Metrics/CyclomaticComplexity", "Metrics/PerceivedComplexity"])
+    let _ = ctx.options.insert("Metrics/CyclomaticComplexity.Max", ["1"])
+    let _ = ctx.options.insert("Metrics/PerceivedComplexity.Max", ["1"])
+    let _ = ctx.options.insert("Metrics/CyclomaticComplexity.AllowedMethods", ["first"])
+    let _ = ctx.options.insert("Metrics/PerceivedComplexity.AllowedPatterns", ["^second$"])
+    let out: Vec<Diagnostic> = []
+    check_measures(ctx, mut out)
+    assert out.len() == 2
+    assert out[0].message.contains("Perceived") && out[0].message.contains("[3/1]")
+    assert out[1].message.contains("Cyclomatic") && out[1].message.contains("[2/1]")
 }
