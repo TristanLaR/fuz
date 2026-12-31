@@ -42,6 +42,89 @@ class FuzCliTest
     end
   end
 
+  def test_mcp_nested_relative_parents_match_cli_selection_and_preview
+    FileUtils.mkdir_p(File.join(@dir, "config"))
+    write(".rubocop.yml", "inherit_from: [first.yml, config/team.yml]\n")
+    write("first.yml", "AllCops:\n  Exclude: ['edit.rb']\n")
+    write("config/team.yml", "inherit_from: ../.rubocop_todo.yml\n")
+    write(".rubocop_todo.yml", "AllCops:\n  Exclude: ['skip.rb']\n")
+    files = %w[edit.rb skip.rb]
+    files.each { |file| write(file, "run  \n") }
+    assert_mcp_selection(".", files, ["edit.rb"])
+  end
+
+  def test_mcp_failed_inheritance_never_applies
+    write("edit.rb", "run  \n")
+    write(".rubocop.yml", "inherit_from: parent.yml\n")
+    File.symlink(".rubocop.yml", File.join(@dir, "link.yml"))
+    File.symlink("..", File.join(@dir, "escape"))
+    ["inherit_from: .rubocop.yml", "inherit_from: ../outside.yml", "inherit_from: link.yml",
+     "inherit_from: escape/outside.yml", "inherit_from: missing.yml", "inherit_from: '*.yml'",
+     "inherit_from: https://example.org/base.yml", "inherit_gem:\n  example: base.yml"].each do |config|
+      write("parent.yml", config + "\n")
+      error = changed_call("autocorrection", path: "edit.rb", only: ["Layout/TrailingWhitespace"],
+                           safety: true, apply: true, error: true)
+      refute_empty error
+      assert_equal "run  \n", read_output("edit.rb")
+    end
+  end
+
+  def indexed_workspace
+    write(".rubocop.yml", <<~YAML)
+      AllCops:
+        UseProjectIndex: true
+        DisabledByDefault: true
+      Lint/ArgumentMismatch:
+        Enabled: true
+      Layout/TrailingWhitespace:
+        Enabled: true
+    YAML
+    write("api.rb", "class API; def self.read(x); end; end\n")
+    write("edit.rb", "API.read()\n")
+  end
+
+  def test_mcp_request_index_matches_cli_and_replaces_unsaved_source
+    indexed_workspace
+    Open3.popen3(@exe, "--mcp", chdir: @dir) do |stdin, stdout, _stderr, wait|
+      [1, 0].each do |status|
+        write("api.rb", "class API; def self.read; end; end\n") if status.zero?
+        cli = JSON.parse(invoke(status, "check", "-f", "json", "edit.rb").first)
+        stdin.puts JSON.generate(jsonrpc: "2.0", id: status + 1, method: "tools/call",
+                                 params: { name: "rubocop_inspection", arguments: { path: "edit.rb" } })
+        result = JSON.parse(stdout.readline).fetch("result")
+        refute result.fetch("isError")
+        files = JSON.parse(result.dig("content", 0, "text")).fetch("files")
+        assert_equal cli.fetch("diagnostics").map { |d| d.fetch("code") },
+                     files.flat_map { |f| f.fetch("offenses").map { |o| o.fetch("cop_name") } }
+      end
+      stdin.close
+      assert wait.value.success?
+    end
+    pending = "class API; def self.read(x, y); end; end\nAPI.read(1)\n"
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "--stdin", "api.rb", input: pending).first)
+    report = changed_call("inspection", path: "api.rb", source_code: pending)
+    offense = report.dig("files", 0, "offenses", 0)
+    assert_equal cli.dig("diagnostics", 0, "code"), offense.fetch("cop_name")
+    assert_includes offense.fetch("message"), cli.dig("diagnostics", 0, "message")
+    assert_includes offense.fetch("message"), "expected 2"
+  end
+
+  def test_mcp_incomplete_index_withholds_corrections
+    indexed_workspace
+    write("edit.rb", "API.read()  \n")
+    write("bad.rb", "def broken(\n")
+    ["bad.rb", "outside.rb"].each do |name|
+      if name == "outside.rb"
+        File.unlink(File.join(@dir, "bad.rb"))
+        File.symlink("../missing.rb", File.join(@dir, name))
+      end
+      error = changed_call("autocorrection", path: "edit.rb", safety: true, apply: true, error: true)
+      assert_includes error, "Incomplete project index"
+      assert_includes error, name
+      assert_equal "API.read()  \n", read_output("edit.rb")
+    end
+  end
+
   def test_mcp_directory_selection_and_explicit_hidden_root
     FileUtils.mkdir_p(File.join(@dir, "lib/.cache"))
     files = %w[edit.rb lib/main.rb lib/.cache/file.rb lib/main.foo]
