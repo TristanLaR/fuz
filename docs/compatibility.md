@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz 0.5.4 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+Fuz 0.5.5 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 

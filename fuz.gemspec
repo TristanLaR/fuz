@@ -4,8 +4,8 @@
 # from the actual executable (which may differ from the build host).
 Gem::Specification.new do |spec|
   spec.name = "fuz"
-  spec.version = "0.5.4"
-  spec.date = "2026-12-30"
+  spec.version = "0.5.5"
+  spec.date = "2026-12-31"
   spec.required_ruby_version = ">= 2.6"
   spec.authors = ["Tristan La Rusic"]
   spec.summary = "A native Ruby linter and formatter"

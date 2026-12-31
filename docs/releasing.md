@@ -24,7 +24,7 @@ directory. Older directories may contain packages with different terms.
 ```sh
 (
   set -eu
-  release=fuz-0.5.4
+  release=fuz-0.5.5
   cd "dist/$release"
   sums=$(cat "$release-arm64-darwin.gem.sha256" \
              "$release-arm64-darwin.tar.gz.sha256" \
@@ -53,7 +53,7 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-release=fuz-0.5.4
+release=fuz-0.5.5
 out="dist/$release"
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
@@ -82,14 +82,14 @@ Wait for the maintainer's approval before doing any of the following.
   [successful upload](https://guides.rubygems.org/publishing/) claims the
   name. The configured push host restricts the destination only.
 - Publish the two platform gems from the selected version directory,
-  `fuz-0.5.4-arm64-darwin.gem` and
-  `fuz-0.5.4-x86_64-linux-gnu.gem`. Check that both platforms are
+  `fuz-0.5.5-arm64-darwin.gem` and
+  `fuz-0.5.5-x86_64-linux-gnu.gem`. Check that both platforms are
   listed before announcing the release.
 - Decide who can see the repository. The gem links to the source and
   release notes on GitHub. A private repository limits access to those
   links and its releases. Review the repository and history before any
   visibility change.
-- For GitHub, tag the chosen commit as `v0.5.4` and mark its release
+- For GitHub, tag the chosen commit as `v0.5.5` and mark its release
   as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.
