@@ -42,6 +42,162 @@ class FuzCliTest
     end
   end
 
+  def test_mcp_nested_relative_parents_match_cli_selection_and_preview
+    FileUtils.mkdir_p(File.join(@dir, "config"))
+    write(".rubocop.yml", "inherit_from: [first.yml, config/team.yml]\n")
+    write("first.yml", "AllCops:\n  Exclude: ['edit.rb']\n")
+    write("config/team.yml", "inherit_from: ../.rubocop_todo.yml\n")
+    write(".rubocop_todo.yml", "AllCops:\n  Exclude: ['skip.rb']\n")
+    files = %w[edit.rb skip.rb]
+    files.each { |file| write(file, "run  \n") }
+    args = { path: "edit.rb", only: ["Layout/TrailingWhitespace"] }
+    cli = JSON.parse(invoke(1, "rubocop", "-f", "json", "--only", args[:only].first, "edit.rb").first)
+    mcp = changed_call("inspection", **args)
+    assert_equal cli.dig("files", 0, "offenses", 0, "location"), mcp.dig("files", 0, "offenses", 0, "location")
+    preview = changed_call("autocorrection", **args, safety: true, dry_run: true)
+    patch = invoke(1, "check", "--diff", "--only", args[:only].first, "edit.rb").first
+    assert_includes patch, preview.dig("files", 0, "diff")
+    assert_mcp_selection(".", files, ["edit.rb"])
+  end
+
+  def test_mcp_failed_inheritance_never_applies
+    write("edit.rb", "run  \n")
+    write(".rubocop.yml", "inherit_from: parent.yml\n")
+    File.symlink(".rubocop.yml", File.join(@dir, "link.yml"))
+    File.symlink("..", File.join(@dir, "escape"))
+    ["inherit_from: .rubocop.yml", "inherit_from: ../outside.yml", "inherit_from: link.yml",
+     "inherit_from: escape/outside.yml", "inherit_from: missing.yml", "inherit_from: '*.yml'",
+     "inherit_from: https://example.org/base.yml", "inherit_gem:\n  example: base.yml"].each do |config|
+      write("parent.yml", config + "\n")
+      error = changed_call("autocorrection", path: "edit.rb", only: ["Layout/TrailingWhitespace"],
+                           safety: true, apply: true, error: true)
+      refute_empty error
+      assert_equal "run  \n", read_output("edit.rb")
+    end
+  end
+
+  def indexed_workspace
+    write(".rubocop.yml", <<~YAML)
+      AllCops:
+        UseProjectIndex: true
+        DisabledByDefault: true
+      Lint/ArgumentMismatch:
+        Enabled: true
+      Layout/TrailingWhitespace:
+        Enabled: true
+    YAML
+    write("api.rb", "class API; def self.read(x); end; end\n")
+    write("edit.rb", "API.read()\n")
+  end
+
+  def test_mcp_request_index_matches_cli_and_replaces_unsaved_source
+    indexed_workspace
+    Open3.popen3(@exe, "--mcp", chdir: @dir) do |stdin, stdout, _stderr, wait|
+      [1, 0].each do |status|
+        write("api.rb", "class API; def self.read; end; end\n") if status.zero?
+        cli = JSON.parse(invoke(status, "check", "-f", "json", "edit.rb").first)
+        stdin.puts JSON.generate(jsonrpc: "2.0", id: status + 1, method: "tools/call",
+                                 params: { name: "rubocop_inspection", arguments: { path: "edit.rb" } })
+        result = JSON.parse(stdout.readline).fetch("result")
+        refute result.fetch("isError")
+        files = JSON.parse(result.dig("content", 0, "text")).fetch("files")
+        assert_equal cli.fetch("diagnostics").map { |d| d.fetch("code") },
+                     files.flat_map { |f| f.fetch("offenses").map { |o| o.fetch("cop_name") } }
+      end
+      stdin.close
+      assert wait.value.success?
+    end
+    pending = "class API; def self.read(x, y); end; end\nAPI.read(1)\n"
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "--stdin", "api.rb", input: pending).first)
+    report = changed_call("inspection", path: "api.rb", source_code: pending)
+    offense = report.dig("files", 0, "offenses", 0)
+    assert_equal cli.dig("diagnostics", 0, "code"), offense.fetch("cop_name")
+    assert_includes offense.fetch("message"), cli.dig("diagnostics", 0, "message")
+    assert_includes offense.fetch("message"), "expected 2"
+  end
+
+  def test_mcp_all_indexed_checks_match_cli
+    indexed_workspace
+    cops = %w[Lint/ArgumentMismatch Lint/DeprecatedReference Lint/NameTypo Lint/SuperArgumentMismatch]
+    config = read_output(".rubocop.yml")
+    cops.drop(1).each { |cop| config += "#{cop}:\n  Enabled: true\n" }
+    write(".rubocop.yml", config)
+    write("api.rb", <<~RUBY)
+      class API
+        # @deprecated Use load
+        def self.read(path, binary: false); end
+        def render(arg); end
+        TOTAL = 42
+      end
+    RUBY
+    write("edit.rb", <<~RUBY)
+      API.read()
+      API::TOTLA
+      class Child < API
+        def render(arg)
+          super()
+        end
+      end
+    RUBY
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "edit.rb").first)
+    report = changed_call("inspection", path: "edit.rb")
+    expected = cli.fetch("diagnostics").map { |d| [d.fetch("code"), d.dig("start", "line")] }
+    assert_equal cops, expected.map(&:first).sort
+    actual = report.dig("files", 0, "offenses").map { |o| [o.fetch("cop_name"), o.dig("location", "start_line")] }
+    assert_equal expected.sort, actual.sort
+  end
+
+  def test_mcp_index_infers_workspace_ruby_version
+    indexed_workspace
+    write(".ruby-version", "3.4.0\n")
+    write("modern.rb", "def current_version = 3\n")
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "edit.rb").first)
+    report = changed_call("inspection", path: "edit.rb")
+    assert_equal "Lint/ArgumentMismatch", cli.dig("diagnostics", 0, "code")
+    assert_equal cli.dig("diagnostics", 0, "code"), report.dig("files", 0, "offenses", 0, "cop_name")
+  end
+
+  def test_mcp_index_reports_invalid_overlay_as_syntax
+    indexed_workspace
+    args = { path: "edit.rb", source_code: "def broken(\n" }
+    report = changed_call("inspection", **args)
+    offense = report.dig("files", 0, "offenses", 0)
+    assert_equal "Lint/Syntax", offense.fetch("cop_name")
+    assert_operator offense.dig("location", "start_line"), :>=, 1
+    error = tool_text("autocorrection", **args, safety: true, error: true)
+    assert_match(/\Aedit\.rb: /, error)
+    assert_equal "API.read()\n", read_output("edit.rb")
+  end
+
+  def test_mcp_index_rejects_linked_directory_before_writing
+    indexed_workspace
+    write("edit.rb", "API.read()  \n")
+    Dir.mktmpdir do |outside|
+      File.write(File.join(outside, "shared.rb"), "class Shared; end\n")
+      File.symlink(outside, File.join(@dir, "lib"))
+      error = changed_call("autocorrection", path: "edit.rb", safety: true, apply: true, error: true)
+      assert_includes error, "cannot index symbolic link"
+      assert_includes error, "/lib"
+      assert_equal "API.read()  \n", read_output("edit.rb")
+    end
+  end
+
+  def test_mcp_incomplete_index_withholds_corrections
+    indexed_workspace
+    write("edit.rb", "API.read()  \n")
+    write("bad.rb", "def broken(\n")
+    ["bad.rb", "outside.rb"].each do |name|
+      if name == "outside.rb"
+        File.unlink(File.join(@dir, "bad.rb"))
+        File.symlink("../missing.rb", File.join(@dir, name))
+      end
+      error = changed_call("autocorrection", path: "edit.rb", safety: true, apply: true, error: true)
+      assert_includes error, "Incomplete project index"
+      assert_includes error, name
+      assert_equal "API.read()  \n", read_output("edit.rb")
+    end
+  end
+
   def test_mcp_directory_selection_and_explicit_hidden_root
     FileUtils.mkdir_p(File.join(@dir, "lib/.cache"))
     files = %w[edit.rb lib/main.rb lib/.cache/file.rb lib/main.foo]

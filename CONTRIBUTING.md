@@ -26,6 +26,17 @@ Match the surrounding namespace and four-space indentation. Use
 test names and explain Ruby edge cases in comments. Run `blood guide` for
 language rules and `blood guide std` for library signatures.
 
+Rule files share the `fuz` namespace. A `priv` helper can be called from
+another file in that namespace, so check the whole namespace for collisions.
+Use the shortest clear rule or construct prefix, then describe the action
+or decision. For example, `literal_interpolation_preserves_regexp` names
+the safety check and `literal_interpolation_hash_text` names the result.
+Avoid stacking department, directory and abbreviated rule prefixes.
+
+Keep helpers that use private rule types in `fuz`. Consider a narrower
+namespace for a self-contained group with a small public interface, as
+with `fuz.mainspring`. Within that namespace, omit redundant prefixes.
+
 Prefer a parser fact to a second scan of the same tokens. Give a helper
 one responsibility and name it after the Ruby construct or decision it
 handles. Use the standard collection operations when they match the
