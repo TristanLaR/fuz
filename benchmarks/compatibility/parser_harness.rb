@@ -105,7 +105,7 @@ module ParserHarness
     run_sources(sources, **options)
   end
 
-  def run_sources(sources, versions: ["3.4"], individual: false, guard: nil)
+  def run_sources(sources, versions: ["3.4"], individual: false)
     batches = []
     rows = Dir.mktmpdir("fuz-parser") do |dir|
       Dir.chdir(dir) do
@@ -128,9 +128,7 @@ module ParserHarness
                 mismatch_names: mismatches.map { |r| "#{r[:version]}/#{r[:name]}" } }
     warn summary.except(:mismatch_names).to_json
     puts JSON.pretty_generate(summary:, batches:, rows:)
-    # An optional version guard may recognize precise diagnostic differences.
-    # A failed process or batch always fails the run, including successful retries.
-    accepted = guard ? guard.call(failed) : failed.empty?
-    exit 1 unless accepted && summary[:failed_batches].zero?
+    # A failed batch remains a failure even if individual retries succeed.
+    exit 1 unless failed.empty? && summary[:failed_batches].zero?
   end
 end

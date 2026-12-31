@@ -76,7 +76,7 @@ ruby benchmarks/compatibility/cache_population_test.rb
 ruby benchmarks/compatibility/instruction_scaling_test.rb
 ruby benchmarks/compatibility/mixed_project_test.rb
 ruby benchmarks/compatibility/verify_examples_test.rb
-ruby benchmarks/compatibility/version_encoding_matrix_test.rb
+ruby benchmarks/compatibility/encoding_matrix_test.rb
 ```
 
 ### Continuous integration
@@ -198,7 +198,9 @@ BOM takes precedence. The CLI accepts UTF-8, US-ASCII, ASCII-8BIT and
 These include Shift_JIS, Windows-31J, EUC-JP, GBK, GB18030, Big5 and EUC-KR.
 The native decoder accepts only mappings that round-trip without losing
 bytes. It validates the entire file, including the `__END__` data section.
-Corrections preserve the declared encoding and the original data section.
+By default, corrections preserve the declared encoding and the original
+data section. The [RuboCop encoding comparison](compatibility.md#boundaries)
+uses `--rubocop-encoding` on temporary copies to reproduce its disk writes.
 Unsupported encodings, lossy mappings and unrepresentable edits produce an
 incomplete result. Open editor documents and inline MCP requests already
 supply Unicode text.

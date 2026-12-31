@@ -2,7 +2,7 @@
 
 # Source benchmarks/duplicate_hash_key/_env.sh with HERE set to its directory.
 # FUZ_BIN=/absolute/path/fuz bundle exec ruby benchmarks/compatibility/encoding_matrix.rb > report.json
-# --guard exits 0 when every remaining mismatch is listed in KNOWN. The report still includes them.
+# Compare exact RuboCop output and independently check safe default writes.
 require "json"
 require "open3"
 require "tmpdir"
@@ -32,27 +32,6 @@ module EncodingMatrix
     data_crlf: "p [1,2]\r\n__END__\r\nraw  \r\n\r\n",
     data_binary: LINE + "__END__\n\xFF\x00  \n"
   }.transform_values(&:b).freeze
-  WRITES = %w[-a -A].freeze
-  # Exact values of every differing field, by case.
-  KNOWN = {
-    # RuboCop raises and omits the file. Fuz reports it as incomplete.
-    incompatible: {
-      modes: ["check", *WRITES], ref: { complete: true, files: [] },
-      fuz: { complete: false, files: [["sample.rb", [{
-        "severity" => "error", "message" => "Unsupported Ruby source encoding: UTF-16LE.",
-        "cop_name" => "EncodingError", "corrected" => false, "correctable" => false,
-        "location" => { "start_line" => 1, "start_column" => 1, "last_line" => 1, "last_column" => 1,
-                        "length" => 0, "line" => 1, "column" => 1 }
-      }]]] }
-    },
-    # RuboCop writes UTF-8 despite the declaration. Fuz keeps the declared encoding.
-    latin1: { modes: WRITES, ref: { hex: "# coding: ISO-8859-1\np ['caf\u00E9', 2]\n".unpack1("H*") },
-              fuz: { hex: "# coding: ISO-8859-1\np ['caf\xE9', 2]\n".unpack1("H*") } },
-    # RuboCop rewrites line endings after __END__. Fuz keeps those bytes.
-    data_crlf: { modes: WRITES, ref: { hex: "p [1, 2]\n__END__\nraw  \n\n".unpack1("H*") },
-                 fuz: { hex: "p [1, 2]\n__END__\r\nraw  \r\n\r\n".unpack1("H*") } }
-  }.freeze
-
   module_function
 
   def run(command, source, flag)
@@ -74,46 +53,58 @@ module EncodingMatrix
     [result, bytes]
   end
 
+  def differences(ref, actual)
+    (ref.keys | actual.keys).reject { |key| key == :stderr || ref[key] == actual[key] }
+  end
+
+  def risks(source, flag, ref, result, bytes)
+    problems = []
+    problems << :process_failure if [ref, result].any? { |r| r[:signal] || ![0, 1, 2].include?(r[:exit]) }
+    problems << :false_clean if result[:exit] == 0 && ref[:exit] != 0
+    problems << :unreported unless result[:files]&.size == 1
+    return problems if bytes == source
+
+    problems << :write_on_check unless flag
+    problems << :write_on_reference_error unless [0, 1].include?(ref[:exit])
+    problems << :lost_bom if source.start_with?(BOM.b) && !bytes.start_with?(BOM.b)
+    data = source[/^__END__\r?\n.*/m]
+    problems << :changed_data if data && !bytes.end_with?(data)
+    problems << :unexpected_write if ref[:hex] == source.unpack1("H*")
+    problems
+  end
+
+  # The default writer must retain the original encoding and DATA bytes.
+  # Assert those bytes directly even if both executables change together.
+  def default_result(name, flag, ref)
+    case name
+    when :incompatible
+      error = { "severity" => "error", "message" => "Unsupported Ruby source encoding: UTF-16LE.",
+                "cop_name" => "EncodingError", "corrected" => false, "correctable" => false,
+                "location" => { "start_line" => 1, "start_column" => 1, "last_line" => 1, "last_column" => 1,
+                                "length" => 0, "line" => 1, "column" => 1 } }
+      ref.merge(exit: 2, complete: false, files: [["sample.rb", [error]]])
+    when :latin1
+      flag ? ref.merge(hex: "# coding: ISO-8859-1\np ['caf\xE9', 2]\n".unpack1("H*")) : ref
+    when :data_crlf
+      flag ? ref.merge(hex: "p [1, 2]\n__END__\r\nraw  \r\n\r\n".unpack1("H*")) : ref
+    else
+      ref
+    end
+  end
+
   def compare(name, flag)
     source = CASES.fetch(name)
-    ref, expected = run(REFERENCE, source, flag)
-    fuz, actual = run(FUZ, source, flag)
-    differences = (ref.keys | fuz.keys).reject { |key| key == :stderr || ref[key] == fuz[key] }
-    risks = []
-    risks << :process_failure if [fuz, ref].any? { |r| r[:signal] || ![0, 1, 2].include?(r[:exit]) }
-    risks << :false_clean if fuz[:exit] == 0 && ref[:exit] != 0
-    risks << :unreported if !fuz[:files] || fuz[:files].size != 1
-    if actual != source
-      risks << :write_on_check unless flag
-      risks << :write_on_reference_error if ![0, 1].include?(ref[:exit])
-      risks << :lost_bom if source.start_with?(BOM.b) && !actual.start_with?(BOM.b)
-      data = source[/^__END__\r?\n.*/m]
-      risks << :changed_data if data && !actual.end_with?(data)
-      risks << :unexpected_write if expected == source
-    end
-    { name:, mode: flag || "check", differences:, risks:, input_hex: source.unpack1("H*"), ref:, fuz: }
-  end
-
-  def known?(row)
-    known = KNOWN[row[:name]]
-    return false unless known && row[:risks].empty? && known[:modes].include?(row[:mode])
-
-    code = row[:name] == :incompatible ? 2 : 0
-    %i[ref fuz].all? do |tool|
-      row[tool][:signal].nil? && row[tool][:exit] == code && row[tool].slice(*row[:differences]) == known[tool]
-    end
-  end
-
-  def guard(failures)
-    known, unexpected = failures.partition { |row| known?(row) }
-    warn JSON.generate(guard: { known: known.size, unexpected: unexpected.map { |row| row.slice(:name, :mode, :differences, :risks) } })
-    unexpected.empty?
+    ref, = run(REFERENCE, source, flag)
+    fuz, = run([*FUZ, "--rubocop-encoding"], source, flag)
+    safe, bytes = run(FUZ, source, flag)
+    { name:, mode: flag || "check", differences: differences(ref, fuz),
+      default_differences: differences(default_result(name, flag, ref), safe),
+      risks: risks(source, flag, ref, safe, bytes), input_hex: source.unpack1("H*"), ref:, fuz:, safe: }
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  guard = ARGV.delete("--guard")
-  abort "Usage: encoding_matrix.rb [--guard]" unless ARGV.empty?
+  abort "Usage: encoding_matrix.rb" unless ARGV.empty?
 
   require "rubocop"
   abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
@@ -132,7 +123,7 @@ if $PROGRAM_NAME == __FILE__
       EncodingMatrix::CASES.keys.product([nil, "-a", "-A"]).map { |name, flag| EncodingMatrix.compare(name, flag) }
     end
   end
-  failures = rows.reject { |row| row[:differences].empty? && row[:risks].empty? }
+  failures = rows.reject { |row| row[:differences].empty? && row[:default_differences].empty? && row[:risks].empty? }
   puts JSON.generate(total: rows.size, failures: failures.size, cops: EncodingMatrix::COPS, rows:)
-  exit(guard ? EncodingMatrix.guard(failures) : failures.empty?)
+  exit failures.empty?
 end

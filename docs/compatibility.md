@@ -145,7 +145,7 @@ The [0.5.2 parser results](../benchmarks/results/2026-12-30-fuz-0.5.2-syntax.jso
 - [Syntax checks](../benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](../benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
 - The [operand matrix](../benchmarks/compatibility/operand_matrix.rb) combines commands, jumps, negation and assignments. Since 0.5.2, the parser has closed all 73 diagnostic differences in that report. All five modes agree with RuboCop on 479 valid and 907 invalid Ruby 3.4 inputs. CI checks all 1,183 syntax diagnostics in the four lint modes, including messages, ranges and follow-up errors. Native `check` verifies validity and scan completeness.
 - The [assignment matrix](../benchmarks/compatibility/assignment_matrix.rb) matched all 560 comparisons of 80 inputs on seven targets. It includes writes through call results, block receivers, signed literals, nested rest targets, low-precedence operators and interrupted edits. The native check also verifies that malformed inputs are marked incomplete.
-- The [version matrix](../benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. Its extended run matched 4,269 of 4,305 cases, including all 615 cases for each of the 3.3, 3.4 and 4.0 targets. For targets before 3.3, Fuz reports invalid `retry` placements, a void expression and illegal pattern captures that RuboCop's older parser accepts. The Ruby 3.4.3 compiler rejected those nine inputs.
+- The [version matrix](../benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. All 4,305 comparisons match RuboCop. Targets through 3.2 follow its legacy parser, which accepts nine examples involving `retry`, nested jumps inside `defined?` and alternative pattern captures. A clean syntax report for those targets does not guarantee that Ruby will compile the file.
 - The CLI comparison matched 71 scenarios. Separate checks matched 61 commands, 64 file discovery cases, 108 configuration cases, 58 directive cases, 40 preview cases and 31 TODO scenarios.
 - The [multibyte comparison](../benchmarks/compatibility/multibyte_matrix.rb) matched 24 valid and 99 malformed files across 20 encodings and aliases. Both correction modes preserved the original encoding on 48 valid files, including 24 with data after `__END__`. Each withheld all writes when the batch also contained invalid files. The [round-trip check](../benchmarks/compatibility/multibyte_roundtrip.rb) compared the decoded diff and corrected bytes for 1,335,511 reversible non-ASCII mappings against Ruby 3.4.3.
 - The [editor tests](../benchmarks/compatibility/editor_matrix.rb) matched 248 responses across eight configurations. All 22 language server checks in the [protocol matrix](../benchmarks/compatibility/protocol_matrix.rb) matched, including diagnostics, UTF-16 edits, quick fixes and formatting.
@@ -156,7 +156,7 @@ The [0.5.2 parser results](../benchmarks/results/2026-12-30-fuz-0.5.2-syntax.jso
 - Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. The [review](engineering/review.md) explains when variable analysis falls back to the outer document and why a failed pattern match can make an apparently unused assignment observable.
 
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Fuz and uses RuboCop's location fields.
-- The encoding comparison matched 71 of 78 runs. Both tools exit 2 on an incompatible UTF-16LE declaration. Fuz includes an explicit incomplete result for the file in all three modes. In four correction runs Fuz preserved ISO-8859-1 bytes or CRLF data following `__END__` where RuboCop changed them.
+- The [encoding matrix](../benchmarks/compatibility/encoding_matrix.rb) checks 78 runs in each of two modes. By default, Fuz reports incompatible encodings as incomplete and preserves declared encodings and data after `__END__`. For exact RuboCop comparison on disposable copies, use `fuz rubocop --rubocop-encoding`. **This option can change file contents outside the correction.** It writes transcoded text as UTF-8 without changing the magic comment and normalizes CRLF in data. Incompatible UTF-16 and UTF-32 inputs are omitted from RuboCop JSON. The command still exits 2 and withholds all writes.
 - The output comparison matched 37 of 38 cases. When two formatters target one file, Fuz writes the final report atomically. RuboCop left part of the previous report at the end of that file. Use a separate output path for each report.
 - The language server and MCP run in the foreground over stdio. Fuz never starts a Ruby VM or a RuboCop server daemon.
 
@@ -207,15 +207,15 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
   bundle exec ruby benchmarks/compatibility/assignment_matrix.rb
   bundle exec ruby benchmarks/compatibility/operand_matrix.rb
   bundle exec ruby benchmarks/compatibility/mutation_matrix.rb
-  bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended --guard
-  bundle exec ruby benchmarks/compatibility/encoding_matrix.rb --guard
+  bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended
+  bundle exec ruby benchmarks/compatibility/encoding_matrix.rb
   bundle exec ruby benchmarks/compatibility/rule_changes.rb
 )
 ```
 
-The two `--guard` checks keep known differences in the report and fail
-on new ones, including changed diagnostic locations or output bytes.
-Omit the flag to require exact agreement. The rule-change test varies
+Both matrices require exact agreement. The encoding matrix also verifies
+the default writer against separate byte-preservation expectations.
+The rule-change test varies
 the configuration between runs and compares both cached and fresh results.
 
 ## Release timings

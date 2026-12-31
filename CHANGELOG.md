@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Match RuboCop diagnostics for malformed operands and its legacy parser
+  behavior for Ruby targets through 3.2.
+- Add `fuz rubocop --rubocop-encoding` for comparisons on disposable copies.
+  This option can rewrite encoded text and line endings after `__END__`.
+  Default corrections continue to preserve both.
+
 - Share byte offsets, comment lookups, body ownership and postfix condition
   classification across more rules. Empty class, ensure and expression
   checks now use Mainspring directly.
