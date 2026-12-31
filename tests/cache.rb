@@ -455,6 +455,8 @@ class FuzCacheTest < Minitest::Test
       end
 
       before = snapshot.call
+      assert_equal 2, invoke(*clean, "--diff").first
+      assert_equal before, snapshot.call
       2.times do
         assert_equal [0, "Would remove #{@files.size} cached results.\n", ""], invoke(*clean, "--dry-run")
         assert_equal before, snapshot.call

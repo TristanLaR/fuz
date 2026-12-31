@@ -54,7 +54,7 @@ rewrites none, and an edit updates only the affected cache file. Small
 `MaxFilesInCache` limits below 256 use individual slots.
 
 Use `--debug` to see hits and misses, `--no-cache` for a one-off check, or
-`fuz clean` to remove recognized cache entries. Stdin, corrections and
+`fuz clean --dry-run` to count the results that `fuz clean` would remove. Stdin, corrections and
 project-index checks bypass this cache. See the
 [release measurements](compatibility.md#release-timings).
 
@@ -105,7 +105,8 @@ untouched. `--fix` or `-a` applies corrections classified as safe.
 Review the diff and run your tests before
 committing changes. **`-A` includes unsafe corrections** that can change
 behavior. `format` without a preview flag applies layout corrections.
-Some findings have no automatic fix.
+Some findings have no automatic fix. Source writes always require a complete scan,
+so `--fail-fast` only stops read-only inspections early.
 
 Fuz treats removing `self.` as unsafe when the bare name could read
 a local variable instead of calling the method. In Ruby 3.4 it also
