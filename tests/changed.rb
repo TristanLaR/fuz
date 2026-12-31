@@ -353,3 +353,63 @@ class FuzCliTest
     end
   end
 end
+
+class FuzCliTest
+  def test_changed_reftable_matches_files
+    skip "Git lacks reftable support" unless Open3.capture2e("git", "init", "-h").first.include?("--ref-format")
+    root = @dir
+    results = %w[files reftable].map do |format|
+      @dir = File.join(root, format)
+      FileUtils.mkdir_p(@dir)
+      write("edit.rb", SAMPLE)
+      git_project("--ref-format=#{format}")
+      git_save
+      fixture_git("branch", "base")
+      fixture_git("tag", "-am", "initial", "initial")
+      fixture_git("symbolic-ref", "refs/heads/alias", "refs/heads/base")
+      write("lib/hello.rb", "puts :second\n")
+      fixture_git("commit", "-qam", "second")
+      write("edit.rb", SAMPLE + "\n")
+      rows = []
+      compare = lambda do |rev|
+        flag = rev == "HEAD" ? "--changed" : "--changed=#{rev}"
+        rows << invoke(0, flag, "-L").first.lines(chomp: true)
+        assert_equal git_paths_since(rev), rows.last
+      end
+      %w[HEAD base alias initial].each { |rev| compare.call(rev) }
+      fixture_git("branch", "-f", "base", "HEAD")
+      compare.call("alias")
+      fixture_git("branch", "-D", "base")
+      invoke(2, "--changed=base", "-L")
+      fixture_git("reflog", "expire", "--expire=all", "--all")
+      compare.call("HEAD")
+      fixture_git("checkout", "-q", "--detach")
+      write(".git/reftable/inactive.ref", "ignored") if format == "reftable"
+      compare.call("HEAD")
+      fixture_git("worktree", "add", "-q", "--detach", "linked", "initial")
+      @dir = File.join(@dir, "linked")
+      write("lib/gone.rb", SAMPLE)
+      %w[HEAD trunk initial].each { |rev| compare.call(rev) }
+      @dir = File.dirname(@dir)
+      if format == "reftable"
+        stack = File.join(@dir, ".git/reftable")
+        manifest = File.join(stack, "tables.list")
+        active = File.binread(manifest)
+        last = active.lines(chomp: true).last
+        table = File.join(stack, last)
+        File.binwrite(manifest, active + last + "\n")
+        invoke(2, "--changed", "-L")
+        File.binwrite(manifest, active)
+        bytes = File.binread(table)
+        File.binwrite(table, bytes[0...-1])
+        invoke(2, "--changed", "-L")
+        File.unlink(table)
+        invoke(2, "--changed=trunk", "-L")
+      end
+      rows
+    end
+    assert_equal results.first, results.last
+  ensure
+    @dir = root if root
+  end
+end
