@@ -55,10 +55,17 @@ priv fn ensure_project(path: str, opts: CheckOptions, registry: Registry, mut ws
     ws.projects.insert(path.clone(), move project)
 }
 
-priv fn ruby_interpreter(line: str, project: Project) -> bool {
+priv fn ruby_interpreter(line: str, project: Project, rubocop: bool) -> bool {
     if !line.starts_with("#!") { return false }
     let names = project.options.get_cloned("AllCops.RubyInterpreters") ?? ["ruby", "rake", "jruby"]
     let command = line[2..].clone()
+    // RuboCop searches the entire shebang, including wrappers and version suffixes.
+    if rubocop {
+        for name in names {
+            if !name.is_empty() && command.contains(name) { return true }
+        }
+        return false
+    }
     for part in command.split_whitespace() {
         let base = std.path.file_name(part) ?? continue
         if base == "env" || base.starts_with("-") || base.contains("=") { continue }
@@ -67,19 +74,29 @@ priv fn ruby_interpreter(line: str, project: Project) -> bool {
     false
 }
 
-priv fn ruby_executable(path: str, project: Project) -> bool needs { std.sys.Fs } {
-    let name = std.path.file_name(path) ?? return false
-    if name.contains(".") { return false }
-    let stat = std.sys.Fs.lstat(path) ?? return false
-    if !(stat.kind is .File) || stat.len < 3 { return false }
-    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlock) ?? return false
+priv fn script_shebang(path: str) -> Option<str> needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? return .None
+    if name.contains(".") { return .None }
+    let stat = std.sys.Fs.lstat(path) ?? return .None
+    if !(stat.kind is .File) || stat.len < 3 { return .None }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlock) ?? return .None
     let bytes = std.sys.Fs.read_exact_at(fd, 0, std.num.min(stat.len, 512)) ?? []
     std.sys.Fs.close_quiet(move fd)
-    if bytes.len() < 3 || bytes[0] != '#' || bytes[1] != '!' { return false }
+    if bytes.len() < 3 || bytes[0] != '#' || bytes[1] != '!' { return .None }
     let end: u64 = 2
     while end < bytes.len() && bytes[end] != '\n' { end += 1 }
-    let line = std.text.from_utf8_slice(bytes[..end]) ?? return false
-    ruby_interpreter(line, project)
+    let line = std.text.from_utf8_slice(bytes[..end]) ?? return .None
+    .Some(line)
+}
+
+// Resolve nested configuration only after finding an extensionless shebang.
+priv fn recognized_script(absolute: str, pwd_path: str, opts: CheckOptions, registry: Registry,
+                          mut ws: Workspace) -> bool needs { std.sys.Fs } {
+    let line = script_shebang(absolute) ?? return false
+    let config = if opts.rubocop { project_path(absolute, opts, mut ws) } else { pwd_path.clone() }
+    ensure_project(config, opts, registry, mut ws)
+    let .Some(script) = ws.projects.get_view(config) else { return false }
+    ruby_interpreter(line, script, opts.rubocop)
 }
 
 priv fn default_excluded(relative: str) -> bool {
@@ -102,7 +119,7 @@ priv fn excluded_file(project: Project, absolute: str) -> bool {
 
 // RuboCop uses the working directory's Include list for recognized
 // extensions and basenames, even when walking another config's directory.
-priv fn recognized_file(project: Project, absolute: str) -> bool needs { std.sys.Fs } {
+priv fn recognized_name(project: Project, absolute: str) -> bool {
     if project.plugins.contains("Markdown") && markdown_file(absolute) { return true }
     if project.merge_default_includes || !project.options.contains("AllCops.Include") {
         if fuz.discovery.ruby_file(absolute) { return true }
@@ -115,7 +132,13 @@ priv fn recognized_file(project: Project, absolute: str) -> bool needs { std.sys
             return true
         }
     }
-    ruby_executable(absolute, project)
+    false
+}
+
+priv fn recognized_file(project: Project, absolute: str) -> bool needs { std.sys.Fs } {
+    if recognized_name(project, absolute) { return true }
+    let line = script_shebang(absolute) ?? return false
+    ruby_interpreter(line, project, false)
 }
 
 priv fn configured_include(project: Project, absolute: str) -> bool {
@@ -132,13 +155,29 @@ priv fn configured_include(project: Project, absolute: str) -> bool {
     fuz.discovery.ruby_file(absolute)
 }
 
+priv enum DirectoryMatch { Include, Skip, CheckScript }
+
+priv fn directory_match(top: Project, pwd: Project, cwd: str, root: str, absolute: str, hidden_root: bool) -> DirectoryMatch {
+    if !hidden_root {
+        if excluded_from(top, cwd, absolute) { return .Skip }
+        let path = std.path.relative(root, absolute)
+        if path.starts_with(".") || path.contains("/.") {
+            if configured_include(top, absolute) { return .Include }
+            return .Skip
+        }
+    }
+    if recognized_name(pwd, absolute) || (!hidden_root && configured_include(top, absolute)) { return .Include }
+    .CheckScript
+}
+
 priv fn eligible_in_directory(top: Project, pwd: Project, cwd: str, root: str, absolute: str, hidden_root: bool) -> bool
     needs { std.sys.Fs } {
-    if hidden_root { return recognized_file(pwd, absolute) }
-    if excluded_from(top, cwd, absolute) { return false }
-    let path = std.path.relative(root, absolute)
-    if !path.starts_with(".") && !path.contains("/.") && recognized_file(pwd, absolute) { return true }
-    configured_include(top, absolute)
+    let result = directory_match(top, pwd, cwd, root, absolute, hidden_root)
+    if result is .CheckScript {
+        let line = script_shebang(absolute) ?? return false
+        return ruby_interpreter(line, pwd, false)
+    }
+    result is .Include
 }
 
 priv fn discovery_config(opts: CheckOptions, registry: Registry, mut ws: Workspace) -> str needs { std.sys.Fs } {
@@ -160,8 +199,10 @@ priv fn record_target(file: str, explicit: bool, argument: u64, opts: CheckOptio
     if !preselected && (!explicit || opts.force_exclusion || opts.recognized_only) {
         let pwd_path = discovery_config(opts, registry, mut ws)
         let .Some(pwd) = ws.projects.get_view(pwd_path) else { return }
-        if !opts.stdin && !recognized_file(pwd, absolute) && !configured_include(pwd, absolute) { return }
         if (!explicit || opts.force_exclusion) && !opts.ignore_parent && excluded_from(pwd, ws.cwd, absolute) { return }
+        if !opts.stdin && !recognized_name(pwd, absolute) && !configured_include(pwd, absolute) {
+            if !recognized_script(absolute, pwd_path, opts, registry, mut ws) { return }
+        }
     }
     ensure_project(path, opts, registry, mut ws)
     let .Some(project) = ws.projects.get_view(path) else { return }
@@ -259,7 +300,11 @@ priv fn find_targets(opts: CheckOptions, registry: Registry, cwd: str) -> Worksp
                 // config still controls linting for each selected file.
                 let .Some(top) = ws.projects.get_view(root_config) else { continue }
                 let .Some(pwd) = ws.projects.get_view(pwd_path) else { continue }
-                if !eligible_in_directory(top, pwd, cwd, root, absolute, hidden_root) { continue }
+                let result = directory_match(top, pwd, cwd, root, absolute, hidden_root)
+                if result is .Skip { continue }
+                if result is .CheckScript {
+                    if !recognized_script(absolute, pwd_path, opts, registry, mut ws) { continue }
+                }
             }
             record_target(file, glob, argument, opts, registry, mut ws, mut seen, !glob)
         }

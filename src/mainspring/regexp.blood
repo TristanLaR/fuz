@@ -152,12 +152,16 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
     let variable_lookbehind = false
     let groups: Vec<RegexpGroup> = []
     let names: Vec<str> = []
+    let captures: u64 = 0
+    let numbers: Vec<RegexpNumber> = []
+    let target = false
     let classes: Vec<u64> = []
     let simple_ranges = true
     let i: u64 = 0
     while i < body.len() {
         let b = body.byte(i)
         if b == '\\' {
+            if classes.is_empty() { target = true }
             if i + 1 < body.len() && body.byte(i + 1) == 'x' {
                 let c = if i + 2 < body.len() { body.byte(i + 2) } else { 0 }
                 if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
@@ -170,11 +174,21 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
                 continue
             }
             if classes.is_empty() && i + 2 < body.len() && body.byte(i + 1) == 'k' {
-                regexp_reference(body, flags, base, i + 2, names)?
+                regexp_reference(body, flags, base, i + 2, names, captures, mut numbers)?
             }
-            if lookbehind && classes.is_empty() && i + 1 < body.len() {
+            if classes.is_empty() && i + 1 < body.len() && body.byte(i + 1) >= '1' && body.byte(i + 1) <= '9' {
+                // Larger numbers can be octal escapes instead of references.
+                let stop = body.skip_bytes(i + 1, std.text.is_ascii_digit)
+                let index = std.num.parse_u64(body[i + 1..stop]) ?? std.u64.MAX
+                if index <= 9 || (index <= 1000 && index <= captures) {
+                    numbers.push(RegexpNumber { start: i + 1, end: stop, index })
+                }
+                i = stop
+                continue
+            }
+            if classes.is_empty() && i + 1 < body.len() {
                 let escape = body.byte(i + 1)
-                if escape == 'R' || escape == 'X' { variable_lookbehind = true }
+                if lookbehind && (escape == 'R' || escape == 'X') { variable_lookbehind = true }
                 // A relative subexpression call may contain a '+' sign.
                 if (escape == 'g' || escape == 'k') && i + 2 < body.len() &&
                     (body.byte(i + 2) == '<' || body.byte(i + 2) == 39) {
@@ -196,7 +210,7 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
                     continue
                 }
             }
-            if classes.is_empty() { simple_ranges = true }
+            if classes.is_empty() { simple_ranges = true; target = true }
             classes.push(i)
             i += 1
             if i < body.len() && body.byte(i) == '^' { i += 1 }
@@ -229,18 +243,30 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             i = body.find_from("\n", i) ?? body.len()
             continue
         }
-        if b == '{' {
-            let (next, variable) = regexp_repeat(body, flags, base, i)?
-            if lookbehind && variable { variable_lookbehind = true }
-            i = next
+        if extended && std.text.is_ascii_space(b) { i += 1; continue }
+        if b == '|' {
+            if lookbehind { groups[groups.len() - 1].alternative = true }
+            target = false
+            i += 1
             continue
         }
-        if lookbehind && b == '|' { groups[groups.len() - 1].alternative = true }
-        if lookbehind && (b == '*' || b == '+' || b == '?') {
-            if i == groups[groups.len() - 1].content {
+        if b == '{' {
+            let (next, variable) = regexp_repeat(body, flags, base, i)?
+            if next > i + 1 && !target {
+                fail regexp_error(body, flags, base, i, next, "target of repeat operator is not specified")
+            }
+            if lookbehind && variable { variable_lookbehind = true }
+            // After {n}, ? is a separate optional repeat. Only ranges take a lazy suffix.
+            if next < body.len() && body.byte(next) == '?' && body[i..next].contains(",") { i = next + 1 }
+            else { i = next }
+            target = true
+            continue
+        }
+        if b == '*' || b == '+' || b == '?' {
+            if !target {
                 fail regexp_error(body, flags, base, i, i + 1, "target of repeat operator is not specified")
             }
-            variable_lookbehind = true
+            if lookbehind { variable_lookbehind = true }
         }
         if b == ')' {
             let .Some(group) = groups.try_pop() else {
@@ -257,6 +283,7 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             lookbehind = group.lookbehind
         }
         if b != '(' {
+            target = true
             i += 1
             continue
         }
@@ -293,12 +320,18 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
                 fail regexp_error(body, flags, base, group.start, i, "end pattern in group")
             }
             if i > options && body.byte(i) == ')' {
+                target = false
                 i += 1
                 continue
             }
             let marker = body.byte(i)
             group.capture = false
-            if marker == ':' { i += 1 }
+            if marker == ':' || marker == '=' || marker == '!' || marker == '>' || marker == '~' { i += 1 }
+            else if marker == '(' {
+                // The selector in (?(1)yes|no) is not a capture or an atom.
+                let close = body.find_from(")", i + 1) ?? body.len()
+                if close < body.len() { i = close + 1 }
+            }
             else if marker == '<' && i + 1 < body.len() && (body.byte(i + 1) == '=' || body.byte(i + 1) == '!') {
                 lookbehind = true
                 negative = body.byte(i + 1) == '!'
@@ -318,6 +351,8 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
             }
         }
         if group.negative && group.capture { variable_lookbehind = true }
+        if group.capture { captures += 1 }
+        target = false
         group.content = i
         groups.push(group)
     }
@@ -326,6 +361,14 @@ priv fn scan_regexp(source: str, base: u64, end: u64, after: u64, collect: bool,
     }
     if groups.try_pop() is .Some(group) {
         fail regexp_error(body, flags, base, group.start, i, "end pattern with unmatched parenthesis")
+    }
+    for number in numbers {
+        if !names.is_empty() {
+            fail regexp_error(body, flags, base, number.start, number.end, "numbered backref/call is not allowed. (use name)")
+        }
+        if number.index > captures {
+            fail regexp_error(body, flags, base, number.start, number.end, "invalid backref number/name")
+        }
     }
     if variable_lookbehind {
         // The compiler reports the literal through the closing delimiter,

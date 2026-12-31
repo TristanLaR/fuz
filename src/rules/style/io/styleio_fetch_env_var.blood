@@ -1,0 +1,193 @@
+namespace fuz
+
+priv fn sio_comparison_text(text: str) -> bool {
+    match text {
+        "==" | "!=" | "===" | "<" | ">" | "<=" | ">=" => true,
+        _ => false,
+    }
+}
+
+// Only direct children of the predicate act as flags. A nested read
+// (for example in an assignment inside parentheses) still needs fetch.
+priv fn sio_env_flag(ctx: RuleContext, pred: fuz.mainspring.Span, read: fuz.mainspring.Span) -> bool {
+    if pred == read { return true }
+    for context in ctx.syntax.contexts(pred) {
+        match context {
+            .Logical(id) => {
+                let site = ctx.syntax.logical[id]
+                if site.span == pred { return site.left == read || site.right == read }
+            },
+            .Assignment(id) => {
+                let site = ctx.syntax.assignments[id]
+                if site.span() == pred { return site.target == read || site.value == read }
+            },
+            .Group(id) => {
+                let group = ctx.syntax.groupings[id]
+                if group.span == pred { return group.statements.contains(read) }
+            },
+            .Call(id) => {
+                let site = ctx.syntax.calls[id]
+                if site.span == pred && sio_call_method(ctx, site).ends_with("?") {
+                    return site.receiver == .Some(read) || site.arguments.contains(read)
+                }
+            },
+            .Operator(id) => {
+                let op = ctx.syntax.operators[id]
+                if op.span != pred { continue }
+                // Ruby treats a literal regexp on the left as match_with_lvasgn.
+                let lhs = ctx.text(op.receiver)
+                if sio_comparison_text(ctx.text(op.operator)) ||
+                    (ctx.text(op.operator) == "=~" && (lhs.starts_with("/") || lhs.starts_with("%r"))) {
+                    return op.receiver == read || op.argument == .Some(read)
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn sio_env_used_as_condition(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span, arg: fuz.mainspring.Span) -> bool {
+    // Find the nearest enclosing conditional before comparing its key.
+    // A read in a different branch or statement is not itself a predicate.
+    let header = SIO_NONE
+    for body in ctx.syntax.bodies {
+        if body.header.start > span.start || body.closing.start < span.end { continue }
+        let keyword = ctx.source[body.header.start..body.header.end]
+        if keyword == "else" {
+            let opener = ctx.source[body.opener.start..body.opener.end]
+            if (opener == "if" || opener == "unless") && (header == SIO_NONE || header < body.opener.start) {
+                header = body.opener.start
+            }
+        } else if keyword == "if" || keyword == "unless" || keyword == "elsif" {
+            if header == SIO_NONE || header < body.header.start { header = body.header.start }
+        }
+    }
+    // A ternary owns both branches, even inside a method argument. Pick the
+    // innermost condition, so an unrelated inner guard hides an outer flag.
+    for ternary in ctx.syntax.ternaries {
+        if !ternary.positive.contains(span) && !ternary.negative.contains(span) { continue }
+        if header == SIO_NONE || header < ternary.question.start { header = ternary.question.start }
+    }
+    let guard: Option<fuz.mainspring.Span> = .None
+    for condition in ctx.syntax.conditions {
+        let pred = condition.predicate
+        let keyword = ctx.source[condition.keyword.start..condition.keyword.end]
+        if keyword != "if" && keyword != "unless" && keyword != "elsif" && keyword != "?" { continue }
+        if pred.contains(span) { return sio_env_flag(ctx, pred, span) }
+        if condition.modifier {
+            if span.end <= condition.keyword.start && sio_line_of(m, span.end) == sio_line_of(m, condition.keyword.start) && !ctx.source[span.end..condition.keyword.start].contains(";") {
+                guard = .Some(pred)
+                break
+            }
+        } else if condition.keyword.start == header { guard = .Some(pred) }
+    }
+    let .Some(pred) = guard else { return false }
+    for i in ctx.syntax.selector_at_or_after(pred.start)..ctx.syntax.calls.len() {
+        let check = ctx.syntax.calls[i]
+        if check.selector.start >= pred.end { break }
+        if !pred.contains(check.span) || check.arguments.len() != 1 || !sio_receiver_is(ctx, check, "ENV") { continue }
+        if check.kind is .Index {
+            if !sio_env_flag(ctx, pred, check.span) { continue }
+        } else if pred != check.span { continue }
+        let key = check.arguments[0]
+        if ctx.source[key.start..key.end] == ctx.source[arg.start..arg.end] { return true }
+        let .Some(left) = sio_call_arg_is_static_string(ctx, m, key) else { continue }
+        let .Some(right) = sio_call_arg_is_static_string(ctx, m, arg) else { continue }
+        if left == right { return true }
+    }
+    false
+}
+
+priv fn sio_check_fetch_env_var(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/FetchEnvVar"
+    if !ctx.enabled(code) { return }
+    // Fragment visits have no access to the enclosing conditional.
+    if ctx.flag("Fuz", "Interpolation", false) { return }
+    sio_env_reads(ctx, m, ctx, m, 0, mut out)
+    for child in ctx.fragments {
+        let source = ctx.text(child.span)
+        if !source.contains("ENV") { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: source.to_owned(), syntax: child.syntax.clone(),
+                                  selected: Set.new(), options: ctx.options.clone() }
+        sio_env_reads(inner, sio_build(inner), ctx, m, child.span.start, mut out)
+    }
+}
+
+priv fn sio_env_reads(ctx: RuleContext, m: SioModel, outer_ctx: RuleContext, outer_model: SioModel,
+                      offset: u64, mut out: Vec<Diagnostic>) {
+    let code = "Style/FetchEnvVar"
+    let default_to_nil = ctx.flag(code, "DefaultToNil", true)
+    let allowed = ctx.values(code, "AllowedVariables")
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Index) { continue }
+        if !sio_receiver_is(ctx, call, "ENV") || call.arguments.len() != 1 { continue }
+        let key_span = call.arguments[0]
+        let key_source = ctx.source[key_span.start..key_span.end].clone()
+        // AllowedVariables check.
+        let key_pos = ctx.syntax.significant_at_or_after(key_span.start)
+        let is_allowed = false
+        if key_pos < m.sig.len() {
+            let tok = ctx.syntax.tokens[m.sig[key_pos]]
+            if tok.kind is .String && !tok.dynamic && tok.span == key_span {
+                for v in allowed {
+                    if v == tok.value { is_allowed = true; break }
+                }
+            }
+        }
+        if is_allowed { continue }
+        // Assignment operators (including ENV['X'] = y).
+        let after = ctx.syntax.significant_at_or_after(call.span.end)
+        if after < m.sig.len() {
+            let aft = sio_text(ctx, m, after)
+            if fuz.mainspring.assignment_op(aft) { continue }
+            if aft == "." || aft == "&." { continue }
+            if aft == "||" { continue }
+            if sio_comparison_text(aft) { continue }
+        }
+        // Unary ! or comparison on the left.
+        let before = ctx.syntax.significant_at_or_after(call.span.start)
+        if before > 0 {
+            let prev = sio_text(ctx, m, before - 1)
+            if prev == "!" || sio_comparison_text(prev) { continue }
+
+        }
+        let fallback = false
+        for site in ctx.syntax.logical {
+            let op = ctx.source[site.operator.start..site.operator.end]
+            if op != "||" && op != "or" { continue }
+            if site.left == call.span { fallback = true; break }
+            if site.right != call.span { continue }
+            for parent in ctx.syntax.logical {
+                let outer = ctx.source[parent.operator.start..parent.operator.end]
+                if (outer == "||" || outer == "or") && (parent.left == site.span || parent.right == site.span) {
+                    fallback = true
+                    break
+                }
+            }
+        }
+        if fallback { continue }
+        // Condition body use.
+        if sio_env_used_as_condition(ctx, m, call.span, key_span) { continue }
+        let span = fuz.mainspring.Span { start: offset + call.span.start, end: offset + call.span.end }
+        if offset > 0 {
+            let key = fuz.mainspring.Span { start: offset + key_span.start, end: offset + key_span.end }
+            if sio_env_used_as_condition(outer_ctx, outer_model, span, key) { continue }
+        }
+        // Message/correction.
+        let msg = if default_to_nil {
+            "Use `ENV.fetch($key_source, nil)` instead of `ENV[$key_source]`.".clone()
+        } else {
+            "Use `ENV.fetch($key_source)` instead of `ENV[$key_source]`.".clone()
+        }
+        let .Some(recv) = call.receiver else { continue }
+        let env_source = ctx.source[recv.start..recv.end].trim()
+        let replacement = if default_to_nil {
+            "$env_source.fetch($key_source, nil)".clone()
+        } else {
+            "$env_source.fetch($key_source)".clone()
+        }
+        out.push(sio_diag_fix(code, msg, span.start, span.end,
+                              span.start, span.end, replacement, true))
+    }
+}

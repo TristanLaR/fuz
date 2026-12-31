@@ -1,0 +1,222 @@
+namespace fuz
+
+priv fn styleclasses_check_class_methods(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ClassMethods"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let i: u64 = 0
+    while i < defs.len() {
+        let cls = defs[i]
+        if !(cls.kind is .Class | .Module) { i += 1; continue }
+        let stmts = styleclasses_direct_statements(ctx, cls.body_start, cls.body_end)
+        // Statements and definitions are both in source order.
+        let j = i + 1
+        for stmt in stmts {
+            while j < defs.len() && defs[j].span.start < stmt.start { j += 1 }
+            if j == defs.len() { break }
+            let d = defs[j]
+            if d.kind != .Method || d.span.start != stmt.start { continue }
+            let .Some(recv) = d.receiver else { continue }
+            let cls_name = ctx.text(cls.name).to_owned()
+            let recv_name = ctx.source[recv.start..recv.end].clone()
+            if cls_name != recv_name { continue }
+            let method_name = ctx.text(d.name).to_owned()
+            let message = "Use `self.${method_name}` instead of `${recv_name}.${method_name}`."
+            out.push(Diagnostic.fix(code, message, recv.start, recv.end, "self"))
+        }
+        i += 1
+    }
+}
+
+priv fn styleclasses_arg_is_bool(ctx: RuleContext, span: fuz.mainspring.Span, wanted: str) -> bool {
+    let idx = ctx.syntax.single_token(span) ?? return false
+    let tok = ctx.syntax.tokens[idx]
+    tok.kind is .Keyword && tok.text == wanted
+}
+
+priv fn styleclasses_attr_allowed(ctx: RuleContext, model: StyleclassesModel, defs: Vec<StyleclassesDefInfo>, call: fuz.mainspring.CallSite) -> bool {
+    // Nearest enclosing class or block.
+    let best_class = STYLECLASSES_NONE
+    let best_class_len: u64 = STYLECLASSES_NONE
+    let i: u64 = 0
+    while i < defs.len() {
+        let d = defs[i]
+        if d.kind is .Class && d.span.start <= call.span.start && call.span.end <= d.span.end {
+            let len = d.span.end - d.span.start
+            if len < best_class_len { best_class = i; best_class_len = len }
+        }
+        i += 1
+    }
+    let best_block = STYLECLASSES_NONE
+    let best_block_len: u64 = STYLECLASSES_NONE
+    let mut_c: u64 = 0
+    while mut_c < ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[mut_c]
+        if c.block is .Some(blk) {
+            if blk.start <= call.span.start && call.span.end <= blk.end {
+                let len = blk.end - blk.start
+                if len < best_block_len { best_block = mut_c; best_block_len = len }
+            }
+        }
+        mut_c += 1
+    }
+    if best_class == STYLECLASSES_NONE && best_block == STYLECLASSES_NONE { return false }
+    let use_class = if best_class != STYLECLASSES_NONE && best_block != STYLECLASSES_NONE {
+        best_class_len <= best_block_len
+    } else { best_class != STYLECLASSES_NONE }
+    let mut_node_start: u64 = 0
+    let mut_node_end: u64 = 0
+    if use_class {
+        mut_node_start = defs[best_class].span.start
+        mut_node_end = defs[best_class].span.end
+    } else {
+        if ctx.syntax.calls[best_block].block is .Some(blk) {
+            mut_node_start = blk.start
+            mut_node_end = blk.end
+        } else { return false }
+    }
+    let node_start = mut_node_start
+    let node_end = mut_node_end
+    if use_class {
+        let i2: u64 = 0
+        while i2 < defs.len() {
+            let d = defs[i2]
+            if d.kind is .Method && ctx.text(d.name) == "attr"
+                && d.span.start >= node_start && d.span.end <= node_end {
+                return true
+            }
+            i2 += 1
+        }
+        false
+    } else {
+        let selector = ctx.text(ctx.syntax.calls[best_block].selector)
+        let class_eval = selector == "class_eval" || selector == "module_eval"
+        if !class_eval { return true }
+        let i2: u64 = 0
+        while i2 < defs.len() {
+            let d = defs[i2]
+            if d.kind is .Method && ctx.text(d.name) == "attr"
+                && d.span.start >= node_start && d.span.end <= node_end {
+                return true
+            }
+            i2 += 1
+        }
+        false
+    }
+}
+
+priv fn styleclasses_check_attr(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/Attr"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    for call in ctx.syntax.calls {
+        if call.kind != .Send { continue }
+        if ctx.text(call.selector) != "attr" { continue }
+        if call.receiver.is_some() || call.arguments.is_empty() { continue }
+        if styleclasses_attr_allowed(ctx, model, defs, call) { continue }
+        let replacement = if call.arguments.len() == 2 && styleclasses_arg_is_bool(ctx, call.arguments[1], "true") {
+            "attr_accessor"
+        } else { "attr_reader" }
+        let message = "Do not use `attr`. Use `$replacement` instead."
+        let mut_edits: Vec<StyleclassesEdit> = [
+            styleclasses_edit(call.selector.start, call.selector.end, replacement),
+        ]
+        if call.arguments.len() == 2 {
+            let second = call.arguments[1]
+            if styleclasses_arg_is_bool(ctx, second, "true") || styleclasses_arg_is_bool(ctx, second, "false") {
+                mut_edits.push(styleclasses_edit(call.arguments[0].end, second.end, ""))
+            }
+        }
+        out.push(styleclasses_diag(code, message, call.selector.start, call.selector.end,
+            ctx.source, mut_edits, true))
+    }
+}
+
+priv fn styleclasses_is_top_level_span(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    for s in ctx.syntax.statements {
+        if s.start <= span.start && span.end <= s.end
+            && (s.start < span.start || span.end < s.end) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn styleclasses_check_top_level_methods(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/TopLevelMethodDefinition"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    for d in defs {
+        if d.kind != .Method { continue }
+        if !styleclasses_is_top_level_span(ctx, d.span) { continue }
+        out.push(Diagnostic.new(code, "Do not define methods at the top-level.", d.span.start, d.span.end))
+    }
+    // define_method top-level blocks / calls.
+    for stmt in styleclasses_direct_statements(ctx, 0, ctx.source.len()) {
+        let mut_c: u64 = 0
+        while mut_c < ctx.syntax.calls.len() {
+            let c = ctx.syntax.calls[mut_c]
+            if c.span.start == stmt.start && ctx.text(c.selector) == "define_method" && !c.arguments.is_empty() {
+                if c.block is .Some(blk) {
+                    if blk.start >= stmt.start && blk.end <= stmt.end {
+                        out.push(Diagnostic.new(code, "Do not define methods at the top-level.",
+                            stmt.start, stmt.end))
+                    }
+                } else {
+                    out.push(Diagnostic.new(code, "Do not define methods at the top-level.",
+                        c.span.start, c.span.end))
+                }
+            }
+            mut_c += 1
+        }
+    }
+}
+
+priv fn styleclasses_def_is_defs(d: StyleclassesDefInfo) -> bool {
+    d.kind is .Method && d.receiver.is_some()
+}
+
+priv fn styleclasses_enclosing_scope_idx(defs: [StyleclassesDefInfo], offset: u64) -> u64 {
+    let best = STYLECLASSES_NONE
+    let best_len: u64 = STYLECLASSES_NONE
+    let i: u64 = 0
+    while i < defs.len() {
+        let d = defs[i]
+        if (d.kind is .Class | .Module | .SingletonClass)
+            && d.span.start <= offset && offset < d.span.end {
+            let len = d.span.end - d.span.start
+            if len < best_len { best = i; best_len = len }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn styleclasses_check_missing_respond_to(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/MissingRespondToMissing"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if d.kind != .Method || ctx.text(d.name) != "method_missing" { mut_i += 1; continue }
+        let want_defs = d.receiver.is_some()
+        let scope = styleclasses_enclosing_scope_idx(defs, d.span.start)
+        let mut_found = false
+        let mut_j: u64 = 0
+        while mut_j < defs.len() {
+            let other = defs[mut_j]
+            if mut_j != mut_i && other.kind is .Method && ctx.text(other.name) == "respond_to_missing?"
+                && styleclasses_def_is_defs(other) == want_defs {
+                let other_scope = styleclasses_enclosing_scope_idx(defs, other.span.start)
+                if other_scope == scope { mut_found = true }
+            }
+            mut_j += 1
+        }
+        if !mut_found {
+            out.push(Diagnostic.new(code, "When using `method_missing`, define `respond_to_missing?`.",
+                d.span.start, d.span.end))
+        }
+        mut_i += 1
+    }
+}

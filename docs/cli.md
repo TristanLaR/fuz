@@ -200,3 +200,13 @@ An AI coding tool that supports the Model Context Protocol (MCP) can start
 A correction writes to disk only when the tool sends `apply: true`. Both
 protocols use standard input and output. Ordinary checks need no server
 or background process.
+
+MCP accepts literal relative `inherit_from` paths within the working
+directory. It rejects links, glob imports, remote sources and `inherit_gem`.
+With `AllCops/UseProjectIndex` enabled, each inspection or correction builds
+a fresh index for the selected `Lint/ArgumentMismatch`, `Lint/SuperArgumentMismatch`,
+`Lint/DeprecatedReference` and `Lint/NameTypo` checks. An unsaved buffer
+replaces its disk copy. An unreadable or invalid Ruby dependency stops
+the request before corrections are written. Indexing also rejects any
+non-excluded symbolic link because it could point to a source directory.
+Ruby version discovery stops at the workspace root.
