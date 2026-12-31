@@ -219,6 +219,89 @@ eight-core host. The large difference between the two baseline medians
 shows why this ratio is a weak predictor for CI. At the measured RuboCop
 median, 50× would require 626 ms and 100× would require 313 ms.
 
+## Compiler profiles and smaller rule scans
+
+The [December 31 compiler experiment](../../benchmarks/results/2026-12-31-profile-guided.json)
+separates changes to the rules from changes to the release build. On the
+same source revision (`740a4a9`), the median serial library run retired
+9.45 billion instructions with `--release --symbols`, 8.69 billion with
+`--release --opt 3 --lto thin` and 7.56 billion with a profile and the
+same optimization flags. Each build ran three times with fresh result caches.
+The **20% reduction** measures instructions, including startup and reporting.
+
+The [optional build](../../benchmarks/README.md#profile-guided-optimization-on-macos-and-linux)
+trained on 45 files from Ruby 3.4.3's `net`, `uri` and `json` directories.
+None shared a content hash with any Ruby file in the three projects.
+The compiler reported 462 unprofiled live functions and no stale functions.
+Building a profile requires an instrumented build, a training run and
+matching LLVM tools. The executable still runs standalone. The standard
+release flags are unchanged.
+
+The Blood changes through `dd77dbf` collect punctuation and wide gaps
+during token indexing, share brace classifications and record call operators
+during block parsing. Variable checks pair brackets and index rescue and
+ensure clauses while collecting token positions. With the standard flags
+and four serial rounds, these changes together reduced median instructions
+by 2.5% on the libraries and 1.5% on Mastodon. Most of the library saving
+came from spacing. The differences between later stages are too small to
+reliably attribute to individual rules.
+
+### Parallel CLI results
+
+For each build, Fuz produced byte-identical JSON including edits for
+52,503 findings across 9,183 files. RuboCop 1.93.0 matched all 4,318 library
+and 6,086 Mastodon findings, including ranges and correctability. GitLab's
+42,099 findings were checked only against baseline Fuz. Its known
+correctability difference excludes it from timings.
+
+These are medians of eight rotating rounds on the M2 with a fresh result
+cache, a warm filesystem and default parallelism, from process startup
+through JSON output and exit. The last two columns use the updated rules
+with `--opt 3 --lto thin`. Only the last column uses profile data.
+
+| Project | Before (ms) | Updated rules (ms) | ThinLTO (ms) | ThinLTO + PGO (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Libraries | 648.93 | 640.01 | 612.72 | 591.94 |
+| Mastodon | 465.91 | 445.96 | 427.18 | 383.66 |
+
+The profiled build beat the baseline in seven of eight library rounds
+and all eight Mastodon rounds. The median time fell by 8.8% and 17.7%
+respectively. The updated standard build won five of eight rounds on
+each project.
+
+Separate runs measured instructions and CPU time over eight rounds and
+peak process-group footprint over four. Each cell lists the baseline,
+updated standard build and updated profile-guided build in that order.
+
+| Project | Billion instructions | User + system (ms) | Peak MiB |
+| --- | ---: | ---: | ---: |
+| Libraries | 9.64 / 9.45 / 7.56 | 2,530 / 2,455 / 2,170 | 36.27 / 37.89 / 37.49 |
+| Mastodon | 6.72 / 6.60 / 5.34 | 1,860 / 1,735 / 1,600 | 40.42 / 40.81 / 41.08 |
+
+Compiler settings accounted for most of the reduction. With a profile
+on both revisions, the library instruction count fell from 7.72 to 7.56
+billion and Mastodon's from 5.43 to 5.34 billion. The profiled build used
+about 14% less CPU time than the original standard build on both projects,
+at a cost of 1.22 and 0.66 MiB more peak memory respectively.
+
+With warm library caches the first 12 rounds took 53.04 / 61.20 / 57.70 ms.
+The slowdown did not repeat over another 36 rounds, which took
+44.62 / 44.62 / 43.19 ms. Twelve fresh checks of Rack's `etag.rb` took
+10.51 / 10.51 / 9.95 ms.
+
+### Distance to 50×
+
+In a separate six-round library comparison, each order of baseline Fuz,
+profile-guided Fuz and RuboCop ran once. Their medians were 1,118.46,
+1,067.74 and 30,776.77 ms. That puts the optimized build at **28.8×**
+locally, with 616 ms needed for 50× and 308 ms for 100×. Reaching 50×
+would take another 42% off that Fuz median.
+
+The one-minute load average ranged from 122 to 188 on eight logical CPUs
+during those six rounds. The Fuz-only timings above came from a different
+interval. Dividing RuboCop's time by the 592 ms result would inflate the
+ratio. Repeat on a quiet Linux runner before changing release defaults.
+
 ## Earlier optimization work
 
 The [earlier benchmarks](../performance.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. The following review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a5978b8` and the alpha build was at `561cb94`.
