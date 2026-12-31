@@ -105,3 +105,21 @@ Wait for the maintainer's approval before doing any of the following.
   as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.
+
+## Required Linux floor check
+
+Before publication, verify SHA256SUMS above and run the final archive in
+a trusted, locally available linux/amd64 Python 3 slim Bookworm image.
+Set IMAGE to its immutable digest reference (python@sha256 followed by
+a colon and the digest). Record the digest and runtime output with the
+release. Stop on failure. Keep the workflow's objdump report for diagnosis.
+
+```sh
+(
+  set -eu
+  printf '%s\n' "$IMAGE" | grep -Eq '^python@sha256:[0-9a-f]{64}$'
+  docker run --rm -i --pull=never --network none --platform linux/amd64 \
+    -v "$PWD/dist/fuz-0.5.5:/release:ro" "$IMAGE" python3 - \
+    /release/fuz-0.5.5-x86_64-linux-gnu.tar.gz 0.5.5 < script/linux_floor.py
+)
+```
