@@ -11,13 +11,7 @@ require_relative "repository_sources"
 require_relative "macos_memory"
 
 class RepositoryBench
-  CONFIG = <<~YAML
-    AllCops:
-      TargetRubyVersion: 3.4
-      NewCops: disable
-      SuggestExtensions: false
-      UseProjectIndex: false
-  YAML
+  CONFIG = RepositorySources::CONFIG
   POLICIES = { default: [], lint: ["--lint"] }.freeze
   # Exercise the CLI a project can substitute directly. Both tools use
   # their default cache options and neither starts through bundle exec.
