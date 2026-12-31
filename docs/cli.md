@@ -108,6 +108,13 @@ behavior. `format` without a preview flag applies layout corrections.
 Some findings have no automatic fix. Source writes always require a complete scan,
 so `--fail-fast` only stops read-only inspections early.
 
+Native `check --diff` and `format --diff` write Git patches in each file's
+source encoding. Redirect output directly to a file to preserve its bytes.
+Apply it from the Git working tree root with `git apply fix.patch`. Outside
+a Git working tree, paths are relative to the invocation directory.
+RuboCop compatibility reports show text corrections only. MCP previews
+provide decoded text for display in JSON.
+
 Fuz treats removing `self.` as unsafe when the bare name could read
 a local variable instead of calling the method. In Ruby 3.4 it also
 preserves `self.it` when removing the receiver would make a block with

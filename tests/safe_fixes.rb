@@ -46,7 +46,7 @@ class FuzSafeFixesTest < Minitest::Test
     out
   end
 
-  # Behavior is compared before text, so a failure shows the damage first.
+  # Only run a rewrite after matching it to the authored fixture.
   def assert_correction(cop, source, expected, output: nil)
     original = execute(source)
     refute_match(/Error/, original, "The snippet itself must run")
@@ -56,8 +56,8 @@ class FuzSafeFixesTest < Minitest::Test
     findings = check(cop)
     check(cop, "--fix")
     fixed = File.binread(@path).force_encoding(Encoding::UTF_8)
-    assert_equal original, execute(fixed), "The correction changed behavior:\n#{fixed}"
     assert_equal expected, fixed
+    assert_equal original, execute(fixed), "The correction changed behavior:\n#{fixed}"
     assert_equal source != expected, findings.any?, findings.inspect
 
     check(cop, "--fix")
@@ -488,6 +488,116 @@ class FuzSafeFixesTest < Minitest::Test
     RUBY
   end
 
+  def test_guard_before_the_reading_branch_skips_both_write_and_read
+    method = <<~'RUBY'
+      def sample(stop, flag)
+        v = 1
+        return if stop
+        if flag
+          v = 2
+          p v
+        end
+      end
+      sample(true, true)
+      sample(false, true)
+    RUBY
+    block = <<~'RUBY'
+      [nil, true].each do |flag|
+        v = 1
+        next if flag.nil?
+        if flag
+          v = 2
+          p v
+        end
+      end
+    RUBY
+    [method, block].each do |source|
+      assert_correction(ASSIGNMENT, source, source.sub("v = 1", "1"), output: "2\n")
+    end
+  end
+
+  def test_next_can_carry_an_assignment_to_an_earlier_read
+    source = <<~'RUBY'
+      xs = [:skip, :read]
+      v = 0
+      while (x = xs.shift)
+        p v
+        v = 1
+        next if x == :skip
+        v = 2
+      end
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "0\n1\n")
+    dead = source.sub("v = 0\n", "").sub("  p v\n", "").sub("  v = 2", "  v = 2\n  p v")
+    assert_correction(ASSIGNMENT, dead, dead.sub("v = 1", "1"), output: "2\n")
+  end
+
+  def test_break_in_the_overwrite_rhs_can_leave_the_old_value_live
+    source = <<~'RUBY'
+      def sample(stop)
+        while true
+          v = 1
+          v = (break if stop; 2)
+          break
+        end
+        v
+      end
+      p [sample(true), sample(false)]
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "[1, 2]\n")
+    dead = source.sub("    break\n  end\n  v", "    break v\n  end")
+    assert_correction(ASSIGNMENT, dead, dead.sub("v = 1", "1"), output: "[nil, 2]\n")
+  end
+
+  def test_a_skipped_write_in_the_reading_branch_keeps_the_fallback
+    source = <<~'RUBY'
+      def sample(receiver, flag)
+        v = 1
+        if flag
+          receiver&.call((v = 2))
+          p v
+        end
+      end
+      sample(nil, true)
+      sample(->(x) { x }, true)
+      sample(nil, false)
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "1\n2\n")
+  end
+
+  def test_break_can_skip_the_overwrite_and_the_only_read
+    [true, false].each do |read_after_loop|
+      source = <<~RUBY
+        def sample(stop)
+          while true
+            v = 1
+            if stop
+              break
+            end
+            v = 2
+            #{read_after_loop ? "break" : "break v"}
+          end
+          #{read_after_loop ? "v" : ""}
+        end
+        p [sample(true), sample(false)]
+      RUBY
+      edited = source.sub("v = 1", "1")
+      if read_after_loop
+        assert_unsafe_only(ASSIGNMENT, source, "[1, 2]\n")
+      else
+        assert_correction(ASSIGNMENT, source, edited, output: "[nil, 2]\n")
+      end
+
+      File.write(@path, source)
+      2.times do
+        out, err, status = Open3.capture3(BINARY, "rubocop", "-A", "--cache", "false",
+                                         "--only", ASSIGNMENT, "sample.rb", chdir: @dir)
+        assert status.success?, "#{out}\n#{err}"
+        assert_equal edited, File.read(@path)
+      end
+    end
+  end
+
   def test_loop_control_can_skip_the_later_write
     assert_unsafe_only(ASSIGNMENT, <<~'RUBY', "[1, 2]\n")
       def f(b)
@@ -519,6 +629,39 @@ class FuzSafeFixesTest < Minitest::Test
     assert_untouched("Style/SelfAssignment", "z = 3\nz = z + 1, 2\np z\n")
     assert_untouched("Style/RedundantBegin", "p [begin; 2; 3; end]\n")
     assert_untouched("Layout/SpaceAfterNot", "x = true\np x.!\np false\n")
+  end
+
+  def test_splat_expansion_keeps_argument_order_and_stops_at_an_exception
+    source = <<~'RUBY'
+      def record(value)
+        puts value
+        raise "stop" if value == :fail
+        value
+      end
+      [:ok, :fail].each do |middle|
+        begin
+          p(*[record(:first), record(middle), record(:last)])
+        rescue RuntimeError => error
+          puts error.message
+        ensure
+          puts :done
+        end
+      end
+    RUBY
+    expected = source.sub("p(*[", "p(").sub("])", ")")
+    assert_correction("Lint/RedundantSplatExpansion", source, expected,
+                      output: "first\nok\nlast\n:first\n:ok\n:last\ndone\nfirst\nfail\nstop\ndone\n")
+  end
+
+  def test_redundant_return_keeps_short_circuit_and_result
+    source = <<~'RUBY'
+      def choose(value)
+        return value || p(:fallback)
+      end
+      p [choose(:first), choose(nil)]
+    RUBY
+    assert_correction("Style/RedundantReturn", source, source.sub("return ", ""),
+                      output: ":fallback\n[:first, :fallback]\n")
   end
 
   def test_combined_corrections_keep_effects_return_values_and_comments
