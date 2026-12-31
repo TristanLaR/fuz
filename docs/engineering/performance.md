@@ -140,6 +140,85 @@ gain on this host. Across 12 alternating pairs, warm library checks took
 58.56 / 53.37 ms and fresh single-file checks of Rack's `etag.rb` took
 13.79 / 13.69 ms before and after.
 
+## Block indexes and method scores
+
+The [follow-up samples](../../benchmarks/results/2026-12-31-block-indexes.json)
+compare `38e9d02` with `4c70217` on the same M2. In a serial library profile
+with result caching disabled, 1,151 of 1,439 main-thread samples landed in
+rule groups and 132 in parsing. Metrics and naming accounted for 131 samples,
+alignment for 121, variable checks for 117 and spacing for 111. The 103 samples
+in fragment checks overlap the rule counts.
+
+Four groups now visit a shared list of possible block boundaries. Each still
+decides whether a keyword is a label, a selector, a modifier or a delimiter.
+Variable checks use a token position to look up the closing scope. Layout
+borrows token lines and indexes matching delimiters in both directions.
+Metrics score cyclomatic and perceived complexity together, with separate
+exemptions and pattern guards. Naming and metrics share rescue clause bounds.
+
+Five serial rounds on the libraries rotated which build ran first. Median
+retired instructions fell from 9.93 billion to 9.91 billion after the
+complexity and nesting changes, 9.80 billion after the block index, 9.71 billion
+after the layout changes and 9.62 billion after sharing rescue and memoization
+work and skipping impossible range checks. These counters stop at `9470306`.
+The final build also avoids copying method names and checking every token
+for selector syntax during complexity scoring. The smaller differences
+between adjacent stages are within the observed variation.
+
+### Sibling conditionals
+
+The old nesting check compared each construct with every other construct.
+The new check sorts outer spans first and drops expired spans as it goes.
+Live spans can cross, so the check still tests containment. Deeply overlapping
+spans can still require quadratic work.
+
+The [counter driver](../../benchmarks/README.md#where-a-rule-spends-cpu-time)
+generated disjoint conditionals followed by one offense four levels deep.
+RuboCop and both releases agreed on that offense at each size. The counters
+use five serial runs with caching disabled. Wall times use 12 alternating
+pairs with empty result caches. These runs selected only `Metrics/BlockNesting`.
+
+| Siblings | Before / after million instructions | Before / after ms | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 2,000 | 123 / 58 | 31.64 / 20.09 | 12 of 12 |
+| 6,000 | 699 / 119 | 110.66 / 29.94 | 12 of 12 |
+
+Tripling the number of siblings multiplied the instruction count by 5.69
+before the change and 2.04 after it. At 6,000 siblings median peak footprint
+rose from 19.28 to 20.09 MiB. These ratios include process startup and parsing.
+
+### Default rules with empty result caches
+
+Both builds produced identical JSON, including edits, on 9,183 files.
+RuboCop agreed on all 4,318 library findings and 6,086 Mastodon findings,
+including messages, exact ranges, severity and correctability. The GitLab
+check compared all 42,099 findings to baseline Fuz only. The known
+correctability difference above still excludes that project from timing.
+
+We alternated which release ran first in each pair. The table gives medians
+for complete commands with default parallelism. Each invocation had an empty
+result cache and a warm filesystem. We measured CPU counters and process-group
+footprint separately, with eight counter pairs on libraries, six on Mastodon
+and four memory pairs on each.
+
+| Project | Before / after ms | Faster pairs | Before / after billion instructions | Before / after peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Libraries | 1,116.76 / 1,012.48 | 8 of 12 | 10.04 / 9.65 | 36.01 / 36.51 |
+| Mastodon | 721.34 / 664.81 | 5 of 10 | 6.99 / 6.71 | 39.11 / 40.55 |
+
+The two samples both used about **4% fewer instructions**. Median user plus
+system time fell from 2.755 to 2.585 seconds on libraries and from 1.885 to
+1.835 seconds on Mastodon. The elapsed-time gains are less certain, especially
+on Mastodon where each release won half the pairs.
+
+In a separate six-round library comparison, each permutation of the two Fuz
+builds and RuboCop ran once. Medians were 1,554.42 ms before, 950.84 ms after
+and 31,286.19 ms for RuboCop. That gives **32.9×** locally. The one-minute
+load average ranged from 49 to 124 at the start of those rounds on an
+eight-core host. The large difference between the two baseline medians
+shows why this ratio is a weak predictor for CI. At the measured RuboCop
+median, 50× would require 626 ms and 100× would require 313 ms.
+
 ## Earlier optimization work
 
 The [earlier benchmarks](../performance.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. The following review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a5978b8` and the alpha build was at `561cb94`.
