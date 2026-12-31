@@ -14,38 +14,48 @@ directory. Older directories may contain packages with different terms.
    `gem install fuz` resolve the gem without a prerelease flag. Label the
    alpha in the docs. Include the MIT license and [third-party notices](../licenses/README.md)
    in both distributions.
-2. [Package each platform](#package-an-alpha) into the same
-   version directory. A version bump requires a native build for each
-   platform. For packaging changes alone, `--from-gem` can reuse an
-   earlier alpha gem with the same engine version and a trusted checksum.
-3. From the repository root, assemble the four checksums once both
-   platforms are present. Stop if any checksum is missing or fails.
+2. Commit the changes, then [build the release bundle](#build-the-release-bundle)
+   from that commit. Do not collect files from separate runs or replace one
+   platform later. The bundle must come from one commit and one workflow run.
+
+## Build the release bundle
+
+In **Actions → CI → Run workflow**, choose the release branch and select
+**Run both full suites and save packages and checksums for review**. After
+both platforms pass, the **Release bundle** job rejects the packages unless:
+
+- there is one macOS and one Linux build, each with a gem, an archive and
+  their `.sha256` files, and nothing is missing, extra or duplicated
+- both build records name the job's commit, workflow run and Fuz version
+- recomputed checksums match the sidecars and build records
+- the gem and archive hold the same executable for the named platform, and
+  every other file matches the commit
+
+Download `fuz-release-<commit>` within seven days and unpack it into
+`dist/fuz-0.5.5`. It holds the four packages, their sidecars and
+`SHA256SUMS`. The `fuz-linux-x86_64-<commit>` and `fuz-macos-arm64-<commit>`
+artifacts are inputs to this job, not a release. If a check fails, fix the
+cause and start a new run instead of assembling the files by hand.
+
+Check the download from the repository root:
 
 ```sh
-(
-  set -eu
-  release=fuz-0.5.5
-  cd "dist/$release"
-  sums=$(cat "$release-arm64-darwin.gem.sha256" \
-             "$release-arm64-darwin.tar.gz.sha256" \
-             "$release-x86_64-linux-gnu.gem.sha256" \
-             "$release-x86_64-linux-gnu.tar.gz.sha256")
-  printf '%s\n' "$sums" | shasum -a 256 -c -
-  printf '%s\n' "$sums" > SHA256SUMS
-)
+(cd dist/fuz-0.5.5 && shasum -a 256 -c SHA256SUMS)
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` also works. Keep the tested files
-unchanged. Signing an executable changes its bytes and requires new
-packages and checksums for that platform.
+unchanged. Signing an executable changes its bytes and invalidates the
+bundle. Any signing has to happen before CI packages that platform.
 
 Use the exact `.gem` filename for `gem install --local`. With both platforms
 in one directory, RubyGems 3.6.8 can select the first file for a version
 before checking the platform. A registry indexes the platforms separately.
 
-## Package an alpha
+## Package locally
 
-Run the packager once on each target with the tested release binary.
+Use local packages to test packaging changes. They have no build record,
+so they cannot join a release bundle. Run the packager with the tested
+release binary.
 It reads `./fuz` or `FUZ_BIN` and stages the exact files listed in
 [fuz.gemspec](../fuz.gemspec). Use the packaging script so the binary is
 placed at `libexec/fuz` and the gem platform comes from the executable.
@@ -72,7 +82,8 @@ When the engine version changes, build a fresh executable on each target.
 The optional `--from-gem PREVIOUS.gem` flag accepts a trusted, checksummed
 alpha gem only when its engine already has the requested version.
 Run `ruby tests/gem_launcher.rb` to exercise upgrades and version selection
-with tiny offline fixtures.
+with tiny offline fixtures. Run `ruby tests/release_bundle.rb` to check that
+incomplete, stale and mismatched bundles are rejected. It needs no build.
 
 ## Publication is a separate decision
 
@@ -81,7 +92,7 @@ Wait for the maintainer's approval before doing any of the following.
 - Confirm the intended account can publish `fuz` on RubyGems.org. The first
   [successful upload](https://guides.rubygems.org/publishing/) claims the
   name. The configured push host restricts the destination only.
-- Publish the two platform gems from the selected version directory,
+- Publish the two platform gems from the verified release bundle,
   `fuz-0.5.5-arm64-darwin.gem` and
   `fuz-0.5.5-x86_64-linux-gnu.gem`. Check that both platforms are
   listed before announcing the release.
