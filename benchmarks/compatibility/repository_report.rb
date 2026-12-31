@@ -36,9 +36,11 @@ class RepositoryReport
     rows = ["| Project | Rules | Files | Matched | Missing | Extra | Fuz ms | RuboCop ms | Speedup | Fuz MiB | RuboCop MiB |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     control = @data.fetch("control")
+    # Earlier large runs sampled just the libraries on macOS.
+    repository_memory_runs = large ? @data.fetch("repository_memory_runs") : @memory_runs
     if large && (control.fetch("files") != RepositorySources::SAMPLE_SIZE ||
                  control.fetch("source_sha256") != RepositorySources::SAMPLE_SHA256 ||
-                 @data.fetch("repository_memory_runs") != 0)
+                 ![0, @memory_runs].include?(repository_memory_runs))
       raise "Unexpected large benchmark inputs"
     end
     rows << row(large ? "libraries" : "control", "default", control.fetch("files"), control.fetch("default"))
@@ -49,7 +51,8 @@ class RepositoryReport
       raise "Wrong policies for #{name}" unless project.fetch("policies").keys.sort == policies
 
       policies.each do |policy|
-        rows << row(name, policy, pin.fetch("files"), project.fetch("policies").fetch(policy), memory: !large)
+        result = project.fetch("policies").fetch(policy)
+        rows << row(name, policy, pin.fetch("files"), result, memory_runs: repository_memory_runs)
       end
     end
     rows.join("\n")
@@ -57,7 +60,7 @@ class RepositoryReport
 
   private
 
-  def row(name, policy, files, report, memory: true)
+  def row(name, policy, files, report, memory_runs: @memory_runs)
     args = (policy == "lint" ? ["--lint"] : []) + %w[--format json .]
     expected = { "fuz" => ["fuz", *args], "rubocop" => ["rubocop", "--no-server", *args] }
     raise "Unexpected commands" unless report.fetch("commands") == expected
@@ -88,7 +91,7 @@ class RepositoryReport
       return "#{prefix} — | — | — | — | — |"
     end
     fuz, rubocop = TOOLS.map { |tool| timing(report.fetch("timing").fetch(tool)) }
-    footprints = TOOLS.map { |tool| footprint(report, tool, memory ? @memory_runs : 0) }
+    footprints = TOOLS.map { |tool| footprint(report, tool, memory_runs) }
     format("%s %.2f | %.2f | %.1f× | %s | %s |", prefix, fuz, rubocop, rubocop / fuz, *footprints)
   end
 

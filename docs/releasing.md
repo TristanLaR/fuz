@@ -1,7 +1,8 @@
 # Preparing a Fuz alpha
 
-Packaging is local. It creates no Git tag, GitHub release or RubyGems
-registration. Keep one directory per version under the ignored `dist/`
+Release checks build packages on GitHub Actions. You can also build locally.
+Neither process creates a Git tag, GitHub release or RubyGems registration.
+Keep one directory per version under the ignored `dist/`
 directory. Older directories may contain packages with different terms.
 
 ## Stage the files
@@ -20,8 +21,8 @@ directory. Older directories may contain packages with different terms.
 
 ## Build the release bundle
 
-In **Actions → CI → Run workflow**, choose the release branch and select
-**Run both full suites and save packages and checksums for review**. After
+In **Actions → Release checks → Run workflow**, choose the release branch
+and start the run. Confirm the run uses the intended commit. After
 both platforms pass, the **Release bundle** job rejects the packages unless:
 
 - there is one macOS and one Linux build, each with a gem, an archive and

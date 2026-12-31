@@ -4,6 +4,7 @@
 # release on training data, then compare the optimized build with the
 # release on a separate project. Both comparisons require identical JSON.
 require "digest"
+require "fileutils"
 require "json"
 require "open3"
 require "rbconfig"
@@ -12,6 +13,41 @@ require_relative "full_diagnostics"
 
 module FuzPGO
   module_function
+
+  def profile_tool
+    return ENV.fetch("LLVM_PROFDATA") if ENV.key?("LLVM_PROFDATA")
+    return "llvm-profdata" unless RUBY_PLATFORM.include?("darwin")
+
+    path, err, status = Open3.capture3("xcrun", "--find", "llvm-profdata")
+    raise "Cannot locate llvm-profdata: #{err}" unless status.success? && !path.strip.empty?
+
+    path.strip
+  end
+
+  # Train without using any files from the project being measured. Keep
+  # relative paths so the profile exercises file discovery and configuration.
+  def with_stdlib_training(root = RbConfig::CONFIG.fetch("rubylibdir"))
+    Dir.mktmpdir("fuz-training-") do |dir|
+      %w[net uri json].each do |library|
+        paths = Dir.glob("#{library}/**/*.rb", base: root)
+        raise "Missing #{library} Ruby sources in #{root}" if paths.empty?
+
+        paths.each do |path|
+          target = File.join(dir, path)
+          FileUtils.mkdir_p(File.dirname(target))
+          FileUtils.cp(File.join(root, path), target)
+        end
+      end
+      File.write(File.join(dir, ".rubocop.yml"), <<~YAML)
+        AllCops:
+          TargetRubyVersion: 3.4
+          NewCops: disable
+          SuggestExtensions: false
+          UseProjectIndex: false
+      YAML
+      yield dir
+    end
+  end
 
   def inspect_project(binary, project, env = {})
     args = [binary, "rubocop", "--cache", "false", "--format", "json", "."]
@@ -38,7 +74,7 @@ module FuzPGO
     raise "Use distinct training and evaluation directories" if File.identical?(train, held_out)
     raise "Output already exists" if File.exist?(output) || File.symlink?(output)
 
-    tool = ENV.fetch("LLVM_PROFDATA", "llvm-profdata")
+    tool = profile_tool
     system(tool, "--version", out: $stderr, exception: true)
     # Build inside a new output directory. A failed experiment never
     # replaces a release executable or reuses an unrelated training profile.
@@ -73,6 +109,12 @@ module FuzPGO
 end
 
 if $PROGRAM_NAME == __FILE__
-  abort "Usage: ruby #{$PROGRAM_NAME} TRAIN_DIR HELD_OUT_DIR NEW_OUTPUT_DIR" unless ARGV.size == 3
-  FuzPGO.run(File.realpath(ARGV[0]), File.realpath(ARGV[1]), File.expand_path(ARGV[2]))
+  abort "Usage: ruby #{$PROGRAM_NAME} TRAIN_DIR|--stdlib HELD_OUT_DIR NEW_OUTPUT_DIR" unless ARGV.size == 3
+  held_out = File.realpath(ARGV[1])
+  output = File.expand_path(ARGV[2])
+  if ARGV[0] == "--stdlib"
+    FuzPGO.with_stdlib_training { |dir| FuzPGO.run(dir, held_out, output) }
+  else
+    FuzPGO.run(File.realpath(ARGV[0]), held_out, output)
+  end
 end

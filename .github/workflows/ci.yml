@@ -1,21 +1,7 @@
-name: CI
+name: Release checks
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      mac:
-        description: Mac tests to run (saving packages always runs the full suite)
-        type: choice
-        required: true
-        options: [targeted, full]
-        default: targeted
-      packages:
-        description: Run both full suites and save packages and checksums for review
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -25,99 +11,20 @@ defaults:
     shell: bash
 
 jobs:
-  # Choose the platforms on Linux so most changes never start a Mac.
-  plan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          # A PR needs just the merge and its parents. A push may span many commits.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
-          persist-credentials: false
-
-      - name: Choose platforms
-        id: plan
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          MAC: ${{ inputs.mac }}
-          PACKAGES: ${{ inputs.packages }}
-        run: |
-          linux=false
-          mac=
-          if [[ "$EVENT" == "workflow_dispatch" ]]; then
-            mac=targeted
-            if [[ "$MAC" == "full" ]]; then mac=full; fi
-            if [[ "$PACKAGES" == "true" ]]; then
-              linux=true
-              mac=full
-            fi
-          else
-            # A pull request is checked out as a merge into its base.
-            base=$BEFORE
-            if [[ "$EVENT" == "pull_request" ]]; then base=HEAD^1; fi
-            # Check both paths of renames. NUL delimiters preserve unusual names.
-            if ! git diff --name-only -z --no-renames "$base" HEAD -- > "$RUNNER_TEMP/paths"; then
-              echo "Cannot determine changes, running both suites"
-              linux=true
-              mac=full
-            else
-              while IFS= read -r -d '' path; do
-                case "$path" in
-                  # Listing copy is data only. Validate it without building native binaries.
-                  script/gem-listing.yml)
-                    ruby -e 'Gem::Specification.load("fuz.gemspec").validate(false)'
-                    continue ;;
-                  docs/*|README.md|AGENTS.md|CONTRIBUTING.md|SECURITY.md|CHANGELOG.md|benchmarks/README.md) continue ;;
-                  .github/workflows/ci.yml|package.blood|fuz.gemspec|exe/*|lib/*|script/*|\
-                  src/main.blood|src/cache/*|src/cli/*|src/discovery/*|src/server/*|src/vcs/*|\
-                  src/output/routes.blood|src/project/runtime.blood|src/project/todo*|\
-                  tests/alpha_install.rb|tests/cache.rb|tests/changed.rb|tests/concurrent_save.rb|\
-                  tests/editor.rb|tests/file_writes.rb|tests/literal_preservation.rb|\
-                  tests/mcp_changed.rb|tests/parallel.rb|tests/parser_stress.rb|\
-                  tests/safe_fixes.rb|tests/standalone.rb) mac=targeted ;;
-                esac
-                linux=true
-              done < "$RUNNER_TEMP/paths"
-              # An engine version bump only needs the targeted Mac checks.
-              if ! git diff --quiet -G'^[[:space:]]*toolchain:' "$base" HEAD -- package.blood; then
-                mac=full
-              fi
-            fi
-          fi
-
-          # Blood needs Clang 16+ and, for release builds on Linux, the matching
-          # LLD. The Ubuntu image has both, with a new enough glibc to run Fuz.
-          rows=()
-          if [[ "$linux" == "true" ]]; then
-            rows+=('{"platform":"linux-x86_64","runner":"ubuntu-24.04","suite":"full","clang":"/usr/lib/llvm-18/bin/clang"}')
-          fi
-          if [[ -n "$mac" ]]; then
-            rows+=('{"platform":"macos-arm64","runner":"macos-15","suite":"'"$mac"'","clang":"/usr/bin/clang"}')
-          fi
-          echo "Linux: $linux, Mac: ${mac:-skip}"
-          matrix=$(IFS=,; echo "[${rows[*]}]")
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-
   test:
     name: ${{ matrix.platform }}
-    needs: plan
-    if: needs.plan.outputs.matrix != '[]'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    # Cancel only the same suite. A later docs or rule push must not cancel
-    # Mac tests it does not repeat. Manual runs are never superseded.
-    concurrency:
-      group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}-${{ matrix.platform }}-${{ matrix.suite }}
-      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            clang: /usr/lib/llvm-18/bin/clang
+          - platform: macos-arm64
+            runner: macos-15
+            clang: /usr/bin/clang
     env:
       BLOOD_CC: ${{ matrix.clang }}
     steps:
@@ -159,28 +66,8 @@ jobs:
           "$(dirname "$BLOOD_CC")/ld.lld" --version
           dirname "$BLOOD_CC" >> "$GITHUB_PATH"
 
-      # The build repeats the type check on macOS. Lint does not vary by platform.
-      - name: Check and lint
-        if: runner.os == 'Linux'
-        run: |
-          blood check
-          blood lint --dead 2>&1 | tee "$RUNNER_TEMP/lint.log"
-          # Blood 0.0.28 can report advisories with a successful exit status.
-          grep -Fxq 'ok: 0 lint findings' "$RUNNER_TEMP/lint.log"
-          grep -Fxq 'total: 0 dead (0 lines), 0 only tests use it (0 lines)' "$RUNNER_TEMP/lint.log"
-          ruby benchmarks/compatibility/register.rb --check
-
-      - name: Blood tests
-        if: matrix.suite == 'full'
-        run: |
-          # Blood 0.0.28 batches the full Mac suite more efficiently with LLVM.
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            export BLOOD_DEV_BACKEND=llvm BLOOD_TEST_CC=clang
-          fi
-          blood test
-
-      - name: Release build
-        run: blood build --release -o fuz
+      - name: Check, test and build
+        run: script/check --full
 
       - name: Check numbered glibc symbols
         if: runner.os == 'Linux'
@@ -189,32 +76,6 @@ jobs:
           echo "Highest numbered symbol: $newest (limit GLIBC_2.36)"
           printf '%s\n' "$newest" GLIBC_2.36 | sort -VC
 
-      - name: Native file, cache and stack checks
-        run: |
-          ruby tests/cache.rb
-          ruby tests/parser_stress.rb
-          ruby tests/file_writes.rb
-          ruby tests/concurrent_save.rb
-
-      # Every suite runs these before packaging. They execute trusted samples
-      # with Ruby and compare the results before and after correction.
-      - name: Behavior preservation checks
-        run: |
-          ruby tests/safe_fixes.rb
-          ruby tests/literal_preservation.rb
-
-      # mcp_changed.rb loads cli.rb and the other command-line suites.
-      - name: Git, parallel workers and editor protocols
-        if: matrix.suite == 'targeted'
-        run: ruby tests/mcp_changed.rb -n '/changed_|parallel_|mcp_|language_server|lsp_|chmod|script_permission/'
-
-      - name: Full CLI and launcher tests
-        if: matrix.suite == 'full'
-        run: |
-          ruby tests/mcp_changed.rb
-          ruby tests/multibyte.rb
-          ruby tests/gem_launcher.rb
-
       # Packaging runs standalone.rb on the extracted archive and verifies the
       # signature on macOS.
       - name: Package and install offline
@@ -222,13 +83,8 @@ jobs:
           ruby script/package_alpha.rb "$RUNNER_TEMP/packages"
           ruby tests/alpha_install.rb "$RUNNER_TEMP"/packages/fuz-*.gem
 
-      - name: Release bundle checks
-        if: runner.os == 'Linux'
-        run: ruby tests/release_bundle.rb
-
       # Tie the tested files to this commit and run for the bundle job.
       - name: Record package source
-        if: github.event_name == 'workflow_dispatch' && inputs.packages
         run: ruby script/release_bundle.rb record "$RUNNER_TEMP/packages"
 
       - name: Benchmark tool tests
@@ -252,7 +108,7 @@ jobs:
           bundle install --retry 2
           bundle exec ruby benchmarks/compatibility/catalog.rb --check
           mkdir -p "$RUNNER_TEMP/compatibility"
-          for suite in mutation_matrix syntax_matrix edit_matrix operand_matrix; do
+          for suite in mutation_matrix match_safety syntax_matrix edit_matrix operand_matrix; do
             bundle exec ruby "benchmarks/compatibility/$suite.rb" > "$RUNNER_TEMP/compatibility/$suite.json"
           done
           bundle exec ruby benchmarks/compatibility/version_matrix.rb --extended > "$RUNNER_TEMP/compatibility/versions.json"
@@ -269,7 +125,6 @@ jobs:
           retention-days: 7
 
       - name: Save tested packages for review
-        if: github.event_name == 'workflow_dispatch' && inputs.packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuz-${{ matrix.platform }}-${{ github.sha }}
@@ -281,7 +136,6 @@ jobs:
   bundle:
     name: Release bundle
     needs: test
-    if: github.event_name == 'workflow_dispatch' && inputs.packages
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -317,31 +171,3 @@ jobs:
           path: ${{ runner.temp }}/bundle/*
           if-no-files-found: error
           retention-days: 7
-
-  required:
-    name: Required CI
-    needs: [plan, test, bundle]
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Verify all selected suites passed
-        env:
-          PLAN: ${{ needs.plan.result }}
-          MATRIX: ${{ needs.plan.outputs.matrix }}
-          TEST: ${{ needs.test.result }}
-          BUNDLE: ${{ needs.bundle.result }}
-          PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages }}
-        run: |
-          echo "Plan: $PLAN, tests: $TEST, bundle: $BUNDLE"
-          if [[ "$PACKAGES" == true ]]; then
-            [[ "$BUNDLE" == success ]] || exit 1
-          else
-            [[ "$BUNDLE" == skipped ]] || exit 1
-          fi
-          [[ "$PLAN" == success && -n "$MATRIX" ]] || exit 1
-          if [[ "$MATRIX" == '[]' ]]; then
-            [[ "$TEST" == skipped ]]
-          else
-            [[ "$TEST" == success ]]
-          fi
