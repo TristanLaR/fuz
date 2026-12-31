@@ -69,6 +69,13 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, source, source, output: output)
   end
 
+  def test_random_offset_precedence
+    cop = "Style/RandomWithOffset"
+    assert_untouched(cop, "p(10 * rand(1) + 2)\np(2 + rand(1) * 10)\np(rand(1..1) + 2 * 3)\n",
+                     output: "2\n2\n7\n")
+    assert_correction(cop, "p(10 * (rand(1) + 2))\n", "p(10 * (rand(2..2)))\n", output: "20\n")
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
