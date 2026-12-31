@@ -2,17 +2,16 @@
 
 **A lightning-fast Ruby linter and formatter.**
 
-Fuz linted **1,000 Ruby files in under a second** on both macOS and Linux,
-with an empty cache. One native binary handles linting, autofixes and
-formatting, from a quick check before a commit to a full Rails app in CI.
+- ⚡ **1,000 Ruby files in under a second** on macOS and Linux, even with an empty cache.
+- 💎 **One native binary** for linting, formatting and autofixes. Install it with `gem install fuz`.
+- 📏 **1,037 built-in rules**, including native ports of Rails, RSpec and Performance checks.
+- 🛠️ **Preview fixes** with `--diff` or apply safe fixes with `--fix`.
+- 🎯 **Check just your changes** with `--changed`, including untracked files.
+- 📦 **Built-in caching** skips analysis when your code and settings stay the same.
+- 🤝 **RuboCop compatibility** lets you keep your rule names, configuration and inline directives.
 
-```sh
-gem install fuz
-fuz check .
-```
-
-> [!IMPORTANT]
-> Fuz is in alpha. Commit your changes or keep a backup before applying fixes or formatting files.
+Fuz aims to make a full project check quick enough to run before every push.
+The same command works in CI, even on a fresh runner without your app’s gems.
 
 ## Benchmarks
 
@@ -49,14 +48,15 @@ and [Linux on x86-64](benchmarks/results/2026-12-30-large-projects-linux.json).
 
 </details>
 
-## Why it’s fast
+## Getting started
 
-- **Native execution.** The linter runs without a Ruby VM or a background server.
-- **Parallel checks.** A single process checks multiple files concurrently.
-- **Shared indexes.** Rules reuse the parser’s index of calls, definitions and source locations.
-- **Incremental checks.** Fuz reuses cached results when file contents and settings are unchanged.
+```sh
+gem install fuz
+fuz check .
+```
 
-## Usage
+> [!IMPORTANT]
+> Fuz is in alpha. Commit your changes or keep a backup before applying fixes or formatting files.
 
 The gem supports Apple Silicon on macOS 15+ and x86-64 Linux with glibc 2.36+.
 
@@ -64,6 +64,8 @@ The gem supports Apple Silicon on macOS 15+ and x86-64 Linux with glibc 2.36+.
 > For the fastest startup, use the latest RubyGems with plugins enabled
 > (tested with 4.1.4). With one Fuz version installed, the plugin can run
 > the binary directly. Other setups use a Ruby launcher.
+
+## Usage
 
 ```sh
 fuz check .                # Lint the project
@@ -78,6 +80,23 @@ fuz check --format json .  # Get machine-readable results
 By default, `fuz check` exits with `0` for a clean run, `1` for findings and `2`
 for an error or incomplete check.
 
+## Why it’s fast
+
+Fuz compiles to native code and checks files in parallel in one process.
+The linter doesn’t need to boot Ruby, load your application or keep a server running.
+
+**Rules share the parser’s work.** Fuz indexes method calls, definitions
+and source locations as it parses Ruby. A rule that checks method calls can
+go straight to that index instead of walking the entire syntax tree again.
+
+**Your configuration determines the work.** Fuz selects the common set of
+rules once per configuration, then applies file-specific exclusions. It skips
+inactive rule groups and builds some indexes only when a check needs them.
+
+**Repeat runs skip unchanged files.** The cache stores findings, so Fuz can
+report them again without parsing the file. The benchmarks above start with
+that cache empty.
+
 ## Coming from RuboCop
 
 Keep your `.rubocop.yml`, inline directives and rule names. For a CI job
@@ -88,10 +107,12 @@ that collects JSON, the change can be one word.
 +fuz --only Lint,Layout --format json lib
 ```
 
-Fuz targets RuboCop 1.93.0 with 613 core rules and 424 rules from nine
-bundled extensions. It can't run custom Ruby rules or executable
-configuration. Some fixes are more conservative, so compare the results
-on your project before switching CI.
+Fuz targets RuboCop 1.93.0 with **613 core rules** and **424 rules** from
+nine extensions covering Rails, RSpec, RSpec Rails, Performance, Minitest,
+Capybara, Factory Bot, Rake and Thread Safety.
+
+Fuz can’t execute arbitrary Ruby plugins or configuration code. Some fixes
+are more conservative, so compare results on your project before switching CI.
 
 ## Contributing
 
@@ -105,6 +126,15 @@ For pull requests, add a regression test and run `blood check`, `blood test`
 and `blood lint`. The parser lives in `src/mainspring/` and the rules in
 `src/rules/`.
 
+## Acknowledgements
+
+- [Charlie Marsh](https://github.com/charliermarsh) and the team at [Astral](https://astral.sh/)
+  for [Ruff](https://github.com/astral-sh/ruff), the inspiration for Fuz’s focus on speed and a single CLI.
+- The [RuboCop](https://github.com/rubocop/rubocop) community and
+  [extension maintainers](RUBOCOP-PLUGIN-LICENSES.txt) for the rules, configuration
+  conventions and test cases that guide Fuz’s compatibility work.
+- The Blood project for the compiler and runtime behind Fuz’s native binary.
+
 ## License
 
-MIT
+[MIT](LICENSE)
