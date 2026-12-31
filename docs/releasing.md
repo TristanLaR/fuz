@@ -142,3 +142,31 @@ Set pkg to the absolute package stem without extension or
 a path relative to the checkout.
 Set previous to the older gem path including its extension. The second
 argument enables the upgrade and uninstall checks.
+
+## Optional macOS notarization rehearsal
+
+On a trusted maintainer Mac only, use a tested executable, a Developer ID
+Application certificate and an existing notarytool keychain profile.
+Never pass passwords or keys, or configure these in PR jobs. This command
+signs a temporary copy and **uploads it to Apple** inside a disposable ZIP.
+
+```sh
+ruby script/package_alpha.rb --notarize "$identity" "$profile" dist/signed-candidate
+```
+
+Save the submission ID. Only Accepted proceeds to packaging, byte comparison,
+smoke testing and final checksums. On failure inspect
+`xcrun notarytool log "$id" --keychain-profile "$profile"`, fix the cause
+and repeat in a fresh output directory. Never modify a finished bundle.
+This local candidate cannot enter the current single-run release bundle.
+A trusted release signing stage before packaging is still required to ship it.
+
+Before claiming support, download the exact candidate archive via Safari
+on a clean Apple Silicon Mac running macOS 15 with Gatekeeper enabled
+and network access for ticket lookup. Verify the checksum, extract with
+Archive Utility and confirm quarantine with `xattr -p com.apple.quarantine "$pkg/fuz"`.
+Check `spctl --status` reports assessments enabled, run
+`spctl --assess --type execute -vv "$pkg/fuz"` and launch
+`"$pkg/fuz" --version` normally. Record OS, digest, assessment and output.
+Stop if blocked or quarantine is missing. Check the signing identity,
+submission and downloaded bytes, then retry on a fresh Mac without bypasses.
