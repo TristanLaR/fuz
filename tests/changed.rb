@@ -130,3 +130,47 @@ class FuzCliTest
     assert_includes invoke(2, "--changed", "-L").join, "conversion"
   end
 end
+
+class FuzCliTest
+  def assert_diff_applies(sources, only = "Layout/TrailingWhitespace")
+    fixture_git("init", "-q")
+    sources.each do |name, source|
+      FileUtils.mkdir_p(File.dirname(File.join(@dir, name)))
+      write(name, source)
+      File.chmod(0o644, File.join(@dir, name))
+    end
+    paths = sources.keys
+    fixture_git("add", "--", *paths)
+    snapshot = lambda do
+      paths.to_h do |name|
+        path = File.join(@dir, name)
+        [name, [File.binread(path), File.stat(path).mode & 0o777]]
+      end
+    end
+    before = snapshot.call
+    args = ["check", "--only", only]
+    patch = invoke(1, *args, "--diff", *paths).first.b
+    assert_equal before, snapshot.call
+    write("fix.patch", patch)
+    fixture_git("apply", "--check", "fix.patch")
+    fixture_git("apply", "fix.patch")
+    applied = snapshot.call
+    fixture_git("checkout", "--", *paths)
+    assert_equal before, snapshot.call
+    invoke(0, *args, "--fix", *paths)
+    assert_equal snapshot.call, applied
+    patch
+  end
+
+  def test_diff_git_paths_and_modes
+    sources = {
+      "a.rb" => "puts 1  \n",
+      "lib/a.rb" => "puts 2  \n",
+      "lib/has space.rb" => "puts 3  \n",
+      "bin/mode only.rb" => "#!/usr/bin/env ruby\nputs 4\n",
+      "bin/mixed\t\"file.rb" => "#!/usr/bin/env ruby\nputs 5  \n"
+    }
+    patch = assert_diff_applies(sources, "Layout/TrailingWhitespace,Lint/ScriptPermission")
+    assert_equal 2, patch.scan(/^old mode /).size
+  end
+end
