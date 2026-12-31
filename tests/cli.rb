@@ -79,6 +79,26 @@ class FuzCliTest < Minitest::Test
     assert_equal "digest&.hexdigest&.byteslice(0,32)\n", File.read(File.join(@dir, "chain.rb"))
   end
 
+  def test_safe_navigation_distinguishes_only_from_disabled_by_default
+    write("calls.rb", <<~RUBY)
+      items && items.map { |x| x }.each { |y| y.show }
+      print(item ? item.name : nil)
+      value = item ? item.name : nil
+    RUBY
+    # RuboCop 1.93.0 still consults the configured chain cop under --only.
+    { false => [1, 2, 3], true => [3] }.each do |disabled, expected|
+      write(".rubocop.yml", <<~YAML)
+        AllCops:
+          DisabledByDefault: #{disabled}
+        Style/SafeNavigation:
+          Enabled: true
+      YAML
+      out, = invoke(1, "rubocop", "--only", "Style/SafeNavigation", "--format", "json", "calls.rb")
+      offenses = JSON.parse(out).fetch("files").first.fetch("offenses")
+      assert_equal expected, offenses.map { |d| d.fetch("location").fetch("start_line") }
+    end
+  end
+
   def test_human_output
     out, err = invoke(1, "check", "--only", COP, "edit.rb")
     assert_empty err
