@@ -108,6 +108,10 @@ class FuzLiteralPreservationTest < Minitest::Test
                       "p <<-TEXT\n    a\n\#{'  '}\n    \#{'  '}\n    TEXT\n")
   end
 
+  def test_multibyte_blanks_in_an_indented_heredoc
+    assert_stable("p <<TEXT\n  a\n　   \n  b\nTEXT\n", "check", "--fix", "--only", TRAILING)
+  end
+
   def test_ordinary_heredoc_opened_inside_a_string
     assert_correction("p \"\#{<<TEXT}  \na  \n  \nTEXT\nb  \n\"\n",
                       "p \"\#{<<TEXT}  \na\#{'  '}\n\#{'  '}\nTEXT\nb  \n\"\n")
@@ -220,6 +224,25 @@ class FuzLiteralPreservationTest < Minitest::Test
       assert_equal FIXED, format_buffer(command, SOURCE)
       assert_equal FIXED, format_buffer(command, FIXED)
     end
+  end
+
+  def test_rubocop_server_keeps_quick_fixes_out_of_literal_text
+    doc = { uri: "file://#{@path}", version: 1, languageId: "ruby", text: "p 'a  \n'  \n" }
+    replies = language_server("--lsp", ["textDocument/didOpen", { textDocument: doc }])
+    findings = replies.find { |reply| reply["method"] == "textDocument/publishDiagnostics" }.dig("params", "diagnostics")
+    assert_equal 2, findings.size
+    assert_empty findings.first.dig("data", "code_actions")
+    assert findings.last.dig("data", "correctable")
+    query = { textDocument: { uri: doc[:uri] }, range: findings.first.fetch("range"), context: { diagnostics: findings } }
+    replies = language_server("--lsp", ["textDocument/didOpen", { textDocument: doc }], ["textDocument/codeAction", query, 2])
+    assert_equal findings.last.dig("data", "code_actions"), replies.find { |reply| reply["id"] == 2 }.fetch("result")
+  end
+
+  def test_rubocop_server_can_trim_word_separators_but_cannot_insert_comments
+    doc = { uri: "file://#{@path}", version: 1, languageId: "ruby", text: "p %w[a  \nb]\n" }
+    replies = language_server("--lsp", ["textDocument/didOpen", { textDocument: doc }])
+    findings = replies.find { |reply| reply["method"] == "textDocument/publishDiagnostics" }.dig("params", "diagnostics")
+    assert_equal ["Autocorrect #{TRAILING}"], findings.first.dig("data", "code_actions").map { |action| action.fetch("title") }
   end
 
   def test_language_server_offers_no_quick_fix_for_literal_blanks

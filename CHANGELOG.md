@@ -24,8 +24,8 @@
   checks now use Mainspring directly.
 - Check safe fixes through both CLI entry points, including repeat runs.
 - Preserve significant whitespace when formatting or applying safe fixes to
-  multiline strings, percent literals, regexps and heredocs. Edits that
-  would change a literal now require `-A`.
+  multiline strings, percent literals, regexps and heredocs. The RuboCop
+  language server also filters unsafe quick fixes in safe mode.
 - Add contributor guides and checks for stale generated rules and mismatched
   package documentation.
 

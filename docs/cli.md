@@ -113,11 +113,13 @@ a local variable instead of calling the method. In Ruby 3.4 it also
 preserves `self.it` when removing the receiver would make a block with
 explicit parameters invalid.
 
-Whitespace inside a literal is part of its value. `format` and `--fix`
-leave it alone in multiline strings, percent literals and regexps. In a
-heredoc they remove only the indentation `<<~` strips and wrap any other
-trailing spaces as `#{'  '}`. The remaining findings are reported, and `-A`
-applies RuboCop's edit where it has one.
+`format` and `--fix` preserve significant whitespace in multiline strings,
+percent literals, regexps and heredocs. They can remove indentation that
+Ruby strips from a `<<~` heredoc or preserve trailing spaces with an
+interpolation such as `#{'  '}` where the heredoc allows it. Fuz reports
+remaining findings. Aggressive correction (`-A`) can change literal values.
+In safe mode, the RuboCop language server also withholds unsafe quick fixes
+and avoids inserting disable comments into these literal blanks.
 
 Fuz reparses after each batch of edits. An incomplete scan, invalid
 rewritten source, or a correction cycle prevents a successful write.
