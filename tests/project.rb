@@ -370,4 +370,51 @@ class FuzCliTest
     invoke(2, "check", "--auto-gen-config", "edit.rb")
     assert_equal preview, File.read(todo_path)
   end
+
+  # A file size limit lets the small correction and reports through, then
+  # stops the larger JSON report after the sources have been committed.
+  def test_late_report_failure_identifies_committed_corrections
+    project_config
+    source = SAMPLE * 20
+    fix = ["check", "--fix", "--no-cache", "--only", "#{COP},Layout/TrailingWhitespace"]
+    reports = %w[-f files -o first.txt -f json -o large.json -f files -o last.txt]
+    [%w[-f json -o large.json], reports].each do |outputs|
+      write("edit.rb", "x = 1  \n#{source}")
+      write("clean.rb", "y = 1\n")
+      %w[first.txt large.json last.txt].each { |name| write(name, "previous report\n") }
+      _out, err, status = with_file_size_limit(1024, *fix, *outputs, "edit.rb", "clean.rb")
+      assert_equal 2, status.exitstatus, err
+      assert_match(/corrections were committed before report output failed:\n  edit\.rb\n\z/, err)
+      assert_equal "x = 1\n#{source}", File.read(File.join(@dir, "edit.rb"))
+      assert_equal "previous report\n", File.read(File.join(@dir, "large.json"))
+      next unless outputs.equal?(reports)
+
+      %w[first.txt last.txt].each { |name| assert_includes File.read(File.join(@dir, name)), "edit.rb" }
+    end
+
+    # Without a committed correction, the same failure must not claim one.
+    _out, err, status = with_file_size_limit(1024, *fix, *reports, "edit.rb", "clean.rb")
+    assert_equal 2, status.exitstatus, err
+    refute_includes err, "corrections were committed"
+  end
+
+  def test_console_report_failure_identifies_committed_corrections
+    project_config
+    write("edit.rb", "x = 1  \n#{SAMPLE}")
+    write("read-only", "")
+    # A descriptor opened for reading rejects writes on every platform.
+    _out, err, status = Open3.capture3({ "PATH" => "" }, "/bin/sh", "-c", 'exec "$0" "$@" 1<read-only', @exe,
+                                       "check", "--fix", "--no-cache", "--only", "#{COP},Layout/TrailingWhitespace",
+                                       "edit.rb", chdir: @dir, unsetenv_others: true)
+    assert_equal 2, status.exitstatus, err
+    assert_includes err, "corrections were committed before report output failed:\n  edit.rb\n"
+    assert_equal "x = 1\n#{SAMPLE}", File.read(File.join(@dir, "edit.rb"))
+  end
+
+  def with_file_size_limit(bytes, *args)
+    previous = trap("XFSZ", "IGNORE")
+    Open3.capture3({ "PATH" => "" }, @exe, *args, chdir: @dir, unsetenv_others: true, rlimit_fsize: bytes)
+  ensure
+    trap("XFSZ", previous || "DEFAULT")
+  end
 end

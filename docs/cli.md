@@ -114,6 +114,15 @@ explicit parameters invalid.
 
 Fuz reparses after each batch of edits. An incomplete scan, invalid
 rewritten source, or a correction cycle prevents a successful write.
+
+Corrections and reports are separate transactions. Fuz commits all source
+corrections as one batch, restoring earlier files if a later one fails, and
+only then publishes reports. If a report cannot be written, Fuz exits 2,
+keeps the corrections and lists the corrected files on standard error.
+Each report file is replaced atomically and independently: a failed one
+keeps its previous contents, while other reports from the same run may
+already be updated. Review the listed files before running the command again.
+
 For a gradual rollout, `--auto-gen-config` and `--regenerate-todo` manage
 RuboCop TODO exclusions. These commands write project configuration.
 
