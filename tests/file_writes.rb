@@ -102,6 +102,61 @@ class FuzFileWritesTest < Minitest::Test
     assert_source SOURCE, "alias"
   end
 
+  def test_reports_protect_index_inputs_before_any_publication_or_fix
+    write(".rubocop.yml", <<~YAML)
+      AllCops:
+        UseProjectIndex: true
+        DisabledByDefault: true
+      Lint/ArgumentMismatch:
+        Enabled: true
+      Layout/TrailingWhitespace:
+        Enabled: true
+    YAML
+    api = "class API\n  def self.read(path); end\nend\n"
+    write("api.rb", api)
+    write("edit.rb")
+    File.link(path("api.rb"), path("alias"))
+    [%w[edit.rb], %w[--stdin edit.rb]].each do |target|
+      out = fuz("check", "-f", "json", "-o", "api.rb", *target, status: 2)
+      assert_includes out, "indexed source file"
+      assert_source api, "api.rb"
+      assert_source SOURCE, "edit.rb"
+    end
+    out = fuz("check", "--fix", "-f", "json", "-o", "first", "-f", "simple", "-o", "alias", "edit.rb", status: 2)
+    assert_includes out, "indexed source file"
+    refute File.exist?(path("first"))
+    assert_source api, "api.rb"
+    assert_source api, "alias"
+    assert_source SOURCE, "edit.rb"
+
+    write("report", "old report")
+    fuz("check", "--fix", "-f", "json", "-o", "report", "edit.rb")
+    assert_source FORMATTED, "edit.rb"
+    assert_includes File.read(path("report")), "edit.rb"
+  end
+
+  def test_reports_protect_consumed_project_settings
+    write("edit.rb")
+    FileUtils.mkdir_p(path("db"))
+    FileUtils.mkdir_p(path("config"))
+    {
+      ".ruby-version" => ["3.4.0\n", "Layout/TrailingWhitespace"],
+      "db/schema.rb" => ["create_table :users do |t|\n  t.string 'email'\nend\n", "Rails/UniqueValidationWithoutIndex"],
+      "config/database.yml" => ["development:\n  adapter: postgresql\n", "Rails/BulkChangeTable"],
+      "Gemfile.lock" => ["    railties (7.1.0)\n", "Rails/BulkChangeTable"]
+    }.each do |name, (source, rule)|
+      write(name, source)
+      File.link(path(name), path("alias"))
+      [name, "alias"].each do |dest|
+        out = fuz("check", "--only", rule, "-o", dest, "edit.rb", status: 2)
+        assert_includes out, "replace a project input"
+        assert_source source, name
+        assert_source source, "alias"
+      end
+      File.unlink(path("alias"))
+    end
+  end
+
   def test_reports_cannot_share_an_existing_file_through_aliases
     write("a.rb")
     write("report", "original")
