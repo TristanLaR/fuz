@@ -45,6 +45,47 @@ class FuzCliTest
     assert_empty invoke(1, "rubocop", *flags, "dirty.rb").last
   end
 
+  def test_missing_inputs_never_report_uncommitted_corrections
+    project_config("Layout/TrailingWhitespace:\n  Enabled: true\n")
+    sources = { "first.rb" => "x = 1  \n", "edit.rb" => SAMPLE, "last.rb" => "y = 2  \n" }
+    sources.each { |name, source| write(name, source) }
+    names = sources.keys
+    problem = "Error: No such file or directory: #{File.join(File.realpath(@dir), 'missing.rb')}\n"
+    withheld = "changes withheld because the check was incomplete"
+    [["-a"], ["-A"], ["-a", "--dry-run"], ["-a", "--diff"]].each do |mode|
+      (0..names.length).each do |position|
+        paths = names.dup.insert(position, "missing.rb")
+        inspected = names.take(position)
+        changed = inspected - ["edit.rb"]
+
+        out, err = invoke(2, "rubocop", *mode, "-f", "json", *paths)
+        assert_equal problem, err
+        report = JSON.parse(out)
+        assert_equal inspected, report.fetch("files").map { |file| file.fetch("path") }
+        report.fetch("files").each do |file|
+          offenses = file.fetch("offenses")
+          refute offenses.any? { |offense| offense.fetch("corrected") }
+          code = file.fetch("path") == "edit.rb" ? COP : "CorrectionError"
+          assert_equal [code], offenses.map { |offense| offense.fetch("cop_name") }
+        end
+        assert_equal({ "offense_count" => position, "target_file_count" => names.length + 1,
+                       "inspected_file_count" => position }, report.fetch("summary"))
+
+        %w[progress simple clang].each do |format|
+          out, err = invoke(2, "rubocop", *mode, "-f", format, *paths)
+          assert_equal problem, err
+          refute_match(/corrected/i, out)
+          assert_equal changed.length, out.scan(withheld).length
+          assert_match(/^#{position} files? inspected, /, out)
+        end
+
+        invoke(2, "rubocop", *mode, "-f", "json", "-o", "report.json", *paths)
+        refute_path_exists File.join(@dir, "report.json")
+        sources.each { |name, source| assert_equal source, File.binread(File.join(@dir, name)) }
+      end
+    end
+  end
+
   def test_inherited_renames_are_resolved_before_autocorrect
     write("edit.rb", "x = 1  \n")
     %w[TrailingWhitespace Style/TrailingWhitespace].each do |name|
