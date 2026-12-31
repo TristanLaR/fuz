@@ -17,6 +17,14 @@ module RepositorySources
       "source_sha256" => "dfaab1baa05f2c53c0fb76944d5e4853143bfc0125ab33f943b41c1bea3f581e"
     }.freeze
   }.freeze
+  CONFIG = <<~YAML
+    AllCops:
+      TargetRubyVersion: 3.4
+      NewCops: disable
+      SuggestExtensions: false
+      UseProjectIndex: false
+  YAML
+  WORKLOADS = PINS.slice("rack").merge(LARGE).freeze
   SAMPLE_SIZE = 1_000
   SAMPLE_SHA256 = "82f867b942b08b68e176c04224b028d21afc8136a0be728b19501817161129de"
   module_function
@@ -152,7 +160,13 @@ module RepositorySources
 end
 
 if $PROGRAM_NAME == __FILE__
-  pins = ARGV.delete("--large") ? RepositorySources::LARGE : RepositorySources::PINS
-  abort "Usage: ruby repository_sources.rb [--large] ARCHIVE_DIR" unless ARGV.size == 1
+  pins = if ARGV.delete("--workloads")
+           RepositorySources::WORKLOADS
+         elsif ARGV.delete("--large")
+           RepositorySources::LARGE
+         else
+           RepositorySources::PINS
+         end
+  abort "Usage: ruby repository_sources.rb [--large|--workloads] ARCHIVE_DIR" unless ARGV.size == 1
   RepositorySources.download(ARGV.first, pins)
 end

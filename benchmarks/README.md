@@ -6,6 +6,7 @@ and use Ruby 3.4 with Bundler. Run commands from the project root unless
 noted. The launchers install locked development gems in `benchmarks/vendor/`.
 Set `FUZ_BIN` to use a different native executable.
 
+- [Small, medium and large workloads across two releases](workloads.md)
 - [Public repositories and the 1,010-file control](#repository-benchmarks)
 - [Linting, parsing and memory](#project-timing-and-memory)
 - [Core rules, extensions and cache experiments](#full-rule-benchmarks)
