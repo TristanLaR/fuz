@@ -66,6 +66,23 @@ class FuzCliTest
     assert_mcp_selection(".", files, %w[lib/main.rb lib/main.foo lib/control.foo], changed: true)
   end
 
+  def test_mcp_nested_directory_inherits_workspace_exclusions
+    FileUtils.mkdir_p(File.join(@dir, "lib/generated"))
+    write(".rubocop.yml", "AllCops:\n  Exclude: ['lib/generated/**/*']\n")
+    write("lib/.rubocop.yml", "AllCops:\n  NewCops: disable\n")
+    files = %w[lib/generated/skip.rb lib/main.rb]
+    files.each { |name| write(name, "run  \n") }
+    assert_mcp_selection("lib", files, ["lib/main.rb"])
+  end
+
+  def test_mcp_workspace_config_under_dot_config
+    FileUtils.mkdir_p(File.join(@dir, ".config/rubocop"))
+    write(".config/rubocop/config.yml", "AllCops:\n  Exclude: ['../../skip.rb']\n")
+    files = %w[edit.rb skip.rb .hidden.rb]
+    files.each { |name| write(name, "run  \n") }
+    assert_mcp_selection(".", files, ["edit.rb"])
+  end
+
   def test_mcp_directory_apply_confines_custom_includes
     FileUtils.mkdir_p(File.join(@dir, "lib"))
     write("lib/.rubocop.yml", "AllCops:\n  Include: ['**/*.foo']\n")
@@ -109,7 +126,13 @@ class FuzCliTest
         assert_equal mode, File.stat(path).mode & 0o777
       end
     end
-    write("script.rb", source)
+    write("script.rb", source.sub("run", "run  "))
+    mixed = changed_call("autocorrection", path: "script.rb", apply: true, safety: false,
+                         only: [cop, "Layout/TrailingWhitespace"])
+    assert_equal 1, mixed.dig("summary", "corrected_file_count")
+    assert_equal [cop], mixed.fetch("files").first.fetch("offenses").map { |d| d.fetch("cop_name") }
+    assert_equal source, File.binread(path)
+    assert_equal 0o644, File.stat(path).mode & 0o777
     File.symlink("script.rb", File.join(@dir, "link.rb"))
     error = changed_call("autocorrection", **args, path: "link.rb", safety: false, apply: true, error: true)
     assert_includes error, "Unsafe file path"

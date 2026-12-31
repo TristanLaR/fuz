@@ -18,34 +18,78 @@ priv fn mcp_confined(cwd: str, path: str, virtual: bool) -> bool needs { std.sys
     true
 }
 
+// Probe one component at a time. Return unsafe candidates for the confined
+// loader to reject instead of silently falling back to default selection.
+priv fn mcp_config_candidate(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let candidate = std.path.normalize(std.path.join(dir, name))
+    let current = dir.clone()
+    for part in name.split("/") {
+        current = std.path.normalize(std.path.join(current, part))
+        let stat = try { std.sys.Fs.lstat(current)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { return "" }
+                return candidate
+            },
+        }
+        if !(stat.kind is .Dir) { return candidate }
+    }
+    current
+}
+
+priv fn mcp_root_config(cwd: str, base: str) -> str needs { std.sys.Fs } {
+    let dir = base.clone()
+    let root = ""
+    loop {
+        let candidate = mcp_config_candidate(dir, ".rubocop.yml")
+        if !candidate.is_empty() { root = candidate }
+        if dir == cwd || parent_directory(dir) == dir { return root }
+        dir = parent_directory(dir)
+    }
+}
+
 priv fn mcp_config_path(opts: CheckOptions, cwd: str, absolute: str) -> str needs { std.sys.Fs } {
     if opts.isolated { return "" }
     if !opts.config.is_empty() { return absolute_path(cwd, opts.config) }
     let dir = if absolute == cwd { cwd.clone() } else { parent_directory(absolute) }
     loop {
-        let candidate = std.path.normalize(std.path.join(dir, ".rubocop.yml"))
-        let found = try { let _ = std.sys.Fs.lstat(candidate)?; true } catch { std.sys.IoError { .. } => false }
-        if found { return candidate }
+        for name in [".rubocop.yml", ".config/rubocop/config.yml"] {
+            let candidate = mcp_config_candidate(dir, name)
+            if !candidate.is_empty() { return candidate }
+        }
         if dir == cwd || parent_directory(dir) == dir { return "" }
         dir = parent_directory(dir)
     }
 }
 
+priv fn mcp_read_settings(cwd: str, path: str, mut issues: Vec<str>) -> Option<fuz.config.Settings>
+    needs { std.sys.Fs } {
+    if !mcp_confined(cwd, path, false) {
+        issues.push("Unsafe configuration path: $path")
+        return .None
+    }
+    let source = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { issues.push("Cannot read $path"); return .None },
+        std.Malformed { .. } => { issues.push("Invalid UTF-8 in $path"); return .None },
+    }
+    .Some(fuz.config.mcp_settings(path, source))
+}
+
 priv fn mcp_project(opts: CheckOptions, registry: Registry, cwd: str, path: str) -> Project needs { std.sys.Fs } {
     let base = if path.is_empty() { cwd.clone() } else { parent_directory(path) }
     let project = Project { base, config: path.clone(), options: Map.new() }
+    let name = std.path.file_name(path) ?? ""
+    if !name.starts_with(".rubocop") { project.pattern_base = cwd.clone() }
     if !path.is_empty() {
-        if !mcp_confined(cwd, path, false) {
-            project.issues.push("Unsafe configuration path: $path")
-            return project
-        }
-        let source = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } => { project.issues.push("Cannot read $path"); return project },
-            std.Malformed { .. } => { project.issues.push("Invalid UTF-8 in $path"); return project },
-        }
-        let settings = fuz.config.mcp_settings(path, source)
+        let .Some(settings) = mcp_read_settings(cwd, path, mut project.issues) else { return project }
         for issue in settings.issues { project.issues.push("${issue.file}:${issue.line}: ${issue.message}") }
         for entry in settings.entries { add_entry(mut project, registry, entry) }
+        if !opts.ignore_parent {
+            let root = mcp_root_config(cwd, project.base)
+            if !root.is_empty() && root != path {
+                let .Some(parent) = mcp_read_settings(cwd, root, mut project.issues) else { return project }
+                apply_root_excludes(mut project, parent)
+            }
+        }
     }
     for name in opts.plugins { activate_plugin(mut project, registry, name, "command line") }
     for name in opts.rules {
@@ -204,6 +248,7 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
             // Check confinement before recognition can read an extensionless script.
             if !mcp_confined(cwd, file, false) { continue }
             if single {
+                if excluded_file(top, file) { continue }
                 if !fuz.discovery.ruby_file(file) && !recognized_file(top, file) && !configured_include(top, file) { continue }
             } else if !eligible_in_directory(top, pwd, cwd, root, file, hidden_root) { continue }
             files.push(file.clone())
@@ -221,7 +266,6 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
         let config = mcp_config_path(opts, cwd, absolute)
         if mcp_load_project(mut projects, options, registry, cwd, config) is .Some(error) { return error }
         let .Some(project) = projects.get_view(config) else { continue }
-        if !inline && excluded_file(project, absolute) { continue }
         let file = std.path.relative(cwd, absolute)
         let policy = policy_for(project, absolute, registry, options)
         let result = if args.source is .Some(source) {
