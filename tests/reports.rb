@@ -51,6 +51,71 @@ class FuzCliTest
     assert_includes read_output("default.txt"), "Inspecting 1 file"
   end
 
+  def test_replacing_a_report_keeps_its_permissions
+    project_config
+    path = File.join(@dir, "report.json")
+    previous = File.umask
+    [0o000, 0o022, 0o077].each do |mask|
+      File.umask(mask)
+      FileUtils.rm_f(path)
+      invoke(1, "-fj", "-o", "report.json", "edit.rb")
+      assert_equal 0o644 & ~mask, File.stat(path).mode & 0o7777, "new report, umask #{mask.to_s(8)}"
+      [0o600, 0o640, 0o644, 0o660, 0o666].each do |mode|
+        write("report.json", "old report\n")
+        File.chmod(mode, path)
+        File.open(path) do |reader|
+          invoke(1, "-fj", "-o", "report.json", "edit.rb")
+          assert_equal "old report\n", reader.read, "Report was rewritten in place"
+        end
+        assert_equal 1, JSON.parse(read_output("report.json")).dig("summary", "offense_count")
+        assert_equal mode, File.stat(path).mode & 0o7777, "mode #{mode.to_s(8)}, umask #{mask.to_s(8)}"
+      end
+    end
+    assert_empty Dir.glob("**/.*blood-tmp*", base: @dir)
+  ensure
+    File.umask(previous) if previous
+  end
+
+  def test_read_only_report_destinations_are_refused_before_corrections
+    project_config
+    source = "n = 2  \n"
+    write("a.rb", source)
+    args = %w[--only Layout/TrailingWhitespace -a -fj -o first.json -fs -o]
+    [0o400, 0o444, 0o555].each do |mode|
+      write("locked.txt", "existing report\n")
+      File.chmod(mode, File.join(@dir, "locked.txt"))
+      out, err = invoke(2, *args, "locked.txt", "a.rb")
+      assert_includes out + err, "cannot write report"
+      assert_equal source, read_output("a.rb")
+      assert_equal "existing report\n", read_output("locked.txt")
+      assert_equal mode, File.stat(File.join(@dir, "locked.txt")).mode & 0o7777
+      refute File.exist?(File.join(@dir, "first.json"))
+      File.unlink(File.join(@dir, "locked.txt"))
+    end
+    assert_empty Dir.glob("**/.*blood-tmp*", base: @dir)
+  end
+
+  def test_read_only_report_directories_are_refused_before_corrections
+    skip "root ignores directory permissions" if Process.uid.zero?
+    project_config
+    source = "n = 2  \n"
+    write("a.rb", source)
+    reports = File.join(@dir, "reports")
+    FileUtils.mkdir(reports)
+    write("reports/old.txt", "existing report\n")
+    File.chmod(0o555, reports)
+    %w[reports/old.txt reports/new.txt].each do |path|
+      out, err = invoke(2, "--only", "Layout/TrailingWhitespace", "-a", "-fj", "-o", "first.json", "-fs", "-o", path, "a.rb")
+      assert_includes out + err, "cannot write report"
+      assert_equal source, read_output("a.rb")
+      refute File.exist?(File.join(@dir, "first.json"))
+    end
+    assert_equal "existing report\n", read_output("reports/old.txt")
+    refute File.exist?(File.join(reports, "new.txt"))
+  ensure
+    File.chmod(0o755, reports) if reports && File.directory?(reports)
+  end
+
   def test_repeated_output_path_cannot_keep_part_of_a_longer_report
     project_config
     expected = invoke(1, "rubocop", "-fe", "edit.rb").first
