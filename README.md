@@ -7,7 +7,7 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
-- ⌨️ **Use familiar CLI flags** like `--only`, `--except` and `--format json`.
+- ⌨️ **Swap `rubocop` for `fuz`** in your scripts. Keep flags like `--only`, `--except` and `--format json`.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
 - 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
 - 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
@@ -17,13 +17,17 @@ Run it on the files you’ve touched, then check the whole project in CI.
 We benchmarked Fuz on two popular open-source Ruby projects, GitLab and
 Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
 
-On macOS, Fuz was **at least 20× faster than RuboCop** on each sample
-and matched **all 52,503 findings** RuboCop reported across the three.\*
+Fuz matched **all 52,503 findings** RuboCop reported across the three samples.\*
 
 ![macOS lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
-Peak memory on the 1,000-file library sample was **38 MiB for Fuz**
-and **714 MiB for RuboCop**.\*
+Median peak memory on Apple M2 across four runs with empty result caches, including all workers.\*
+
+| Sample | Fuz | RuboCop |
+| --- | ---: | ---: |
+| GitLab | 161 MiB | 1,143 MiB |
+| Mastodon | 40 MiB | 634 MiB |
+| 1,000 Ruby library files | 38 MiB | 714 MiB |
 
 <details>
 <summary>* How we measured speed, memory and accuracy</summary>
@@ -34,11 +38,14 @@ Mastodon’s `app/` directory and 4,318 in the library test set.
 
 Times are medians of four runs with empty result caches, from startup through
 JSON output. Each pair of bars is scaled to RuboCop’s time for that sample.
-We measured peak memory separately across all processes and report the median.
+For memory, we ran each tool four more times per sample with empty result
+caches, alternating which tool ran first. We sampled the combined physical
+memory of each tool and its workers every 5 ms and report the median peak.
+Both tools wrote JSON. RuboCop ran without its server.
 
 We compared each finding’s rule, file, source range, message, severity and
 correctability after normalizing paths and rule prefixes in messages.
-[View the raw results](benchmarks/results/2026-12-30-large-projects.json).
+Raw results for [timing and findings](benchmarks/results/2026-12-30-large-projects.json) and [memory](benchmarks/results/2026-12-31-large-projects-memory.json).
 
 </details>
 
@@ -92,14 +99,10 @@ that cache empty.
 
 ## Coming from RuboCop
 
-Keep your `.rubocop.yml`, inline directives and rule names. For a CI job
-that collects JSON, the change can be one word.
+**Replace `rubocop` with `fuz` in your CI command.** Keep the same flags,
+rule names, `.rubocop.yml` and inline directives.
 
 ```sh
-# RuboCop
-rubocop --only Lint,Layout --format json lib
-
-# Fuz
 fuz --only Lint,Layout --format json lib
 ```
 
