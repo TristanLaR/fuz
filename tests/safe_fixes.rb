@@ -77,6 +77,21 @@ class FuzSafeFixesTest < Minitest::Test
                       "p((%w(a b).join(', ')).strip)\n", output: %Q{"a, b"\n})
   end
 
+  def test_sample_preserves_negative_slice_lengths
+    assert_untouched("Style/Sample", "p([1, 2].shuffle.slice(0, -1))\n", output: "nil\n")
+    assert_untouched("Style/Sample", "p([1, 2].shuffle[0, -1])\n", output: "nil\n")
+  end
+
+  def test_sample_preserves_count_evaluation_order
+    %w[first last].each do |method|
+      source = "items = [1]\np(items.shuffle.#{method}(items.pop))\np items\n"
+      assert_equal "[1]\n[]\n", execute(source)
+      assert_preserves_behavior("Style/Sample", source)
+      assert_equal source, File.read(@path)
+    end
+    assert_correction("Style/Sample", "p([1].shuffle.first(1))\n", "p([1].sample(1))\n")
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
