@@ -4,6 +4,8 @@
 
 - List corrected files on standard error when a report cannot be written
   after source corrections were committed.
+- Activate a generated `.rubocop_todo.yml` when the configuration already
+  inherits a similarly named file such as `team.rubocop_todo.yml`.
 - Match RuboCop diagnostics for malformed operands and its legacy parser
   behavior for Ruby targets through 3.2.
 - Check that corrections preserve declared encodings and `__END__` data,

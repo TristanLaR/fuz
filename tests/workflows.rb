@@ -43,6 +43,60 @@ class FuzCliTest
     assert_equal "Style/Documentation:\n  Enabled: false\n", read_output(todo)
   end
 
+  def test_todo_generation_activates_beside_similarly_named_configs
+    team = "team.rubocop_todo.yml"
+    nested = "config/.rubocop_todo.yml"
+    FileUtils.mkdir_p(File.join(@dir, "config"))
+    [team, nested].each { |name| write(name, "Security/Eval:\n  Exclude:\n    - 'legacy.rb'\n") }
+    {
+      team => [team],
+      "'./#{team}' # .rubocop_todo.yml" => ["./#{team}"],
+      nested => [nested],
+      "[\"#{team}\", #{nested}] # .rubocop_todo.yml" => [team, nested],
+      "# .rubocop_todo.yml\n  # - .rubocop_todo.yml\n  - '#{team}' # .rubocop_todo.yml\n  - #{nested}" => [team, nested]
+    }.each do |value, inherited|
+      FileUtils.rm_f(File.join(@dir, ".rubocop_todo.yml"))
+      project_config("inherit_from: #{value}\n")
+      write("edit.rb", SAMPLE)
+      FileUtils.rm_f(File.join(@dir, "later.rb"))
+      invoke(1, "edit.rb")
+      invoke(0, "--auto-gen-config")
+      config = read_output(".rubocop.yml")
+      assert_equal [".rubocop_todo.yml", *inherited].sort, Array(YAML.safe_load(config).fetch("inherit_from")).sort, value
+      assert_equal ["edit.rb"], YAML.safe_load(read_output(".rubocop_todo.yml")).dig(COP, "Exclude")
+      invoke(0, "edit.rb")
+      write("later.rb", SAMPLE)
+      invoke(1, "later.rb")
+      invoke(0, "--regenerate-todo")
+      assert_equal config, read_output(".rubocop.yml"), value
+      invoke(0)
+    end
+  end
+
+  def test_todo_generation_reuses_exact_inheritance
+    [
+      ".rubocop_todo.yml # keep", "'./.rubocop_todo.yml'", '"config/../.rubocop_todo.yml"',
+      "[.rubocop_todo.yml] # keep", "'.rubocop_tod?.yml'", "\n  # keep\n  - './.rubocop_todo.yml' # keep"
+    ].each do |value|
+      project_config("inherit_from: #{value}\n")
+      config = read_output(".rubocop.yml")
+      write(".rubocop_todo.yml", "")
+      invoke(1, "edit.rb")
+      invoke(0, "--auto-gen-config")
+      assert_equal config, read_output(".rubocop.yml"), value
+      invoke(0, "edit.rb")
+    end
+  end
+
+  def test_todo_generation_refuses_inheritance_it_cannot_extend
+    write("team.rubocop_todo.yml", "")
+    project_config("\"inherit_from\": team.rubocop_todo.yml\n")
+    config = read_output(".rubocop.yml")
+    assert_includes invoke(2, "--auto-gen-config").join, "cannot extend inherit_from"
+    assert_equal config, read_output(".rubocop.yml")
+    refute File.exist?(File.join(@dir, ".rubocop_todo.yml"))
+  end
+
   def test_unused_todo_entries_match_globs_and_recheck_excluded_files
     project_config("inherit_from: .rubocop_todo.yml\n")
     FileUtils.mkdir_p(File.join(@dir, "lib"))
