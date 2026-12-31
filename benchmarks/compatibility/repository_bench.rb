@@ -42,7 +42,7 @@ class RepositoryBench
       @paths = RepositorySources.install(archives, name, @dir, pins: @pins)
     end
     File.write(File.join(@dir, ".rubocop.yml"), CONFIG)
-    @memory = MacOSMemory.new if MEMORY_RUNS.positive? && (!large || name == "control")
+    @memory = MacOSMemory.new if MEMORY_RUNS.positive?
   end
 
   def scan(tool, memory: false)
@@ -157,7 +157,7 @@ if $PROGRAM_NAME == __FILE__
   if large
     report[:suite] = "large"
     report[:library_sample] = "First 1,000 lib/**/*.rb files from RuboCop and Rack by SHA-256 of gem/relative/path"
-    report[:repository_memory_runs] = 0
+    report[:repository_memory_runs] = RepositoryBench::MEMORY_RUNS
     report[:reproduce] = [
       "blood build --release -o fuz",
       "ruby benchmarks/compatibility/repository_sources.rb --large ARCHIVE_DIR",

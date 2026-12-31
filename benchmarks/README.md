@@ -33,6 +33,21 @@ ruby benchmarks/compatibility/repository_sources.rb "$work/archives" &&
   ruby benchmarks/compatibility/repository_report.rb "$work/results.json"
 ```
 
+To reproduce the [README benchmarks](../README.md#benchmarks), use the
+large suite. It checks the default rules on the `app/` directories of
+Mastodon and GitLab and a fixed sample of 1,000 files from RuboCop and Rack.
+The sample takes the first 1,000 library paths sorted by the SHA-256 hash
+of each gem name and relative path.
+
+```sh
+work=$(mktemp -d)
+blood build --release -o "$work/fuz" &&
+  ruby benchmarks/compatibility/repository_sources.rb --large "$work/archives" &&
+  FUZ_BIN="$work/fuz" RUNS=4 ./benchmarks/compatibility/full_bench \
+    repositories --large "$work/archives" > "$work/results.json" &&
+  ruby benchmarks/compatibility/repository_report.rb "$work/results.json"
+```
+
 The [manifest](compatibility/repository_sources.json) pins each Git commit,
 directory, file count and a digest of the sorted paths, contents and
 executable flags. The driver extracts regular `.rb` files into a temporary
