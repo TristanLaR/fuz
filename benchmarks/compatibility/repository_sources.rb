@@ -160,10 +160,12 @@ module RepositorySources
 end
 
 if $PROGRAM_NAME == __FILE__
-  pins = case ARGV.first
-         when "--workloads" then ARGV.shift && RepositorySources::WORKLOADS
-         when "--large" then ARGV.shift && RepositorySources::LARGE
-         else RepositorySources::PINS
+  pins = if ARGV.delete("--workloads")
+           RepositorySources::WORKLOADS
+         elsif ARGV.delete("--large")
+           RepositorySources::LARGE
+         else
+           RepositorySources::PINS
          end
   abort "Usage: ruby repository_sources.rb [--large|--workloads] ARCHIVE_DIR" unless ARGV.size == 1
   RepositorySources.download(ARGV.first, pins)
