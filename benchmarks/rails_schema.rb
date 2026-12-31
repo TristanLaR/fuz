@@ -29,12 +29,18 @@ Dir.mktmpdir("fuz-rails-") do |dir|
     abort "#{bin} failed: #{err}\n#{out}" unless [0, 1].include?(status.exitstatus)
     [status.exitstatus, JSON.parse(out).fetch("files"), err]
   end
+  probe = "#{dir}/app/models/fuz_correction_probe.rb"
+  abort "fixture already contains correction probe" if originals.key?("app/models/fuz_correction_probe.rb")
   reference = nil
   bins.product(%w[--no-parallel --parallel]).each do |bin, mode|
     restore.call
     before = inspect_run.call(bin, mode)
-    abort "no schema diagnostics in fixture" unless before[1].flat_map { |file| file.fetch("offenses") }.any? { |row| rules.first(2).include?(row["cop_name"]) }
+    offenses = before[1].flat_map { |file| file.fetch("offenses") }
+    abort "no schema diagnostics in fixture" unless offenses.any? { |row| rules.first(2).include?(row["cop_name"]) }
+    File.binwrite(probe, "class FuzCorrectionProbe  \nend\n")
     fixed = inspect_run.call(bin, mode, "--fix")
+    abort "correction probe failed" unless File.binread(probe) == "class FuzCorrectionProbe\nend\n"
+    File.delete(probe)
     result = [before, fixed, models.map { |path| File.binread("#{dir}/#{path}") }]
     reference ||= result
     abort "diagnostics or corrected bytes differ for #{bin} #{mode}" unless result == reference

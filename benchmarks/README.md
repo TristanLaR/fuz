@@ -537,5 +537,6 @@ RUNS=5 ruby benchmarks/rails_schema.rb /path/to/baseline /path/to/candidate /pat
 The script copies the models and schema into a temporary project with a
 fixed Ruby target. It compares serial and parallel reports and corrected
 model bytes across both binaries before timing uncached parallel checks.
-Trailing whitespace is enabled to exercise corrections on applicable files.
+A temporary model with trailing whitespace verifies that each fix pass
+actually writes a correction. The probe is removed before timing.
 The JSON samples are in seconds, in baseline then candidate order.

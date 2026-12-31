@@ -266,6 +266,10 @@ class FuzCliTest
     args = ["check", "--only", code, "-f", "json", "web/app/models/user.rb"]
     assert_equal code, JSON.parse(invoke(1, *args).first).dig("diagnostics", 0, "code")
 
+    write("web/db", "not a directory")
+    assert_equal code, JSON.parse(invoke(1, *args).first).dig("diagnostics", 0, "code")
+    File.delete(File.join(@dir, "web/db"))
+
     # An inaccessible local schema must not silently reuse the parent's cached result.
     File.symlink("db", File.join(@dir, "web/db"))
     error = invoke(2, *args).first
