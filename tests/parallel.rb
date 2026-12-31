@@ -40,4 +40,41 @@ class FuzCliTest
     invoke(0, *flags)
     12.times { |i| assert_equal "a = #{i}\n", read_output("clean_#{i}.rb") }
   end
+
+  def test_fail_fast_corrections_require_a_complete_inspection
+    cop = "Layout/TrailingWhitespace"
+    project_config("#{cop}:\n  Enabled: true\n")
+    # Directory targets run newest first, so the malformed file comes last.
+    write("broken.rb", "def broken(\n")
+    write("older.rb", "a = 1  \n")
+    write("latest.rb", "{ timeout: 5, timeout: 30 }  \n")
+    %w[broken older latest].each_with_index { |name, i| File.utime(i + 100, i + 100, File.join(@dir, "#{name}.rb")) }
+    FileUtils.rm(File.join(@dir, "edit.rb"))
+    sources = %w[broken.rb latest.rb older.rb].to_h { |name| [name, read_output(name)] }
+    fixes = ["-F", "-a", "--only", "#{cop},#{COP}", "."]
+    # Either a changed file or a remaining offense used to end the scan.
+    [[], ["--exit-non-zero-on-fix"], ["-P"], ["--no-parallel"]].each do |flags|
+      [[], ["check"]].each do |command|
+        invoke(2, *command, *flags, *fixes)
+        sources.each { |name, source| assert_equal source, read_output(name), "#{command} #{flags} #{name}" }
+      end
+    end
+
+    # Passes that leave the sources alone still stop at the first failure.
+    [["-F", "--only", cop, "."], ["-F", "-a", "--dry-run", "--only", cop, "."]].each do |flags|
+      out, = invoke(1, "check", "--format=json", *flags)
+      assert_equal ["latest.rb"], JSON.parse(out).fetch("files").map { |f| f.fetch("path") }
+      sources.each { |name, source| assert_equal source, read_output(name) }
+    end
+
+    write("broken.rb", "b = 2  \n")
+    invoke(1, "check", "--exit-non-zero-on-fix", *fixes)
+    assert_equal "b = 2\n", read_output("broken.rb")
+    assert_equal "a = 1\n", read_output("older.rb")
+    assert_equal "{ timeout: 5, timeout: 30 }\n", read_output("latest.rb")
+    invoke(0, "check", "--exit-non-zero-on-fix", "-F", "-a", "--only", cop, ".")
+    write("older.rb", "a = 1  \n")
+    invoke(0, "check", "-F", "-a", "--only", cop, ".")
+    assert_equal "a = 1\n", read_output("older.rb")
+  end
 end
