@@ -80,3 +80,32 @@ Preserve the original encoding and any `__END__` data.
 The [runtime guide](development.md#runtime) covers the native executable
 and the RubyGems launcher. Reference gems and comparison scripts belong
 under [benchmarks](../benchmarks/) and stay outside the runtime.
+
+## Manual boundary audit
+
+Run `ruby script/architecture.rb` from the checkout to check production
+Blood sources and run the existing dispatcher freshness check. Run
+`ruby tests/architecture.rb` for accepted and rejected examples. With the
+[reference bundle](../benchmarks/README.md) active, also run
+`bundle exec ruby benchmarks/compatibility/catalog.rb --check` for the
+core catalog and defaults. These commands leave generated files untouched.
+
+Mainspring owns Ruby syntax. Keep rule types and application dependencies
+out of it, and host I/O out of both layers. The audit checks source patterns,
+not resolved symbols. Unqualified calls within the shared `fuz` namespace
+are checked only for selected application entry points. Test fixtures may parse fresh examples. Each production
+exception in [the checker](../script/architecture.rb) names a file, function
+and call and is consumed once. Remove the entry when removing the call.
+
+- Minitest compares significant tokens for policy, using `predicate_at`
+  for the complete predicate. Selecting a modifier, comparing spellings,
+  measuring whitespace and reading literal content still need tokens or
+  bytes. Counting delimiters to rediscover a predicate does not.
+- Rails paths and Security/Eval use document fragments. Standalone contexts
+  without fragments can still require parsing for literal interpolation,
+  regexp arrays and string coercion. The string lexer also checks proposed
+  percent-array replacements.
+- Line length reassembles heredoc input and variable analysis expands
+  literal streams. Neither input has the original document's token offsets.
+- Redundant interpolation, line continuation and begin removal validate
+  proposed text. Begin removal wraps the replacement in a synthetic method.
