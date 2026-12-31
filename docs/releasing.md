@@ -123,3 +123,22 @@ release. Stop on failure. Keep the workflow's objdump report for diagnosis.
     /release/fuz-0.5.5-x86_64-linux-gnu.tar.gz 0.5.5 < script/linux_floor.py
 )
 ```
+
+## Packaged Ruby compatibility
+
+Run this before release on Ruby 2.6 with RubyGems 3.4.22 and Bundler
+2.4.22, then on current supported Ruby with RubyGems >= 3.5.19 and a
+compatible Bundler. Use clean environments with network disabled and
+ruby, gem and bundle from the same installation. Record all three versions.
+Use the matching extracted archive executable and an earlier stable
+same-platform gem with its checksum, both from verified packages.
+
+```sh
+bundle --version
+FUZ_BIN="$pkg/fuz" ruby tests/alpha_install.rb "$pkg.gem" "$previous"
+```
+
+Set pkg to the absolute package stem without extension or
+a path relative to the checkout.
+Set previous to the older gem path including its extension. The second
+argument enables the upgrade and uninstall checks.
