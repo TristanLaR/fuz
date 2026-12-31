@@ -72,8 +72,14 @@ class FuzLiteralPreservationTest < Minitest::Test
     end
   end
 
+  def test_numeric_literal_prefix_before_keywords
+    source = "p((0d0or 1), (0d00or 2))\nwhile 0d0do break end\n"
+    expected = "p((0 or 1), (0 or 2))\nwhile 0 do break end\n"
+    assert_equal expected, assert_stable(source, "check", "--fix", "--only", "Style/NumericLiteralPrefix")
+  end
+
   def test_numeric_literal_prefix_quick_fixes
-    text = +"p [0XDEAD, 0X1e2, -0d010]\n"
+    text = +"p [0XDEAD, 0X1e2, -0d010, (0d00or 1)]\n"
     document = { uri: "file://#{@path}" }
     range = { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }
     replies = language_server("server",
@@ -83,13 +89,13 @@ class FuzLiteralPreservationTest < Minitest::Test
                               cop: "Style/NumericLiteralPrefix")
     actions = replies.find { |reply| reply["id"] == 2 }.fetch("result")
     edits = actions.flat_map { |action| action.dig("edit", "changes", document[:uri]) }
-    assert_equal 3, edits.size
+    assert_equal 4, edits.size
     edits.sort_by { |edit| edit.dig("range", "start", "character") }.reverse_each do |edit|
       first = edit.dig("range", "start", "character")
       last = edit.dig("range", "end", "character")
       text[first...last] = edit.fetch("newText")
     end
-    assert_equal "p [0xDEAD, 0x1e2, -10]\n", text
+    assert_equal "p [0xDEAD, 0x1e2, -10, (0 or 1)]\n", text
   end
 
   def assert_untouched(source, cop: TRAILING)
