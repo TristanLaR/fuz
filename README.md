@@ -6,42 +6,36 @@ Fuz brings linting, autofixes and formatting together in one native binary.
 Run it on the files you’ve touched, then check the whole project in CI.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
+- ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
 - 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
+- 📐 **Check formatting** in CI with `fuz fmt --check` without editing files.
 - 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
 
 ## Benchmarks
 
-Fuz linted the same code **18.6–22.6× faster than RuboCop**\*
-and reported the same findings.
+Fuz was **at least 20× faster than RuboCop** in all three macOS benchmarks
+and matched **all 52,503 findings**.\*
 
 ![macOS lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
-For a repeatable memory test, we used a fixed sample of 1,000 Ruby files
-from two gems, RuboCop and Rack. On macOS, peak memory across all processes
-was **38 MiB for Fuz** and **714 MiB for RuboCop**.
+Peak memory on the 1,000-file library sample was **38 MiB for Fuz**
+and **714 MiB for RuboCop**.\*
 
 <details>
-<summary>* Benchmark results and methodology for macOS and Linux</summary>
+<summary>* How we measured speed, memory and accuracy</summary>
 
-| Platform | Sample | Fuz | RuboCop | Speedup |
-| --- | --- | ---: | ---: | ---: |
-| macOS | GitLab | 3.43 s | 77.66 s | 22.6× |
-| macOS | Mastodon | 456 ms | 9.70 s | 21.3× |
-| macOS | Ruby libraries | 606 ms | 12.74 s | 21.0× |
-| Linux | GitLab | 2.12 s | 43.92 s | 20.7× |
-| Linux | Mastodon | 314 ms | 5.95 s | 18.9× |
-| Linux | Ruby libraries | 398 ms | 7.42 s | 18.6× |
+We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on an Apple M2.
+We checked GitLab’s and Mastodon’s `app/` directories and a fixed sample of
+1,000 Ruby files from the RuboCop and Rack gems.
 
-Each time is the median of four runs from startup through JSON output,
-with empty result caches. Fuz 0.5.0 and RuboCop 1.93.0 ran the same core
-defaults on GitLab and Mastodon’s `app/` directories and a fixed sample of
-1,000 library files from the RuboCop and Rack gems. The chart scales each
-pair to RuboCop’s time for that sample. Memory figures are medians of
-separately sampled peak process-group footprints.
+Times are medians of four runs with empty result caches, from startup through
+JSON output. Each pair of bars is scaled to RuboCop’s time for that sample.
+We measured peak memory separately across all processes and report the median.
 
-Raw results for [macOS on Apple M2](benchmarks/results/2026-12-30-large-projects.json)
-and [Linux on x86-64](benchmarks/results/2026-12-30-large-projects-linux.json).
+We compared each finding’s rule, file, source range, message, severity and
+correctability after normalizing paths and rule prefixes in messages.
+[View the raw results](benchmarks/results/2026-12-30-large-projects.json).
 
 </details>
 
@@ -55,15 +49,8 @@ fuz check .
 > [!IMPORTANT]
 > Fuz is in alpha. Commit your changes or keep a backup before applying fixes or formatting files.
 
-Prebuilt gems are available for macOS (Apple Silicon) and Linux (x86-64).
-
-<details>
-<summary>System requirements</summary>
-
-- Ruby 2.6+ to install the gem
-- macOS 15+ on Apple Silicon or Linux with glibc 2.36+ on x86-64
-
-</details>
+Prebuilt gems support Apple Silicon Macs and x86-64 Linux.
+[Check system requirements](RELEASE_NOTES.md#get-started).
 
 > [!TIP]
 > For the fastest startup, use RubyGems **3.5.19+** with plugins enabled.
@@ -84,19 +71,19 @@ fuz check --format json .  # Get machine-readable results
 
 ## Why it’s fast
 
-**🩸 Written in [Blood](https://blood-lang.org/).** Fuz compiles to native code
+🚀 **Written in [Blood](https://blood-lang.org/).** Fuz compiles to native code
 and checks files in parallel within a single process. The linter runs without
 loading your app’s gems or starting a background server.
 
-**Rules share the parser’s work.** Fuz indexes method calls, definitions
+🗂️ **Rules share the parser’s work.** Fuz indexes method calls, definitions
 and source locations as it parses Ruby. A rule that checks method calls can
 go straight to that index instead of walking the entire syntax tree again.
 
-**Your configuration determines the work.** Fuz selects the common set of
+⚙️ **Your configuration determines the work.** Fuz selects the common set of
 rules once per configuration, then applies file-specific exclusions. It skips
 inactive rule groups and builds some indexes only when a check needs them.
 
-**Repeat runs skip unchanged files.** The cache stores findings, so Fuz can
+⚡ **Repeat runs skip unchanged files.** The cache stores findings, so Fuz can
 report them again without parsing the file. The benchmarks above start with
 that cache empty.
 
