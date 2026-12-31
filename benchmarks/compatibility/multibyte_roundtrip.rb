@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 # Exercise the compiled reader and writer independently of the table generator.
-# Compare the decoded text shown by --diff as well as the restored disk bytes.
+# Compare the source-encoded --diff additions and the restored disk bytes.
 require "open3"
 require "tmpdir"
 
@@ -68,7 +68,7 @@ Dir.mktmpdir("fuz-repertoire-") do |directory|
         expected = (header + lines.join("\n") + "\n").encode(encoding).b
         File.binwrite("code.rb", original)
         additions = invoke("--diff").lines.grep(/\A\+# /n).map { |line| line.byteslice(1..).chomp }
-        abort "Decoded text differs for #{name} near #{chunk.first}" unless additions == lines.map(&:b)
+        abort "Patch bytes differ for #{name} near #{chunk.first}" unless additions == lines.map { |line| line.encode(encoding).b }
         abort "Preview wrote to #{name}" unless File.binread("code.rb") == original
         invoke("--fix")
         abort "Encoded bytes differ for #{name} near #{chunk.first}" unless File.binread("code.rb") == expected

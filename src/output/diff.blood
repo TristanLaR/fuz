@@ -1,21 +1,37 @@
 namespace fuz
 
-priv fn split_diff_lines(text: str) -> Vec<str> {
-    let result: Vec<str> = []
-    let at: u64 = 0
-    while at < text.len() {
-        let end = text.find_from("\n", at) ?? text.len()
-        if end < text.len() { end += 1 }
-        result.push(text[at..end].clone())
-        at = end
+// Git reads C-style quoted pathnames, including octal byte escapes.
+priv fn patch_path(side: str, file: str) -> str {
+    let path = "$side/$file"
+    let quoted = "\""
+    let escape = false
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if byte <= 32 || byte >= 127 || byte == '"' || byte == '\\' {
+            escape = true
+            quoted.push("\\")
+            quoted.push(octal_digits(byte.to_u32()))
+        } else { quoted.push(path[i..i + 1]) }
     }
-    result
+    if !escape { return path }
+    quoted.push("\"")
+    quoted
 }
 
-priv fn diff_line(mut out: str, prefix: str, line: str) {
-    out.push(prefix)
-    out.push(line)
-    if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+// Byte offsets retain CRLF, BOMs and legacy encodings exactly as written.
+priv fn diff_offsets(text: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text[i] == '\n' { starts.push(i + 1) }
+    }
+    if starts[starts.len() - 1] != text.len() { starts.push(text.len()) }
+    starts
+}
+
+priv fn diff_line(mut out: std.bytes.Bytes, prefix: u8, line: [u8]) {
+    out.push_byte(prefix)
+    out.push_bytes(line)
+    if line[line.len() - 1] != '\n' { out.push_str("\n\\ No newline at end of file\n") }
 }
 
 priv fn hunk_bounds(first: u64, count: u64) -> str {
@@ -24,26 +40,112 @@ priv fn hunk_bounds(first: u64, count: u64) -> str {
     "${first + 1},$count"
 }
 
-// A unified hunk with three lines of context. Work is linear in file size,
-// even when every line changed or the file contains long repeated runs.
+// MCP is a JSON text protocol. CLI patches use the disk byte views directly.
 priv fn unified_diff(file: str, before: str, after: str) -> str {
-    if before == after { return "" }
-    let old = split_diff_lines(before)
-    let new = split_diff_lines(after)
-    let start: u64 = 0
-    let a = old.len()
-    let b = new.len()
-    while start < a && start < b && old[start] == new[start] { start += 1 }
-    while a > start && b > start && old[a - 1] == new[b - 1] { a -= 1; b -= 1 }
-    let first = start - std.num.min(start, 3)
-    let trailing = std.num.min(old.len() - a, 3)
-    let from = hunk_bounds(first, a - first + trailing)
-    let to = hunk_bounds(first, b - first + trailing)
-    let path = if file.contains("\n") || file.contains("\t") { std.json.encode(file) } else { file.clone() }
-    let out = "--- $path\n+++ $path\n@@ -$from +$to @@\n"
-    for i in first..start { diff_line(mut out, " ", old[i]) }
-    for i in start..a { diff_line(mut out, "-", old[i]) }
-    for i in start..b { diff_line(mut out, "+", new[i]) }
-    for i in a..a + trailing { diff_line(mut out, " ", old[i]) }
-    out
+    let out = std.bytes.Bytes.new()
+    append_diff(mut out, file, before, after)
+    out.to_str() ?? ""
+}
+
+priv struct DiffEdit {
+    a: u64
+    b: u64
+    old_end: u64
+    new_end: u64
+}
+
+// Look for the nearest unchanged line in a fixed window. If a rewrite
+// fills the window, advance in blocks. No quadratic search or edit matrix.
+priv fn diff_edits(before: [u8], after: [u8], old: [u64], new: [u64]) -> Vec<DiffEdit> {
+    let edits: Vec<DiffEdit> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    let end_a = old.len() - 1
+    let end_b = new.len() - 1
+    while end_a > 0 && end_b > 0 && before[old[end_a - 1]..old[end_a]] == after[new[end_b - 1]..new[end_b]] {
+        end_a -= 1
+        end_b -= 1
+    }
+    // A long insertion or deletion can shift every later line outside the
+    // window. Share a linear scan budget across all such searches.
+    let budget = end_a + end_b
+    while a < end_a || b < end_b {
+        if a < end_a && b < end_b && before[old[a]..old[a + 1]] == after[new[b]..new[b + 1]] {
+            a += 1
+            b += 1
+            continue
+        }
+        let start_a = a
+        let start_b = b
+        while a < end_a && b < end_b {
+            let found = false
+            for distance in 1..=16 {
+                for offset in 0..=distance {
+                    let i = a + offset
+                    let j = b + distance - offset
+                    if i < end_a && j < end_b && before[old[i]..old[i + 1]] == after[new[j]..new[j + 1]] {
+                        a = i
+                        b = j
+                        found = true
+                        break
+                    }
+                }
+                if found { break }
+            }
+            if found { break }
+            let skip: u64 = 17
+            while budget > 0 && (a + skip < end_a || b + skip < end_b) {
+                budget -= 1
+                if a + skip < end_a && before[old[a + skip]..old[a + skip + 1]] == after[new[b]..new[b + 1]] {
+                    a += skip
+                    found = true
+                    break
+                }
+                if b + skip < end_b && before[old[a]..old[a + 1]] == after[new[b + skip]..new[b + skip + 1]] {
+                    b += skip
+                    found = true
+                    break
+                }
+                skip += 1
+            }
+            if found { break }
+            a += std.num.min(8, end_a - a)
+            b += std.num.min(8, end_b - b)
+            if a < end_a && b < end_b && before[old[a]..old[a + 1]] == after[new[b]..new[b + 1]] { break }
+        }
+        if a == end_a || b == end_b { a = end_a; b = end_b }
+        edits.push(DiffEdit { a: start_a, b: start_b, old_end: a, new_end: b })
+    }
+    edits
+}
+
+priv fn append_diff(mut out: std.bytes.Bytes, file: str, before: [u8], after: [u8]) {
+    if before == after { return }
+    let old = diff_offsets(before)
+    let new = diff_offsets(after)
+    let edits = diff_edits(before, after, old, new)
+    out.push_str("--- ${patch_path("a", file)}\n+++ ${patch_path("b", file)}\n")
+    let index: u64 = 0
+    while index < edits.len() {
+        let last = index
+        while last + 1 < edits.len() && edits[last + 1].a - edits[last].old_end <= 6 { last += 1 }
+        let leading = std.num.min(edits[index].a, 3)
+        let first = edits[index].a - leading
+        let target = edits[index].b - leading
+        let trailing = std.num.min(old.len() - 1 - edits[last].old_end, 3)
+        let end = edits[last].old_end + trailing
+        let from = hunk_bounds(first, end - first)
+        let to = hunk_bounds(target, edits[last].new_end + trailing - target)
+        out.push_str("@@ -$from +$to @@\n")
+        let at = first
+        for k in index..=last {
+            let edit = edits[k]
+            for i in at..edit.a { diff_line(mut out, ' ', before[old[i]..old[i + 1]]) }
+            for i in edit.a..edit.old_end { diff_line(mut out, '-', before[old[i]..old[i + 1]]) }
+            for i in edit.b..edit.new_end { diff_line(mut out, '+', after[new[i]..new[i + 1]]) }
+            at = edit.old_end
+        }
+        for i in at..end { diff_line(mut out, ' ', before[old[i]..old[i + 1]]) }
+        index = last + 1
+    }
 }
