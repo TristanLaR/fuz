@@ -412,8 +412,8 @@ class FuzCliTest
   end
 
   def with_file_size_limit(bytes, *args)
-    previous = trap("XFSZ", "IGNORE")
-    Open3.capture3({ "PATH" => "" }, @exe, *args, chdir: @dir, unsetenv_others: true, rlimit_fsize: bytes)
+    previous = trap("XFSZ", "DEFAULT")
+    Open3.capture3({ "PATH" => "" }, @exe, *args, chdir: @dir, unsetenv_others: true, rlimit_fsize: bytes, rlimit_core: 0)
   ensure
     trap("XFSZ", previous || "DEFAULT")
   end

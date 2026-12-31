@@ -32,7 +32,7 @@ class FuzFileWritesTest < Minitest::Test
     File.chmod(mode, path(name))
   end
 
-  def fuz(*args, status: 0, signal: nil, **options)
+  def fuz(*args, status: 0, **options)
     out, process = Open3.popen2e(BINARY, *args, "--no-cache", chdir: @dir, umask: 0o022, **options) do |stdin, io, wait|
       stdin.close
       reader = Thread.new { io.read }
@@ -42,24 +42,21 @@ class FuzFileWritesTest < Minitest::Test
       end
       [reader.value, wait.value]
     end
-    assert_equal [status, signal], [process.exitstatus, process.termsig], "#{process.inspect}\n#{out}"
+    assert_equal status, process.exitstatus, "#{process.inspect}\n#{out}"
     assert_empty Dir.glob("**/.*blood-tmp*", base: @dir), "A recovery copy was left behind"
     out
   end
 
-  # The kernel's default is to kill a process that writes past its file size
-  # limit. A parent that ignores the signal makes the write fail instead.
-  # Only the second can report a diagnostic. Neither may change a file.
+  # Both dispositions must reach the same recovery path.
   def refuse_over_size_limit(*args, limit:, message:)
-    { "DEFAULT" => { status: nil, signal: Signal.list.fetch("XFSZ") },
-      "IGNORE" => { status: 2 } }.each do |handling, expected|
+    %w[DEFAULT IGNORE].each do |handling|
       previous = trap("XFSZ", handling)
       begin
-        out = fuz(*args, rlimit_fsize: limit, rlimit_core: 0, **expected)
+        out = fuz(*args, rlimit_fsize: limit, rlimit_core: 0, status: 2)
       ensure
         trap("XFSZ", previous || "DEFAULT")
       end
-      assert_includes out, message if handling == "IGNORE"
+      assert_includes out, message
       yield
     end
   end
@@ -127,7 +124,7 @@ class FuzFileWritesTest < Minitest::Test
 
   def test_init_does_not_leave_a_truncated_configuration
     File.unlink(path(".rubocop.yml"))
-    refuse_over_size_limit("--init", limit: 64, message: "cannot write") do
+    refuse_over_size_limit("--init", limit: 64, message: "cannot prepare") do
       assert_empty Dir.children(@dir)
     end
   end
@@ -344,7 +341,7 @@ class FuzFileWritesTest < Minitest::Test
     spacing = %w[check --fix --only Layout/SpaceAroundOperators]
     # At 600 bytes even the original could not be saved for recovery.
     [600, 1024, 1499].each do |limit|
-      refuse_over_size_limit(*spacing, *sources.keys, limit: limit, message: "cannot write one.rb") do
+      refuse_over_size_limit(*spacing, *sources.keys, limit: limit, message: limit < 1000 ? "cannot prepare one.rb" : "cannot write one.rb") do
         sources.each do |name, source|
           assert_source source, name
           assert_equal modes[name], File.stat(path(name)).mode & 0o7777
@@ -359,7 +356,7 @@ class FuzFileWritesTest < Minitest::Test
   def test_shrinking_correction_needs_room_to_save_the_original
     source = SOURCE * 150
     write("one.rb", source)
-    refuse_over_size_limit(*FIX, "one.rb", limit: source.bytesize - 1, message: "cannot write one.rb") do
+    refuse_over_size_limit(*FIX, "one.rb", limit: source.bytesize - 1, message: "cannot prepare one.rb") do
       assert_source source, "one.rb"
     end
   end

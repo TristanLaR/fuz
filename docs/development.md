@@ -237,6 +237,12 @@ restores earlier files if a subsequent write fails. New configs and TODOs
 use exclusive creation. If another process saves a different version,
 Fuz reports the conflict and leaves any needed recovery copy in place.
 
+Before starting workers, Fuz calls the platform's `sigignore` for
+`SIGXFSZ` so a process file-size limit returns an I/O error to the writer.
+That lets the same recovery code handle partial writes and restore earlier
+files. Both supported targets use signal number 25. Check the target ABI
+before adding a new platform.
+
 A power loss or forced kill can bypass rollback. Check your working tree
 and look for hidden sibling files containing `.blood-tmp-` in their names.
 Compare those with the working copies and your VCS before restoring
