@@ -881,4 +881,53 @@ class FuzSafeFixesTest < Minitest::Test
       p [matched, @calls]
     RUBY
   end
+
+  def test_or_assignment_keeps_fallback_statements_together
+    assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[:cached, []]\n[42, [:miss, :load]]\n")
+      [:cached, nil].each do |value|
+        events = []
+        value = if value
+                  value
+                else
+                  events << :miss
+                  events << :load
+                  42
+                end
+        p [value, events]
+      end
+    RUBY
+  end
+
+  def test_or_assignment_preserves_keyword_and
+    assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[:cached, []]\n[42, [:miss, :load]]\n")
+      [:cached, nil].each do |value|
+        events = []
+        miss = -> { events << :miss }
+        load_it = -> { events << :load; 42 }
+        value = if value
+                  value
+                else
+                  miss.call and load_it.call
+                end
+        p [value, events]
+      end
+    RUBY
+  end
+
+  def test_or_assignment_preserves_guard_results
+    ["value = 42 unless value", "unless value\n  value = 42\nend"].each do |guard|
+      assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[nil, 42]\n")
+        def configure(value)
+          #{guard}
+        end
+        p [configure(7), configure(nil)]
+      RUBY
+      assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[nil, 42]\n")
+        results = [7, nil].map do |value|
+          #{guard}
+        end
+        p results
+      RUBY
+    end
+  end
 end
