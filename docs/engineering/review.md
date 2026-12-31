@@ -62,9 +62,13 @@ p [sample(true), sample(false)]
 RuboCop 1.93.0 removed the first assignment under `-a`. The output changed
 from `[1, 2]` to `[nil, 2]`. Fuz preserved the original program under
 `-a`, and its JSON marked the proposed edit unsafe. With `-A`, both tools
-applied the edit and changed the output. The [guard](../../src/rules/lint/variables/lintvars_edit_safety.blood)
-is conservative. It can also withhold an edit when a `break` skips the
-only subsequent read. A control-flow analysis could distinguish those cases.
+applied the edit and changed the output. The [safety check](../../src/rules/lint/variables/lintvars_edit_safety.blood)
+now follows `break`, `next` and `redo` through conditional arms in
+`while` and `until` loops. If the final `break` becomes
+`break value` and the read after the loop is removed, the early exit skips
+both the overwrite and the only read. Fuz can safely remove the first
+assignment in that version. Captured variables and ambiguous exit targets
+still require conservative treatment.
 
 Case tests have a similar hazard. This program prints `2`. The failed
 match still evaluates the interpolation before the `else` branch runs.

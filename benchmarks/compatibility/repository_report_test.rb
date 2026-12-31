@@ -68,6 +68,25 @@ class RepositoryReportTest < Minitest::Test
     reject_report(/diagnostics/)
   end
 
+  def test_large_suite_checks_application_memory_when_sampled
+    @report = read("large-projects")
+    samples = JSON.parse(File.read(File.join(__dir__, "../results/2026-12-31-large-projects-memory.json")))
+    @report["repository_memory_runs"] = samples.fetch("memory_runs")
+    @report.fetch("repositories").each do |name, project|
+      project.dig("policies", "default")["memory"] = samples.fetch("samples").fetch(name).fetch("memory")
+    end
+
+    assert_match(/× \| \d+\.\d+ \| \d+\.\d+ \|/, table.lines[3])
+    samples.dig("samples", "mastodon", "memory", "fuz").pop
+    reject_report(/process samples/)
+  end
+
+  def test_large_suite_rejects_inconsistent_memory_run_counts
+    @report = read("large-projects")
+    @report["repository_memory_runs"] = 1
+    reject_report(/large benchmark inputs/)
+  end
+
   def test_linux_and_macos_compare_the_same_work_and_findings
     mac = read("large-projects")
     linux = read("large-projects-linux")

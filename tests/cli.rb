@@ -217,6 +217,25 @@ class FuzCliTest < Minitest::Test
     end
   end
 
+  def test_invalid_forwarding_and_patterns_prevent_correction
+    write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
+    [
+      "def f(*); foo { |*| g(*) }; end",
+      "def f(**); foo { |**| g(**) }; end",
+      "def f(&); foo { |&| g(&) }; end",
+      "x = /(?<=a+)b/", "x = /(?<!a*)b/",
+      "x = /[[:bogus:]]/", "x = /é[[:^bogus:]]/",
+    ].each do |expression|
+      source = "#{expression}  \n"
+      write("edit.rb", source)
+      [[], ["-a"], ["-A"]].each do |flags|
+        doc = check_json(2, *flags, "--only", "Lint/Syntax,Layout/TrailingWhitespace", "edit.rb")
+        assert_equal "SyntaxError", doc.dig("diagnostics", 0, "code")
+        assert_equal source.b, File.binread(File.join(@dir, "edit.rb"))
+      end
+    end
+  end
+
   def test_unicode_global_option_does_not_split_a_codepoint
     write("edit.rb", "p $-あ\n")
     assert_empty check_json(0, "--only", "Lint/Syntax", "edit.rb").fetch("diagnostics")
