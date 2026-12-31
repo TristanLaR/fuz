@@ -2,17 +2,28 @@
 
 **A fast, lightweight linter and formatter for Ruby.**
 
-Check just the files you changed or lint the whole project in CI.
-Fuz can drop into existing RuboCop workflows. Its standalone binary
-runs without Ruby, project gems or a background service.
+Fuz checks the file you just saved and the whole Rails app you’re about
+to ship. It reads your `.rubocop.yml` and runs as a single native binary.
+No Ruby startup, no bundle install, no background service.
+
+Give Ruby two timeouts and the last one wins. Fuz points to the duplicate.
+
+```console
+$ fuz check --only Lint/DuplicateHashKey settings.rb
+settings.rb:1:15: warning: Lint/DuplicateHashKey: Duplicated key in hash literal.
+  { timeout: 5, timeout: 30 }
+                ^^^^^^^
+```
 
 > **Fuz is in alpha.** Commit your changes or keep a backup before
 > applying fixes or formatting files.
 
 ## Benchmarks
 
-Fuz linted **1,000 Ruby files in 606 ms**. Sampled peak memory was
-**38 MiB** for Fuz and **714 MiB** for RuboCop.
+![Fuz linted 6,882 GitLab files in 3.43 seconds versus 77.66 seconds for RuboCop, a 22.6× speedup](docs/assets/gitlab.svg)
+
+On the 1,000-file run, Fuz finished in **606 ms** and used **38 MiB**
+of sampled peak memory, compared with **714 MiB** for RuboCop.
 
 | Project | Ruby files | Fuz | RuboCop | Speedup |
 | --- | ---: | ---: | ---: | ---: |
@@ -22,7 +33,7 @@ Fuz linted **1,000 Ruby files in 606 ms**. Sampled peak memory was
 
 Fuz 0.5.0 and RuboCop 1.93.0 ran the same default rules and reported
 identical findings. [Median times](benchmarks/results/2026-12-30-large-projects.json) cover
-four runs on an Apple M2 with empty caches, from startup through JSON output.
+four runs on an Apple M2 with empty result caches, from startup through JSON output.
 
 ## Why it's fast
 
@@ -75,16 +86,7 @@ fuz fmt lib                # Format files in lib/
 fuz check --format json .  # Get machine-readable results
 ```
 
-Give Ruby two timeouts and the last one wins. Fuz points to the duplicate.
-
-```console
-$ fuz check --only Lint/DuplicateHashKey settings.rb
-settings.rb:1:15: warning: Lint/DuplicateHashKey: Duplicated key in hash literal.
-  { timeout: 5, timeout: 30 }
-                ^^^^^^^
-```
-
-Run `fuz rule Lint/DuplicateHashKey` to inspect the rule. By default,
+Run `fuz rule Lint/DuplicateHashKey` to explore the timeout example. By default,
 `fuz check` exits with `0` for a clean run, `1` for findings and `2`
 for an error or incomplete check.
 
