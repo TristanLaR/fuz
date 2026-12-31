@@ -4,37 +4,106 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      mac:
+        description: Mac tests to run (full for compiler updates and major releases)
+        type: choice
+        required: true
+        options: [targeted, full]
+        default: targeted
 
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  # Choose the platforms on Linux so most changes never start a Mac.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          # A PR needs just the merge and its parents. A push may span many commits.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+
+      - name: Choose platforms
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          MAC: ${{ inputs.mac }}
+        run: |
+          linux=false
+          mac=
+          if [[ "$EVENT" == "workflow_dispatch" ]]; then
+            mac=targeted
+            if [[ "$MAC" == "full" ]]; then mac=full; fi
+          else
+            # A pull request is checked out as a merge into its base.
+            base=$BEFORE
+            if [[ "$EVENT" == "pull_request" ]]; then base=HEAD^1; fi
+            # Check both paths of renames. NUL delimiters preserve unusual names.
+            if ! git diff --name-only -z --no-renames "$base" HEAD -- > "$RUNNER_TEMP/paths"; then
+              echo "Cannot determine changes, running both suites"
+              linux=true
+              mac=full
+            else
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  docs/*|README.md|AGENTS.md|benchmarks/README.md) continue ;;
+                  .github/workflows/ci.yml|package.blood|fuz.gemspec|exe/*|lib/*|script/*|\
+                  src/main.blood|src/cache/*|src/cli/*|src/discovery/*|src/server/*|src/vcs/*|\
+                  src/output/routes.blood|src/project/runtime.blood|src/project/todo*|\
+                  tests/alpha_install.rb|tests/cache.rb|tests/changed.rb|tests/editor.rb|\
+                  tests/file_writes.rb|tests/mcp_changed.rb|\
+                  tests/parallel.rb|tests/parser_stress.rb|tests/standalone.rb) mac=targeted ;;
+                esac
+                linux=true
+              done < "$RUNNER_TEMP/paths"
+              # An engine version bump only needs the targeted Mac checks.
+              if ! git diff --quiet -G'^[[:space:]]*toolchain:' "$base" HEAD -- package.blood; then
+                mac=full
+              fi
+            fi
+          fi
+
+          # Blood needs Clang 16+ and, for release builds on Linux, the matching
+          # LLD. The Ubuntu image has both, with a new enough glibc to run Fuz.
+          rows=()
+          if [[ "$linux" == "true" ]]; then
+            rows+=('{"platform":"linux-x86_64","runner":"ubuntu-24.04","suite":"full","clang":"/usr/lib/llvm-18/bin/clang"}')
+          fi
+          if [[ -n "$mac" ]]; then
+            rows+=('{"platform":"macos-arm64","runner":"macos-15","suite":"'"$mac"'","clang":"/usr/bin/clang"}')
+          fi
+          echo "Linux: $linux, Mac: ${mac:-skip}"
+          matrix=$(IFS=,; echo "[${rows[*]}]")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   test:
     name: ${{ matrix.platform }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    # Cancel only the same suite. A later docs or rule push must not cancel
+    # Mac tests it does not repeat. Manual runs are never superseded.
+    concurrency:
+      group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}-${{ matrix.platform }}-${{ matrix.suite }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Blood needs Clang 16+ and, for release builds on Linux, the matching
-          # LLD. The Ubuntu image has both, with a new enough glibc to run Fuz.
-          - platform: linux-x86_64
-            runner: ubuntu-24.04
-            clang: /usr/lib/llvm-18/bin/clang
-            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-          - platform: macos-arm64
-            runner: macos-15
-            clang: /usr/bin/clang
-            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       BLOOD_CC: ${{ matrix.clang }}
     steps:
@@ -49,8 +118,11 @@ jobs:
       - name: Install Blood
         env:
           PLATFORM: ${{ matrix.platform }}
-          SHA256: ${{ matrix.blood_sha256 }}
         run: |
+          case "$PLATFORM" in
+            linux-x86_64) SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+            macos-arm64)  SHA256=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+          esac
           BLOOD_VERSION=$(awk -F'"' '/^[[:space:]]*toolchain:/ { print $2 }' package.blood)
           if [[ ! "$BLOOD_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Expected one Blood toolchain version in package.blood" >&2
@@ -81,6 +153,7 @@ jobs:
           blood lint
 
       - name: Blood tests
+        if: matrix.suite == 'full'
         run: |
           # Blood 0.0.28 batches the full Mac suite more efficiently with LLVM.
           if [[ "$RUNNER_OS" == "macOS" ]]; then
@@ -98,15 +171,24 @@ jobs:
           echo "Highest numbered symbol: $newest (limit GLIBC_2.36)"
           printf '%s\n' "$newest" GLIBC_2.36 | sort -VC
 
-      # mcp_changed.rb loads cli.rb, which loads the other command-line suites.
-      - name: Command-line tests
+      - name: Native file, cache and stack checks
+        run: |
+          ruby tests/cache.rb
+          ruby tests/parser_stress.rb
+          ruby tests/file_writes.rb
+
+      # mcp_changed.rb loads cli.rb and the other command-line suites.
+      - name: Git, parallel workers and editor protocols
+        if: matrix.suite == 'targeted'
+        run: ruby tests/mcp_changed.rb -n '/changed_|parallel_|mcp_|language_server|lsp_|chmod|script_permission/'
+
+      - name: Full CLI and launcher tests
+        if: matrix.suite == 'full'
         run: |
           ruby tests/mcp_changed.rb
           ruby tests/multibyte.rb
-          ruby tests/cache.rb
           ruby tests/safe_fixes.rb
-          ruby tests/parser_stress.rb
-          ruby tests/file_writes.rb
+          ruby tests/gem_launcher.rb
 
       # Packaging runs standalone.rb on the extracted archive and verifies the
       # signature on macOS. The packages are discarded with the runner.
@@ -114,7 +196,6 @@ jobs:
         run: |
           ruby script/package_alpha.rb "$RUNNER_TEMP/packages"
           ruby tests/alpha_install.rb "$RUNNER_TEMP"/packages/fuz-*.gem
-          ruby tests/gem_launcher.rb
 
       - name: Benchmark tool tests
         if: runner.os == 'Linux'

@@ -76,9 +76,23 @@ ruby benchmarks/compatibility/verify_examples_test.rb
 ruby benchmarks/compatibility/version_encoding_matrix_test.rb
 ```
 
-CI runs the Blood suite, standalone checks, offline gem installation and
-CLI tests on macOS and Linux. The Linux job also compares edited Ruby
-and configuration changes with the pinned reference. It never releases files.
+### Continuous integration
+
+On pull requests and pushes to `main`, a small Linux job checks the changed
+paths. Documentation-only edits skip both builds. Files bundled in the gem,
+including the release notes, still trigger Linux tests.
+
+- **Linux** runs the full suite and compares edits and configuration changes
+  with the pinned RuboCop release.
+- **macOS 15** runs for native I/O, cache, Git, server, packaging and CI changes.
+  It builds Fuz once, tests the executable, verifies its signature and checks
+  offline installation. A Blood toolchain change runs the full Mac suite too.
+
+For a release, reuse passing checks on the exact commit you plan to ship.
+If it still needs Mac testing, select **Actions → CI → Run workflow**.
+Choose **targeted** for a routine release or **full** for a compiler upgrade
+or major release. This runs only the Mac checks. CI discards the packages
+and never publishes them.
 
 ## Source layout
 
