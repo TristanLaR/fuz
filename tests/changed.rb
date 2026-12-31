@@ -174,3 +174,19 @@ class FuzCliTest
     assert_equal 2, patch.scan(/^old mode /).size
   end
 end
+
+class FuzCliTest
+  def test_diff_preserves_encoded_bytes
+    sources = {
+      "latin.rb" => "# encoding: iso-8859-1\nputs \"\xE9\"  \n".b,
+      "bom.rb" => "\uFEFFputs 'hé'  \n",
+      "crlf.rb" => "# keep\r\nputs 1  \r\n",
+      "sjis.rb" => "# coding: Windows-31J\nputs '日本語'  \n".encode("Windows-31J").b
+    }
+    patch = assert_diff_applies(sources)
+    sources.each do |name, source|
+      assert_equal source.b.sub(/  (?=\r?\n)/, ""), File.binread(File.join(@dir, name))
+    end
+    assert_includes patch, "\xE9".b
+  end
+end
