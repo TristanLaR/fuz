@@ -7,7 +7,7 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
-- ⌨️ **Swap `rubocop` for `fuz`** in your scripts. Keep flags like `--only`, `--except` and `--format json`.
+- ⌨️ **Trust your muscle memory.** `--only`, `--except` and `--format json` work here too.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
 - 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
 - 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
@@ -21,13 +21,7 @@ Fuz matched **all 52,503 findings** RuboCop reported across the three samples.\*
 
 ![Lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
-**Median peak memory**\*
-
-| Sample | Fuz | RuboCop |
-| --- | ---: | ---: |
-| GitLab | 161 MiB | 1,143 MiB |
-| Mastodon | 40 MiB | 634 MiB |
-| 1,000 Ruby library files | 38 MiB | 714 MiB |
+![Median peak memory for Fuz versus RuboCop in MiB. GitLab 161 vs 1,143, Mastodon 40 vs 634, Ruby libraries 38 vs 714.](docs/assets/memory.svg)
 
 <details>
 <summary>* How we measured speed, memory and accuracy</summary>
