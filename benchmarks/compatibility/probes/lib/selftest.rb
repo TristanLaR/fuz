@@ -87,6 +87,13 @@ module Probes
         body = ["   # bad", "   def call", "     2", " end"]
         corpus.send(:split_example_groups, body).first[:lines].last == "end"
       end
+      check.call("reference messages with relocated fixture paths require a new oracle") do
+        fixture = corpus.fixtures.first
+        record = ->(path) { { "offenses" => [{ "message" => "file path: #{path}" }] } }
+        Oracle.stale_path?(fixture, record.call("/old/#{fixture.path}")) &&
+          !Oracle.stale_path?(fixture, record.call(fixture.abs_path)) &&
+          !Oracle.stale_path?(fixture, record.call("no path"))
+      end
       check.call("fixture paths stay inside fixtures directory") do
         corpus.fixtures.all? do |fixture|
           fixture.path.start_with?("fixtures/") && !fixture.path.split("/").include?("..")
