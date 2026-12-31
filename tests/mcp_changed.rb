@@ -116,6 +116,72 @@ class FuzCliTest
     assert_includes offense.fetch("message"), "expected 2"
   end
 
+  def test_mcp_all_indexed_checks_match_cli
+    indexed_workspace
+    cops = %w[Lint/ArgumentMismatch Lint/DeprecatedReference Lint/NameTypo Lint/SuperArgumentMismatch]
+    config = read_output(".rubocop.yml")
+    cops.drop(1).each { |cop| config += "#{cop}:\n  Enabled: true\n" }
+    write(".rubocop.yml", config)
+    write("api.rb", <<~RUBY)
+      class API
+        # @deprecated Use load
+        def self.read(path, binary: false); end
+        def render(arg); end
+        TOTAL = 42
+      end
+    RUBY
+    write("edit.rb", <<~RUBY)
+      API.read()
+      API::TOTLA
+      class Child < API
+        def render(arg)
+          super()
+        end
+      end
+    RUBY
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "edit.rb").first)
+    report = changed_call("inspection", path: "edit.rb")
+    expected = cli.fetch("diagnostics").map { |d| [d.fetch("code"), d.dig("start", "line")] }
+    assert_equal cops, expected.map(&:first).sort
+    actual = report.dig("files", 0, "offenses").map { |o| [o.fetch("cop_name"), o.dig("location", "start_line")] }
+    assert_equal expected.sort, actual.sort
+  end
+
+  def test_mcp_index_infers_workspace_ruby_version
+    indexed_workspace
+    write(".ruby-version", "3.4.0\n")
+    write("modern.rb", "def current_version = 3\n")
+    cli = JSON.parse(invoke(1, "check", "-f", "json", "edit.rb").first)
+    report = changed_call("inspection", path: "edit.rb")
+    assert_equal "Lint/ArgumentMismatch", cli.dig("diagnostics", 0, "code")
+    assert_equal cli.dig("diagnostics", 0, "code"), report.dig("files", 0, "offenses", 0, "cop_name")
+  end
+
+  def test_mcp_index_reports_invalid_overlay_as_syntax
+    indexed_workspace
+    args = { path: "edit.rb", source_code: "def broken(\n" }
+    report = changed_call("inspection", **args)
+    offense = report.dig("files", 0, "offenses", 0)
+    assert_equal "Lint/Syntax", offense.fetch("cop_name")
+    assert_operator offense.dig("location", "start_line"), :>=, 1
+    error = tool_text("autocorrection", **args, safety: true, error: true)
+    assert_match(/\Aedit\.rb: /, error)
+    assert_equal "API.read()\n", read_output("edit.rb")
+  end
+
+  def test_mcp_index_rejects_linked_directory_before_writing
+    indexed_workspace
+    write("edit.rb", "API.read()  \n")
+    Dir.mktmpdir do |outside|
+      File.write(File.join(outside, "shared.rb"), "class Shared; end\n")
+      File.symlink(outside, File.join(@dir, "lib"))
+      error = changed_call("autocorrection", path: "edit.rb", safety: true, apply: true, error: true)
+      assert_includes error, "cannot index symbolic link"
+      assert_includes error, "/lib"
+      assert_equal "API.read()  \n", read_output("edit.rb")
+    end
+  end
+
   def test_mcp_incomplete_index_withholds_corrections
     indexed_workspace
     write("edit.rb", "API.read()  \n")
