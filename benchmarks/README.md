@@ -33,6 +33,21 @@ ruby benchmarks/compatibility/repository_sources.rb "$work/archives" &&
   ruby benchmarks/compatibility/repository_report.rb "$work/results.json"
 ```
 
+To reproduce the [README benchmarks](../README.md#benchmarks), use the
+large suite. It checks the default rules on the `app/` directories of
+Mastodon and GitLab and a fixed sample of 1,000 files from RuboCop and Rack.
+The sample takes the first 1,000 library paths sorted by the SHA-256 hash
+of each gem name and relative path.
+
+```sh
+work=$(mktemp -d)
+blood build --release -o "$work/fuz" &&
+  ruby benchmarks/compatibility/repository_sources.rb --large "$work/archives" &&
+  FUZ_BIN="$work/fuz" RUNS=4 ./benchmarks/compatibility/full_bench \
+    repositories --large "$work/archives" > "$work/results.json" &&
+  ruby benchmarks/compatibility/repository_report.rb "$work/results.json"
+```
+
 The [manifest](compatibility/repository_sources.json) pins each Git commit,
 directory, file count and a digest of the sorted paths, contents and
 executable flags. The driver extracts regular `.rb` files into a temporary
@@ -262,18 +277,30 @@ variable unset for measurement alone.
 
 For the four-rule experiment, set `ONLY=Lint/NumericOperationWithConstantResult,Style/ZeroLengthPredicate,Lint/SuppressedExceptionInNumberConversion,Style/RedundantParentheses` on that command. Omit `ONLY` for the default policy with pending cops disabled. The shapes `mixed`, `branch` and `service` repeat a method. Each unit of `interpolation` adds two statements containing two interpolations each.
 
+Use `SHAPES=siblings SIZES=2000,6000 ONLY=Metrics/BlockNesting` to check how nesting scales. Each file has the chosen number of independent conditionals and one deeply nested conditional that triggers a single finding.
+
+Use `SHAPES=constants SIZES=1000,4000 ONLY=Style/MutableConstant` to check directive lookups. Each file starts with a sharing directive that covers the requested number of constants. A second directive turns sharing off before one final assignment.
+
 The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Fuz JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
 
-### Linux profile-guided optimization
+### Profile-guided optimization on macOS and Linux
 
-The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use the [pinned Blood version](../package.blood), Clang with the profile runtime and a matching `llvm-profdata`. Prepare two independent Ruby source directories, each with a `.rubocop.yml` specifying the target Ruby version and the pending rule policy. The runner rejects warnings on stderr, partial reports, syntax errors and identical files shared between the directories. It requires a new output directory.
+The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use the [pinned Blood version](../package.blood), Clang with the profile runtime and a matching `llvm-profdata`. On macOS the driver finds Apple's tool with `xcrun`. Set `LLVM_PROFDATA` if you use a different compiler.
+
+To reproduce the M2 training set, run this from the repository root with Ruby 3.4.3. The driver copies Ruby files from the installed standard library's `net`, `uri` and `json` directories into a temporary project with pending rules disabled. Supply a separate evaluation project with a `.rubocop.yml` and a new output directory.
+
+```sh
+ruby benchmarks/compatibility/build_pgo.rb --stdlib /path/to/evaluation /path/to/new-output
+```
+
+For a custom training project, pass its directory in place of `--stdlib`. The following example uses Clang 19 on Linux.
 
 ```sh
 BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \
   ruby benchmarks/compatibility/build_pgo.rb /path/to/training /path/to/evaluation /path/to/new-output
 ```
 
-This builds a release, an instrumented binary and a profile-guided binary. It trains on the first directory and checks for byte-identical reports on the second. It keeps `release` and `pgo` in the requested output directory and removes the temporary profile files. It doesn't change the default build. See the [performance review](../docs/engineering/performance.md) for the exact workloads and limitations.
+Both commands build with `--release --opt 3 --lto thin`. The driver rejects partial reports, syntax errors, inspection warnings and identical files shared between training and evaluation. It checks the instrumented binary's training output and the profile-guided binary's evaluation output against the unprofiled build, then smoke-tests both standalone executables. It keeps `release` and `pgo` in the requested directory and removes the temporary profile. The normal release build stays unchanged. See the [performance review](../docs/engineering/performance.md) for measurements and limitations.
 
 ### Independent project checks
 
