@@ -54,6 +54,31 @@ class FuzCliTest < Minitest::Test
     assert_match(/\Afuz #{Regexp.escape(FUZ_VERSION)} \(native Blood,/, invoke(0, "--verbose-version").first)
   end
 
+  def test_safe_navigation_consults_configuration_even_when_chain_lint_is_filtered
+    config = "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n"
+    write(".rubocop.yml", config)
+    source = "digest && digest.hexdigest.byteslice(0,32)\n"
+    write("chain.rb", source)
+    style = "Style/SafeNavigation"
+    chain = "Lint/SafeNavigationChain"
+    [["--except", chain], ["--only", style]].each do |flags|
+      out, = invoke(1, "rubocop", "--format", "json", *flags, "chain.rb")
+      findings = JSON.parse(out).fetch("files").first.fetch("offenses")
+      matches = findings.select { |d| d["cop_name"] == style }
+      assert_equal 1, matches.size
+      location = matches.first.fetch("location")
+      assert_equal [1, 1, 1, 42], location.values_at("start_line", "start_column", "last_line", "last_column")
+    end
+
+    write(".rubocop.yml", config + "Lint/SafeNavigationChain:\n  Enabled: false\n")
+    assert_empty check_json(0, "--only", style, "chain.rb").fetch("diagnostics")
+    write(".rubocop.yml", config)
+    invoke(1, "rubocop", "--only", style, "-a", "chain.rb")
+    assert_equal source, File.read(File.join(@dir, "chain.rb"))
+    invoke(0, "rubocop", "--only", style, "-A", "chain.rb")
+    assert_equal "digest&.hexdigest&.byteslice(0,32)\n", File.read(File.join(@dir, "chain.rb"))
+  end
+
   def test_human_output
     out, err = invoke(1, "check", "--only", COP, "edit.rb")
     assert_empty err

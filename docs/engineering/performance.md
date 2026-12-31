@@ -73,14 +73,14 @@ caching disabled. Repeat that comparison on the candidate release.
 
 ### When to expand the prototype
 
-1. Capture the rule-selection regression in Rack 3.2.9's `lib/rack/etag.rb`
+1. Keep the regression test for Rack 3.2.9's `lib/rack/etag.rb`
    at line 68. With `--except Lint/SafeNavigationChain`, RuboCop still reports
    `Style/SafeNavigation` on `digest && digest.hexdigest.byteslice(0,32)`.
-   Fuz 0.5.4 drops it. Keep [configured rules](../../src/rules/style/meta/stylemeta_safe.blood)
+   Fuz 0.5.4 dropped it. Fuz 0.5.5 keeps [configured rules](../../src/project/selection.blood)
    distinct from the checks scheduled for execution.
 2. Prototype flow and alignment first. Compare diagnostics, ranges,
    correctability, exit status and the resulting edits against the old
-   engine. Check the known discrepancy against RuboCop. Include inline
+   engine. Compare filtered runs against RuboCop. Include inline
    directives, interpolations and partial input.
 3. Expand only if the prototype measurably improves full-project time.
    Run the [repository benchmark](../../benchmarks/README.md#repository-benchmarks)
