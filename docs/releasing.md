@@ -86,6 +86,10 @@ Run `ruby tests/gem_launcher.rb` to exercise upgrades and version selection
 with tiny offline fixtures. Run `ruby tests/release_bundle.rb` to check that
 incomplete, stale and mismatched bundles are rejected. It needs no build.
 
+Before publishing, complete the [Linux floor check](#required-linux-floor-check)
+and [Ruby compatibility checks](#packaged-ruby-compatibility) on the verified
+packages. For signed candidates also follow the [macOS checks](#optional-macos-notarization-rehearsal).
+
 ## Publication is a separate decision
 
 Wait for the maintainer's approval before doing any of the following.

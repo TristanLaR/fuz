@@ -70,7 +70,7 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
     native = check_install(installed, gems, original)
     link = File.join(gems, "bin", "fuz")
-    if Gem.respond_to?(:open_file_with_lock)
+    if Gem::Version.new(Gem::VERSION) >= Gem::Version.new("3.5.19")
       abort "Expected a symlink" unless File.symlink?(link)
       target = File.expand_path(File.readlink(link), File.dirname(link))
       abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
@@ -111,7 +111,7 @@ Dir.mktmpdir("fuz-install-") do |tmp|
                     "BUNDLE_PATH" => bundle_dir, "BUNDLE_DISABLE_SHARED_GEMS" => "true")
     bundle = [RbConfig.ruby, "-S", "bundle"]
     run(env, *bundle, "install", "--local")
-    installed = run(env, *bundle, "show", "fuz").strip
+    installed = run(env, *bundle, "info", "fuz", "--path").strip
     native = check_install(installed, bundle_dir, original)
     bundled = [*bundle, "exec", "fuz"]
     abort "Bundler version mismatch" unless run(env, *bundled, "--version") == version
