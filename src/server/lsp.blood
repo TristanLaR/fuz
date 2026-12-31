@@ -8,13 +8,17 @@ priv struct LspDocument {
     uri: str
     path: str
     source: str
-    version: i64
+    version: Option<i64>
     actions: Map<str, str> = Map.new()
 }
 
 priv struct LspState {
     documents: Map<str, LspDocument>
+    // Changes may open a RuboCop buffer implicitly, but not one the client closed.
+    closed: Set<str> = Set.new()
     initialized: bool
+    versioned_edits: bool = false
+    versioned_diagnostics: bool = false
     departments: Vec<str> = []
     format_mode: FixMode = .Safe
     shutdown: bool
@@ -22,7 +26,7 @@ priv struct LspState {
 
 priv struct LspDidOpen {
     uri: str
-    version: i64
+    version: Option<i64>
     text: str
 }
 
@@ -33,7 +37,7 @@ priv struct LspContentChange {
 
 priv struct LspDidChange {
     uri: str
-    version: i64
+    version: Option<i64>
     changes: Vec<LspContentChange>
 }
 
@@ -49,14 +53,37 @@ priv struct LspCodeActionQuery {
     only: Vec<str>
 }
 
+// A null document version means the server cannot vouch for the client's buffer.
+priv struct LspEditTarget {
+    uri: str
+    version: Option<i64>
+    versioned: bool
+}
+
 priv enum LspSource {
-    Open { source: str },
+    Open { source: str, version: Option<i64> },
     Disk { source: str },
     Missing { message: str },
 }
 
 priv fn lsp_initialize_result() -> str {
     "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"diagnosticProvider\":{\"identifier\":\"fuz\",\"interFileDependencies\":false,\"workspaceDiagnostics\":false},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"source.fixAll.fuz\"],\"resolveProvider\":false},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"fuz\",\"version\":\"$FUZ_VERSION\"}}"
+}
+
+priv fn lsp_client_supports(params: str, section: str, feature: str, option: str) -> bool fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    let .Some(capabilities) = cursor.opt_field("capabilities")? else { return false }
+    let .Some(group) = capabilities.opt_field(section)? else { return false }
+    let .Some(entry) = group.opt_field(feature)? else { return false }
+    let .Some(flag) = entry.opt_field(option)? else { return false }
+    flag.as_bool()?
+}
+
+priv fn lsp_workspace_edit(target: LspEditTarget, edits: str) -> str {
+    let uri = lsp_json_quote(target.uri)
+    if !target.versioned { return "{\"changes\":{$uri:$edits}}" }
+    let version = if target.version is .Some(number) { "$number" } else { "null" }
+    "{\"documentChanges\":[{\"textDocument\":{\"version\":$version,\"uri\":$uri},\"edits\":$edits}]}"
 }
 
 priv fn lsp_severity(d: Diagnostic) -> u64 {
@@ -110,7 +137,7 @@ priv fn lsp_kind_requested(only: Vec<str>, kind: str) -> bool {
     false
 }
 
-priv fn lsp_code_actions_json(source: str, uri: str, diagnostics: Vec<Diagnostic>,
+priv fn lsp_code_actions_json(source: str, target: LspEditTarget, diagnostics: Vec<Diagnostic>,
                               query_range: LspRange, only: Vec<str>,
                               fixed: Option<str>) -> Option<str> {
     let starts = lsp_line_starts(source)
@@ -139,13 +166,10 @@ priv fn lsp_code_actions_json(source: str, uri: str, diagnostics: Vec<Diagnostic
             action.push(lsp_json_quote(title))
             action.push(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[")
             action.push(diag_json)
-            action.push("],\"edit\":{\"changes\":{")
-            action.push(lsp_json_quote(uri))
-            action.push(":[{\"range\":")
-            action.push(edit_range_json)
-            action.push(",\"newText\":")
-            action.push(lsp_json_quote(edit.replacement))
-            action.push("}]}}}")
+            action.push("],\"edit\":")
+            let edits = "[{\"range\":$edit_range_json,\"newText\":${lsp_json_quote(edit.replacement)}}]"
+            action.push(lsp_workspace_edit(target, edits))
+            action.push("}")
             out.push(action)
         }
     }
@@ -158,13 +182,10 @@ priv fn lsp_code_actions_json(source: str, uri: str, diagnostics: Vec<Diagnostic
                 let title = "Fuz: Fix all auto-fixable problems"
                 let action = "{\"title\":"
                 action.push(lsp_json_quote(title))
-                action.push(",\"kind\":\"source.fixAll.fuz\",\"edit\":{\"changes\":{")
-                action.push(lsp_json_quote(uri))
-                action.push(":[{\"range\":")
-                action.push(full_range_json)
-                action.push(",\"newText\":")
-                action.push(lsp_json_quote(new_text))
-                action.push("}]}}}")
+                action.push(",\"kind\":\"source.fixAll.fuz\",\"edit\":")
+                let edits = "[{\"range\":$full_range_json,\"newText\":${lsp_json_quote(new_text)}}]"
+                action.push(lsp_workspace_edit(target, edits))
+                action.push("}")
                 out.push(action)
             }
         }
@@ -183,8 +204,11 @@ priv fn lsp_formatting_json(source: str, updated: Option<str>) -> str {
     "[]"
 }
 
-priv fn lsp_version_ok(current: i64, incoming: i64) -> bool {
-    incoming > current
+// Without both versions there is no order to check, so accept the change.
+priv fn lsp_version_ok(current: Option<i64>, incoming: Option<i64>) -> bool {
+    let .Some(before) = current else { return true }
+    let .Some(after) = incoming else { return true }
+    after > before
 }
 
 priv fn lsp_apply_change(source: str, change: LspContentChange) -> Option<str> {
@@ -254,9 +278,8 @@ priv fn lsp_read_open(params: str, optional_version: bool) -> Option<LspDidOpen>
     let .Some(td) = td_opt else { return .None }
     let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
     let .Some(uri) = uri_opt else { return .None }
-    let version_opt = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
-    if !optional_version && version_opt.is_none() { return .None }
-    let version = version_opt ?? 0
+    let version = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
+    if !optional_version && version.is_none() { return .None }
     let text_opt = try { td.opt_str("text")? } catch { std.json.Bad { .. } => return .None }
     let .Some(text) = text_opt else { return .None }
     .Some(LspDidOpen { uri: uri, version: version, text: text })
@@ -272,9 +295,8 @@ priv fn lsp_read_change(params: str, optional_version: bool) -> Option<LspDidCha
     let .Some(td) = td_opt else { return .None }
     let uri_opt = try { td.opt_str("uri")? } catch { std.json.Bad { .. } => return .None }
     let .Some(uri) = uri_opt else { return .None }
-    let version_opt = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
-    if !optional_version && version_opt.is_none() { return .None }
-    let version = version_opt ?? 0
+    let version = try { td.opt_i64("version")? } catch { std.json.Bad { .. } => return .None }
+    if !optional_version && version.is_none() { return .None }
     let changes_opt = try { cursor.get_field("contentChanges")? } catch { std.json.Bad { .. } => return .None }
     let .Some(changes_cursor) = changes_opt else { return .None }
     let changes: Vec<LspContentChange> = []
@@ -337,7 +359,7 @@ priv fn lsp_parse_code_action_query(params: str) -> Option<LspCodeActionQuery> {
 priv fn lsp_lookup_source(state: LspState, path: str) -> LspSource needs { std.sys.Fs } {
     let existing = state.documents.get_cloned(path)
     match existing {
-        .Some(doc) => LspSource.Open { source: doc.source },
+        .Some(doc) => LspSource.Open { source: doc.source, version: doc.version },
         .None => {
             let text = try {
                 read_ruby_document(path)?
@@ -355,16 +377,21 @@ priv fn lsp_send_notification(method: str, params_json: str) -> bool needs { std
 }
 
 priv fn lsp_publish_source(opts: CheckOptions, registry: Registry, uri: str, file: str,
-                           source: str, version: i64) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+                           source: str, version: Option<i64>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     let result = lsp_document(opts, registry, file, source, .None)
     let items = lsp_diagnostics_json(result.diagnostics, result.source)
-    let params = "{\"uri\":${lsp_json_quote(uri)},\"version\":$version,\"diagnostics\":$items}"
+    lsp_publish(uri, version, items)
+}
+
+priv fn lsp_publish(uri: str, version: Option<i64>, items: str) -> bool needs { std.sys.Stdio } {
+    let params = "{\"uri\":${lsp_json_quote(uri)},"
+    if version is .Some(number) { params.push("\"version\":$number,") }
+    params.push("\"diagnostics\":$items}")
     lsp_send_notification("textDocument/publishDiagnostics", params)
 }
 
 priv fn lsp_publish_clear(uri: str) -> bool needs { std.sys.Stdio } {
-    let params = "{\"uri\":${lsp_json_quote(uri)},\"diagnostics\":[]}"
-    lsp_send_notification("textDocument/publishDiagnostics", params)
+    lsp_publish(uri, .None, "[]")
 }
 
 priv fn lsp_reply_result(id_raw: str, result_json: str) -> LspAction needs { std.sys.Stdio } {
@@ -487,14 +514,14 @@ priv fn lsp_handle_diagnostic(opts: CheckOptions, registry: Registry, state: Lsp
     }
     let found = lsp_lookup_source(state, path)
     match found {
-        LspSource.Open { source } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Open { source, .. } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
         LspSource.Disk { source } => lsp_diagnostic_reply(opts, registry, incoming.id_raw, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
 }
 
 priv fn lsp_code_action_reply(opts: CheckOptions, registry: Registry, id_raw: str,
-                              query: LspCodeActionQuery, path: str, source: str)
+                              query: LspCodeActionQuery, target: LspEditTarget, path: str, source: str)
     -> LspAction needs { std.sys.Stdio, std.sys.Fs } {
     let result = lsp_document(opts, registry, path, source, .None)
     let fixed: Option<str> = if lsp_kind_requested(query.only, "source.fixAll.fuz") {
@@ -503,7 +530,7 @@ priv fn lsp_code_action_reply(opts: CheckOptions, registry: Registry, id_raw: st
     } else {
         .None
     }
-    let actions_opt = lsp_code_actions_json(source, query.uri, result.diagnostics,
+    let actions_opt = lsp_code_actions_json(source, target, result.diagnostics,
                                             query.range, query.only, fixed)
     let .Some(actions) = actions_opt else {
         return lsp_reply_error(id_raw, -32602, "invalid params: range is not inside the document")
@@ -522,10 +549,14 @@ priv fn lsp_handle_code_action(opts: CheckOptions, registry: Registry, state: Ls
     let .Some(path) = path_opt else {
         return lsp_reply_error(incoming.id_raw, -32602, "invalid params: unsupported document URI")
     }
+    let target = LspEditTarget { uri: query.uri.clone(), version: .None, versioned: state.versioned_edits }
     let found = lsp_lookup_source(state, path)
     match found {
-        LspSource.Open { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, path, source),
-        LspSource.Disk { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, path, source),
+        LspSource.Open { source, version } => {
+            target.version = version
+            lsp_code_action_reply(opts, registry, incoming.id_raw, query, target, path, source)
+        },
+        LspSource.Disk { source } => lsp_code_action_reply(opts, registry, incoming.id_raw, query, target, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
 }
@@ -549,7 +580,7 @@ priv fn lsp_handle_formatting(opts: CheckOptions, registry: Registry, state: Lsp
     }
     let found = lsp_lookup_source(state, path)
     match found {
-        LspSource.Open { source } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
+        LspSource.Open { source, .. } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
         LspSource.Disk { source } => lsp_formatting_reply(opts, registry, incoming.id_raw, path, source),
         LspSource.Missing { message } => lsp_reply_error(incoming.id_raw, -32803, message),
     }
@@ -572,6 +603,8 @@ priv fn lsp_dispatch(opts: CheckOptions, registry: Registry, mut state: LspState
         if method == "initialize" {
             if !incoming.has_id { return LspAction.Continue }
             state.initialized = true
+            state.versioned_edits = lsp_client_supports(incoming.params, "workspace", "workspaceEdit", "documentChanges") ?? false
+            state.versioned_diagnostics = lsp_client_supports(incoming.params, "textDocument", "publishDiagnostics", "versionSupport") ?? false
             if opts.rubocop {
                 rubocop_initialize(mut state, incoming.params) catch {
                     std.json.Bad { .. } => {
