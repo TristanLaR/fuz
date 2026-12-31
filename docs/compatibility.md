@@ -156,9 +156,20 @@ The [0.5.2 parser results](../benchmarks/results/2026-12-30-fuz-0.5.2-syntax.jso
 - Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. The [review](engineering/review.md) explains when variable analysis falls back to the outer document and why a failed pattern match can make an apparently unused assignment observable.
 
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Fuz and uses RuboCop's location fields.
-- The [encoding matrix](../benchmarks/compatibility/encoding_matrix.rb) checks 78 runs in each of two modes. By default, Fuz reports incompatible encodings as incomplete and preserves declared encodings and data after `__END__`. For exact RuboCop comparison on disposable copies, use `fuz rubocop --rubocop-encoding`. **This option can change file contents outside the correction.** It writes transcoded text as UTF-8 without changing the magic comment and normalizes CRLF in data. Incompatible UTF-16 and UTF-32 inputs are omitted from RuboCop JSON. The command still exits 2 and withholds all writes.
 - The output comparison matched 37 of 38 cases. When two formatters target one file, Fuz writes the final report atomically. RuboCop left part of the previous report at the end of that file. Use a separate output path for each report.
 - The language server and MCP run in the foreground over stdio. Fuz never starts a Ruby VM or a RuboCop server daemon.
+
+### Encoding differences
+
+The [encoding matrix](../benchmarks/compatibility/encoding_matrix.rb) compares 26 files in three modes against RuboCop 1.93.0. Fuz matched 71 of 78 runs exactly. The other seven differences are intentional.
+
+| Input | RuboCop 1.93.0 | Fuz | Runs |
+| --- | --- | --- | --- |
+| ISO-8859-1 source | Writes UTF-8 bytes while retaining the ISO-8859-1 declaration | Writes corrected text in ISO-8859-1 | 2 |
+| CRLF in `__END__` data | Converts CRLF to LF in the data section | Preserves the data section byte for byte | 2 |
+| Incompatible UTF-16LE declaration | Exits 2 and omits the file from JSON | Exits 2, reports `EncodingError`, marks the scan incomplete and withholds all writes | 3 |
+
+The first two differences occur with both `-a` and `-A`. The last also occurs during read-only inspection.
 
 ## Reproducing the comparisons
 
@@ -213,10 +224,9 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 )
 ```
 
-Both matrices require exact agreement. The encoding matrix also verifies
-the default writer against separate byte-preservation expectations.
-The rule-change test varies
-the configuration between runs and compares both cached and fresh results.
+The version matrix requires exact agreement. The encoding matrix reports
+all differences and fails on unexpected results or unsafe writes. The
+rule-change test varies the configuration between runs and compares both cached and fresh results.
 
 ## Release timings
 

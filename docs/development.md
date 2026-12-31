@@ -198,9 +198,9 @@ BOM takes precedence. The CLI accepts UTF-8, US-ASCII, ASCII-8BIT and
 These include Shift_JIS, Windows-31J, EUC-JP, GBK, GB18030, Big5 and EUC-KR.
 The native decoder accepts only mappings that round-trip without losing
 bytes. It validates the entire file, including the `__END__` data section.
-By default, corrections preserve the declared encoding and the original
-data section. The [RuboCop encoding comparison](compatibility.md#boundaries)
-uses `--rubocop-encoding` on temporary copies to reproduce its disk writes.
+Corrections preserve the declared encoding and the original data section.
+The [encoding matrix](compatibility.md#encoding-differences) checks the
+written bytes independently where RuboCop changes them.
 Unsupported encodings, lossy mappings and unrepresentable edits produce an
 incomplete result. Open editor documents and inline MCP requests already
 supply Unicode text.

@@ -2,7 +2,7 @@
 
 # Source benchmarks/duplicate_hash_key/_env.sh with HERE set to its directory.
 # FUZ_BIN=/absolute/path/fuz bundle exec ruby benchmarks/compatibility/encoding_matrix.rb > report.json
-# Compare exact RuboCop output and independently check safe default writes.
+# Report raw RuboCop differences and enforce the documented file-safety guarantees.
 require "json"
 require "open3"
 require "tmpdir"
@@ -73,9 +73,9 @@ module EncodingMatrix
     problems
   end
 
-  # The default writer must retain the original encoding and DATA bytes.
+  # The writer must retain the original encoding and DATA bytes.
   # Assert those bytes directly even if both executables change together.
-  def default_result(name, flag, ref)
+  def expected_result(name, flag, ref)
     case name
     when :incompatible
       error = { "severity" => "error", "message" => "Unsupported Ruby source encoding: UTF-16LE.",
@@ -95,11 +95,10 @@ module EncodingMatrix
   def compare(name, flag)
     source = CASES.fetch(name)
     ref, = run(REFERENCE, source, flag)
-    fuz, = run([*FUZ, "--rubocop-encoding"], source, flag)
-    safe, bytes = run(FUZ, source, flag)
+    fuz, bytes = run(FUZ, source, flag)
     { name:, mode: flag || "check", differences: differences(ref, fuz),
-      default_differences: differences(default_result(name, flag, ref), safe),
-      risks: risks(source, flag, ref, safe, bytes), input_hex: source.unpack1("H*"), ref:, fuz:, safe: }
+      unexpected: differences(expected_result(name, flag, ref), fuz),
+      risks: risks(source, flag, ref, fuz, bytes), input_hex: source.unpack1("H*"), ref:, fuz: }
   end
 end
 
@@ -123,7 +122,8 @@ if $PROGRAM_NAME == __FILE__
       EncodingMatrix::CASES.keys.product([nil, "-a", "-A"]).map { |name, flag| EncodingMatrix.compare(name, flag) }
     end
   end
-  failures = rows.reject { |row| row[:differences].empty? && row[:default_differences].empty? && row[:risks].empty? }
-  puts JSON.generate(total: rows.size, failures: failures.size, cops: EncodingMatrix::COPS, rows:)
+  failures = rows.reject { |row| row[:unexpected].empty? && row[:risks].empty? }
+  exact = rows.count { |row| row[:differences].empty? }
+  puts JSON.generate(total: rows.size, exact:, failures: failures.size, cops: EncodingMatrix::COPS, rows:)
   exit failures.empty?
 end
