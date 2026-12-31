@@ -129,9 +129,7 @@ class FuzCliTest
     write(".gitattributes", "edit.rb filter=example\n")
     assert_includes invoke(2, "--changed", "-L").join, "conversion"
   end
-end
 
-class FuzCliTest
   def assert_diff_applies(sources, only = "Layout/TrailingWhitespace")
     fixture_git("init", "-q")
     sources.each do |name, source|
@@ -173,9 +171,7 @@ class FuzCliTest
     patch = assert_diff_applies(sources, "Layout/TrailingWhitespace,Lint/ScriptPermission")
     assert_equal 2, patch.scan(/^old mode /).size
   end
-end
 
-class FuzCliTest
   def test_diff_preserves_encoded_bytes
     sources = {
       "latin.rb" => "# encoding: iso-8859-1\nputs \"\xE9\"  \n".b,
@@ -189,9 +185,7 @@ class FuzCliTest
     end
     assert_includes patch, "\xE9".b
   end
-end
 
-class FuzCliTest
   def test_diff_distant_corrections
     lines = (1..100).map { |i| "# line #{i}" }
     lines.first << "  "
@@ -202,5 +196,48 @@ class FuzCliTest
     assert_equal ["+# line 1", "+# line 100"], patch.lines(chomp: true).grep(/^\+#/)
     assert_equal 6, patch.lines.grep(/^ /).size
     assert_equal 2, patch.scan(/No newline at end of file/).size
+  end
+
+  def test_diff_paths_from_subdirectory
+    fixture_git("init", "-q")
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    %w[a.rb lib/a.rb lib/b.rb parent.rb].each { |name| write(name, "puts 1  \n") }
+    args = %w[check --only Layout/TrailingWhitespace]
+    root = @dir
+    begin
+      @dir = File.join(root, "lib")
+      paths = ["./a.rb", File.join(@dir, "b.rb"), "../parent.rb"]
+      patch = invoke(1, *args, "--diff", *paths).first
+    ensure
+      @dir = root
+    end
+    write("fix.patch", patch)
+    fixture_git("apply", "--check", "fix.patch")
+    fixture_git("apply", "fix.patch")
+    assert_equal "puts 1  \n", File.binread(File.join(root, "a.rb"))
+    %w[lib/a.rb lib/b.rb parent.rb].each do |name|
+      assert_equal "puts 1\n", File.binread(File.join(root, name))
+    end
+  end
+
+  def test_diff_encoded_output_routes
+    source = "# encoding: iso-8859-1\nputs \"\xE9\"  \n".b
+    write("latin.rb", source)
+    args = %w[check --only Layout/TrailingWhitespace --diff]
+    expected = invoke(1, *args, "latin.rb").first.b
+    assert_includes expected, "\xE9".b
+    assert_equal expected, invoke(1, *args, "--stdin", "latin.rb", input: source).first.b
+    assert_equal expected, invoke(1, *args, "--stderr", "latin.rb").last.b
+    assert_empty invoke(1, *args, "--out", "out.patch", "latin.rb").first
+    assert_equal expected, File.binread(File.join(@dir, "out.patch"))
+    assert_equal source, File.binread(File.join(@dir, "latin.rb"))
+  end
+
+  def test_diff_insertions_and_deletions
+    source = "# frozen_string_literal: true\nputs 1\n" + ("# same\n" * 20) + "\n\n\nputs 2\n"
+    patch = assert_diff_applies({ "lines.rb" => source }, "Layout/EmptyLineAfterMagicComment,Layout/EmptyLines")
+    assert_includes patch.lines, "+\n"
+    assert_includes patch.lines, "-\n"
+    assert_equal 2, patch.lines.grep(/^@@/).size
   end
 end
