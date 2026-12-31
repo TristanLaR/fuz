@@ -2,103 +2,244 @@ namespace fuz
 
 // Layout/TrailingWhitespace
 
+@derive(Copy, Eq)
+priv enum SpacingLiteralKind { Code, Words, Text, Heredoc }
+
+// Literals, heredoc bodies and interpolated expressions nest. The innermost
+// one decides whether whitespace at a position belongs to a Ruby value.
 @derive(Copy)
-priv struct SpacingHeredoc {
-    first_line: u64
-    term_line: u64
-    indent: u64
-    static_delim: bool
+priv struct SpacingLiteral {
+    kind: SpacingLiteralKind
+    start: u64
+    end: u64
+    // Heredocs only. The opener's position, whether its delimiter is quoted
+    // and how it strips indentation. A static delimiter leaves '#{' and '\' as plain text.
+    opener: u64 = 0
+    static_delim: bool = false
+    squiggly: bool = false
+    // The columns <<~ would remove, or None if every line is blank.
+    // Ruby versions disagree about a body with only blank lines.
+    dedent: Option<u64> = .None
+    // RuboCop's measure of the same margin.
+    indent: u64 = 0
 }
 
-priv fn spacing_heredoc_indent(ctx: RuleContext, lines: SpacingLines, first_line: u64,
-                               term_line: u64) -> u64 {
+priv struct SpacingLiteralWalk {
+    next: u64 = 0
+    open: Vec<u64> = []
+}
+
+// The innermost literal at an offset. Offsets must not decrease between calls.
+priv fn spacing_literal_at(literals: Vec<SpacingLiteral>, mut walk: SpacingLiteralWalk, at: u64) -> Option<u64> {
+    while walk.next < literals.len() && literals[walk.next].start <= at {
+        spacing_close_literals(literals, mut walk, literals[walk.next].start)
+        walk.open.push(walk.next)
+        walk.next += 1
+    }
+    spacing_close_literals(literals, mut walk, at)
+    if walk.open.is_empty() { .None } else { .Some(walk.open[walk.open.len() - 1]) }
+}
+
+priv fn spacing_close_literals(literals: Vec<SpacingLiteral>, mut walk: SpacingLiteralWalk, at: u64) {
+    while !walk.open.is_empty() && literals[walk.open[walk.open.len() - 1]].end <= at {
+        let _ = walk.open.try_pop()
+    }
+}
+
+priv fn spacing_token_literals(tokens: Vec<fuz.mainspring.Token>, origin: u64, mut out: Vec<SpacingLiteral>) {
+    for token in tokens {
+        if !(token.kind is .String | .Symbol | .Identifier) { continue }
+        let text = token.text
+        if text.is_empty() { continue }
+        // Only a token that crosses a line or ends in a blank can own the
+        // whitespace at the end of a line. Names may contain Unicode blanks.
+        if !text.contains("\n") && !spacing_is_blank(spacing_codepoint(text, spacing_last_char_start(text, 0, text.len()))) { continue }
+        let words = text.starts_with("%w") || text.starts_with("%W") || text.starts_with("%i") || text.starts_with("%I")
+        out.push(SpacingLiteral { kind: if words { .Words } else { .Text },
+                                  start: origin + token.span.start, end: origin + token.span.end })
+    }
+}
+
+// Every literal in the document in source order, with outer ones first.
+priv fn spacing_literals(ctx: RuleContext, lines: SpacingLines) -> Vec<SpacingLiteral> {
+    let out: Vec<SpacingLiteral> = []
+    spacing_token_literals(ctx.syntax.tokens, 0, mut out)
+    for child in ctx.fragments {
+        // A line can start with the closing brace, which is not text either.
+        let end = child.span.end
+        if end < ctx.source.len() && ctx.source.byte(end) == '}' { end += 1 }
+        out.push(SpacingLiteral { kind: .Code, start: child.span.start, end })
+        spacing_token_literals(child.syntax.tokens, child.span.start, mut out)
+    }
+    for site in fuz.mainspring.document_heredocs(ctx.syntax, ctx.fragments) {
+        let opener = ctx.source[site.opener.start..site.opener.end]
+        out.push(SpacingLiteral { kind: .Heredoc, start: site.body.start, end: site.body.end,
+                                  opener: site.opener.start, static_delim: opener.ends_with("'"), squiggly: opener.starts_with("<<~"),
+                                  indent: spacing_heredoc_indent(ctx.source, lines, site.body) })
+    }
+    out.sort_by { (a: SpacingLiteral, b: SpacingLiteral) -> Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) }
+        else if a.end != b.end { b.end.cmp(a.end) }
+        else { (b.kind is .Code).cmp(a.kind is .Code) }
+    }
+    spacing_measure_dedent(ctx.source, lines, mut out)
+    out
+}
+
+// Ruby measures only lines that start in the heredoc's own text. Lines of an
+// interpolated expression or a nested body do not count, nor do blank ones.
+priv fn spacing_measure_dedent(source: str, lines: SpacingLines, mut literals: Vec<SpacingLiteral>) {
+    let walk = SpacingLiteralWalk {}
+    for i in 0..lines.starts.len() {
+        let start = lines.starts[i]
+        let .Some(at) = spacing_literal_at(literals, mut walk, start) else { continue }
+        let doc = literals[at]
+        if !(doc.kind is .Heredoc) || lines.raw_ends[i] >= doc.end { continue }
+        let (text, width) = spacing_strip_columns(source, start, lines.ends[i], .None)
+        if text == lines.ends[i] { continue }
+        literals[at].dedent = .Some(std.num.min(width, doc.dedent ?? width))
+    }
+}
+
+// Skip leading spaces and tabs as <<~ does. A tab reaches the next multiple
+// of eight and stays if that would pass the limit.
+priv fn spacing_strip_columns(source: str, start: u64, end: u64, limit: Option<u64>) -> (u64, u64) {
+    let at = start
+    let width: u64 = 0
+    while at < end {
+        let b = source.byte(at)
+        if b != ' ' && b != '\t' { break }
+        let next = if b == ' ' { width + 1 } else { (width / 8 + 1) * 8 }
+        if limit is .Some(most) && next > most { break }
+        width = next
+        at += 1
+    }
+    (at, width)
+}
+
+// Whether replacing the lines of a heredoc body leaves its value unchanged,
+// along with those of literals nested in its interpolated code.
+priv fn spacing_moves_keep_values(source: str, lines: SpacingLines, literals: Vec<SpacingLiteral>,
+                                  body: u64, moved: Vec<str>) -> bool {
+    let first = spacing_line_index(lines, literals[body].start)
+    let owners: Vec<u64> = []
+    let dedents: Map<u64, u64> = Map.new()
+    let walk = SpacingLiteralWalk { next: body }
+    for i in 0..moved.len() {
+        let line = first + i
+        let owner = spacing_literal_at(literals, mut walk, lines.starts[line]) ?? return false
+        owners.push(owner)
+        let doc = literals[owner]
+        if !(doc.kind is .Heredoc) || lines.raw_ends[line] >= doc.end { continue }
+        let (text, width) = spacing_strip_columns(moved[i], 0, moved[i].len(), .None)
+        if text == moved[i].len() { continue }
+        dedents.insert(owner, std.num.min(width, dedents.get_cloned(owner) ?? width))
+    }
+    for i in 0..moved.len() {
+        let line = first + i
+        let start = lines.starts[line]
+        let end = lines.ends[line]
+        let old = source[start..end]
+        let new = moved[i]
+        let owner = literals[owners[i]]
+        let kept = match owner.kind {
+            .Code => true,
+            .Words => old == new || !spacing_escaped(source, owner.start, lines.ends[line - 1]),
+            .Text => old == new,
+            .Heredoc => {
+                if lines.raw_ends[line] >= owner.end {
+                    // A plain << needs its terminator at the start of a line.
+                    old == new || (source.byte(owner.opener + 2) is '~' | '-')
+                } else if owner.squiggly && owner.dedent.is_some() {
+                    let (before, _) = spacing_strip_columns(source, start, end, owner.dedent)
+                    let (after, _) = spacing_strip_columns(new, 0, new.len(), dedents.get_cloned(owners[i]))
+                    source[before..end] == new[after..]
+                } else { old == new }
+            },
+        }
+        if !kept { return false }
+    }
+    true
+}
+
+// RuboCop counts characters on every line of the body, including the lines
+// of interpolated code.
+priv fn spacing_heredoc_indent(source: str, lines: SpacingLines, body: fuz.mainspring.Span) -> u64 {
     let best: Option<u64> = .None
-    let li = first_line
-    while li < term_line && li < lines.starts.len() {
-        let st = lines.starts[li]
-        let en = lines.ends[li]
-        let p = st
-        while p < en && (ctx.source.byte(p) == ' ' || ctx.source.byte(p) == '\t') { p += 1 }
+    let li = spacing_line_index(lines, body.start)
+    while li < lines.starts.len() && lines.raw_ends[li] < body.end {
+        let (text, _) = spacing_strip_columns(source, lines.starts[li], lines.ends[li], .None)
         // Ruby rejects lines whose whole content is whitespace because the
         // leading-whitespace match then includes the newline.
-        if p < en {
-            let lead = spacing_char_count(ctx.source, st, p)
-            match best {
-                .None => best = .Some(lead),
-                .Some(prev) => { if lead < prev { best = .Some(lead) } },
-            }
+        if text < lines.ends[li] {
+            let lead = text - lines.starts[li]
+            best = .Some(std.num.min(lead, best ?? lead))
         }
         li += 1
     }
     best ?? 0
 }
 
-priv fn spacing_heredocs(ctx: RuleContext, lines: SpacingLines) -> Vec<SpacingHeredoc> {
-    let out: Vec<SpacingHeredoc> = []
-    let tokens = ctx.syntax.tokens
-    let n = tokens.len()
-    let i: u64 = 0
-    while i < n {
-        if tokens[i].kind is .Newline && i + 1 < n && tokens[i + 1].kind is .Data {
-            let m: u64 = 0
-            while i + 1 + m < n && tokens[i + 1 + m].kind is .Data { m += 1 }
-            let first_tok = i
-            while first_tok > 0 && !(tokens[first_tok - 1].kind is .Newline) { first_tok -= 1 }
-            let openers: Vec<u64> = []
-            let k = first_tok
-            while k < i {
-                let t = tokens[k]
-                if t.kind is .String && t.dynamic && t.text.starts_with("<<") {
-                    openers.push(k)
-                }
-                k += 1
-            }
-            let pair = if m < openers.len() { m } else { openers.len() }
-            let j: u64 = 0
-            while j < pair {
-                let opener = tokens[openers[j]]
-                let data = tokens[i + 1 + j]
-                let ds = data.span.start
-                let de = data.span.end
-                if de > ds {
-                    let first_line = spacing_line_index(lines, ds)
-                    let term_line = spacing_line_index(lines, de - 1)
-                    if term_line > first_line {
-                        let indent = spacing_heredoc_indent(ctx, lines, first_line, term_line)
-                        let static_delim = opener.text.ends_with("'")
-                        out.push(SpacingHeredoc { first_line, term_line, indent, static_delim })
-                    }
-                }
-                j += 1
-            }
-            i += m
-        }
-        i += 1
-    }
-    out
+// Whether a backslash escapes the byte at an offset.
+priv fn spacing_escaped(source: str, start: u64, at: u64) -> bool {
+    let p = at
+    while p > start && source.byte(p - 1) == '\\' { p -= 1 }
+    (at - p) % 2 == 1
 }
 
-priv fn spacing_heredoc_for_line(heredocs: Vec<SpacingHeredoc>, line_idx: u64) -> Option<SpacingHeredoc> {
-    let lo: u64 = 0
-    let hi = heredocs.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if heredocs[mid].term_line <= line_idx { lo = mid + 1 } else { hi = mid }
+priv fn spacing_wrap_blanks(code: str, message: str, start: u64, end: u64, from: u64, source: str,
+                            safe: bool = true) -> Diagnostic {
+    let d = Diagnostic.new(code, message, start, end)
+    d.edit = .Some(Edit { start: from, end, replacement: "#{'${source[from..end]}'}", safe })
+    d
+}
+
+priv fn spacing_heredoc_whitespace(ctx: RuleContext, lines: SpacingLines, line: u64, p: u64,
+                                   doc: SpacingLiteral, code: str, message: str) -> Diagnostic {
+    let source = ctx.source
+    let start = lines.starts[line]
+    let end = lines.ends[line]
+    if p > start {
+        // An escape such as '\ ' would consume the '#' of the replacement.
+        let control = p >= start + 2 && (source[start..p].ends_with("\\c") ||
+            source[start..p].ends_with("\\C-") || source[start..p].ends_with("\\M-"))
+        if doc.static_delim || control || spacing_escaped(source, start, p) {
+            return Diagnostic.new(code, message, p, end)
+        }
+        return spacing_wrap_blanks(code, message, p, end, p, source)
     }
-    if lo < heredocs.len() && line_idx >= heredocs[lo].first_line { return .Some(heredocs[lo]) }
-    .None
+    let count = spacing_char_count(source, start, end)
+    let indent = doc.indent
+    if !doc.squiggly && !doc.static_delim {
+        return spacing_wrap_blanks(code, message, p, end, if count <= indent { p } else { spacing_byte_at_char(source, p, end, indent) }, source)
+    }
+    // A line after '\' continues the previous one, so <<~ may not strip it.
+    let continued = !doc.static_delim && start > doc.start && spacing_escaped(source, doc.start, lines.ends[line - 1])
+    if doc.squiggly && !continued && doc.dedent is .Some(dedent) {
+        let (text, width) = spacing_strip_columns(source, start, end, .Some(dedent))
+        if text == end { return Diagnostic.fix(code, message, p, end, "") }
+        if width == dedent && !doc.static_delim { return spacing_wrap_blanks(code, message, p, end, text, source) }
+    }
+    if count <= indent { return Diagnostic.unsafe_fix(code, message, p, end, "") }
+    if doc.static_delim { return Diagnostic.new(code, message, p, end) }
+    spacing_wrap_blanks(code, message, p, end, spacing_byte_at_char(source, p, end, indent), source, false)
 }
 
 priv fn spacing_check_trailing_whitespace(ctx: RuleContext, lines: SpacingLines, mut out: Vec<Diagnostic>) {
     let code = "Layout/TrailingWhitespace"
     if !ctx.enabled(code) { return }
+    let message = "Trailing whitespace detected."
     let allow_in_heredoc = ctx.flag(code, "AllowInHeredoc", false)
-    let heredocs = spacing_heredocs(ctx, lines)
+    // Most files have no trailing whitespace and never need the literals.
+    let literals: Option<Vec<SpacingLiteral>> = .None
+    let walk = SpacingLiteralWalk {}
     let source = ctx.source
     let i: u64 = 0
     while i < lines.starts.len() {
-        let start = lines.starts[i]
-        let end = lines.ends[i]
+        let line = i
+        i += 1
+        let start = lines.starts[line]
+        let end = lines.ends[line]
         let p = end
         while p > start {
             let q = spacing_last_char_start(source, start, p)
@@ -106,34 +247,38 @@ priv fn spacing_check_trailing_whitespace(ctx: RuleContext, lines: SpacingLines,
             if !spacing_is_blank(cp) { break }
             p = q
         }
-        if p < end {
-            let heredoc = spacing_heredoc_for_line(heredocs, i)
-            if heredoc is .Some(h) {
-                if !allow_in_heredoc {
-                    let ws_len = spacing_char_count(source, p, end)
-                    let whitespace_only = p == start
-                    if whitespace_only && ws_len <= h.indent {
-                        out.push(Diagnostic.fix(code, "Trailing whitespace detected.", p, end, ""))
-                    } else if !h.static_delim {
-                        let rs = if whitespace_only { p + h.indent } else { p }
-                        if rs <= end {
-                            let repl = "#{'"
-                            repl.push(source[rs..end])
-                            repl.push("'}")
-                            out.push(Diagnostic.edit(code, "Trailing whitespace detected.",
-                                                      p, end, rs, end, repl))
-                        } else {
-                            out.push(Diagnostic.new(code, "Trailing whitespace detected.", p, end))
-                        }
-                    } else {
-                        out.push(Diagnostic.new(code, "Trailing whitespace detected.", p, end))
-                    }
-                }
-            } else {
-                out.push(Diagnostic.fix(code, "Trailing whitespace detected.", p, end, ""))
-            }
+        if p == end { continue }
+        if literals.is_none() { literals = .Some(spacing_literals(ctx, lines)) }
+        let .Some(known) = literals else { continue }
+        let at = spacing_literal_at(known, mut walk, p)
+        if allow_in_heredoc {
+            let within = for open in walk.open {
+                if known[open].kind is .Heredoc { break true }
+            } else { false }
+            if within { continue }
         }
-        i += 1
+        let literal = if at is .Some(index) { known[index] } else {
+            SpacingLiteral { kind: .Code, start: 0, end: source.len() }
+        }
+        let significant = match literal.kind {
+            .Heredoc => {
+                let finding = spacing_heredoc_whitespace(ctx, lines, line, p, literal, code, message)
+                finding.literal_whitespace = true
+                out.push(move finding)
+                continue
+            },
+            .Text => true,
+            // Spaces and tabs separate words unless one is escaped or a
+            // delimiter. A Unicode blank is part of a word.
+            .Words => p < literal.start + 3 || end >= literal.end || spacing_escaped(source, start, p) ||
+                source.skip_bytes(p) { b => b == ' ' || b == '\t' } < end,
+            // Without its blanks this line would start the data section.
+            .Code => source[start..p] == "__END__",
+        }
+        let finding = if significant { Diagnostic.unsafe_fix(code, message, p, end, "") }
+                      else { Diagnostic.fix(code, message, p, end, "") }
+        finding.literal_whitespace = !(literal.kind is .Code)
+        out.push(move finding)
     }
 }
 
@@ -284,6 +429,10 @@ priv fn spacing_check_empty_lines(ctx: RuleContext, lines: SpacingLines, toks: V
         let ln = spacing_tok_line(lines, ctx, idx) + 1
         let _ = marked.insert(ln)
     }
+    // Only the line of a token's opener is marked. Blank lines further down
+    // a multiline string or a nested heredoc are part of its value.
+    let literals: Option<Vec<SpacingLiteral>> = .None
+    let walk = SpacingLiteralWalk {}
     let prev_line: u64 = 1
     let count = lines.starts.len()
     let cur: u64 = 1
@@ -295,6 +444,12 @@ priv fn spacing_check_empty_lines(ctx: RuleContext, lines: SpacingLines, toks: V
                     if spacing_line_is_empty(lines, line) && spacing_line_is_empty(lines, line - 1) {
                         let start = lines.starts[line - 1]
                         let end = lines.raw_ends[line - 1]
+                        if literals.is_none() { literals = .Some(spacing_literals(ctx, lines)) }
+                        if literals is .Some(known) && spacing_literal_at(known, mut walk, start) is .Some(at) &&
+                            (known[at].kind is .Text | .Heredoc) {
+                            line += 1
+                            continue
+                        }
                         out.push(Diagnostic.fix(code, "Extra blank line detected.", start, end, ""))
                     }
                     line += 1

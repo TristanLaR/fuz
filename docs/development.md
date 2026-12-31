@@ -66,6 +66,7 @@ ruby tests/mcp_changed.rb
 ruby tests/multibyte.rb
 ruby tests/cache.rb
 ruby tests/safe_fixes.rb
+ruby tests/literal_preservation.rb
 ruby tests/parser_stress.rb
 ruby tests/file_writes.rb
 ruby tests/concurrent_save.rb
@@ -100,6 +101,7 @@ A failure stops the job before it builds or uploads a package.
 | Test | What it protects |
 | --- | --- |
 | [safe_fixes.rb](../tests/safe_fixes.rb) | Ruby output is the same before and after safe corrections |
+| [literal_preservation.rb](../tests/literal_preservation.rb) | Formatting and safe fixes keep the values of Ruby literals |
 | [file_writes.rb](../tests/file_writes.rb) | Failed or interrupted batches, including file size limits, restore the originals |
 | [concurrent_save.rb](../tests/concurrent_save.rb) | Rollback keeps an editor's newer version and a copy of the original |
 
