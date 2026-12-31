@@ -129,6 +129,100 @@ class FuzSafeFixesTest < Minitest::Test
     bodies.each { |name, body| define_method(:"test_#{group}_#{name}") { assert_live(body) } }
   end
 
+  def test_conditional_assignment_evaluates_condition_before_target
+    cop = "Style/ConditionalAssignment"
+    assert_untouched(cop, <<~RUBY, output: "[7, [2]]\n[10, [2]]\n")
+      [7, false].each do |cached|
+        queue = [1, 2]
+        if queue.shift
+          cached ||= 10
+        else
+          cached ||= 20
+        end
+        p [cached, queue]
+      end
+    RUBY
+    assert_untouched(cop, <<~RUBY, output: "[[2, 10]]\n")
+      queue = [1, 2]
+      out = {}
+      if queue.shift
+        out[queue.shift] = 10
+      else
+        out[queue.shift] = 20
+      end
+      p out.to_a
+    RUBY
+    assert_correction(cop, "if true\n  x = 1\nelse\n  x = 2\nend\np x\n",
+                      "x = if true\n  1\nelse\n  2\n    end\np x\n", output: "1\n")
+  end
+
+  def test_conditional_assignment_preserves_interpolated_name_resolution
+    cop = "Style/ConditionalAssignment"
+    assert_untouched(cop, <<~'RUBY', output: "1\n")
+      def x = "method"
+      if "#{x}" == "method"
+        x = 1
+      else
+        x = 2
+      end
+      p x
+    RUBY
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
+    assert_untouched(cop, <<~'RUBY', output: "2\n")
+      def x = "method"
+      x = if "#{x}" == "method"
+            1
+          else
+            2
+          end
+      p x
+    RUBY
+  end
+
+  def test_conditional_assignment_preserves_implicit_nil
+    cop = "Style/ConditionalAssignment"
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
+    assert_untouched(cop, <<~RUBY, output: "nil\n")
+      x = 7
+      x = if false
+            1
+          elsif false
+            2
+          end
+      p x
+    RUBY
+  end
+
+  def test_each_with_object_preserves_replacement_accumulators
+    %w[reduce inject].each do |method|
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[1, 2]\n")
+        result = [1, 2].#{method}([]) do |acc, item|
+          next acc + [item] if item == 1
+          acc << item
+          acc
+        end
+        p result
+      RUBY
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[[2], false]\n")
+        seed = []
+        result = [1, 2].#{method}(seed) do |acc, item|
+          next acc.dup if item == 1
+          acc << item
+          acc
+        end
+        p [result, result.equal?(seed)]
+      RUBY
+    end
+  end
+
+  def test_each_with_object_keeps_in_place_mutations
+    ["", "  next acc if item == 1\n", "  [item].each { |x| next x + 1 }\n"].each do |guard|
+      source = "result = [1, 2].reduce([]) do |acc, item|\n#{guard}  acc << item\n  acc\nend\np result\n"
+      fixed = "result = [1, 2].each_with_object([]) do |item, acc|\n#{guard}  acc << item\nend\np result\n"
+      assert_correction("Style/EachWithObject", source, fixed)
+    end
+  end
+
   def test_multiline_or_keeps_the_first_assignment
     assert_live("(v = a) ||\n  (v = b)\nv\n", output: "1\n1\n2\nnil\n")
   end
