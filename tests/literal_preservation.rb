@@ -62,6 +62,36 @@ class FuzLiteralPreservationTest < Minitest::Test
     assert_stable(source, "fmt")
   end
 
+  def test_numeric_literal_prefix_preserves_values
+    source = "p [0XDEAD, 0X1e2, -0XDE_AD, 0d010, +0D008, -0d000, 0D0_0, 0d0_01_2, 0D123, 0B101, 012]\n"
+    expected = "p [0xDEAD, 0x1e2, -0xDE_AD, 10, +8, -0, 0, 1_2, 123, 0b101, 0o12]\n"
+    [%w[check --fix], %w[rubocop -A]].each do |command|
+      assert_equal expected, assert_stable(source, *command, "--only", "Style/NumericLiteralPrefix")
+      fixed = assert_stable(source, *command)
+      assert_includes fixed, "0xDEAD"
+    end
+  end
+
+  def test_numeric_literal_prefix_quick_fixes
+    text = +"p [0XDEAD, 0X1e2, -0d010]\n"
+    document = { uri: "file://#{@path}" }
+    range = { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }
+    replies = language_server("server",
+                              ["textDocument/didOpen", { textDocument: document.merge(version: 1, languageId: "ruby", text: text) }],
+                              ["textDocument/codeAction", { textDocument: document, range: range,
+                                                            context: { only: ["quickfix"], diagnostics: [] } }, 2],
+                              cop: "Style/NumericLiteralPrefix")
+    actions = replies.find { |reply| reply["id"] == 2 }.fetch("result")
+    edits = actions.flat_map { |action| action.dig("edit", "changes", document[:uri]) }
+    assert_equal 3, edits.size
+    edits.sort_by { |edit| edit.dig("range", "start", "character") }.reverse_each do |edit|
+      first = edit.dig("range", "start", "character")
+      last = edit.dig("range", "end", "character")
+      text[first...last] = edit.fetch("newText")
+    end
+    assert_equal "p [0xDEAD, 0x1e2, -10]\n", text
+  end
+
   def assert_untouched(source, cop: TRAILING)
     assert_correction(source, source, cop: cop)
   end
@@ -197,14 +227,14 @@ class FuzLiteralPreservationTest < Minitest::Test
   end
 
   # Replies to one batch of messages. Both servers exit after the last one.
-  def language_server(command, *messages)
+  def language_server(command, *messages, cop: TRAILING)
     messages = [["initialize", { capabilities: {} }, 1], *messages, ["shutdown", nil, 99], ["exit", nil]]
     input = messages.map do |method, params, id|
       body = { jsonrpc: "2.0", method: method, params: params, id: id }.compact.to_json
       "Content-Length: #{body.bytesize}\r\n\r\n#{body}"
     end.join
     out, err, status = Timeout.timeout(30) do
-      Open3.capture3(BINARY, command, "--only", TRAILING, chdir: @dir, stdin_data: input)
+      Open3.capture3(BINARY, command, "--only", cop, chdir: @dir, stdin_data: input)
     end
     assert status.success?, err
     out.scan(/\{"jsonrpc".*?(?=Content-Length:|\z)/m).map { |body| JSON.parse(body) }
