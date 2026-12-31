@@ -50,6 +50,8 @@ module VerifyExamples
                                     fixes.size == report.fetch("fixes").fetch("summary").fetch("applicable_fixtures")
 
     summary = report.fetch("oracle").slice("corpus_sha256", "fixture_set_sha256")
+    summary["reference_ruby"] = report["reference_ruby"]
+    summary["plugin_manifest"] = report["plugin_manifest"] if report.key?("plugin_manifest")
     summary["cops"] = rows.map { |r| r.fetch("cop") }.uniq.size
     summary["diagnostics"] = counts(rows, report.fetch("summary"))
     summary["corrections"] = counts(fixes, report.fetch("fixes").fetch("summary"))

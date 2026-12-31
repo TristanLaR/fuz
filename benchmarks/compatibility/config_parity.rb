@@ -91,8 +91,13 @@ end
 
 if $PROGRAM_NAME == __FILE__
   ENV.delete_if { |key, _| key.start_with?("RUBOCOP") }
-  binary = File.realpath(ENV.fetch("FUZ_BIN"))
-  rows = ConfigParity.compare(binary)
+  begin
+    binary = File.realpath(ENV.fetch("FUZ_BIN"))
+    rows = ConfigParity.compare(binary)
+  rescue StandardError => e
+    warn "config_parity: #{e.message}"
+    exit 2
+  end
   puts JSON.pretty_generate(fuz_sha256: Digest::SHA256.file(binary).hexdigest, cases: rows)
   exit 1 if rows.any? { |row| row[:diff].any? }
 end

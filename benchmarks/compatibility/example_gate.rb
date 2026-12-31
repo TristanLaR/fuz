@@ -20,6 +20,12 @@ module ExampleGate
     value
   end
 
+  def run_pins(name)
+    keys = DIGESTS + ["reference_ruby"]
+    keys << "plugin_manifest" if name.start_with?("plugin_")
+    keys
+  end
+
   def index(report)
     PINS.each { |key| raise "Missing #{key}" if report.fetch(key).to_s.empty? }
     digest(report.fetch("fuz_sha256"))
@@ -27,6 +33,7 @@ module ExampleGate
     VerifyExamples.aggregate(runs)
     runs.to_h do |name, run|
       DIGESTS.each { |key| digest(run.fetch(key)) }
+      run_pins(name).each { |key| raise "Missing #{key}" if run.fetch(key).to_s.empty? }
       cases = {}
       run.fetch("cases").each do |row|
         key = row.fetch_values(*ID)
@@ -36,8 +43,11 @@ module ExampleGate
         if row["kind"] == "corrections"
           raise "Invalid correction flag" unless %w[--fix -A].include?(row.fetch("fix_flag"))
           digest(row.fetch("expected_sha256")) if %w[match mismatch].include?(row["bucket"])
-          digest(row.fetch("actual_sha256")) if %w[match mismatch].include?(row["bucket"])
-        elsif row["kind"] != "diagnostics"
+          actual = row.fetch("actual_sha256")
+          digest(actual) if actual || row["bucket"] == "match"
+        elsif row["kind"] == "diagnostics"
+          digest(row.fetch("expected_sha256"))
+        else
           raise "Unknown comparison kind"
         end
         cases[key] = row
@@ -58,7 +68,7 @@ module ExampleGate
     pins = PINS.to_h { |key| [key, [previous.fetch(key), current.fetch(key)]] }
     before.each do |name, old|
       fresh = after.fetch(name)
-      DIGESTS.each do |key|
+      run_pins(name).each do |key|
         pins["#{name}.#{key}"] = [previous, current].map { |doc| doc.fetch("runs").fetch(name).fetch(key) }
       end
       (old.keys | fresh.keys).each do |id|
@@ -67,7 +77,7 @@ module ExampleGate
         next if a == b
 
         detail = { "run" => name, "before" => a, "after" => b }
-        if a && a["bucket"] != "match" && b && b["bucket"] == "match" &&
+        if a && !%w[match rejected invalid_reference].include?(a["bucket"]) && b && b["bucket"] == "match" &&
            a.slice("fix_flag", "expected_sha256") == b.slice("fix_flag", "expected_sha256")
           resolved << detail
         else

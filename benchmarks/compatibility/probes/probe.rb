@@ -194,6 +194,7 @@ module Probes
       overall_pass &&= fix_summary["pass"] if fix_summary
       report = {
         "schema" => 1,
+        "reference_ruby" => oracle_doc.fetch("ruby"),
         "rubocop_version" => oracle_doc["rubocop_version"],
         "target_ruby" => oracle_doc["target_ruby"],
         "fuz_bin" => compare.fuz_bin,

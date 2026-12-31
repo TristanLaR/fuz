@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require_relative "verify_examples"
+require_relative "probes/lib/compare"
 
 class VerifyExamplesTest < Minitest::Test
   def report
@@ -68,6 +69,9 @@ end
 class ExampleGateTest < Minitest::Test
   def snapshot(failing: "one", bytes: "original", bucket: "mismatch", second: "two")
     doc = VerifyExamplesTest.new("report").report
+    doc["reference_ruby"] = RUBY_DESCRIPTION
+    doc["plugin_manifest"] = { "RSpec" => { "version" => "3.11.0" } }
+    doc["results"].first["expected_sha256"] = Digest::SHA256.hexdigest("offenses")
     doc["oracle"].merge!("corpus_sha256" => Digest::SHA256.hexdigest("corpus"),
                          "fixture_set_sha256" => Digest::SHA256.hexdigest("fixtures"))
     doc["results"] = ["one", second].map do |id|
@@ -110,6 +114,36 @@ class ExampleGateTest < Minitest::Test
     refute gate["passed"]
     assert_equal [Digest::SHA256.hexdigest("corpus"), run["corpus_sha256"]],
                  gate.fetch("input_changes").fetch("plugin_specs.corpus_sha256")
+  end
+
+  def test_reference_crashes_are_independent_of_checkout_length
+    record = { "cop" => "Style/Next", "id" => "example", "path" => "sample.rb", "valid" => false }
+    rows = ["/short", "/" + "long" * 60].map do |root|
+      error = "An error occurred while Style/Next cop was inspecting #{root}/sample.rb:1:0."
+      Probes::Compare.classify(record.merge("error" => error), {})
+    end
+    assert_equal rows.first, rows.last
+    assert VerifyExamples.invalid_reference?(rows.first)
+  end
+
+  def test_reference_changes_are_not_resolutions
+    current = snapshot(failing: nil)
+    refute ExampleGate.compare(snapshot(bucket: "rejected"), current)["passed"]
+    current["runs"]["core_specs"]["cases"].first["expected_sha256"] = Digest::SHA256.hexdigest("changed")
+    refute ExampleGate.compare(snapshot, current)["passed"]
+    current = snapshot
+    current["runs"]["plugin_specs"]["plugin_manifest"] = { "RSpec" => {} }
+    current["runs"]["core_specs"]["reference_ruby"] = "changed"
+    assert_equal %w[core_specs.reference_ruby plugin_specs.plugin_manifest],
+                 ExampleGate.compare(snapshot, current)["input_changes"].keys.sort
+  end
+
+  def test_missing_corrected_file_is_an_actionable_mismatch
+    current = snapshot
+    current["runs"]["core_examples"]["cases"].last["actual_sha256"] = nil
+    gate = ExampleGate.compare(snapshot, current)
+    refute gate["passed"]
+    assert_equal "key", gate["changes"].first.dig("after", "fixture")
   end
 
   def test_cli_distinguishes_strict_gate_and_harness_failures
