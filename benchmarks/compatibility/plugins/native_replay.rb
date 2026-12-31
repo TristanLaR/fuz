@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Under the c39fafb plugin bundle, set FUZ_BIN to an absolute executable and
+# Under the pinned plugin bundle, set FUZ_BIN to an absolute executable and
 # RACK_ROOT to rack/rack at 52941a02842fd956e3c5532147116354a0240149.
 # NATIVE_EXAMPLES can point to a git-show export of the sibling fixture.
 require "digest"

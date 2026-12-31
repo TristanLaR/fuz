@@ -63,7 +63,7 @@ The other five configurations stopped with exit 2. Rails required
 YAML tags. Keep RuboCop for these configurations. None of these five
 projects counted as a clean scan.
 
-### What the missing plugins would need
+### Follow-up plugin comparisons
 
 - **Rack** loads `rubocop-packaging`. Version 0.6.0 checks Bundler setup
   in tests, git commands in gemspecs and two forms of hard-coded library
@@ -72,8 +72,11 @@ projects counted as a clean scan.
   on 49 library files with 19 findings. The native registry now includes
   the four rules. The pinned examples in
   `benchmarks/compatibility/plugins/native_examples.rb` check messages,
-  ranges and safe edits. The original Rack configuration still needs a
-  native replay to verify selection, findings and exit status.
+  ranges and safe edits. The development binary and RuboCop 1.93.0 also matched
+  on Rack’s original configuration at `52941a0`. Both selected 49 library
+  files, reported 19 findings and exited with status 1. Run
+  `benchmarks/compatibility/plugins/native_replay.rb` with the pinned
+  plugin bundle, `FUZ_BIN` and `RACK_ROOT` to repeat the comparison.
 - **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
   code and prose before inspection, filters reports and restores Markdown
   during correction. Rails enables invalid-snippet warnings and disables
