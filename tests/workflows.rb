@@ -33,8 +33,8 @@ class FuzCliTest
           [[], ["--dry-run"]].each do |preview|
             out, err = invoke(2, "check", *flags, *preview, *args)
             assert_empty out
-            assert_includes err, "cannot be combined"
-            assert_includes err, "corrections"
+            assert_includes err, "#{command} cannot be combined"
+            assert_includes err, "--fix-only"
             assert_equal source, read_output("edit.rb")
             assert_equal config, read_output(".rubocop.yml")
             if existing
