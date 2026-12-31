@@ -129,6 +129,39 @@ priv fn ignore_path_problem(path: str) -> str {
     ""
 }
 
+priv fn ignore_checksum_problem(body: [u8], trailer: [u8]) -> str {
+    // Git's index.skipHash leaves a full-width zero trailer in place.
+    let skipped = true
+    for byte in trailer {
+        if byte != 0 { skipped = false; break }
+    }
+    if skipped { return "" }
+    if trailer.len() == 32 {
+        let hash = std.crypto.Sha256.new()
+        hash.update(body)
+        let digest = hash.finish()
+        let i: u64 = 0
+        while i < 32 {
+            if digest[i] != trailer[i] {
+                return "index SHA-256 checksum mismatch"
+            }
+            i += 1
+        }
+    } else {
+        let hash = std.crypto.Sha1.new()
+        hash.update(body)
+        let digest = hash.finish()
+        let i: u64 = 0
+        while i < 20 {
+            if digest[i] != trailer[i] {
+                return "index SHA-1 checksum mismatch"
+            }
+            i += 1
+        }
+    }
+    ""
+}
+
 priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
     let tracked: Set<str> = Set.new<str>()
     if width != 20 && width != 32 {
@@ -148,29 +181,8 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
         }
     }
     let body_end = data.len() - width
-    if width == 32 {
-        let hash = std.crypto.Sha256.new()
-        hash.update(data[0..body_end])
-        let digest = hash.finish()
-        let i: u64 = 0
-        while i < 32 {
-            if digest[i] != data[body_end + i] {
-                return IgnoreParsedIndex { tracked, problem: "index SHA-256 checksum mismatch" }
-            }
-            i += 1
-        }
-    } else {
-        let hash = std.crypto.Sha1.new()
-        hash.update(data[0..body_end])
-        let digest = hash.finish()
-        let i: u64 = 0
-        while i < 20 {
-            if digest[i] != data[body_end + i] {
-                return IgnoreParsedIndex { tracked, problem: "index SHA-1 checksum mismatch" }
-            }
-            i += 1
-        }
-    }
+    let problem = ignore_checksum_problem(data[0..body_end], data[body_end..])
+    if !problem.is_empty() { return IgnoreParsedIndex { tracked, problem } }
 
     let count = ignore_read_u32(data, 8)
     let fixed = 40 + width + 2
@@ -848,8 +860,8 @@ priv fn ignore_load_gitignore(root: str, base: str) -> IgnoreRules needs { std.s
 }
 
 priv fn ignore_path_ignored(
-    root: str, path: str, mut cache: Map<str, Vec<IgnoreRule>>, info_rules: Vec<IgnoreRule>,
-    mut budget: u64
+    root: str, path: str, mut cache: Map<str, Vec<IgnoreRule>>,
+    mut ignored_dirs: Set<str>, info_rules: Vec<IgnoreRule>, mut budget: u64
 ) -> IgnoreVerdict needs { std.sys.Fs } {
     let active: Vec<str> = []
     active.push("")
@@ -857,13 +869,19 @@ priv fn ignore_path_ignored(
     while pos < path.len() {
         if path.byte(pos) == '/' {
             let prefix = path[0..pos].clone()
-            if ignore_check(active, cache, info_rules, prefix, true, mut budget) {
+            // Only visible directories have cached rules, even when the layer is empty.
+            if ignored_dirs.contains(prefix) {
                 return IgnoreVerdict { ignored: true, problem: "" }
             }
-            if budget == 0 {
-                return IgnoreVerdict { ignored: false, problem: "ignore matching exceeded work limit" }
-            }
-            if !cache.contains(prefix.clone()) {
+            if !cache.contains(prefix) {
+                let ignored = ignore_check(active, cache, info_rules, prefix, true, mut budget)
+                if budget == 0 {
+                    return IgnoreVerdict { ignored: false, problem: "ignore matching exceeded work limit" }
+                }
+                if ignored {
+                    let _ = ignored_dirs.insert(prefix)
+                    return IgnoreVerdict { ignored: true, problem: "" }
+                }
                 let loaded = ignore_load_gitignore(root, prefix)
                 if !loaded.problem.is_empty() {
                     return IgnoreVerdict { ignored: false, problem: loaded.problem }
@@ -929,13 +947,14 @@ priv fn visible_paths(repo: Repo, paths: Vec<str>) -> Visibility needs { std.sys
         return Visibility { tracked, untracked, problem: root_rules.problem }
     }
     cache.insert("", move root_rules.rules)
+    let ignored_dirs = Set.new<str>()
     let budget: u64 = IGNORE_MAX_WORK
     for path in paths {
         if index_tracked.contains(path.clone()) {
             let _ = tracked.insert(path.clone())
             continue
         }
-        let verdict = ignore_path_ignored(repo.root, path, mut cache, info_rules, mut budget)
+        let verdict = ignore_path_ignored(repo.root, path, mut cache, mut ignored_dirs, info_rules, mut budget)
         if !verdict.problem.is_empty() {
             return Visibility { tracked, untracked, problem: verdict.problem }
         }
