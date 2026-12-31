@@ -224,6 +224,7 @@ class FuzCliTest < Minitest::Test
       "def f(**); foo { |**| g(**) }; end",
       "def f(&); foo { |&| g(&) }; end",
       "x = /(?<=a+)b/", "x = /(?<!a*)b/",
+      "x = /[[:bogus:]]/", "x = /é[[:^bogus:]]/",
     ].each do |expression|
       source = "#{expression}  \n"
       write("edit.rb", source)
