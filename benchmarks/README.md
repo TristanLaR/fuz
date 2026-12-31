@@ -260,16 +260,24 @@ Use `SHAPES=siblings SIZES=2000,6000 ONLY=Metrics/BlockNesting` to check how nes
 
 The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Fuz JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
 
-### Linux profile-guided optimization
+### Profile-guided optimization on macOS and Linux
 
-The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use the [pinned Blood version](../package.blood), Clang with the profile runtime and a matching `llvm-profdata`. Prepare two independent Ruby source directories, each with a `.rubocop.yml` specifying the target Ruby version and the pending rule policy. The runner rejects warnings on stderr, partial reports, syntax errors and identical files shared between the directories. It requires a new output directory.
+The [PGO experiment](compatibility/build_pgo.rb) is opt-in. Use the [pinned Blood version](../package.blood), Clang with the profile runtime and a matching `llvm-profdata`. On macOS the driver finds Apple's tool with `xcrun`. Set `LLVM_PROFDATA` if you use a different compiler.
+
+To reproduce the M2 training set, run this from the repository root with Ruby 3.4.3. The driver copies Ruby files from the installed standard library's `net`, `uri` and `json` directories into a temporary project with pending rules disabled. Supply a separate evaluation project with a `.rubocop.yml` and a new output directory.
+
+```sh
+ruby benchmarks/compatibility/build_pgo.rb --stdlib /path/to/evaluation /path/to/new-output
+```
+
+For a custom training project, pass its directory in place of `--stdlib`. The following example uses Clang 19 on Linux.
 
 ```sh
 BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \
   ruby benchmarks/compatibility/build_pgo.rb /path/to/training /path/to/evaluation /path/to/new-output
 ```
 
-This builds a release, an instrumented binary and a profile-guided binary. It trains on the first directory and checks for byte-identical reports on the second. It keeps `release` and `pgo` in the requested output directory and removes the temporary profile files. It doesn't change the default build. See the [performance review](../docs/engineering/performance.md) for the exact workloads and limitations.
+Both commands build with `--release --opt 3 --lto thin`. The driver rejects partial reports, syntax errors, inspection warnings and identical files shared between training and evaluation. It checks the instrumented binary's training output and the profile-guided binary's evaluation output against the unprofiled build, then smoke-tests both standalone executables. It keeps `release` and `pgo` in the requested directory and removes the temporary profile. The normal release build stays unchanged. See the [performance review](../docs/engineering/performance.md) for measurements and limitations.
 
 ### Independent project checks
 
