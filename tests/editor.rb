@@ -176,26 +176,33 @@ class FuzCliTest
       finding["data"]["code_actions"] = [{ "kind" => "quickfix", "command" => "untrusted" }]
       send_message.call("textDocument/codeAction", query, 30)
       assert_equal actions, receive.call.fetch("result")
-      commands.each_with_index do |command, i|
-        send_message.call("workspace/executeCommand", { command:, arguments: [doc] }, 4 + i)
+      ids = commands.zip([4, "all"]).map do |command, command_id|
+        send_message.call("workspace/executeCommand", { command:, arguments: [doc] }, command_id)
         reply = receive.call
         assert_equal "workspace/applyEdit", reply.fetch("method")
         edit = reply.dig("params", "edit", "changes", uri, 0)
         assert_equal "puts '🎉'\n", edit.fetch("newText")
         assert_equal 2, edit.dig("range", "end", "line")
-        # A response to applyEdit must not trigger another server response.
-        if i.zero?
-          send_frame.call(id: reply.fetch("id"), result: { applied: true })
-        else
-          send_frame.call(id: reply.fetch("id"), error: { code: -32603, message: "Edit failed" })
-        end
+        refute_equal command_id, reply.fetch("id")
+        reply.fetch("id")
       end
+      refute_equal ids.first, ids.last
+      send_frame.call(id: ids.last, error: { code: -32603, message: "Edit failed" })
+      assert_equal({ "jsonrpc" => "2.0", "id" => "all",
+                     "error" => { "code" => -32803, "message" => "Edit failed" } }, receive.call)
+      # Neither a duplicate nor an unrelated response may complete the other command.
+      send_frame.call(id: ids.last, result: { applied: true })
+      send_frame.call(id: 4, result: { applied: false })
+      send_frame.call(id: ids.first, result: { applied: true })
+      assert_equal({ "jsonrpc" => "2.0", "id" => 4, "result" => nil }, receive.call)
       send_message.call("workspace/executeCommand", { command: "unknown" }, 6)
       assert_equal(-32601, receive.call.dig("error", "code"))
       send_message.call("workspace/executeCommand", { command: commands.first }, 7)
       assert_equal(-32602, receive.call.dig("error", "code"))
       send_message.call("textDocument/didChange", { textDocument: doc, contentChanges: [{ text: "puts 1\n" }] })
       assert_equal [], receive.call.dig("params", "diagnostics")
+      send_message.call("workspace/executeCommand", { command: commands.first, arguments: [doc] }, 9)
+      assert_equal({ "jsonrpc" => "2.0", "id" => 9, "result" => nil }, receive.call)
       send_message.call("textDocument/didClose", { textDocument: doc })
       assert_equal({ "uri" => uri, "diagnostics" => [] }, receive.call.fetch("params"))
       send_message.call("textDocument/formatting", format, 8)
@@ -210,7 +217,7 @@ class FuzCliTest
     doc = { uri: }
     format = { textDocument: doc, options: {} }
     command = "rubocop.formatAutocorrects"
-    with_language_server("--lsp") do |send_message, receive|
+    with_language_server("--lsp") do |send_message, receive, send_frame|
       sync = lambda do |version, *changes|
         send_message.call("textDocument/didChange", { textDocument: doc.merge(version:), contentChanges: changes })
       end
@@ -239,11 +246,16 @@ class FuzCliTest
       assert_equal 4, receive.call.dig("params", "version")
       assert_equal "puts '🎉 four'\n", formatted.call(3)
       send_message.call("workspace/executeCommand", { command:, arguments: [doc.merge(version: 4)] }, 4)
-      edit = receive.call.dig("params", "edit", "documentChanges", 0)
+      request = receive.call
+      assert_equal "workspace/applyEdit", request.fetch("method")
+      edit = request.dig("params", "edit", "documentChanges", 0)
       assert_equal({ "uri" => uri, "version" => 4 }, edit.fetch("textDocument"))
       assert_equal "puts '🎉 four'\n", edit.dig("edits", 0, "newText")
       send_message.call("workspace/executeCommand", { command:, arguments: [doc.merge(version: 5)] }, 5)
       assert_equal(-32801, receive.call.dig("error", "code"))
+      send_frame.call(id: request.fetch("id"), result: { applied: false, failureReason: "Buffer changed" })
+      assert_equal({ "jsonrpc" => "2.0", "id" => 4,
+                     "error" => { "code" => -32803, "message" => "Buffer changed" } }, receive.call)
 
       send_message.call("textDocument/didClose", { textDocument: doc })
       assert_equal({ "uri" => uri, "diagnostics" => [] }, receive.call.fetch("params"))
