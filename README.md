@@ -14,19 +14,35 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 ## Benchmarks
 
-With empty result caches, Fuz ran **21.7× as fast as RuboCop** on Mastodon’s
-`app/` directory and **25.4× as fast** on 1,000 files from the RuboCop and
-Rack gems. Both tools agreed on all 10,404 findings.
+On a Mac with an Apple M2 and little background activity, Fuz ran
+**over 30× as fast as RuboCop**<sup>*</sup> on both Mastodon’s `app/` directory
+and 1,000 files from the RuboCop and Rack gems. Both tools started with empty
+result caches and agreed on all 10,404 findings.
 
-![Median lint time for Fuz versus RuboCop. Mastodon 491 ms vs 10.66 s (21.7×). Ruby libraries 852 ms vs 21.65 s (25.4×).](docs/assets/benchmarks.svg)
+![Median lint time for Fuz versus RuboCop. Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
 
 ![Median peak memory for Fuz versus RuboCop. Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
 
 <details>
-<summary>How we measured speed, memory and accuracy</summary>
+<summary>* Benchmark results and methodology</summary>
 
-We ran a standard release build of Fuz 0.5.5 and RuboCop 1.93.0 on an Apple
-M2 with the same default core rules. Both tools used their usual parallelism
+| Sample | Files | Fuz median | RuboCop median | Speedup | Pairs ≥30× |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mastodon | 1,301 | 218 ms | 7.33 s | **33.6×** | 5 of 6 |
+| Ruby libraries | 1,000 | 283 ms | 9.97 s | **35.3×** | 5 of 6 |
+
+Speedup is RuboCop’s median wall time divided by Fuz’s, using unrounded
+times. Each bar pair uses RuboCop’s time for that sample as its scale.
+
+We timed six runs per tool per sample, alternating which tool ran first.
+Timing covered startup through JSON output and exit. Each run used an empty
+result cache and a warm filesystem cache. We paused Spotlight indexing
+(`corespotlightd`) and crash reporting (`ReportCrash`) and waited for at least
+85% idle CPU over one second before each command. During the runs, estimated
+background CPU usage had a median of 5.9% of total capacity.
+
+We ran a release build of Fuz 0.5.5 (`26dd466`) and RuboCop 1.93.0 on Ruby
+3.4.3 with the same default core rules. Both tools used their usual parallelism
 and wrote JSON. RuboCop ran without its server.
 
 We compared each finding’s file, rule, source range, message, severity and
@@ -39,14 +55,13 @@ We also checked 6,882 files in GitLab’s `app/` directory. Both tools reported
 `Style/ExplicitBlockArgument` finding that only RuboCop marked as correctable.
 We excluded GitLab from the timing and memory comparisons.
 
-Times are medians of four runs from startup through JSON output and exit.
-Each pair of bars is scaled to RuboCop’s time for that sample. In four
-separate runs, we sampled the combined physical memory of each tool and its
-workers every 5 ms and took the median peak. We alternated which tool ran
-first and used empty result caches with a warm filesystem. Other workloads
-were active on the Mac, so times varied between runs.
+The memory chart comes from four earlier runs on the same Mac with a
+different Fuz 0.5.5 build and other workloads active. We sampled the combined
+physical memory of each tool and its workers every 5 ms and took the median
+peak.
 
-[Raw results](benchmarks/results/2026-12-31-large-projects.json) ·
+[Raw timings](benchmarks/results/2026-12-31-mac-m2.json) ·
+[Earlier timings and memory results](benchmarks/results/2026-12-31-large-projects.json) ·
 [Run the benchmarks](benchmarks/README.md#repository-benchmarks)
 
 </details>
