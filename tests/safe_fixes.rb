@@ -69,6 +69,20 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, source, source, output: output)
   end
 
+  def test_empty_literal_preserves_binary_buffers
+    source = <<~RUBY
+      # frozen_string_literal: false
+      buffer = String.new
+      buffer << 128 << 255
+      p [buffer.encoding.name, buffer.bytes]
+    RUBY
+    { "single_quotes" => "''.b", "double_quotes" => '"".b' }.each do |style, literal|
+      File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "Style/StringLiterals:\n  EnforcedStyle: #{style}\n")
+      assert_correction("Style/EmptyLiteral", source, source.sub("String.new", literal),
+                        output: %(["ASCII-8BIT", [128, 255]]\n))
+    end
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
