@@ -7,7 +7,7 @@ configuration and runs without starting Ruby or loading your application.
 [compare results](#coming-from-rubocop). See the [release notes](RELEASE_NOTES.md)
 for known differences and the [changelog](CHANGELOG.md) for recent changes.
 
-- 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
+- 💎 **1,047 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
 - ⌨️ **Use the RuboCop flags you know**, including `--only`, `--except` and `--format json`.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
@@ -129,8 +129,8 @@ fuz --only Lint,Layout --format json lib
 ```
 
 Fuz targets RuboCop 1.93.0. It currently includes **613 core rules** and
-**424 rules from nine extensions** covering Rails, RSpec, RSpec Rails,
-Performance, Minitest, Capybara, Factory Bot, Rake and Thread Safety.
+**434 rules from eleven extensions** covering Rails, RSpec, RSpec Rails,
+Performance, Minitest, Capybara, Factory Bot, Rake, Thread Safety, Packaging and I18n.
 
 Fuz treats configuration as data. It cannot execute custom Ruby plugins or
 configuration code. Some fixes are more conservative. See the

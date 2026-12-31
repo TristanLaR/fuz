@@ -1,0 +1,143 @@
+namespace fuz
+
+// rubocop-md 2.0.4 recognizes backticks only. Keep the document in a
+// single Ruby scope, but validate autodetected snippets independently.
+priv fn markdown_file(path: str) -> bool {
+    let name = std.path.file_name(path) ?? return false
+    let dot = name.rfind(".") ?? return false
+    if dot == 0 { return false }
+    match name[dot..] {
+        ".md" | ".livemd" | ".markdown" | ".mdown" | ".mdwn" | ".mkd" | ".mkdn"
+        | ".mkdown" | ".ronn" | ".scd" | ".workbook" => true,
+        _ => false,
+    }
+}
+
+priv fn markdown_exclusions(mut selected: Set<str>, options: Map<str, Vec<str>>) {
+    for code in ["Layout/CommentIndentation", "Layout/LeadingCommentSpace", "Layout/TrailingEmptyLines",
+                 "Layout/EmptyLineBetweenDefs", "Lint/DuplicateRequire", "Lint/DuplicateMethods",
+                 "Lint/RedundantCopDisableDirective", "Lint/RedundantCopEnableDirective",
+                 "Lint/RedundantRequireStatement", "Lint/UnusedMethodArgument", "Lint/UnusedBlockArgument",
+                 "Lint/UselessAssignment", "Lint/UselessMethodDefinition", "Lint/UselessAccessModifier",
+                 "Lint/Void", "Naming/FileName", "Style/AsciiComments", "Style/Documentation",
+                 "Style/CommentAnnotation", "Style/FrozenStringLiteralComment"] {
+        if !options.contains("$code.Exclude") || options.contains("Fuz.MergeExclude.$code") {
+            let _ = selected.remove(code)
+        }
+    }
+}
+
+priv fn markdown_spans(source: str, options: Map<str, Vec<str>>) -> Vec<fuz.mainspring.Span> {
+    let autodetect = setting(options, "Markdown.Autodetect", "true") == "true"
+    let warn = setting(options, "Markdown.WarnInvalid", "true") == "true"
+    let spans: Vec<fuz.mainspring.Span> = []
+    let at: u64 = 0
+    let marker = ""
+    let start: u64 = 0
+    let explicit = false
+    let candidate = false
+    // A failed opener is prose. Remember markers whose remaining suffix
+    // has no closer so repeated unmatched openers need only one retry.
+    let unmatched: Set<str> = Set.new()
+    loop {
+        if at >= source.len() {
+            if marker.is_empty() { break }
+            let _ = unmatched.insert(marker.clone())
+            marker = ""
+            at = start
+            continue
+        }
+        let end = source.find_from("\n", at) ?? source.len()
+        let line = source[at..end].trim_end()
+        let left = line.trim_start()
+        let offset = at
+        at = end + 1
+        if !marker.is_empty() {
+            if !line.ends_with(marker) || !line[..line.len() - marker.len()].trim().is_empty() { continue }
+            if candidate && start < offset {
+                if (explicit && warn) || source_syntax(source[start..offset], options).issues.is_empty() {
+                    spans.push(fuz.mainspring.Span { start, end: offset })
+                }
+            }
+            marker = ""
+            continue
+        }
+        if !left.starts_with("```") { continue }
+        let width: u64 = if left.starts_with("````") { 4 } else { 3 }
+        let info = left[width..]
+        let valid = true
+        for i in 0..info.len() {
+            let b = info.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '+' && b != ' ' && b != '\t' {
+                valid = false
+                break
+            }
+        }
+        if !valid { continue }
+        marker = line[..line.len() - info.len()].clone()
+        if unmatched.contains(marker) { marker = ""; continue }
+        start = at
+        let words = info.split_whitespace()
+        explicit = false
+        if !words.is_empty() {
+            explicit = match words[0] {
+                "ruby" | "jruby" | "macruby" | "rake" | "rb" | "rbx" => true,
+                _ => false,
+            }
+        }
+        candidate = explicit || (autodetect && info.is_empty())
+    }
+    spans
+}
+
+// Replace each non-Ruby byte with an ASCII comment byte. No marker text
+// ever reaches disk, and multibyte prose cannot shift later edit offsets.
+priv fn markdown_mask(source: str, spans: [fuz.mainspring.Span]) -> str {
+    let masked = ""
+    let at: u64 = 0
+    for i in 0..(spans.len() + 1) {
+        let stop = if i < spans.len() { spans[i].start } else { source.len() }
+        while at < stop {
+            let end = source.find_from("\n", at) ?? source.len()
+            masked.push(std.text.repeat("#", end - at))
+            if end < source.len() { masked.push("\n") }
+            at = end + 1
+        }
+        if i < spans.len() {
+            masked.push(source[spans[i].start..spans[i].end])
+            at = spans[i].end
+        }
+    }
+    masked
+}
+
+// Never remove the line break separating Ruby from the closing delimiter.
+priv fn markdown_edit_safe(edit: Edit, span: fuz.mainspring.Span) -> bool {
+    edit.start >= span.start && edit.end < span.end
+}
+
+priv fn markdown_findings(source: str, spans: [fuz.mainspring.Span], move raw: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for d in move raw {
+        if is_error_diagnostic(d) || d.code == "Lint/Syntax" {
+            if valid_offsets(source, d.start, d.end) { out.push(move d) }
+            continue
+        }
+        for span in spans {
+            if d.start < span.start || d.start >= span.end || !valid_offsets(source, d.start, d.end) { continue }
+            let safe = true
+            if d.edit is .Some(edit) { safe = markdown_edit_safe(edit, span) }
+            for part in d.parts { if !markdown_edit_safe(part, span) { safe = false } }
+            if !safe {
+                d.edit = .None
+                d.parts = []
+            }
+            if d.proposed is .Some(edit) {
+                if !markdown_edit_safe(edit, span) { d.proposed = .None }
+            }
+            out.push(move d)
+            break
+        }
+    }
+    out
+}

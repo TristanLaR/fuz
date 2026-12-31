@@ -22,7 +22,7 @@ class PluginCorpusTest < Minitest::Test
   end
 
   def test_all_plugins_enabled
-    assert_equal 9, YAML.safe_load(PluginCorpus::CONFIG).fetch("plugins").uniq.size
+    assert_equal 11, YAML.safe_load(PluginCorpus::CONFIG).fetch("plugins").uniq.size
   end
 
   def test_rejects_partial_scans
