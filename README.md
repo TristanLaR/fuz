@@ -19,9 +19,9 @@ Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
 
 Fuz matched **all 52,503 findings** RuboCop reported across the three samples.\*
 
-![macOS lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
+![Lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
-Median peak memory on Apple M2 across four runs with empty result caches, including all workers.\*
+**Median peak memory**\*
 
 | Sample | Fuz | RuboCop |
 | --- | ---: | ---: |
@@ -32,7 +32,8 @@ Median peak memory on Apple M2 across four runs with empty result caches, includ
 <details>
 <summary>* How we measured speed, memory and accuracy</summary>
 
-We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on an Apple M2.
+We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on macOS
+using an Apple M2.
 Both tools reported 42,099 findings in GitLab’s `app/` directory, 6,086 in
 Mastodon’s `app/` directory and 4,318 in the library test set.
 
