@@ -97,8 +97,10 @@ project inputs, downloaded examples or arbitrary comparison output.
 
 Pull requests and pushes do not start GitHub Actions. For a release, run
 [Release checks](releasing.md#build-the-release-bundle) on the exact commit
-you plan to ship. Linux and macOS both run `script/check --full`, package
-the executable and test offline installation. Linux also checks glibc
+you plan to ship. Linux and macOS run `ruby tests/architecture.rb` and
+`ruby script/architecture.rb` before installing Blood. Both platforms then run
+`script/check --full`, package the executable and test offline installation.
+Linux also checks glibc
 compatibility, runs the benchmark tool tests and compares Fuz with RuboCop.
 The workflow keeps reports and packages for seven days and does not publish.
 
