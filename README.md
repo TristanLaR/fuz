@@ -7,15 +7,18 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
+- ⌨️ **Use familiar CLI flags** like `--only`, `--except` and `--format json`.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
 - 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
-- 📐 **Check formatting** in CI with `fuz fmt --check` without editing files.
 - 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
 
 ## Benchmarks
 
-Fuz was **at least 20× faster than RuboCop** in all three macOS benchmarks
-and matched **all 52,503 findings**.\*
+We benchmarked Fuz on two popular open-source Ruby projects, GitLab and
+Mastodon, and a test set of 1,000 Ruby files from the RuboCop and Rack gems.
+
+On macOS, Fuz was **at least 20× faster than RuboCop** on each sample
+and matched **all 52,503 findings** RuboCop reported across the three.\*
 
 ![macOS lint times relative to RuboCop for each sample. Fuz was 22.6× faster on GitLab, 21.3× on Mastodon and 21.0× on 1,000 Ruby library files.](docs/assets/benchmarks.svg)
 
@@ -26,8 +29,8 @@ and **714 MiB for RuboCop**.\*
 <summary>* How we measured speed, memory and accuracy</summary>
 
 We ran Fuz 0.5.0 and RuboCop 1.93.0 with the same core defaults on an Apple M2.
-We checked GitLab’s and Mastodon’s `app/` directories and a fixed sample of
-1,000 Ruby files from the RuboCop and Rack gems.
+Both tools reported 42,099 findings in GitLab’s `app/` directory, 6,086 in
+Mastodon’s `app/` directory and 4,318 in the library test set.
 
 Times are medians of four runs with empty result caches, from startup through
 JSON output. Each pair of bars is scaled to RuboCop’s time for that sample.
@@ -92,17 +95,21 @@ that cache empty.
 Keep your `.rubocop.yml`, inline directives and rule names. For a CI job
 that collects JSON, the change can be one word.
 
-```diff
--rubocop --only Lint,Layout --format json lib
-+fuz --only Lint,Layout --format json lib
+```sh
+# RuboCop
+rubocop --only Lint,Layout --format json lib
+
+# Fuz
+fuz --only Lint,Layout --format json lib
 ```
 
-Fuz targets RuboCop 1.93.0 with **613 core rules** and **424 rules** from
-nine extensions covering Rails, RSpec, RSpec Rails, Performance, Minitest,
-Capybara, Factory Bot, Rake and Thread Safety.
+Fuz targets RuboCop 1.93.0. It currently includes **613 core rules** and
+**424 rules from nine extensions** covering Rails, RSpec, RSpec Rails,
+Performance, Minitest, Capybara, Factory Bot, Rake and Thread Safety.
 
-Fuz can’t execute arbitrary Ruby plugins or configuration code. Some fixes
-are more conservative, so compare results on your project before switching CI.
+Fuz can’t currently execute arbitrary Ruby plugins or configuration code.
+Some fixes are more conservative, so compare results on your project before
+switching CI.
 
 ## Contributing
 
