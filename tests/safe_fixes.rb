@@ -92,6 +92,18 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction("Style/Sample", "p([1].shuffle.first(1))\n", "p([1].sample(1))\n")
   end
 
+  def test_even_odd_keeps_non_integer_modulo_checks
+    ["4.0 % 2 == 0", "3.5 % 2 != 1", "value.to_f % 2 == 1", "value.to_f % 2 != 0",
+     "3r % 2 == 1", "3.5r % 2 != 1", "value.to_r % 2 == 1", "Rational(3) % 2 == 1"].each do |condition|
+      source = "value = '3'\nif #{condition}\n  puts 'yes'\nend\n"
+      assert_equal "yes\n", execute(source)
+      assert_preserves_behavior("Style/EvenOdd", source)
+      assert_equal source, File.read(@path)
+    end
+    assert_correction("Style/EvenOdd", "if 4 % 2 == 0\n  puts 'yes'\nend\n",
+                      "if 4.even?\n  puts 'yes'\nend\n")
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
