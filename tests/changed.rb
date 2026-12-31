@@ -294,3 +294,62 @@ class FuzCliTest
     assert_equal 2, patch.lines.grep(/^@@/).size
   end
 end
+
+class FuzCliTest
+  def test_changed_sparse_index_uses_indexed_ignore_rules
+    git_project
+    write("lib/.gitignore", "skip*.rb\nhello.rb\n")
+    fixture_git("add", "lib/.gitignore")
+    git_save
+    fixture_git("sparse-checkout", "set", "--cone", "--sparse-index", "other")
+    fixture_git("update-index", "--index-version=4")
+    assert_includes fixture_git("ls-files", "--sparse").lines(chomp: true), "lib/"
+    index = File.join(@dir, ".git/index")
+    before = File.binread(index)
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/hello.rb", SAMPLE)
+    write("lib/new.rb", SAMPLE)
+    write("lib/skip1.rb", SAMPLE)
+    expected = git_paths_since
+    assert_equal %w[lib/hello.rb lib/new.rb], expected
+    # Git may expand entries after noticing a file outside the cone.
+    File.binwrite(index, before)
+    assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+    assert_equal before, File.binread(index)
+    refute File.exist?(File.join(@dir, "lib/.gitignore"))
+  end
+
+  def test_changed_sparse_index_tracks_cone_changes_without_expanding
+    git_project
+    FileUtils.mkdir_p(File.join(@dir, "other"))
+    write("other/file.rb", "puts :original\n")
+    write(".gitignore", "*.ignored.rb\n")
+    fixture_git("add", "other", ".gitignore")
+    git_save
+    fixture_git("sparse-checkout", "init", "--cone", "--sparse-index")
+    index = File.join(@dir, ".git/index")
+    [["lib", "hello.rb", "other"], ["other", "file.rb", "lib"]].each do |cone, file, outside|
+      fixture_git("sparse-checkout", "set", cone)
+      write("#{cone}/#{file}", SAMPLE)
+      write("#{cone}/new.rb", SAMPLE)
+      write("#{cone}/skip.ignored.rb", SAMPLE)
+      expected = git_paths_since
+      assert_includes fixture_git("ls-files", "--sparse").lines(chomp: true), "#{outside}/"
+      before = File.binread(index)
+      assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+      assert_equal before, File.binread(index)
+      refute File.exist?(File.join(@dir, outside))
+      broken = before.dup
+      broken[broken.rindex("sdir"), 4] = "TEST"
+      broken[-20, 20] = "\0" * 20
+      File.binwrite(index, broken)
+      invoke(2, "--changed", "-L")
+      File.binwrite(index, before)
+      fixture_git("sparse-checkout", "reapply", "--no-sparse-index")
+      assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+      fixture_git("restore", "#{cone}/#{file}")
+      %w[new.rb skip.ignored.rb].each { |name| File.unlink(File.join(@dir, cone, name)) }
+      fixture_git("sparse-checkout", "reapply", "--sparse-index")
+    end
+  end
+end
