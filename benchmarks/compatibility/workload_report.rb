@@ -28,8 +28,8 @@ module WorkloadReport
       raise "Unexpected comparison settings"
     end
 
-    lines = ["| Project | Cache | Findings | Base ms | Head ms | Change | Base MiB | Head MiB |",
-             "|---|---|---:|---:|---:|---:|---:|---:|"]
+    lines = ["| Project | Files | Bytes | Cache | Findings | Base ms | Head ms | Change | Base MiB | Head MiB |",
+             "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|"]
     RepositorySources::WORKLOADS.each do |name, pin|
       project = data.fetch("projects").fetch(name)
       raise "Unexpected sources" unless project.slice(*pin.keys) == pin
@@ -45,7 +45,7 @@ module WorkloadReport
         change = 100 * (times.last.first / times.first.first - 1)
         cells = times.map { |pair| format("%.2f ± %.2f", *pair) } + [format("%+.1f%%", change)] +
                 memory.map { |pair| format("%.1f ± %.1f", *pair) }
-        lines << "| #{name} | #{state} | #{project.fetch('findings')} | #{cells.join(' | ')} |"
+        lines << "| #{name} | #{project.fetch('files')} | #{project.fetch('bytes')} | #{state} | #{project.fetch('findings')} | #{cells.join(' | ')} |"
       end
     end
     lines.join("\n")

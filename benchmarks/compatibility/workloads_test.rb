@@ -10,6 +10,7 @@ class WorkloadsTest < Minitest::Test
 
     def capture(env, args, mode)
       cache = env.fetch("XDG_CACHE_HOME")
+      raise "Unresolved cache path" unless File.realdirpath(cache) == cache
       hit = File.directory?("#{cache}/fuz")
       (@calls ||= []) << [mode, args.first, hit]
       FileUtils.mkdir_p("#{cache}/fuz/v1")
@@ -24,7 +25,9 @@ class WorkloadsTest < Minitest::Test
   end
 
   def projects
-    Dir.mktmpdir do |root|
+    Dir.mktmpdir do |tmp|
+      root = File.join(tmp, "alias")
+      File.symlink(tmp, root)
       install = lambda do |_, _, dir, pins:|
         File.write(File.join(dir, "a.rb"), "")
         ["a.rb"]
@@ -61,7 +64,9 @@ class WorkloadsTest < Minitest::Test
       data = JSON.parse(JSON.generate(projects: result, runs: 20, memory_runs: 4,
                                       config: RepositorySources::CONFIG, args: Workload::ARGS,
                                       order: (1..20).map { |r| Measurement.order(%w[base head], r) }))
-      assert_equal 8, WorkloadReport.render(data).lines.size
+      table = WorkloadReport.render(data)
+      assert_equal 8, table.lines.size
+      assert_includes table, "| gitlab | 6882 | 0 | warm |"
       assert_equal [3, 1.5], WorkloadReport.stats([1, 2, 4, 9], 4)
       data["projects"]["rack"]["cold"]["ms"]["base"].pop
       assert_raises(RuntimeError) { WorkloadReport.render(data) }

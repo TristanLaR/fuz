@@ -13,8 +13,8 @@ class Workload
   MEMORY_RUNS = 4
 
   def initialize(root, archives, name, binaries)
-    @root = root
-    @dir = File.join(root, name)
+    @root = File.realpath(root)
+    @dir = File.join(@root, name)
     Dir.mkdir(@dir)
     pins = RepositorySources::WORKLOADS
     @paths = RepositorySources.install(archives, name, @dir, pins: pins)
@@ -105,6 +105,7 @@ if $PROGRAM_NAME == __FILE__
   report = {
     started_utc: Time.now.utc.iso8601, ruby: RUBY_DESCRIPTION, machine: Etc.uname.except(:nodename),
     cpu: IO.popen(%w[/usr/sbin/sysctl -n machdep.cpu.brand_string], &:read).strip, logical_cpus: Etc.nprocessors,
+    load_before: Measurement.load_averages, ram_bytes: Integer(IO.popen(%w[/usr/sbin/sysctl -n hw.memsize], &:read)),
     binaries: binaries, sha256: hashes.call, config: RepositorySources::CONFIG, args: Workload::ARGS,
     runs: runs, memory_runs: Workload::MEMORY_RUNS, interval_ms: MacOSMemory::INTERVAL * 1000,
     order: (1..runs).map { |r| Measurement.order(binaries.keys, r) }
@@ -113,6 +114,7 @@ if $PROGRAM_NAME == __FILE__
     projects = RepositorySources::WORKLOADS.keys.to_h { |name| [name, Workload.new(root, ARGV.first, name, binaries)] }
     report[:projects] = Workload.run(projects, runs)
   end
+  report[:load_after] = Measurement.load_averages
   raise "Build changed during comparison" unless hashes.call == report[:sha256]
 
   puts JSON.pretty_generate(report)
