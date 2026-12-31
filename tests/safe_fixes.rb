@@ -661,6 +661,11 @@ class FuzSafeFixesTest < Minitest::Test
     literal_regex: ["Lint/LiteralInInterpolation", <<~'RUBY'],
       p /a#{'\.'}b/.match?('acb')
     RUBY
+    regexp_delimiters: ["Lint/LiteralInInterpolation", <<~'RUBY'],
+      p /a#{'\/'}b/.source
+      p /a#{'\\\\/'}b/.source
+      p /a#{'\\\\\\/'}b/.source
+    RUBY
     regexp_assertion: ["Style/RedundantRegexpCharacterClass", "p /[\\A]/.match?('x')\n"],
     splat_assignment: ["Lint/RedundantSplatExpansion", "a, b = *[1], 2\np [a, b]\n"],
     grouped_assignment: ["Style/RedundantCondition", "a = nil\nx = if a then a else b, c = 1, 2 end\np x\n"]
