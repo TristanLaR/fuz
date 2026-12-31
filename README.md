@@ -7,7 +7,7 @@ Run it on the files you’ve touched, then check the whole project in CI.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
-- ⌨️ **Trust your muscle memory.** `--only`, `--except` and `--format json` work here too.
+- ⌨️ **Use the RuboCop flags you know**, including `--only`, `--except` and `--format json`.
 - 🎯 **Check your changes** with `--changed`, including untracked files.
 - 🛠️ **Review fixes** with `--diff` before applying them with `--fix`.
 - 📦 **Reuse cached results** for files whose contents and settings haven’t changed.
