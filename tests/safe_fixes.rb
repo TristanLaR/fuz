@@ -87,7 +87,7 @@ class FuzSafeFixesTest < Minitest::Test
 
   def test_minmax_repeated_calls
     ["[batch.min, batch.max]", "return batch.min, batch.max"].each do |expression|
-      assert_untouched("Style/MinMax", <<~RUBY, output: "[[1, 9], []]\n")
+      assert_unsafe_only("Style/MinMax", <<~RUBY, "[[1, 9], []]\n")
         @batches = [[1, 2], [8, 9]]
         def batch
           @batches.shift
@@ -180,7 +180,7 @@ class FuzSafeFixesTest < Minitest::Test
 
   def test_conditional_assignment_evaluates_condition_before_target
     cop = "Style/ConditionalAssignment"
-    assert_untouched(cop, <<~RUBY, output: "[7, [2]]\n[10, [2]]\n")
+    assert_unsafe_only(cop, <<~RUBY, "[7, [2]]\n[10, [2]]\n")
       [7, false].each do |cached|
         queue = [1, 2]
         if queue.shift
@@ -191,7 +191,7 @@ class FuzSafeFixesTest < Minitest::Test
         p [cached, queue]
       end
     RUBY
-    assert_untouched(cop, <<~RUBY, output: "[[2, 10]]\n")
+    assert_unsafe_only(cop, <<~RUBY, "[[2, 10]]\n")
       queue = [1, 2]
       out = {}
       if queue.shift
@@ -207,7 +207,7 @@ class FuzSafeFixesTest < Minitest::Test
 
   def test_conditional_assignment_preserves_interpolated_name_resolution
     cop = "Style/ConditionalAssignment"
-    assert_untouched(cop, <<~'RUBY', output: "1\n")
+    assert_unsafe_only(cop, <<~'RUBY', "1\n")
       def x = "method"
       if "#{x}" == "method"
         x = 1
@@ -217,7 +217,7 @@ class FuzSafeFixesTest < Minitest::Test
       p x
     RUBY
     File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
-    assert_untouched(cop, <<~'RUBY', output: "2\n")
+    assert_unsafe_only(cop, <<~'RUBY', "2\n")
       def x = "method"
       x = if "#{x}" == "method"
             1
@@ -231,7 +231,7 @@ class FuzSafeFixesTest < Minitest::Test
   def test_conditional_assignment_preserves_implicit_nil
     cop = "Style/ConditionalAssignment"
     File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
-    assert_untouched(cop, <<~RUBY, output: "nil\n")
+    assert_unsafe_only(cop, <<~RUBY, "nil\n")
       x = 7
       x = if false
             1
