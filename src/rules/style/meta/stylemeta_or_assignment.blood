@@ -19,15 +19,29 @@ priv fn smm_else_if_negative_skip(ctx: RuleContext, model: SmModel, from: u64, t
     sm_find_top_level(ctx, model, from, to, "?") != SM_NONE
 }
 
-priv fn smm_block_first_expr(ctx: RuleContext, body_idx: u64) -> str {
-    let b = ctx.syntax.bodies[body_idx]
-    if b.statements.len() == 1 { return smm_stmt_src(ctx, b.statements[0]) }
-    if b.statements.len() > 1 {
-        let s = b.statements[0].span.start
-        let e = b.statements[b.statements.len() - 1].span.end
-        return ctx.source[s..e].trim().clone()
+// Moving a branch after ||= changes the precedence of keyword operators.
+// A heredoc's body may also lie outside the copied expression.
+priv fn smm_or_rhs_safe(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        let t = sm_text(ctx, model, i)
+        if sm_kind(ctx, model, i) is .String && t.starts_with("<<") { return false }
+        if t == "and" || t == "or" || t == "not" || t == "return" || t == "break" ||
+            t == "next" || t == "redo" || t == "retry" { return false }
     }
-    ""
+    sm_find_top_level(ctx, model, from, to, ",") == SM_NONE
+}
+
+// Only a standalone guard can discard its result. An embedded guard may
+// supply an assignment, argument or return value even before the body tail.
+priv fn smm_guard_used(ctx: RuleContext, parent: Option<u64>, start: u64, end: u64) -> bool {
+    let .Some(id) = parent else { return true }
+    for outer in ctx.syntax.bodies[id].statements {
+        if outer.expression.start == start && outer.expression.end == end {
+            return smx_value_used(ctx, id, outer.span, true)
+        }
+    }
+    true
 }
 
 priv fn smm_find_ternary(ctx: RuleContext, start: u64, end: u64) -> Option<u64> {
@@ -43,7 +57,8 @@ priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: 
     if !ctx.enabled(code) { return }
     let message = "Use the double pipe equals operator `||=` instead."
     let next: u64 = 0
-    for body in ctx.syntax.bodies {
+    for body_id in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[body_id]
         for stmt in body.statements {
             let (from, to) = ranges[next]
             next += 1
@@ -57,6 +72,10 @@ priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: 
                 let limit = ctx.syntax.significant_at_or_after(stmt.span.end)
                 if limit == to + 2 && sm_text(ctx, model, to) == "unless" &&
                     sm_text(ctx, model, to + 1) == target {
+                    if smx_value_used(ctx, body_id, stmt.span, true) {
+                        out.push(Diagnostic.new(code, message, stmt.span.start, stmt.span.end))
+                        continue
+                    }
                     let default = ctx.text(site.value)
                     out.push(Diagnostic.fix(code, message, stmt.span.start, stmt.span.end, "${target} ||= ${default}"))
                 }
@@ -82,11 +101,18 @@ priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: 
                 if target != cond_src { continue }
                 let then_src = smm_stmt_src(ctx, if_body.statements[0])
                 if then_src != target { continue }
-                let default_src = smm_block_first_expr(ctx, other)
                 // Skip nested if else branch.
                 let (ef, et) = (else_body.statements[0].expression.start, else_body.statements[else_body.statements.len() - 1].expression.end)
                 let (efp, etp) = smo_sig_range(ctx, model, ef, et)
                 if smm_else_if_negative_skip(ctx, model, efp, etp) { continue }
+                let fallback = else_body.statements[0]
+                if !smm_or_rhs_safe(ctx, model, efp, etp) ||
+                    else_body.statements.len() != 1 || fallback.span != fallback.expression ||
+                    if_body.statements[0].span != if_body.statements[0].expression {
+                    out.push(Diagnostic.new(code, message, stmt.expression.start, stmt.expression.end))
+                    continue
+                }
+                let default_src = smm_stmt_src(ctx, fallback)
                 let replacement = "${target} ||= ${default_src}"
                 out.push(Diagnostic.fix(code, message, stmt.expression.start, stmt.expression.end, replacement))
             } else {
@@ -139,6 +165,11 @@ priv fn check_stylemeta_or_assignment(ctx: RuleContext, model: SmModel, ranges: 
         let default = ctx.text(site.value)
         let replacement = "${target} ||= ${default}"
         let node_end = fuz.mainspring.RubySyntax.body_end(ctx.syntax, mut_primary).end
+        let (vf, vt) = smo_sig_range(ctx, model, site.value.start, site.value.end)
+        if smm_guard_used(ctx, body0.parent, header_s, node_end) || !smm_or_rhs_safe(ctx, model, vf, vt) {
+            out.push(Diagnostic.new(code, message, header_s, node_end))
+            continue
+        }
         out.push(Diagnostic.fix(code, message, header_s, node_end, replacement))
     }
 }

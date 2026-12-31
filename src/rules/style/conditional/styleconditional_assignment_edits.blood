@@ -2,26 +2,53 @@ namespace fuz
 
 // Style/ConditionalAssignment
 
-priv fn sic_assignment_tail_info(ctx: RuleContext, model: SicModel, stmt: fuz.mainspring.Span)
-    -> Option<(str, str, u64, u64, str)> {
-    // A comparison or shovel send must occupy the entire branch tail.
-    // An operator in an argument, modifier or longer expression cannot
-    // be moved outside the conditional independently.
-    for send in ctx.syntax.operators {
-        if send.span != stmt { continue }
-        let .Some(value) = send.argument else { continue }
-        let op = ctx.text(send.operator)
-        if !(op == "<<" || op == "=~" || op == "!~" || op == "<=>" || op == "==" ||
-             op == "===" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") { continue }
-        if !ctx.source[send.operator.end..value.start].trim_view().is_empty() { return .None }
-        let prefix = "${ctx.text(send.receiver)} $op "
-        return .Some((prefix, "send", value.start, value.end, ctx.text(value).to_owned()))
+// Only a plain variable write has no receiver, index or old value to
+// evaluate before the condition. Even a bare comparison receiver can be a call.
+priv fn sic_plain_write(target: str, op: str) -> bool {
+    if op != "=" || target.is_empty() { return false }
+    for c in target.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '_' && c != '@' && c != '$' && c < 128 { return false }
     }
+    true
+}
+
+// Moving the first assignment can turn a bare method call into a local
+// read (or vice versa) anywhere before the first branch write.
+priv fn sic_crosses_name(ctx: RuleContext, prefix: str, statement: u64, start: u64, end: u64) -> bool {
+    let eq = prefix.find("=") ?? return true
+    let name = prefix[0..eq].trim()
+    if name.is_empty() { return true }
+    if name.starts_with("@") || name.starts_with("$$") || std.text.is_ascii_upper(name.byte(0)) { return false }
+    // In reverse style the write being moved is itself visible at start.
+    if ctx.syntax.visible_local(name, statement) is .Some(id) {
+        if ctx.syntax.locals[id].declaration.start < statement { return false }
+    }
+    for usage in ctx.syntax.embedded_names {
+        if usage.at >= start && usage.at < end && usage.name == name { return true }
+    }
+    let sig = ctx.syntax.index.significant
+    let first = ctx.syntax.significant_at_or_after(start)
+    let last = ctx.syntax.significant_at_or_after(end)
+    for i in first..last {
+        let text = ctx.syntax.tokens[sig[i]].text
+        if text != name && text != "${name}:" { continue }
+        if i > first {
+            let prev = ctx.syntax.tokens[sig[i - 1]].text
+            if prev == "." || prev == "&." || prev == "::" { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn sic_assignment_tail_info(ctx: RuleContext, model: SicModel, stmt: fuz.mainspring.Span)
+    -> Option<(str, str)> {
     for site in ctx.syntax.assignments {
         if site.multiple || site.target.start != stmt.start || site.value.end != stmt.end { continue }
         let target = ctx.text(site.target)
         let op = ctx.text(site.operator)
-        if target.contains("&.") || target.contains("\n") || site.value.start < site.operator.end ||
+        if !sic_plain_write(target, op) || site.value.start < site.operator.end ||
             !ctx.source[site.operator.end..site.value.start].trim_view().is_empty() { return .None }
         let rhs = ctx.text(site.value).to_owned()
         let from = sic_sig_index_at(ctx, model, site.value.start)
@@ -30,32 +57,30 @@ priv fn sic_assignment_tail_info(ctx: RuleContext, model: SicModel, stmt: fuz.ma
             rhs = "[$rhs]"
         }
         let prefix = "$target $op "
-        return .Some((prefix, "assignment", site.value.start, site.value.end, rhs))
+        return .Some((prefix, rhs))
     }
     .None
 }
 
 priv fn sic_conditional_branch_bodies(ctx: RuleContext, model: SicModel, block_idx: u64)
-    -> (bool, Vec<SicSegment>, Option<SicSegment>) {
+    -> (Vec<SicSegment>, Option<SicSegment>) {
     let segs = sic_segments(ctx, model, block_idx)
     let else_seg = sic_segment_with_kind(ctx, model, segs, "else")
     let branches: Vec<SicSegment> = []
-    let has_elsif = false
     for s in segs {
-        if s.kind == "elsif" { has_elsif = true }
         if s.kind == "if" || s.kind == "unless" || s.kind == "elsif"
             || s.kind == "when" || s.kind == "in" {
             branches.push(s.clone())
         }
     }
-    (has_elsif, branches, else_seg)
+    (branches, else_seg)
 }
 
 priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
                               code: str, mut out: Vec<Diagnostic>) -> bool {
     let branch_info = sic_conditional_branch_bodies(ctx, model, block_idx)
-    let branches = branch_info.1
-    let else_opt = branch_info.2
+    let branches = branch_info.0
+    let else_opt = branch_info.1
     if else_opt is .None { return false }
     if branches.len() == 0 { return false }
     let .Some(else_seg) = else_opt else { return false }
@@ -64,9 +89,8 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
     for b in branches { all_segs.push(b.clone()) }
     all_segs.push(else_seg.clone())
     let tails: Vec<fuz.mainspring.Span> = []
-    let infos: Vec<(str, str, u64, u64, str)> = []
+    let infos: Vec<(str, str)> = []
     let expected_lhs = ""
-    let expected_kind = ""
     for seg in all_segs {
         let stmts = sic_direct_statement_spans(ctx, model, seg)
         if stmts.is_empty() { return false }
@@ -77,8 +101,7 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
         if info_opt is .Some(info) {
             if expected_lhs.is_empty() {
                 expected_lhs = info.0.clone()
-                expected_kind = info.1.clone()
-            } else if expected_lhs != info.0 || expected_kind != info.1 {
+            } else if expected_lhs != info.0 {
                 return false
             }
             tails.push(tail)
@@ -88,6 +111,7 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
     if tails.len() < 2 { return false }
     let span = sic_block_span(ctx, model, block_idx)
     let first_lhs = infos[0].0.clone()
+    if sic_crosses_name(ctx, first_lhs, span.0, span.0, tails[0].start) { return false }
     if sic_max_line_length_opt(ctx) is .Some(limit) {
         let width = std.text.char_count(first_lhs)
         for line in ctx.source[span.0..span.1].clone().split("\n") {
@@ -106,7 +130,7 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
     let idx: u64 = 0
     while idx < tails.len() {
         let info = infos[idx].clone();
-        edits.push(sic_edit(tails[idx].start, tails[idx].end, info.4));
+        edits.push(sic_edit(tails[idx].start, tails[idx].end, info.1));
         idx += 1;
     }
     // Indent end keyword when EndAlignment aligns with keyword.
@@ -136,9 +160,9 @@ priv fn sic_move_inside_replacement(ctx: RuleContext, model: SicModel, block_idx
     if stmt.end != span.1 { return .None }
     let .Some(lhs) = sic_inside_prefix(ctx, stmt, span.0) else { return .None }
     let branches = sic_conditional_branch_bodies(ctx, model, block_idx)
-    let segments = branches.1.clone()
-    if branches.2 is .Some(other) { segments.push(other) }
-    else if !branches.0 { return .None }
+    let segments = branches.0.clone()
+    if branches.1 is .Some(other) { segments.push(other) }
+    else { return .None }
     if segments.len() < 2 { return .None }
     let column = sic_leading_indent(ctx, model, stmt.start).len()
     let edits: Vec<SicEdit> = [sic_edit(stmt.start, span.0, "")]
@@ -153,6 +177,7 @@ priv fn sic_move_inside_replacement(ctx: RuleContext, model: SicModel, block_idx
             sic_inside_indent(ctx, model, part.start, column + 2, mut edits)
         }
         let tail = stmts[stmts.len() - 1]
+        if seg.keyword == segments[0].keyword && sic_crosses_name(ctx, lhs, stmt.start, span.0, tail.start) { return .None }
         let first = sic_sig_index_at(ctx, model, tail.start)
         if first == SIC_NONE { return .None }
         match sic_mtext(ctx, model, first) {

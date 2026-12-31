@@ -69,6 +69,98 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, source, source, output: output)
   end
 
+  def test_random_offset_precedence
+    cop = "Style/RandomWithOffset"
+    assert_untouched(cop, "p(10 * rand(1) + 2)\np(2 + rand(1) * 10)\np(rand(1..1) + 2 * 3)\n",
+                     output: "2\n2\n7\n")
+    assert_correction(cop, "p(10 * (rand(1) + 2))\n", "p(10 * (rand(2..2)))\n", output: "20\n")
+  end
+
+  def test_minmax_slice
+    assert_untouched("Style/MinMax", <<~RUBY, output: "[20, 30]\n")
+      data = [10, 20, 30]
+      limits = [1, 2]
+      result = data[limits.min, limits.max]
+      p result
+    RUBY
+  end
+
+  def test_minmax_repeated_calls
+    ["[batch.min, batch.max]", "return batch.min, batch.max"].each do |expression|
+      assert_untouched("Style/MinMax", <<~RUBY, output: "[[1, 9], []]\n")
+        @batches = [[1, 2], [8, 9]]
+        def batch
+          @batches.shift
+        end
+        def bounds
+          #{expression}
+        end
+        p [bounds, @batches]
+      RUBY
+    end
+  end
+
+  def test_minmax_adjacent_return
+    source = "def bounds(x)\n  return[x.min, x.max]\nend\np bounds([2, 1])\n"
+    fixed = "def bounds(x)\n  return x.minmax\nend\np bounds([2, 1])\n"
+    assert_correction("Style/MinMax", source, fixed, output: "[1, 2]\n")
+  end
+
+  def test_minmax_local
+    source = "values = [3, 1, 2]\nbounds = [values.min, values.max]\np bounds\n"
+    fixed = "values = [3, 1, 2]\nbounds = values.minmax\np bounds\n"
+    assert_correction("Style/MinMax", source, fixed, output: "[1, 3]\n")
+  end
+
+  def test_empty_literal_preserves_binary_buffers
+    source = <<~RUBY
+      # frozen_string_literal: false
+      buffer = String.new
+      buffer << 128 << 255
+      p [buffer.encoding.name, buffer.bytes]
+    RUBY
+    { "single_quotes" => "''.b", "double_quotes" => '"".b' }.each do |style, literal|
+      File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "Style/StringLiterals:\n  EnforcedStyle: #{style}\n")
+      assert_correction("Style/EmptyLiteral", source, source.sub("String.new", literal),
+                        output: %(["ASCII-8BIT", [128, 255]]\n))
+    end
+  end
+
+  def test_array_join_requires_complete_literal_operands
+    assert_untouched("Style/ArrayJoin", "p(%w(a b) * ', '.strip)\n", output: %Q{"a,b"\n})
+    assert_untouched("Style/ArrayJoin", "p(%w(a b) * '-'.length)\n", output: %Q{["a", "b"]\n})
+    assert_untouched("Style/ArrayJoin", "p(%w(a b).reverse * '-')\n")
+    assert_correction("Style/ArrayJoin", "p((%w(a b) * ', ').strip)\n",
+                      "p((%w(a b).join(', ')).strip)\n", output: %Q{"a, b"\n})
+  end
+
+  def test_sample_preserves_negative_slice_lengths
+    assert_untouched("Style/Sample", "p([1, 2].shuffle.slice(0, -1))\n", output: "nil\n")
+    assert_untouched("Style/Sample", "p([1, 2].shuffle[0, -1])\n", output: "nil\n")
+  end
+
+  def test_sample_preserves_count_evaluation_order
+    %w[first last].each do |method|
+      source = "items = [1]\np(items.shuffle.#{method}(items.pop))\np items\n"
+      assert_equal "[1]\n[]\n", execute(source)
+      assert_preserves_behavior("Style/Sample", source)
+      assert_equal source, File.read(@path)
+    end
+    assert_correction("Style/Sample", "p([1].shuffle.first(1))\n", "p([1].sample(1))\n")
+  end
+
+  def test_even_odd_keeps_non_integer_modulo_checks
+    ["4.0 % 2 == 0", "3.5 % 2 != 1", "value.to_f % 2 == 1", "value.to_f % 2 != 0",
+     "3r % 2 == 1", "3.5r % 2 != 1", "value.to_r % 2 == 1", "Rational(3) % 2 == 1"].each do |condition|
+      source = "value = '3'\nif #{condition}\n  puts 'yes'\nend\n"
+      assert_equal "yes\n", execute(source)
+      assert_preserves_behavior("Style/EvenOdd", source)
+      assert_equal source, File.read(@path)
+    end
+    assert_correction("Style/EvenOdd", "if 4 % 2 == 0\n  puts 'yes'\nend\n",
+                      "if 4.even?\n  puts 'yes'\nend\n")
+  end
+
   def sample(body)
     "def sample(a, b)\n#{body.gsub(/^(?=.)/, '  ')}end\n#{CALLS}"
   end
@@ -84,6 +176,100 @@ class FuzSafeFixesTest < Minitest::Test
   # Defines one test per snippet, so one unsafe form cannot hide another.
   def self.live_assignments(group, bodies)
     bodies.each { |name, body| define_method(:"test_#{group}_#{name}") { assert_live(body) } }
+  end
+
+  def test_conditional_assignment_evaluates_condition_before_target
+    cop = "Style/ConditionalAssignment"
+    assert_untouched(cop, <<~RUBY, output: "[7, [2]]\n[10, [2]]\n")
+      [7, false].each do |cached|
+        queue = [1, 2]
+        if queue.shift
+          cached ||= 10
+        else
+          cached ||= 20
+        end
+        p [cached, queue]
+      end
+    RUBY
+    assert_untouched(cop, <<~RUBY, output: "[[2, 10]]\n")
+      queue = [1, 2]
+      out = {}
+      if queue.shift
+        out[queue.shift] = 10
+      else
+        out[queue.shift] = 20
+      end
+      p out.to_a
+    RUBY
+    assert_correction(cop, "if true\n  x = 1\nelse\n  x = 2\nend\np x\n",
+                      "x = if true\n  1\nelse\n  2\n    end\np x\n", output: "1\n")
+  end
+
+  def test_conditional_assignment_preserves_interpolated_name_resolution
+    cop = "Style/ConditionalAssignment"
+    assert_untouched(cop, <<~'RUBY', output: "1\n")
+      def x = "method"
+      if "#{x}" == "method"
+        x = 1
+      else
+        x = 2
+      end
+      p x
+    RUBY
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
+    assert_untouched(cop, <<~'RUBY', output: "2\n")
+      def x = "method"
+      x = if "#{x}" == "method"
+            1
+          else
+            2
+          end
+      p x
+    RUBY
+  end
+
+  def test_conditional_assignment_preserves_implicit_nil
+    cop = "Style/ConditionalAssignment"
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "#{cop}:\n  EnforcedStyle: assign_inside_condition\n")
+    assert_untouched(cop, <<~RUBY, output: "nil\n")
+      x = 7
+      x = if false
+            1
+          elsif false
+            2
+          end
+      p x
+    RUBY
+  end
+
+  def test_each_with_object_preserves_replacement_accumulators
+    %w[reduce inject].each do |method|
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[1, 2]\n")
+        result = [1, 2].#{method}([]) do |acc, item|
+          next acc + [item] if item == 1
+          acc << item
+          acc
+        end
+        p result
+      RUBY
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[[2], false]\n")
+        seed = []
+        result = [1, 2].#{method}(seed) do |acc, item|
+          next acc.dup if item == 1
+          acc << item
+          acc
+        end
+        p [result, result.equal?(seed)]
+      RUBY
+    end
+  end
+
+  def test_each_with_object_keeps_in_place_mutations
+    ["", "  next acc if item == 1\n", "  [item].each { |x| next x + 1 }\n"].each do |guard|
+      source = "result = [1, 2].reduce([]) do |acc, item|\n#{guard}  acc << item\n  acc\nend\np result\n"
+      fixed = "result = [1, 2].each_with_object([]) do |item, acc|\n#{guard}  acc << item\nend\np result\n"
+      assert_correction("Style/EachWithObject", source, fixed)
+    end
   end
 
   def test_multiline_or_keeps_the_first_assignment
@@ -850,5 +1036,84 @@ class FuzSafeFixesTest < Minitest::Test
     grouped_assignment: ["Style/RedundantCondition", "a = nil\nx = if a then a else b, c = 1, 2 end\np x\n"]
   }.each do |name, (cop, source)|
     define_method("test_behavior_#{name}") { assert_preserves_behavior(cop, source) }
+  end
+
+  def test_multiple_comparison_preserves_equality_receiver
+    assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "true\n")
+      x = Object.new
+      def x.==(other)
+        other == 'a'
+      end
+      matched = x == 'a' || x == 'b'
+      p matched
+    RUBY
+  end
+
+  def test_multiple_comparison_preserves_reads
+    ["queue.shift == 1 || queue.shift == 2", "1 == queue.shift || 2 == queue.shift"].each do |comparison|
+      assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "[true, []]\n[true, [2]]\n")
+        [[0, 2], [1, 2]].each do |queue|
+          matched = #{comparison}
+          p [matched, queue]
+        end
+      RUBY
+    end
+    assert_unsafe_only("Style/MultipleComparison", <<~RUBY, "[true, 2]\n")
+      def take
+        @calls += 1
+      end
+      @calls = 0
+      matched = take == 0 || take == 2
+      p [matched, @calls]
+    RUBY
+  end
+
+  def test_or_assignment_keeps_fallback_statements_together
+    assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[:cached, []]\n[42, [:miss, :load]]\n")
+      [:cached, nil].each do |value|
+        events = []
+        value = if value
+                  value
+                else
+                  events << :miss
+                  events << :load
+                  42
+                end
+        p [value, events]
+      end
+    RUBY
+  end
+
+  def test_or_assignment_preserves_keyword_and
+    assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[:cached, []]\n[42, [:miss, :load]]\n")
+      [:cached, nil].each do |value|
+        events = []
+        miss = -> { events << :miss }
+        load_it = -> { events << :load; 42 }
+        value = if value
+                  value
+                else
+                  miss.call and load_it.call
+                end
+        p [value, events]
+      end
+    RUBY
+  end
+
+  def test_or_assignment_preserves_guard_results
+    ["value = 42 unless value", "unless value\n  value = 42\nend"].each do |guard|
+      assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[nil, 42]\n")
+        def configure(value)
+          #{guard}
+        end
+        p [configure(7), configure(nil)]
+      RUBY
+      assert_unsafe_only("Style/OrAssignment", <<~RUBY, "[nil, 42]\n")
+        results = [7, nil].map do |value|
+          #{guard}
+        end
+        p results
+      RUBY
+    end
   end
 end

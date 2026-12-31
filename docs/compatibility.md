@@ -4,6 +4,8 @@ The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 4
 
 ## Rule behavior
 
+**Binary strings.** For `String.new`, `Style/EmptyLiteral` keeps RuboCop’s diagnostic wording and adds `.b` to the suggested literal when applying the fix. Both `''.b` and `"".b` produce mutable ASCII-8BIT strings. In a UTF-8 source file, appending `255` to a plain literal would write two bytes instead of one.
+
 The [0.5.2 example report](../benchmarks/results/2026-12-30-fuz-0.5.2-examples.json) records **37,061 of 37,066** comparable diagnostic inputs and **14,281 of 14,365** comparable correction inputs matching RuboCop. It includes the digest of the packaged Mac executable and the fixture name of every exception. The inputs are the same as in the [earlier run](../benchmarks/results/2026-12-30-verified-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
 
 The comparison uses the actual pinned gems as the reference. For each input it checks the rule name, message, severity and source range, including cases where the correct result is no finding. For corrections it compares the final bytes and remaining finding count. It uses `--fix` when RuboCop classifies all the edits as safe and `-A` otherwise.
