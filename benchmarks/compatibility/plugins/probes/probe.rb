@@ -31,7 +31,7 @@ module PluginProbes
       Usage: probe COMMAND [OPTIONS]
              probe specs ARCHIVE_DIRECTORY {overview|oracle|compare} [OPTIONS]
 
-      Plugin differential probes for the nine locked RuboCop plugins
+      Plugin differential probes for the eleven locked RuboCop plugins
       (RuboCop #{Paths::RUBOCOP_VERSION}, target Ruby #{Paths::TARGET_RUBY}).
 
       Commands:
@@ -200,6 +200,7 @@ module PluginProbes
       overall_pass &&= fix_summary["pass"] if fix_summary
       report = {
         "schema" => 1,
+        "reference_ruby" => oracle_doc.fetch("ruby"),
         "rubocop_version" => oracle_doc["rubocop_version"],
         "target_ruby" => oracle_doc["target_ruby"],
         "fuz_bin" => compare.fuz_bin,

@@ -65,7 +65,7 @@ def catalog_rows(names, config, registry)
     patterns = %w[Include Exclude].map do |key|
       Array(entry[key]).map { |v| v.delete_prefix(Dir.pwd + "/") }.join(",")
     end
-    description = entry.fetch("Description").split.join(" ")
+    description = (dept == "I18n" ? name.split("/").last : entry.fetch("Description")).split.join(" ")
     choices = entry.keys.grep(/\ASupportedStyles/).map do |key|
       "#{key.sub("SupportedStyles", "EnforcedStyle")}=#{entry.fetch(key).join(",")}"
     end

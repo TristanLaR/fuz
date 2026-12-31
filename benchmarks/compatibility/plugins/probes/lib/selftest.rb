@@ -46,7 +46,7 @@ module PluginProbes
       locked = Manifest.locked_versions
 
       check.call("lockfile pins RuboCop #{Paths::RUBOCOP_VERSION}") { locked["rubocop"] == Paths::RUBOCOP_VERSION }
-      check.call("lockfile pins all nine plugin gems at expected versions") do
+      check.call("lockfile pins all eleven plugin gems at expected versions") do
         Manifest::PLUGINS.all? { |_dept, gem| locked[gem].is_a?(String) && !locked[gem].empty? }
       end
       check.call("plugin manifest versions match Gemfile.lock") do
@@ -58,15 +58,15 @@ module PluginProbes
         File.file?(Paths::LOCKFILE) && File.directory?(Paths::CORE_GEM_PATH) &&
           Manifest::PLUGINS.values.all? { |gem| File.directory?(Manifest.plugin_gem_root(gem)) }
       end
-      check.call("424 plugin cops discovered across nine locked plugins") do
-        overview["cops_total"] == 424 &&
+      check.call("434 plugin cops discovered across eleven locked plugins") do
+        overview["cops_total"] == 434 &&
           overview["departments"].keys.sort == Manifest::PLUGINS.keys.sort &&
           Manifest::EXPECTED_COP_COUNTS.all? do |dept, count|
             overview["departments"].fetch(dept)["cops"] == count
           end
       end
-      check.call("all 424 plugin cops have generated @example fixtures") do
-        overview["cops_covered"] == 424 && overview["uncovered_cops"].empty?
+      check.call("only DecorateFunctionMessage needs a separate native_examples fixture") do
+        overview["cops_covered"] == 433 && overview["uncovered_cops"] == ["I18n/GetText/DecorateFunctionMessage"]
       end
       check.call("plugin example corpus contains documentation blocks and >1,400 fixtures") do
         overview["example_blocks"] > 600 && overview["fixtures"] > 1400 &&

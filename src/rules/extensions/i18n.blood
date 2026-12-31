@@ -1,0 +1,202 @@
+namespace fuz
+
+priv fn i18n_rules() -> Vec<str> {
+    ["I18n/GetText/DecorateFunctionMessage", "I18n/GetText/DecorateString",
+     "I18n/GetText/DecorateStringFormattingUsingInterpolation", "I18n/GetText/DecorateStringFormattingUsingPercent",
+     "I18n/RailsI18n/DecorateString", "I18n/RailsI18n/DecorateStringFormattingUsingInterpolation"]
+}
+
+priv fn i18n_options(code: str) -> Vec<str> {
+    if code == "I18n/RailsI18n/DecorateString" { return ["Regexp", "IgnoreExceptions", "EnforcedSentenceType"] }
+    []
+}
+
+priv fn i18n_gettext(name: str) -> bool {
+    match name {
+        "_" | "n_" | "np_" | "ns_" | "N_" | "Nn_" | "D_" | "Dn_" | "Ds_" | "Dns_" |
+        "d_" | "dn_" | "ds_" | "dns_" | "p_" | "s_" => true,
+        _ => false,
+    }
+}
+
+priv fn i18n_translate(name: str) -> bool {
+    name == "t" || name == "t!" || name == "translate" || name == "translate!"
+}
+
+priv fn i18n_string(t: fuz.mainspring.Token) -> bool {
+    t.kind is .String && !t.text.starts_with("/") && !t.text.starts_with("%r") && !t.text.starts_with("`") && !t.text.starts_with("%x") &&
+        !t.text.starts_with("%w") && !t.text.starts_with("%W") && !t.text.starts_with("%i") && !t.text.starts_with("%I")
+}
+
+priv fn i18n_sentence(text: str, style: str, pattern: str) -> bool {
+    if !pattern.is_empty() { return flow_regex_match(pattern, text, false) }
+    for line in text.lines() {
+        if style == "fragment" && (line.starts_with(" ") || line.starts_with("\t")) { return true }
+        let start: u64 = 0
+        while start < line.len() && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
+        let s = line[start..]
+        if s.is_empty() { continue }
+        let upper = measures_is_upper(std.text.decode_char(s, 0).c)
+        let punct = s.ends_with(".") || s.ends_with("!") || s.ends_with("?")
+        if style == "fragmented_sentence" && punct && (line.contains(" ") || line.contains("\t")) { return true }
+        let i: u64 = 0
+        while i < s.len() {
+            let ch = std.text.decode_char(s, i)
+            if !measures_is_lower(ch.c) && !measures_is_upper(ch.c) { break }
+            i += ch.len
+        }
+        if i == s.len() || (s.byte(i) != ' ' && s.byte(i) != '\t') { continue }
+        if style == "fragment" || (upper && (style == "fragmented_sentence" || punct)) { return true }
+    }
+    false
+}
+
+priv fn i18n_matches(t: fuz.mainspring.Token, style: str, pattern: str) -> bool {
+    if !t.dynamic { return i18n_sentence(t.value, style, pattern) }
+    if t.text.len() < 2 { return false }
+    let body = t.text[1..t.text.len() - 1].clone()
+    for part in body.split("#{") {
+        let close = part.find_from("}", 0) ?? part.len()
+        let start = if close < part.len() { close + 1 } else { 0 }
+        if i18n_sentence(part[start..], style, pattern) { return true }
+    }
+    false
+}
+
+priv fn i18n_decorated(ctx: RuleContext, span: fuz.mainspring.Span, rails: bool, ignore: bool) -> bool {
+    let current = span
+    loop {
+        let outer = current
+        for c in ctx.syntax.calls {
+            if !railsweb_inside(c.span, current) { continue }
+            let name = ctx.selector(c)
+            if rails && (name == "[" || name == "[]") &&
+                    (c.receiver == .Some(current) || c.arguments.contains(current)) { return true }
+            if !c.arguments.contains(current) { continue }
+            if !rails { return i18n_gettext(name) }
+            if current == span && i18n_translate(name) && (c.receiver.is_none() || ctx.receiver(c) == "I18n") { return true }
+            if !ignore { continue }
+            if name == "raise" || name == "fail" { return true }
+            if name == "new" { outer = c.span; break }
+        }
+        if outer == current { return false }
+        current = outer
+    }
+}
+
+// Adjacent literal tokens form one Ruby dstr. Wrapping its individual
+// components would break implicit concatenation.
+priv fn i18n_adjacent(ctx: RuleContext, left: u64, right: u64) -> bool {
+    if right >= ctx.syntax.tokens.len() || !i18n_string(ctx.syntax.tokens[right]) { return false }
+    let gap = ctx.source[ctx.syntax.tokens[left].span.end..ctx.syntax.tokens[right].span.start].clone()
+    let joined = gap.replace("\\\r\n", "").replace("\\\n", "")
+    !joined.contains("\n") && joined.trim().is_empty()
+}
+
+priv fn i18n_exception(ctx: RuleContext, c: fuz.mainspring.CallSite, mut out: Vec<Diagnostic>) {
+    let code = "I18n/GetText/DecorateFunctionMessage"
+    if !ctx.enabled(code) { return }
+    let span = c.arguments[0]
+    let constant = rakeandthread_constant(ctx, span) && c.arguments.len() > 1
+    if constant { span = c.arguments[1] }
+    for child in ctx.syntax.calls {
+        if railsweb_inside(c.span, child.span) && i18n_gettext(ctx.selector(child)) { return }
+    }
+    let string = false
+    let dynamic = false
+    let concat = false
+    let previous = ctx.syntax.tokens.len()
+    for t in ctx.tokens_in(span) {
+        if t.text == "+" { concat = true }
+        if !i18n_string(t) { continue }
+        string = true
+        let index = ctx.syntax.token_at(t.span.start)
+        if t.dynamic || (previous < index && i18n_adjacent(ctx, previous, index)) { dynamic = true }
+        previous = index
+    }
+    if !string && !constant { return }
+    let simple = string && !dynamic && ctx.syntax.single_token(span).is_some()
+    let errors: Vec<str> = []
+    if simple { errors.push("message string should be decorated. ") }
+    if ctx.text(span).contains("\n") { errors.push("message should not be a multi-line string. ") }
+    if concat { errors.push("message should not be a concatenated string. ") }
+    if dynamic { errors.push("message should use correctly formatted interpolation. ") }
+    if errors.is_empty() { errors.push("message should be decorated. ") }
+    let msg = "'${ctx.selector(c)}' function, "
+    for error in errors { msg.push("\\n$error") }
+    let d = Diagnostic.new(code, msg, span.start, span.end)
+    if simple { d = Diagnostic.fix(code, msg, span.start, span.end, "_(${ctx.text(span)})") }
+    out.push(move d)
+}
+
+priv fn check_i18n(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let rails = "I18n/RailsI18n/DecorateString"
+    let gettext = "I18n/GetText/DecorateString"
+    let style = std.text.lower(ctx.option(rails, "EnforcedSentenceType", "sentence"))
+    let pattern = ctx.option(rails, "Regexp", "")
+    let ignore = ctx.flag(rails, "IgnoreExceptions", false)
+    let i: u64 = 0
+    while i < ctx.syntax.tokens.len() {
+        let t = ctx.syntax.tokens[i]
+        if !i18n_string(t) { i += 1; continue }
+        let s = t.span
+        let dynamic = t.dynamic
+        let rails_match = false
+        let gettext_match = false
+        loop {
+            let part = ctx.syntax.tokens[i]
+            if part.text.starts_with("<<") {
+                for doc in ctx.syntax.heredocs {
+                    if doc.opener != part.span { continue }
+                    let body = ctx.text(doc.body)
+                    rails_match = rails_match || i18n_sentence(body, style, pattern)
+                    gettext_match = gettext_match || i18n_sentence(body, "sentence", "")
+                    dynamic = dynamic && doc.interpolated
+                }
+            } else {
+                rails_match = rails_match || i18n_matches(part, style, pattern)
+                gettext_match = gettext_match || i18n_matches(part, "sentence", "")
+            }
+            s.end = part.span.end
+            let next = ctx.after(i)
+            if !i18n_adjacent(ctx, i, next) { break }
+            dynamic = true
+            i = next
+        }
+        i += 1
+        let msg = "decorator is missing around sentence"
+        if ctx.enabled(rails) && rails_match && !i18n_decorated(ctx, s, true, ignore) {
+            out.push(Diagnostic.new(rails, msg, s.start, s.end))
+        }
+        if ctx.enabled(gettext) && gettext_match && !i18n_decorated(ctx, s, false, false) {
+            if dynamic { out.push(Diagnostic.new(gettext, msg, s.start, s.end)) }
+            else { out.push(Diagnostic.fix(gettext, msg, s.start, s.end, "_(${t.text})")) }
+        }
+    }
+    for c in ctx.syntax.calls {
+        if c.arguments.is_empty() { continue }
+        let name = ctx.selector(c)
+        if name == "raise" || name == "fail" { i18n_exception(ctx, c, mut out); continue }
+        let translate = i18n_translate(name)
+        if !translate && !i18n_gettext(name) { continue }
+        let percent = false
+        let interpolation = false
+        for arg in c.arguments {
+            for t in ctx.tokens_in(arg) {
+                if !i18n_string(t) { continue }
+                if t.text.contains("#{") && flow_regex_match("#[{][^}]+[}]", t.text, false) { interpolation = true }
+                if t.text.contains("%") && flow_regex_match("%[-+]?[0-9]*([.][0-9]*)?[bBdiouxXeEfgGaAcps]", t.text, false) { percent = true }
+            }
+        }
+        let s = c.arguments[0]
+        let code = if translate { "I18n/RailsI18n/DecorateStringFormattingUsingInterpolation" } else { "I18n/GetText/DecorateStringFormattingUsingInterpolation" }
+        if interpolation && ctx.enabled(code) {
+            let kind = if translate { "message key" } else { "message" }
+            out.push(Diagnostic.new(code, "'$name' function, $kind string should not contain #{} formatting", s.start, s.end))
+        }
+        let format = "I18n/GetText/DecorateStringFormattingUsingPercent"
+        if !translate && percent && ctx.enabled(format) {
+            out.push(Diagnostic.new(format, "'$name' function, message string should not contain sprintf style formatting (ie %s)", s.start, s.end))
+        }
+    }
+}

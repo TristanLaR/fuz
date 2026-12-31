@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz 0.5.5 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 434 cops from [eleven pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -15,7 +15,7 @@ The comparison uses the actual pinned gems as the reference. For each input it c
 | Core examples and hand-written fixtures | 3,185 / 3,185 | 1,043 / 1,046 |
 | Extension examples | 1,503 / 1,503 | 364 / 364 |
 
-The examples cover all 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
+The recorded comparison covered the previous 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
 
 **Fuz 0.5.3 fixed the five scope names that differed in 0.5.2.** A targeted comparison matched all 80 upstream `Lint/DuplicateMethods` cases, including classes assigned to constants such as `self::A` and blocks with implicit parameters. The full comparison above is from 0.5.2.
 
@@ -63,14 +63,20 @@ The other five configurations stopped with exit 2. Rails required
 YAML tags. Keep RuboCop for these configurations. None of these five
 projects counted as a clean scan.
 
-### What the missing plugins would need
+### Follow-up plugin comparisons
 
 - **Rack** loads `rubocop-packaging`. Version 0.6.0 checks Bundler setup
   in tests, git commands in gemspecs and two forms of hard-coded library
   paths. Rack disables cops by default and enables none of these four.
   As a control, removing the require from a copy gave identical reports
-  on 49 library files with 19 findings. The unmodified configuration still
-  fails explicitly.
+  on 49 library files with 19 findings. The native registry now includes
+  the four rules. The pinned examples in
+  `benchmarks/compatibility/plugins/native_examples.rb` check messages,
+  ranges and safe edits. The development binary and RuboCop 1.93.0 also matched
+  on Rack’s original configuration at `52941a0`. Both selected 49 library
+  files, reported 19 findings and exited with status 1. Run
+  `benchmarks/compatibility/plugins/native_replay.rb` with the pinned
+  plugin bundle, `FUZ_BIN` and `RACK_ROOT` to repeat the comparison.
 - **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
   code and prose before inspection, filters reports and restores Markdown
   during correction. Rails enables invalid-snippet warnings and disables
@@ -86,8 +92,10 @@ projects counted as a clean scan.
   Active Support files still differed on four files, including indentation
   after `module_function` and syntax diagnostics.
 - **Mastodon** uses the RailsI18n group of `rubocop-i18n` and disables
-  GetText. Implementing the six cops in version 3.3.0 would still leave
-  a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
+  GetText. The six native checks target version 3.3.0. Although its YAML
+  declares both groups disabled, the pinned RuboCop 1.93.0 fixture reports
+  both groups when omitted. Explicitly disabling GetText leaves just the
+  RailsI18n diagnostics. The unmodified project still has a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
   Fuz does not load that Ruby code.
 
 ### Earlier project checks
@@ -188,6 +196,26 @@ ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \
 ```
 
 The [runner](../benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes the known differences, reference failures and rejected inputs above. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
+
+### Reviewing a release candidate
+
+Keep the strict JSON alongside the candidate version, archive checksums and executable. Review every exception before adopting it as a baseline. Older totals-only reports lack the required inventory. Repeat the command with the same inputs, adding `--baseline reviewed.json` and redirecting output to a **different** file. Compare the new executable digest with the release artifact. The digest may change between releases.
+
+In gate mode, exit 0 allows unchanged outcomes and lists exceptions that became matches under `gate.resolved`. Exit 1 reports added, missing or changed cases under `gate.changes` with the run and both outcomes. A null side means the case was absent. Changes to the reference Ruby, plugin manifest, RuboCop version, target Ruby or corpus and fixture digests appear under `gate.input_changes` and also fail. A resolution requires unchanged reference expectations. Diagnostic cases fingerprint expected offenses or rejection ranges. Correction outcomes include the flag and byte digests. A missing corrected file has a null output digest. Exit 2 means verification failed, including malformed inventories. Review changes before replacing a baseline or updating published counts. Use the strict totals for the published breakdown and name the exact tested version.
+
+### Focused configuration checks
+
+With Ruby 3.4 and the benchmark core and plugin gems installed, run from the repository root.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+export GEM_PATH="$PWD/benchmarks/vendor/plugins:$PWD/benchmarks/vendor/gems:$(ruby -rrbconfig -e 'print File.join(RbConfig::CONFIG["libdir"], "ruby/gems", RbConfig::CONFIG["ruby_version"])')"
+ruby benchmarks/compatibility/config_parity.rb
+```
+
+The fixed projects compare target lists, selected effective `--show-cops` fields, JSON offenses, exit codes, warnings and file contents after `-A` on separate copies. Paired cases vary exclusion inheritance, heredoc whitespace and Ruby shorthand syntax. The plugin case uses rubocop-rspec 3.11.0. These checks cover only the named settings. For portable configs, vendor remote or home-relative imports as relative YAML, replace dynamic ERB with literal values and move custom Ruby cops to a separate RuboCop run. Fuz cannot execute project Ruby.
+
+A focused run with Fuz 0.5.5 (SHA-256 `4c560ba603d09240d8c1c6b4c60fc9dedbc675b4f4df6237dc0dcd88a24a590b`) and RuboCop 1.93.0 matched six of seven projects exactly. All seven produced identical files. With `AllowInHeredoc: false`, RuboCop reported two insertions around the trailing spaces and Fuz reported one replacement of those spaces. This differs in both lint and correction JSON, so the runner exits 1. Harness failures exit 2. Consumers comparing edits should check the resulting bytes as well.
 
 Run the standalone, encoding and project checks from the same directory.
 
