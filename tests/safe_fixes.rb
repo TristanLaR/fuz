@@ -488,6 +488,67 @@ class FuzSafeFixesTest < Minitest::Test
     RUBY
   end
 
+  def test_guard_before_the_reading_branch_skips_both_write_and_read
+    method = <<~'RUBY'
+      def sample(stop, flag)
+        v = 1
+        return if stop
+        if flag
+          v = 2
+          p v
+        end
+      end
+      sample(true, true)
+      sample(false, true)
+    RUBY
+    block = <<~'RUBY'
+      [nil, true].each do |flag|
+        v = 1
+        next if flag.nil?
+        if flag
+          v = 2
+          p v
+        end
+      end
+    RUBY
+    [method, block].each do |source|
+      assert_correction(ASSIGNMENT, source, source.sub("v = 1", "1"), output: "2\n")
+    end
+  end
+
+  def test_next_can_carry_an_assignment_to_an_earlier_read
+    source = <<~'RUBY'
+      xs = [:skip, :read]
+      v = 0
+      while (x = xs.shift)
+        p v
+        v = 1
+        next if x == :skip
+        v = 2
+      end
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "0\n1\n")
+    dead = source.sub("v = 0\n", "").sub("  p v\n", "").sub("  v = 2", "  v = 2\n  p v")
+    assert_correction(ASSIGNMENT, dead, dead.sub("v = 1", "1"), output: "2\n")
+  end
+
+  def test_break_in_the_overwrite_rhs_can_leave_the_old_value_live
+    source = <<~'RUBY'
+      def sample(stop)
+        while true
+          v = 1
+          v = (break if stop; 2)
+          break
+        end
+        v
+      end
+      p [sample(true), sample(false)]
+    RUBY
+    assert_unsafe_only(ASSIGNMENT, source, "[1, 2]\n")
+    dead = source.sub("    break\n  end\n  v", "    break v\n  end")
+    assert_correction(ASSIGNMENT, dead, dead.sub("v = 1", "1"), output: "[nil, 2]\n")
+  end
+
   def test_a_skipped_write_in_the_reading_branch_keeps_the_fallback
     source = <<~'RUBY'
       def sample(receiver, flag)
