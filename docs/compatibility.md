@@ -69,8 +69,11 @@ projects counted as a clean scan.
   in tests, git commands in gemspecs and two forms of hard-coded library
   paths. Rack disables cops by default and enables none of these four.
   As a control, removing the require from a copy gave identical reports
-  on 49 library files with 19 findings. The unmodified configuration still
-  fails explicitly.
+  on 49 library files with 19 findings. The native registry now includes
+  the four rules. The pinned examples in
+  `benchmarks/compatibility/plugins/native_examples.rb` check messages,
+  ranges and safe edits. The original Rack configuration still needs a
+  native replay to verify selection, findings and exit status.
 - **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
   code and prose before inspection, filters reports and restores Markdown
   during correction. Rails enables invalid-snippet warnings and disables

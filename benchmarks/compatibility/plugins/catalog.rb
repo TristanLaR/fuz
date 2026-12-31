@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# In the locked development bundle, ask RuboCop to load the nine explicitly
+# In the locked development bundle, ask RuboCop to load the explicitly
 # pinned plugins. Neither the gems nor this script ship inside Fuz.
 require_relative "../catalog"
 require "tmpdir"
@@ -15,7 +15,8 @@ PLUGINS = {
   "Capybara" => "rubocop-capybara",
   "FactoryBot" => "rubocop-factory_bot",
   "ThreadSafety" => "rubocop-thread_safety",
-  "Rake" => "rubocop-rake"
+  "Rake" => "rubocop-rake",
+  "Packaging" => "rubocop-packaging"
 }.freeze
 
 root = File.expand_path("../../..", __dir__)
@@ -28,7 +29,7 @@ config = Dir.mktmpdir do |dir|
   RuboCop::ConfigLoader.configuration_from_file(file)
 end
 names = (registry.names - base).sort.uniq
-abort "Plugin inventory changed: #{names.length}" unless names.length == 424
+abort "Plugin inventory changed: #{names.length}" unless names.length == 428
 abort "Missing plugin" unless names.map { |n| n.split("/").first }.uniq.sort == PLUGINS.keys.sort
 rows = catalog_rows(names, config, registry)
 write_defaults(names, config, plugin: true)

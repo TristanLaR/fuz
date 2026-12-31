@@ -17,7 +17,7 @@ extended = Dir.mktmpdir do |dir|
   RuboCop::ConfigLoader.configuration_from_file(path)
 end
 plugins.each { |name, version| abort name unless Gem.loaded_specs.fetch(name).version.to_s == version }
-abort unless core.size == 613 && registry.names.size == 1037
+abort unless core.size == 613 && registry.names.size == 1041
 
 bases = {}
 guides = []
