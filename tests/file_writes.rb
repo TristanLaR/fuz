@@ -135,6 +135,27 @@ class FuzFileWritesTest < Minitest::Test
     assert_includes File.read(path("report")), "edit.rb"
   end
 
+  def test_stdin_index_error_protects_remaining_dependencies
+    write(".rubocop.yml", "AllCops:\n  UseProjectIndex: true\n  DisabledByDefault: true\nLint/ArgumentMismatch:\n  Enabled: true\n")
+    write("broken.rb", "def broken(\n")
+    write("z.rb")
+    out = fuz("check", "--stdin", "edit.rb", "-f", "json", "-o", "z.rb", status: 2)
+    assert_includes out, "indexed source file"
+    assert_source SOURCE, "z.rb"
+  end
+
+  def test_report_protects_lockfile_used_only_for_inherit_gem
+    write(".rubocop.yml", "inherit_gem:\n  style-team: config.yml\nAllCops:\n  TargetRubyVersion: 3.4\n")
+    FileUtils.mkdir_p(path("vendor/gems/style-team-2.1.0"))
+    write("vendor/gems/style-team-2.1.0/config.yml", "Layout/LineLength:\n  Max: 91\n")
+    lock = "GEM\n  specs:\n    style-team (2.1.0)\n"
+    write("Gemfile.lock", lock)
+    write("edit.rb")
+    out = fuz("check", "--only", "Layout/TrailingWhitespace", "-o", "Gemfile.lock", "edit.rb", status: 2)
+    assert_includes out, "replace a project input"
+    assert_source lock, "Gemfile.lock"
+  end
+
   def test_reports_protect_consumed_project_settings
     write("edit.rb")
     FileUtils.mkdir_p(path("db"))
