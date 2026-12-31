@@ -1,0 +1,171 @@
+namespace fuz.vcs
+
+// Scan the reference section only. The manifest orders immutable tables
+// oldest first. A tombstone replaces any value from an earlier table.
+priv struct RefStack {
+    last: u64 = 0
+    seen: bool = false
+    previous: str = ""
+    value: RevisionRefContent = RevisionRefContent {}
+}
+
+priv fn ref_crc(data: [u8]) -> u64 {
+    let crc: u64 = 0xffffffff
+    for byte in data {
+        crc = crc ^ byte.to_u64()
+        for _ in 0..8 {
+            if (crc & 1) == 1 { crc = (crc >> 1) ^ 0xedb88320 }
+            else { crc = crc >> 1 }
+        }
+    }
+    crc ^ 0xffffffff
+}
+
+priv fn ref_u24(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 16) | ignore_read_u16(data, at + 1)
+}
+
+priv fn ref_records(data: [u8], start: u64, header: u64, end: u64, width: u64,
+    span: u64, wanted: str, mut stack: RefStack) -> bool {
+    let at = start + header + 4
+    if end < at + 5 { return false }
+    let count = ignore_read_u16(data, end - 2)
+    if count == 0 || count * 3 > end - 2 - at { return false }
+    let limit = end - 2 - count * 3
+    let restart = limit
+    if ref_u24(data, limit) != at - start { return false }
+    let previous = stack.previous.clone()
+    while at < limit {
+        let offset = at - start
+        let .Some(prefix) = ignore_decode_varint(data, at, limit) else { return false }
+        let .Some(suffix) = ignore_decode_varint(data, prefix.1, limit) else { return false }
+        if restart < end - 2 && ref_u24(data, restart) == offset {
+            if prefix.0 != 0 { return false }
+            restart += 3
+        }
+        at = suffix.1
+        let size = suffix.0 >> 3
+        let kind = suffix.0 & 7
+        if prefix.0 > previous.len() || size > limit - at || size + prefix.0 > revision_MAX_REFNAME_BYTES {
+            return false
+        }
+        // Prefix lengths are in bytes and may split a UTF-8 character.
+        let key: Vec<u8> = Vec.with_capacity(prefix.0 + size)
+        for i in 0..prefix.0 { key.push(previous.byte(i)) }
+        for i in at..at + size { key.push(data[i]) }
+        let name = std.text.from_utf8_slice(key.view_of()) ?? return false
+        if !revision_valid_refname(name) || !(std.text.cmp(previous, name) is .Less) { return false }
+        previous = name.clone()
+        let .Some(update) = ignore_decode_varint(data, at + size, limit) else { return false }
+        if update.0 > span { return false }
+        at = update.1
+        if kind == 0 {
+            if name == wanted { stack.value = RevisionRefContent {} }
+        } else if kind == 1 || kind == 2 {
+            if width * kind > limit - at { return false }
+            if name == wanted {
+                stack.value = RevisionRefContent { value: std.enc.hex_str(data[at..at + width]) }
+            }
+            at += width * kind
+        } else if kind == 3 {
+            let .Some(length) = ignore_decode_varint(data, at, limit) else { return false }
+            at = length.1
+            if length.0 > limit - at { return false }
+            let target = std.text.from_utf8_slice(data[at..at + length.0]) ?? return false
+            if !revision_valid_refname(target) { return false }
+            if name == wanted { stack.value = RevisionRefContent { symbolic: true, value: target } }
+            at += length.0
+        } else { return false }
+    }
+    stack.previous = previous
+    restart == end - 2
+}
+
+priv fn ref_table(data: [u8], width: u64, wanted: str, mut stack: RefStack) -> bool {
+    if data.len() < 92 || !std.bytes.starts_with(data, b"REFT") { return false }
+    let header: u64 = if data[4] == 1 { 24 } else { 28 }
+    if data.len() < header * 2 + 44 { return false }
+    if data[4] == 1 {
+        if width != 20 { return false }
+    } else if data[4] == 2 {
+        if width == 32 && !std.bytes.starts_with(data[24..], b"s256") { return false }
+        if width == 20 && !std.bytes.starts_with(data[24..], b"sha1") { return false }
+    } else { return false }
+    let footer = data.len() - header - 44
+    if !std.bytes.starts_with(data[footer..], data[..header]) { return false }
+    if ref_crc(data[footer..data.len() - 4]) != ignore_read_u32(data, data.len() - 4) { return false }
+    let low = objects_u64_be(data, 8)
+    let high = objects_u64_be(data, 16)
+    if low > high || (stack.seen && low <= stack.last) { return false }
+    stack.seen = true
+    stack.last = high
+    let limit = footer
+    for i in 0..5 {
+        let offset = objects_u64_be(data, footer + header + 8 * i)
+        if i == 1 { offset = offset >> 5 }
+        if offset == 0 { continue }
+        if offset >= footer || offset < header { return false }
+        let tag = if i == 1 { 'o' } else if i == 3 { 'g' } else { 'i' }
+        if data[offset] != tag { return false }
+        limit = std.num.min(limit, offset)
+    }
+    // A reflog-only update starts its compressed log block in block zero.
+    // In that case log_position is zero, just like an absent log section.
+    if header < limit && data[header] == 'g' {
+        return header + 4 < limit && objects_u64_be(data, footer + header + 24) == 0
+            && data[header + 4] == 0x78
+    }
+    stack.previous = ""
+    let block_size = ref_u24(data, 5)
+    let start: u64 = 0
+    let skip = header
+    while start + skip < limit {
+        let at = start + skip
+        // The footer points at the top level. Lower index levels can
+        // immediately follow the last ref block.
+        if start > 0 && data[at] == 'i' && objects_u64_be(data, footer + header) != 0 {
+            return true
+        }
+        if limit - at < 4 || data[at] != 'r' { return false }
+        let end = start + ref_u24(data, at + 1)
+        if end > limit || !ref_records(data, start, skip, end, width, high - low, wanted, mut stack) {
+            return false
+        }
+        if end == limit { return true }
+        if block_size != 0 && data[end] == 0 {
+            if start + block_size < end || start + block_size > limit { return false }
+            start += block_size
+        } else { start = end }
+        skip = 0
+    }
+    start == limit
+}
+
+priv fn ref_lookup(repo: Repo, name: str, depth: u64) -> RevisionRefResult needs { std.sys.Fs } {
+    let local = name == "HEAD" || name.starts_with("refs/bisect/") ||
+        name.starts_with("refs/worktree/") || name.starts_with("refs/rewritten/")
+    let dir = if local { repo.git_dir.clone() } else { repo.common_dir.clone() }
+    let root = std.path.join(dir, "reftable")
+    let manifest = repo_text(std.path.join(root, "tables.list"), 4194304) ??
+        return RevisionRefResult { problem: "cannot read reftable stack in $root" }
+    let stack = RefStack {}
+    let remaining = revision_MAX_TOTAL_BYTES
+    for file in manifest.lines() {
+        if !file.ends_with(".ref") || file.contains("/") || file.contains("\\") || file.contains("\0") {
+            return RevisionRefResult { problem: "invalid reftable filename" }
+        }
+        let path = std.path.join(root, file)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, remaining) ??
+            return RevisionRefResult { problem: "cannot read reftable $path" }
+        remaining -= bytes.view_of().len()
+        if !ref_table(bytes.view_of(), repo.width, name, mut stack) {
+            return RevisionRefResult { problem: "inconsistent reftable $path" }
+        }
+    }
+    if stack.value.symbolic { return revision_resolve_ref(repo, stack.value.value, depth + 1) }
+    if stack.value.value.is_empty() {
+        if name == "HEAD" { return RevisionRefResult { problem: "missing reftable HEAD" } }
+        return RevisionRefResult {}
+    }
+    RevisionRefResult { found: true, oid: stack.value.value }
+}

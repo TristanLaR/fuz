@@ -294,3 +294,122 @@ class FuzCliTest
     assert_equal 2, patch.lines.grep(/^@@/).size
   end
 end
+
+class FuzCliTest
+  def test_changed_sparse_index_uses_indexed_ignore_rules
+    git_project
+    write("lib/.gitignore", "skip*.rb\nhello.rb\n")
+    fixture_git("add", "lib/.gitignore")
+    git_save
+    fixture_git("sparse-checkout", "set", "--cone", "--sparse-index", "other")
+    fixture_git("update-index", "--index-version=4")
+    assert_includes fixture_git("ls-files", "--sparse").lines(chomp: true), "lib/"
+    index = File.join(@dir, ".git/index")
+    before = File.binread(index)
+    FileUtils.mkdir_p(File.join(@dir, "lib"))
+    write("lib/hello.rb", SAMPLE)
+    write("lib/new.rb", SAMPLE)
+    write("lib/skip1.rb", SAMPLE)
+    expected = git_paths_since
+    assert_equal %w[lib/hello.rb lib/new.rb], expected
+    # Git may expand entries after noticing a file outside the cone.
+    File.binwrite(index, before)
+    assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+    assert_equal before, File.binread(index)
+    refute File.exist?(File.join(@dir, "lib/.gitignore"))
+  end
+
+  def test_changed_sparse_index_tracks_cone_changes_without_expanding
+    git_project
+    FileUtils.mkdir_p(File.join(@dir, "other"))
+    write("other/file.rb", "puts :original\n")
+    write(".gitignore", "*.ignored.rb\n")
+    fixture_git("add", "other", ".gitignore")
+    git_save
+    fixture_git("sparse-checkout", "init", "--cone", "--sparse-index")
+    index = File.join(@dir, ".git/index")
+    [["lib", "hello.rb", "other"], ["other", "file.rb", "lib"]].each do |cone, file, outside|
+      fixture_git("sparse-checkout", "set", cone)
+      write("#{cone}/#{file}", SAMPLE)
+      write("#{cone}/new.rb", SAMPLE)
+      write("#{cone}/skip.ignored.rb", SAMPLE)
+      expected = git_paths_since
+      assert_includes fixture_git("ls-files", "--sparse").lines(chomp: true), "#{outside}/"
+      before = File.binread(index)
+      assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+      assert_equal before, File.binread(index)
+      refute File.exist?(File.join(@dir, outside))
+      broken = before.dup
+      broken[broken.rindex("sdir"), 4] = "TEST"
+      broken[-20, 20] = "\0" * 20
+      File.binwrite(index, broken)
+      invoke(2, "--changed", "-L")
+      File.binwrite(index, before)
+      fixture_git("sparse-checkout", "reapply", "--no-sparse-index")
+      assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
+      fixture_git("restore", "#{cone}/#{file}")
+      %w[new.rb skip.ignored.rb].each { |name| File.unlink(File.join(@dir, cone, name)) }
+      fixture_git("sparse-checkout", "reapply", "--sparse-index")
+    end
+  end
+end
+
+class FuzCliTest
+  def test_changed_reftable_matches_files
+    skip "Git lacks reftable support" unless Open3.capture2e("git", "init", "-h").first.include?("--ref-format")
+    root = @dir
+    results = %w[files reftable].map do |format|
+      @dir = File.join(root, format)
+      FileUtils.mkdir_p(@dir)
+      write("edit.rb", SAMPLE)
+      git_project("--ref-format=#{format}")
+      git_save
+      fixture_git("branch", "base")
+      fixture_git("tag", "-am", "initial", "initial")
+      fixture_git("symbolic-ref", "refs/heads/alias", "refs/heads/base")
+      write("lib/hello.rb", "puts :second\n")
+      fixture_git("commit", "-qam", "second")
+      write("edit.rb", SAMPLE + "\n")
+      rows = []
+      compare = lambda do |rev|
+        flag = rev == "HEAD" ? "--changed" : "--changed=#{rev}"
+        rows << invoke(0, flag, "-L").first.lines(chomp: true)
+        assert_equal git_paths_since(rev), rows.last
+      end
+      %w[HEAD base alias initial].each { |rev| compare.call(rev) }
+      fixture_git("branch", "-f", "base", "HEAD")
+      compare.call("alias")
+      fixture_git("branch", "-D", "base")
+      invoke(2, "--changed=base", "-L")
+      fixture_git("reflog", "expire", "--expire=all", "--all")
+      compare.call("HEAD")
+      fixture_git("checkout", "-q", "--detach")
+      write(".git/reftable/inactive.ref", "ignored") if format == "reftable"
+      compare.call("HEAD")
+      fixture_git("worktree", "add", "-q", "--detach", "linked", "initial")
+      @dir = File.join(@dir, "linked")
+      write("lib/gone.rb", SAMPLE)
+      %w[HEAD trunk initial].each { |rev| compare.call(rev) }
+      @dir = File.dirname(@dir)
+      if format == "reftable"
+        stack = File.join(@dir, ".git/reftable")
+        manifest = File.join(stack, "tables.list")
+        active = File.binread(manifest)
+        last = active.lines(chomp: true).last
+        table = File.join(stack, last)
+        File.binwrite(manifest, active + last + "\n")
+        invoke(2, "--changed", "-L")
+        File.binwrite(manifest, active)
+        bytes = File.binread(table)
+        File.binwrite(table, bytes[0...-1])
+        invoke(2, "--changed", "-L")
+        File.unlink(table)
+        invoke(2, "--changed=trunk", "-L")
+      end
+      rows
+    end
+    assert_equal results.first, results.last
+  ensure
+    @dir = root if root
+  end
+end

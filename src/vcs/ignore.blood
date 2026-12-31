@@ -60,6 +60,8 @@ priv struct IgnoreFile {
 }
 
 priv struct IgnoreParsedIndex {
+    sparse: Map<str, str> = Map.new()
+    skipped: Map<str, Entry> = Map.new()
     tracked: Set<str>
     problem: str
 }
@@ -188,6 +190,8 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
     let fixed = 40 + width + 2
     let pos: u64 = 12
     let prev_name: Vec<u8> = []
+    let sparse: Map<str, str> = Map.new()
+    let skipped: Map<str, Entry> = Map.new()
     let remaining = count
     while remaining > 0 {
         remaining -= 1
@@ -203,12 +207,12 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
         if pos + header > body_end {
             return IgnoreParsedIndex { tracked, problem: "index entry flags are truncated" }
         }
-        if (mode & 0o170000) == 0o040000 {
-            return IgnoreParsedIndex {
-                tracked,
-                problem: "sparse index directory entries are not supported",
-            }
+        let directory = (mode & 0o170000) == 0o040000
+        if directory && (mode != 0o040000 || version < 3 || !has_ext || (flags & 0x3000) != 0
+            || ignore_read_u16(data, pos + fixed) != 0x4000) {
+            return IgnoreParsedIndex { tracked, problem: "invalid sparse index flags" }
         }
+        let name = ""
         let next_pos: u64 = 0
         if version == 4 {
             let decoded = ignore_decode_varint(data, pos + header, body_end)
@@ -246,7 +250,7 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
                 name_bytes.push(data[j])
                 j += 1
             }
-            let name = try {
+            name = try {
                 std.text.from_utf8_slice(name_bytes.view_of())?
             } catch {
                 std.Malformed { .. } => {
@@ -256,11 +260,6 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
                     }
                 },
             }
-            let bad = ignore_path_problem(name)
-            if !bad.is_empty() {
-                return IgnoreParsedIndex { tracked, problem: "malformed index path: $bad" }
-            }
-            let _ = tracked.insert(name)
             prev_name = name_bytes
             next_pos = nul + 1
         } else {
@@ -295,7 +294,7 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
                     problem: "index entry path lacks a NUL terminator",
                 }
             }
-            let name = try {
+            name = try {
                 std.text.from_utf8_slice(data[start..start + actual_len])?
             } catch {
                 std.Malformed { .. } => {
@@ -305,11 +304,6 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
                     }
                 },
             }
-            let bad = ignore_path_problem(name)
-            if !bad.is_empty() {
-                return IgnoreParsedIndex { tracked, problem: "malformed index path: $bad" }
-            }
-            let _ = tracked.insert(name)
             let raw_len = header + actual_len + 1
             let padded = ((raw_len + 7) / 8) * 8
             next_pos = entry_start + padded
@@ -317,9 +311,45 @@ priv fn ignore_parse_index(width: u64, data: [u8]) -> IgnoreParsedIndex {
         if next_pos <= entry_start || next_pos > body_end {
             return IgnoreParsedIndex { tracked, problem: "index entry extends past the file" }
         }
+        if directory && (!name.ends_with("/") || sparse.contains(name)) {
+            return IgnoreParsedIndex { tracked, problem: "invalid sparse index directory" }
+        }
+        let path = if directory { name[..name.len() - 1].clone() } else { name.clone() }
+        let bad = ignore_path_problem(path)
+        if !bad.is_empty() {
+            return IgnoreParsedIndex { tracked, problem: "malformed index path: $bad" }
+        }
+        if directory {
+            sparse.insert(name, std.enc.hex_str(data[pos + 40..pos + 40 + width]))
+        } else {
+            if version >= 3 && has_ext && (ignore_read_u16(data, pos + fixed) & 0x4000) != 0
+                && (mode & 0o170000) == 0o100000 && name.ends_with("/.gitignore") {
+                skipped.insert(name.clone(), Entry { mode: "100644", oid: std.enc.hex_str(data[pos + 40..pos + 40 + width]) })
+            }
+            let _ = tracked.insert(name)
+        }
         pos = next_pos
     }
-    IgnoreParsedIndex { tracked, problem: "" }
+    let sdir = false
+    while pos < body_end {
+        if body_end - pos < 8 {
+            return IgnoreParsedIndex { tracked, problem: "truncated index extension" }
+        }
+        let size = ignore_read_u32(data, pos + 4)
+        if size > body_end - pos - 8 {
+            return IgnoreParsedIndex { tracked, problem: "invalid index extension size" }
+        }
+        if std.bytes.starts_with(data[pos..], b"sdir") && size == 0 && !sdir {
+            sdir = true
+        } else if data[pos] < 'A' || data[pos] > 'Z' {
+            return IgnoreParsedIndex { tracked, problem: "invalid or unsupported mandatory index extension" }
+        }
+        pos += 8 + size
+    }
+    if !sdir && !sparse.is_empty() {
+        return IgnoreParsedIndex { tracked, problem: "missing sparse index extension" }
+    }
+    IgnoreParsedIndex { tracked, sparse, skipped, problem: "" }
 }
 
 priv fn ignore_trim_line(bytes: [u8], start: u64, end: u64) -> u64 {
@@ -846,21 +876,30 @@ priv fn ignore_read_file(
     IgnoreFile { data: raw.into_vec(), present: true, problem: "" }
 }
 
-priv fn ignore_load_gitignore(root: str, base: str) -> IgnoreRules needs { std.sys.Fs } {
-    let dir = if base.is_empty() { root.clone() } else { ignore_join(root, base) }
+priv fn ignore_load_gitignore(repo: Repo, base: str, skipped: Map<str, Entry>) -> IgnoreRules needs { std.sys.Fs } {
+    let dir = if base.is_empty() { repo.root.clone() } else { ignore_join(repo.root, base) }
     let path = ignore_join(dir, ".gitignore")
     let file = ignore_read_file(path, IGNORE_MAX_FILE, false, ".gitignore")
     if !file.problem.is_empty() {
         return IgnoreRules { rules: [], problem: file.problem }
     }
     if !file.present {
+        if skipped.get_view(ignore_join(base, ".gitignore")) is .Some(entry) {
+            if entry.mode == "100644" || entry.mode == "100755" {
+                let blob = read_object(repo, entry.oid)
+                if blob.kind != "blob" || !blob.problem.is_empty() || blob.data.len() > IGNORE_MAX_FILE {
+                    return IgnoreRules { rules: [], problem: "cannot read indexed $path" }
+                }
+                return ignore_parse_rules(blob.data.view_of())
+            }
+        }
         return IgnoreRules { rules: [], problem: "" }
     }
     ignore_parse_rules(file.data.view_of())
 }
 
 priv fn ignore_path_ignored(
-    root: str, path: str, mut cache: Map<str, Vec<IgnoreRule>>,
+    repo: Repo, skipped: Map<str, Entry>, path: str, mut cache: Map<str, Vec<IgnoreRule>>,
     mut ignored_dirs: Set<str>, info_rules: Vec<IgnoreRule>, mut budget: u64
 ) -> IgnoreVerdict needs { std.sys.Fs } {
     let active: Vec<str> = []
@@ -882,7 +921,7 @@ priv fn ignore_path_ignored(
                     let _ = ignored_dirs.insert(prefix)
                     return IgnoreVerdict { ignored: true, problem: "" }
                 }
-                let loaded = ignore_load_gitignore(root, prefix)
+                let loaded = ignore_load_gitignore(repo, prefix, skipped)
                 if !loaded.problem.is_empty() {
                     return IgnoreVerdict { ignored: false, problem: loaded.problem }
                 }
@@ -921,12 +960,45 @@ priv fn visible_paths(repo: Repo, paths: Vec<str>) -> Visibility needs { std.sys
         return Visibility { tracked, untracked, problem: index_file.problem }
     }
     let index_tracked: Set<str> = Set.new<str>()
+    let state = RevisionState { entries: Map.new() }
     if index_file.present {
         let parsed = ignore_parse_index(repo.width, index_file.data.view_of())
         if !parsed.problem.is_empty() {
             return Visibility { tracked, untracked, problem: parsed.problem }
         }
         index_tracked = parsed.tracked
+        state.entries = parsed.skipped
+        // Only descend into collapsed trees with candidates on disk.
+        if !parsed.sparse.is_empty() {
+            let groups: Map<str, Vec<RevisionRequest>> = Map.new()
+            let requested = Set.new<str>()
+            for path in paths {
+                for i in 0..path.len() {
+                    if path.byte(i) != '/' { continue }
+                    let .Some(oid) = parsed.sparse.get_cloned(path[..i + 1]) else { continue }
+                    for j in i..path.len() {
+                        if path.byte(j) != '/' { continue }
+                        let rule = ignore_join(path[..j], ".gitignore")
+                        if requested.contains(rule) { continue }
+                        let _ = requested.insert(rule.clone())
+                        groups.push_entry(oid.clone(), RevisionRequest { rel: rule[i + 1..].clone(), full: rule })
+                    }
+                    groups.push_entry(oid, RevisionRequest { full: path.clone(), rel: path[i + 1..].clone() })
+                    break
+                }
+            }
+            let requests = groups.into_entries()
+            for (oid, group) in move requests {
+                try { revision_collect_tree(repo, oid, move group, 0, mut state)? } catch {
+                    RevisionError { message } => {
+                        return Visibility { tracked, untracked, problem: message }
+                    },
+                }
+            }
+            for path in paths {
+                if state.entries.contains(path) { let _ = index_tracked.insert(path.clone()) }
+            }
+        }
     }
     let exclude_path = ignore_join(ignore_join(repo.common_dir, "info"), "exclude")
     let exclude_file = ignore_read_file(exclude_path, IGNORE_MAX_FILE, false, "info/exclude")
@@ -942,7 +1014,7 @@ priv fn visible_paths(repo: Repo, paths: Vec<str>) -> Visibility needs { std.sys
         info_rules = parsed.rules
     }
     let cache: Map<str, Vec<IgnoreRule>> = Map.new()
-    let root_rules = ignore_load_gitignore(repo.root, "")
+    let root_rules = ignore_load_gitignore(repo, "", state.entries)
     if !root_rules.problem.is_empty() {
         return Visibility { tracked, untracked, problem: root_rules.problem }
     }
@@ -954,7 +1026,7 @@ priv fn visible_paths(repo: Repo, paths: Vec<str>) -> Visibility needs { std.sys
             let _ = tracked.insert(path.clone())
             continue
         }
-        let verdict = ignore_path_ignored(repo.root, path, mut cache, mut ignored_dirs, info_rules, mut budget)
+        let verdict = ignore_path_ignored(repo, state.entries, path, mut cache, mut ignored_dirs, info_rules, mut budget)
         if !verdict.problem.is_empty() {
             return Visibility { tracked, untracked, problem: verdict.problem }
         }
