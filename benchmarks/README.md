@@ -148,7 +148,7 @@ ruby benchmarks/compatibility/resource_report.rb benchmarks/results/2026-12-30-r
 
 ## Full rule benchmarks
 
-[Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [nine pinned extension gems](#bundled-extensions) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
+[Build the native executable](../docs/development.md#build-from-source) and run these commands from the project root with Ruby 3.4 or later and Bundler. The [launcher](compatibility/full_bench) uses the frozen development bundle. The `plugins` and `mixed` modes also need the [eleven pinned extension gems](#bundled-extensions) in `benchmarks/vendor/plugins`. To prepare that bundle once, run the following in a subshell.
 
 ```sh
 (
@@ -177,8 +177,8 @@ RUNS=20 ./benchmarks/compatibility/full_bench all --single > /tmp/fuz-one.json
 | Mode | Selection and comparison |
 | --- | --- |
 | `all` | Enable all 613 RuboCop core rules. Compare RuboCop and Fuz. |
-| `plugins` | Enable the core and all nine extensions for 1,037 rules. Compare RuboCop and Fuz. |
-| `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,037 rules with both tools. |
+| `plugins` | Enable the core and all eleven extensions for 1,047 rules. Compare RuboCop and Fuz. |
+| `mixed` | Add a [36-file application](compatibility/mixed_project.rb) with Rails 8, RSpec, Minitest and other extension-specific paths. Check all 1,047 rules with both tools. |
 | `default` | Run the core default policy with pending rules disabled. Compare RuboCop and Fuz. |
 | `stdlib` | Apply the same default policy to a copy of the installed Ruby standard library and the edit probe. |
 | `gitlab` | Check all 6,882 Ruby files from the pinned GitLab application tree with core defaults and pending rules enabled. |
@@ -484,7 +484,14 @@ RSpecRails also uses the pinned RSpec language settings and helpers.
 | FactoryBot | rubocop-factory_bot | 2.28.0 | 11 | 60 |
 | ThreadSafety | rubocop-thread_safety | 0.8.0 | 10 | 30 |
 | Rake | rubocop-rake | 0.7.1 | 5 | 14 |
-| **Total** | | | **424** | **1,504** |
+| Packaging | rubocop-packaging | 0.6.0 | 4 | 21 |
+| I18n | rubocop-i18n | 3.3.0 | 6 | 19 |
+| **Total** | | | **434** | **1,544** |
+
+Run `bundle exec ruby native_examples.rb` in `benchmarks/compatibility/plugins`
+for the Packaging and I18n reference assertions. These include
+`I18n/GetText/DecorateFunctionMessage`, which has no upstream example block.
+The fixture counts measure extraction, not native parity.
 
 ### Upstream specification inputs
 

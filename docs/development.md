@@ -261,7 +261,7 @@ FUZ_BIN="$PWD/fuz" RUNS=20 ./benchmarks/bench > /tmp/fuz-eight.json
 
 The [full benchmarks](../benchmarks/README.md#full-rule-benchmarks) compare
 Fuz and RuboCop under the default policy, all 613 core rules, and
-all 1,037 rules with nine extensions. The
+all 1,047 rules with eleven extensions. The
 [single-rule workload](../benchmarks/README.md#single-rule-benchmark) measures
 startup through JSON output and exit. Save new results separately from
 [the original eight-rule baseline](../benchmarks/baseline.json).

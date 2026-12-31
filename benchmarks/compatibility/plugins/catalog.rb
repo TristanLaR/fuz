@@ -16,7 +16,8 @@ PLUGINS = {
   "FactoryBot" => "rubocop-factory_bot",
   "ThreadSafety" => "rubocop-thread_safety",
   "Rake" => "rubocop-rake",
-  "Packaging" => "rubocop-packaging"
+  "Packaging" => "rubocop-packaging",
+  "I18n" => "rubocop-i18n"
 }.freeze
 
 root = File.expand_path("../../..", __dir__)
@@ -29,7 +30,7 @@ config = Dir.mktmpdir do |dir|
   RuboCop::ConfigLoader.configuration_from_file(file)
 end
 names = (registry.names - base).sort.uniq
-abort "Plugin inventory changed: #{names.length}" unless names.length == 428
+abort "Plugin inventory changed: #{names.length}" unless names.length == 434
 abort "Missing plugin" unless names.map { |n| n.split("/").first }.uniq.sort == PLUGINS.keys.sort
 rows = catalog_rows(names, config, registry)
 write_defaults(names, config, plugin: true)

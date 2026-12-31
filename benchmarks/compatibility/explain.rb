@@ -17,7 +17,7 @@ extended = Dir.mktmpdir do |dir|
   RuboCop::ConfigLoader.configuration_from_file(path)
 end
 plugins.each { |name, version| abort name unless Gem.loaded_specs.fetch(name).version.to_s == version }
-abort unless core.size == 613 && registry.names.size == 1041
+abort unless core.size == 613 && registry.names.size == 1047
 
 bases = {}
 guides = []
@@ -40,7 +40,7 @@ rows = registry.names.map do |name|
   kind = guide.nil? ? "none" : guide.start_with?("#") ? "fragment" : "absolute"
   guides << [name, annotator.urls.join(", ")] unless annotator.urls.empty?
   guide_kinds << [name, kind] unless kind == "none"
-  fields = [name, description.join("\n") == entry.fetch("Description").split.join(" ") ? "" : description.join("\n"),
+  fields = [name, description.join("\n") == entry["Description"].to_s.split.join(" ") ? "" : description.join("\n"),
             entry["VersionChanged"], body.drop(1).join("\n"), explanation.send(:configuration_lines).map(&:rstrip).join("\n"),
             entry.fetch("SafeAutoCorrect", true), explanation.send(:scope_lines).join("\n"), kind].map(&:to_s)
   abort name if fields.any? { |s| s.include?("\t") || s.include?('"####') || s.include?(Dir.pwd) || !s.valid_encoding? }

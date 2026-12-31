@@ -12,8 +12,8 @@ module PluginProbes
     end
   end
 
-  # Extends the core @example documentation corpus extractor to the 424 cops
-  # from the nine locked RuboCop plugins. Documentation blocks, bad/good group
+  # Extends the core @example documentation corpus extractor to the 434 cops
+  # from the eleven locked RuboCop plugins. Documentation blocks, bad/good group
   # splitting, header config parsing, and fixture validation are inherited from
   # the shared core probes.
   class PluginCorpus < Probes::Corpus
