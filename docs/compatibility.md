@@ -56,7 +56,7 @@ projects counted as a clean scan.
 
 Fuz matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](../benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
 
-The [engineering review](engineering/review.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `a2937a9`. The samples now serve as regression tests.
+The [engineering review](engineering/review.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `29509b8`. The samples now serve as regression tests.
 
 | Ruby 3.4 default policy | Files | RuboCop findings | First missing / extra | First differing files | Final missing / extra |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -87,7 +87,7 @@ The [corpus driver](../benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 targe
 | The same dependencies with Rails enabled | 507 | 10,050 | 9,771 | 11,101 |
 | Extension sources | 551 | 410 | 171 | 217 |
 
-A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `a2937a9`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
+A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `29509b8`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
 
 ### Ruby 3.4.3 standard library
 

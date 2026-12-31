@@ -204,7 +204,7 @@ profile-guided optimization experiments.
 
 The project contains RuboCop and Rack sources plus one editable probe, totaling 128,200 lines. Of 394 enabled rules, 382 applied to these paths and 141 produced findings. Both Fuz builds produced identical JSON for each revision. The reference comparison checks paths, rule, severity, message, positions, length and whether a correction is available.
 
-Each cell shows **median / p95 in milliseconds** for startup through JSON output and exit. Here Fuz is `5d5da42` and Earlier Fuz is `65888d6`. RuboCop uses its normal parallel mode with caching enabled.
+Each cell shows **median / p95 in milliseconds** for startup through JSON output and exit. Here Fuz is `8754a7e` and Earlier Fuz is `34e5f3f`. RuboCop uses its normal parallel mode with caching enabled.
 
 | 24 rounds | Fuz | Earlier Fuz | RuboCop |
 | --- | ---: | ---: | ---: |
@@ -221,8 +221,8 @@ On the 1,010-file project with all 613 core rules enabled, Fuz took **94 ms on a
 
 Each cell shows **median / p95 in milliseconds**. Lower is faster. The timer covers startup, configuration, checking, JSON capture and process exit on an Apple M2 with 8 logical CPUs and macOS arm64. The [benchmark guide](../benchmarks/README.md#full-rule-benchmarks) includes reproduction commands and an [offline check](../benchmarks/README.md#check-an-archived-result) for the tables.
 
-- **Fuz** is the Blood 0.0.19 release from `65888d6`, SHA-256 `d9eba18e1dd38cb0d5bbbd8848b97dcf1612235ded54c0d605a797f4cb32a31e`.
-- **Earlier Fuz** is `d15282f`, before the position lookup changes. Both builds use the same on-disk cache layout. Separate cache tests below compare against two older builds.
+- **Fuz** is the Blood 0.0.19 release from `34e5f3f`, SHA-256 `d9eba18e1dd38cb0d5bbbd8848b97dcf1612235ded54c0d605a797f4cb32a31e`.
+- **Earlier Fuz** is `e98ff04`, before the position lookup changes. Both builds use the same on-disk cache layout. Separate cache tests below compare against two older builds.
 - **RuboCop** runs through Bundler without a server. On projects with multiple files its normal cached mode uses parallel workers. With `--cache false` it switches to serial execution. That contributes to the longer uncached times. Fuz launches directly.
 
 Every full-rule run checks the paths, status and diagnostic details against RuboCop. The comparison preserves duplicate findings and includes severity, message, start and end positions, length and correctability. Each edit changes the probe's line numbers. An independent uncached reference checks that revision. The two Fuz builds must also emit byte-identical JSON, including proposed edits.
@@ -351,7 +351,7 @@ The [measurements](../benchmarks/results/2026-12-29-default-single.json) cover o
 
 ## What changed in the cache
 
-The [paired comparison](../benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `4901603`. Every run matched the [original digest](../benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Fuz builds produced the same detailed per-file reports.
+The [paired comparison](../benchmarks/results/2026-12-29-cache-paired-positions.json) runs the original eight rules on 1,010 files against commit `14df3b4`. Every run matched the [original digest](../benchmarks/baseline.json) for 1,570 findings. The driver also checked that both Fuz builds produced the same detailed per-file reports.
 
 | Workload, 30 rounds | Original Fuz | Fuz | Median time saved |
 | --- | ---: | ---: | ---: |
@@ -364,7 +364,7 @@ The [batch writer](../src/cache/batch.blood) groups records by project and path.
 
 ### Unrelated projects
 
-The [cache pressure test](../benchmarks/results/2026-12-29-population-positions.json) measures the overhead of an earlier version that shared the same 64 files across projects. Retrieving the results for one project could involve reading megabytes of unrelated data. The test compares that build (`e4d77f1`) and the current build on warm checks before and after four other projects added 10,000 files to each cache. Every file had 42 known findings.
+The [cache pressure test](../benchmarks/results/2026-12-29-population-positions.json) measures the overhead of an earlier version that shared the same 64 files across projects. Retrieving the results for one project could involve reading megabytes of unrelated data. The test compares that build (`76bdb65`) and the current build on warm checks before and after four other projects added 10,000 files to each cache. Every file had 42 known findings.
 
 | Warm checks, 30 rounds | Shared files | Project-specific files |
 | --- | ---: | ---: |

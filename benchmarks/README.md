@@ -205,7 +205,7 @@ For the release before the position lookup changes, run the following in the rep
 
 ```sh
 positions=$(mktemp -d)
-git archive d15282f | tar -x -C "$positions"
+git archive e98ff04 | tar -x -C "$positions"
 export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
 (cd "$positions" && blood load . && blood build --release -o fuz)
 BASE_FUZ_BIN="$positions/fuz" FUZ_BIN="$PWD/fuz" RUNS=24 \
@@ -214,11 +214,11 @@ BASE_FUZ_BIN="$positions/fuz" FUZ_BIN="$PWD/fuz" RUNS=24 \
 
 ### Comparing cache changes
 
-The [paired cache comparison](compatibility/cache_compare.rb) requires the exact original eight-rule finding digest and compares complete per-file reports between builds. It checks all modes before recording times and includes file counts and bytes for every sample. Use a previous release or rebuild the source from commit `4901603`.
+The [paired cache comparison](compatibility/cache_compare.rb) requires the exact original eight-rule finding digest and compares complete per-file reports between builds. It checks all modes before recording times and includes file counts and bytes for every sample. Use a previous release or rebuild the source from commit `14df3b4`.
 
 ```sh
 before=$(mktemp -d)
-git archive 4901603 | tar -x -C "$before"
+git archive 14df3b4 | tar -x -C "$before"
 export BLOOD_CC="${BLOOD_CC:-$HOME/.blood/local/clang}"
 (cd "$before" && blood load . && blood build --release -o fuz)
 BASE_FUZ_BIN="$before/fuz" FUZ_BIN="$PWD/fuz" RUNS=30 \
@@ -231,14 +231,14 @@ Run the suites sequentially on an idle machine. Use `RUNS=1` only as a smoke tes
 
 Two more benchmarks isolate different costs. Run the commands below after preparing `before` above. The [scaling test](compatibility/scaling.rb) compares RuboCop and the two native builds on one class containing 125, 250 or 500 methods. It measures `Style/DocumentationMethod` with caching disabled, using short and multiline bodies. It checks each run against RuboCop.
 
-The [population test](compatibility/cache_population.rb) compares commit `e4d77f1`, which shared cache files across projects, with the current build. It checks one file and a 50-file project before and after four unrelated projects add 10,000 files. Each synthetic file has 42 known findings. The driver checks those findings independently, traces misses and records cache size. Check the reported byte counts to see whether a build retained the intended 120–200 MiB working set.
+The [population test](compatibility/cache_population.rb) compares commit `76bdb65`, which shared cache files across projects, with the current build. It checks one file and a 50-file project before and after four unrelated projects add 10,000 files. Each synthetic file has 42 known findings. The driver checks those findings independently, traces misses and records cache size. Check the reported byte counts to see whether a build retained the intended 120–200 MiB working set.
 
 ```sh
 BASE_FUZ_BIN="$before/fuz" FUZ_BIN="$PWD/fuz" RUNS=24 \
   ./benchmarks/compatibility/full_bench scaling > /tmp/fuz-scaling.json
 
 shared=$(mktemp -d)
-git archive e4d77f1 | tar -x -C "$shared"
+git archive 76bdb65 | tar -x -C "$shared"
 (cd "$shared" && blood load . && blood build --release -o fuz)
 BASE_FUZ_BIN="$shared/fuz" FUZ_BIN="$PWD/fuz" RUNS=30 \
   ./benchmarks/compatibility/full_bench population > /tmp/fuz-population.json
