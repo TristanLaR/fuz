@@ -51,6 +51,63 @@ class FuzFileWritesTest < Minitest::Test
     assert_equal expected.b, File.binread(path(name)), name
   end
 
+  def test_report_respects_volume_case_sensitivity
+    write("a.rb")
+    args = %w[check --only Layout/TrailingWhitespace --format json --out A.RB a.rb]
+    if File.identical?(path("a.rb"), path("A.RB"))
+      assert_includes fuz(*args, status: 2), "replace a source file"
+    else
+      write("A.RB", "old report")
+      fuz(*args, status: 1)
+      assert_includes File.binread(path("A.RB")), "TrailingWhitespace"
+    end
+    assert_source SOURCE, "a.rb"
+  end
+
+  def test_report_protects_unchanged_sources_under_changed
+    write("a.rb")
+    system("git", "init", "-q", chdir: @dir, exception: true)
+    system("git", "add", "a.rb", chdir: @dir, exception: true)
+    system("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+           "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "fixture",
+           chdir: @dir, exception: true)
+    File.link(path("a.rb"), path("alias"))
+    out = fuz("check", "--changed=HEAD", "--out", "alias", "a.rb", status: 2)
+    assert_includes out, "replace a source file"
+    assert_source SOURCE, "a.rb"
+    assert_source SOURCE, "alias"
+  end
+
+  def test_later_report_collision_precedes_corrections_and_all_reports
+    write("a.rb")
+    File.link(path("a.rb"), path("alias"))
+    out = fuz(*FIX, "-f", "json", "-o", "first", "-f", "simple", "-o", "alias", "a.rb", status: 2)
+    assert_includes out, "replace a source file"
+    refute File.exist?(path("first"))
+    assert_source SOURCE, "a.rb"
+    assert_source SOURCE, "alias"
+  end
+
+  def test_reports_cannot_share_an_existing_file_through_aliases
+    write("a.rb")
+    write("report", "original")
+    File.link(path("report"), path("alias"))
+    out = fuz("-f", "json", "-o", "report", "-f", "simple", "-o", "alias", "a.rb", status: 2)
+    assert_includes out, "duplicate report path"
+    assert_source "original", "report"
+    assert_source "original", "alias"
+  end
+
+  def test_report_cannot_replace_inherited_configuration
+    write("a.rb")
+    write(".rubocop.yml", "inherit_from: base.yml\n")
+    write("base.yml", CONFIG)
+    File.link(path("base.yml"), path("alias"))
+    assert_includes fuz("check", "--out", "alias", "a.rb", status: 2), "replace a configuration file"
+    assert_source CONFIG, "alias"
+    assert_source CONFIG, "base.yml"
+  end
+
   def test_init_does_not_leave_a_truncated_configuration
     File.unlink(path(".rubocop.yml"))
     previous = trap("XFSZ", "IGNORE")
