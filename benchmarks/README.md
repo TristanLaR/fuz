@@ -258,6 +258,8 @@ For the four-rule experiment, set `ONLY=Lint/NumericOperationWithConstantResult,
 
 Use `SHAPES=siblings SIZES=2000,6000 ONLY=Metrics/BlockNesting` to check how nesting scales. Each file has the chosen number of independent conditionals and one deeply nested conditional that triggers a single finding.
 
+Use `SHAPES=constants SIZES=1000,4000 ONLY=Style/MutableConstant` to check directive lookups. Each file starts with a sharing directive that covers the requested number of constants. A second directive turns sharing off before one final assignment.
+
 The driver checks both reports against RuboCop 1.93.0 before sampling each input. It requires identical Fuz JSON and exit status throughout, alternates which build goes first and keeps every sample. A change in instruction count can help locate work that grows with file size. Use the full benchmarks above to make claims about wall time.
 
 ### Profile-guided optimization on macOS and Linux

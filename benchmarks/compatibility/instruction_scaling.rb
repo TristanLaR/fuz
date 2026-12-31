@@ -12,7 +12,7 @@ require "tmpdir"
 require_relative "full_diagnostics"
 
 module InstructionScaling
-  SHAPES = %w[mixed branch service interpolation siblings].freeze
+  SHAPES = %w[mixed branch service interpolation siblings constants].freeze
   CONFIG = <<~YAML
     AllCops:
       TargetRubyVersion: 3.4
@@ -58,6 +58,13 @@ module InstructionScaling
   module_function
 
   def source(size, shape = "mixed")
+    if shape == "constants"
+      # All but the final assignment inherit the first directive. Keep the
+      # report small while varying the distance to that directive.
+      return "# shareable_constant_value: literal\n" +
+             Array.new(size) { |id| "ENTRY_#{id} = []\n" }.join +
+             "# shareable_constant_value: none\nLAST = []\n"
+    end
     if shape == "siblings"
       # One finding after a long series of disjoint spans. Keep the
       # diagnostic payload fixed as the number of siblings increases.
