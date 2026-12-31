@@ -8,6 +8,7 @@ require "open3"
 require "tmpdir"
 require "timeout"
 require "rubocop"
+require_relative "lsp_command"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 COMMANDS = {
@@ -18,6 +19,8 @@ ROOT = File.realpath(Dir.mktmpdir("fuz-protocol-"))
 puts "Evidence in #{ROOT}"
 
 class Session
+  include LspCommand
+
   def initialize(side, protocol)
     @protocol = protocol
     @base = "#{ROOT}/#{protocol}-#{side}"
@@ -76,12 +79,15 @@ class Session
     @input.flush
     return unless label
 
+    if method == "workspace/executeCommand"
+      edits = command_edits(id, reference: @command == COMMANDS[:reference])
+      return @steps[label] = JSON.parse(JSON.generate(edits).gsub(@dir, "<project>"))
+    end
+
     frames = @steps[label] = []
     loop do
       if @protocol == :lsp
-        headers = @output.readline("\r\n\r\n")
-        length = Integer(headers.match(/^Content-Length: *(\d+)/i)[1])
-        message = JSON.parse(@output.read(length) || raise(EOFError))
+        message = read_lsp_frame
       else
         message = JSON.parse(@output.readline)
       end

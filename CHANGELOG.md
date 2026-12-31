@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Complete LSP autocorrect commands when the editor applies or rejects the
+  edit. Commands with no changes finish immediately.
 - Restore partial writes and earlier corrections when a process file-size
   limit interrupts the batch. Check every source before applying fixes,
   even with `--fail-fast`.

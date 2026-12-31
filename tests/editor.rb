@@ -56,9 +56,9 @@ class FuzCliTest
     assert_equal 0o644, mode.call
   end
 
-  def with_language_server(command = "server")
+  def with_language_server(command = "server", rules: "#{COP},Layout/TrailingWhitespace")
     env = { "PATH" => "" }
-    args = %W[#{command} --isolated --only #{COP},Layout/TrailingWhitespace]
+    args = %W[#{command} --isolated --only #{rules}]
     Open3.popen3(env, @exe, *args, chdir: @dir, unsetenv_others: true) do |stdin, stdout, stderr, wait|
       send_frame = lambda do |fields|
         body = JSON.generate({ jsonrpc: "2.0" }.merge(fields))
@@ -207,6 +207,28 @@ class FuzCliTest
       assert_equal({ "uri" => uri, "diagnostics" => [] }, receive.call.fetch("params"))
       send_message.call("textDocument/formatting", format, 8)
       assert_equal [], receive.call.fetch("result")
+    end
+    assert_equal SAMPLE, File.read(path)
+  end
+
+  def test_rubocop_lsp_reserves_unsafe_edits_for_autocorrect_all
+    path = File.join(@dir, "edit.rb")
+    uri = "file://#{path}"
+    text = "def _x = 2\ndef sample(x) = _x\np sample(1)\n"
+    with_language_server("--lsp", rules: "Lint/UnusedMethodArgument") do |send_message, receive, send_frame|
+      send_message.call("initialize", { capabilities: {} }, 1)
+      receive.call
+      send_message.call("textDocument/didOpen", { textDocument: { uri:, text:, version: 1 } })
+      receive.call
+      params = { command: "rubocop.formatAutocorrects", arguments: [{ uri: }] }
+      send_message.call("workspace/executeCommand", params, 2)
+      assert_equal({ "jsonrpc" => "2.0", "id" => 2, "result" => nil }, receive.call)
+      send_message.call("workspace/executeCommand", params.merge(command: "rubocop.formatAutocorrectsAll"), 3)
+      request = receive.call
+      assert_equal "workspace/applyEdit", request.fetch("method")
+      assert_equal text.sub("sample(x)", "sample(_x)"), request.dig("params", "edit", "changes", uri, 0, "newText")
+      send_frame.call(id: request.fetch("id"), result: { applied: true })
+      assert_equal({ "jsonrpc" => "2.0", "id" => 3, "result" => nil }, receive.call)
     end
     assert_equal SAMPLE, File.read(path)
   end
