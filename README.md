@@ -34,6 +34,9 @@ For example, the duplicate-key rule walks the keys in each hash once,
 keeping a set of the keys it's seen. On later runs, Fuz reuses results
 for files whose contents and settings haven't changed.
 
+The performance roadmap focuses on making full-project checks much faster,
+especially on a fresh CI runner.
+
 ## Install
 
 Once Fuz is on RubyGems, run `gem install fuz`. For the local 0.5.4 alpha,

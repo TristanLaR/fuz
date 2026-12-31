@@ -2,9 +2,97 @@
 
 Checking one edited file, linting a whole project in CI and analyzing one very large Ruby class exercise different parts of Fuz. For CI, the most useful number is **time from starting the linter to receiving its complete report**. To improve a rule, counting CPU instructions helps isolate repeated work without charging the rule for time the machine spent on other jobs.
 
-The [earlier benchmarks](../performance.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. This review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a73de1f` and the alpha build was at `3df6e46`.
+## Performance roadmap
 
-## How close is another 10×?
+Aim for **50× RuboCop's throughput** on a full project with an empty result
+cache. That sits in the middle of the 40–60× range we think a redesigned
+rule engine could reach. **100× is a stretch goal.** Starting at 20×,
+reaching 50× means cutting elapsed time by 60%. Reaching 100× takes an 80% cut.
+
+Compare only runs with identical findings. Measure from startup through
+JSON output and exit, with each tool using its normal parallelism.
+
+### Time budgets
+
+These budgets divide RuboCop 1.93.0's recorded median by each target.
+Only the Fuz 0.5.0 column contains measured Fuz times. The [Apple M2](../../benchmarks/results/2026-12-30-large-projects.json)
+and [Linux with four vCPUs](../../benchmarks/results/2026-12-30-large-projects-linux.json)
+runs used the same files and default rules. All times are in milliseconds.
+
+| Host | Project | Fuz 0.5.0 | Budget for 50× | Budget for 100× |
+| --- | --- | ---: | ---: | ---: |
+| M2 | RuboCop and Rack, 1,000 files | 606 | 255 | 127 |
+| M2 | Mastodon | 456 | 194 | 97 |
+| M2 | GitLab | 3,430 | 1,553 | 777 |
+| Linux | RuboCop and Rack, 1,000 files | 398 | 148 | 74 |
+| Linux | Mastodon | 314 | 119 | 59 |
+| Linux | GitLab | 2,125 | 878 | 439 |
+
+Recalculate the budgets on the machine used for each experiment. In a
+separate four-round check on a busy Mac, Fuz 0.5.4 and RuboCop matched all
+4,318 findings on the 1,000-file sample. Their medians were 1,025 ms and
+26,886 ms. That puts the 100× budget at 269 ms for that run. Fuz already
+spent 137 ms with only `Lint/Syntax` enabled, including startup, file
+discovery and cache writes. If that time held steady, the remaining work
+would need to fall from roughly 888 ms to 132 ms. These timings varied too
+much to use as a baseline.
+
+### Why start with shared syntax?
+
+On the same sample, six checks that reported no findings took 2.62 billion
+CPU instructions together, compared with 1.42 billion for syntax alone.
+Yet excluding all six from the default run changed the median instruction
+count by less than 0.1%, with the same 4,318 findings. Other rules still
+needed the shared setup. Adding up isolated rule costs would overstate the
+available savings.
+
+To repeat this Fuz 0.5.4 probe on macOS, use `/usr/bin/time -l` with
+`fuz --no-parallel --cache false --format json`. Compare `--only Lint/Syntax`,
+`--only` with the six rules, defaults and `--except` with the same six rules.
+Run a second round in reverse order. The six rules were
+`Lint/EmptyEnsure`, `Layout/InitialIndentation`, `Lint/BooleanSymbol`,
+`Naming/AsciiIdentifiers`, `Lint/CircularArgumentReference` and
+`Lint/DuplicateRequire`.
+
+### Experiments in priority order
+
+The ranges below are estimates for choosing experiments. They overlap and
+use different denominators. Measure each change against the full run.
+
+| Experiment | Potential reduction | First change to try |
+| --- | --- | --- |
+| Share syntax across rules | 25–40% of rule work | Have [flow](../../src/rules/lint/flow/flow_parse.blood) and [alignment](../../src/rules/layout/alignment/alignment_model.blood) reuse Mainspring's token positions, line starts and block boundaries. |
+| Reuse [interpolation](../../src/engine/interpolation.blood) data | 10–25% of rule work | Keep embedded expressions in the file's indexes and visit only relevant checks, preserving source offsets and directives. |
+| Resolve names and settings once | 8–20% of total instructions | Give known selectors and rules integer IDs. Preserve per-file overrides and run checks whenever the filter is uncertain. |
+| Reuse memory between files | 5–20% of total instructions | Give each worker reusable token and syntax buffers. Track peak memory after an unusually large file. |
+
+Also measure JSON encoding and cache writes separately before changing
+their scheduling. [Profile-guided optimization](#linux-timings-and-compiler-profiles)
+already reduced elapsed time by about 10% on an older Linux build with
+caching disabled. Repeat that comparison on the candidate release.
+
+### When to expand the prototype
+
+1. Capture the rule-selection regression in Rack 3.2.9's `lib/rack/etag.rb`
+   at line 68. With `--except Lint/SafeNavigationChain`, RuboCop still reports
+   `Style/SafeNavigation` on `digest && digest.hexdigest.byteslice(0,32)`.
+   Fuz 0.5.4 drops it. Keep [configured rules](../../src/rules/style/meta/stylemeta_safe.blood)
+   distinct from the checks scheduled for execution.
+2. Prototype flow and alignment first. Compare diagnostics, ranges,
+   correctability, exit status and the resulting edits against the old
+   engine. Check the known discrepancy against RuboCop. Include inline
+   directives, interpolations and partial input.
+3. Expand only if the prototype measurably improves full-project time.
+   Run the [repository benchmark](../../benchmarks/README.md#repository-benchmarks)
+   with `--large` on both the source downloader and benchmark command to
+   select these three projects. Alternate release builds with fresh result
+   caches. Recheck warm runs, single-file latency and peak memory.
+
+## Earlier optimization work
+
+The [earlier benchmarks](../performance.md#fresh-ci-run-with-default-rules) compare Fuz and RuboCop. The following review compares **Fuz against earlier versions of itself**. It combines the December 30 code review with two follow-up experiments. At the time of the review, the production changes were on `main` through `a73de1f` and the alpha build was at `3df6e46`.
+
+### How close is another 10×?
 
 One group of four rules took about a tenth of the instructions on a file designed to expose repeated scans. On that same file under the default policy, the saving was **20.5%**. On a real 1,010-file project the latest batch saved **2.3%** in one paired instruction sample. Different files trigger different checks. None of these observations establishes a tenfold reduction in overall lint time.
 
