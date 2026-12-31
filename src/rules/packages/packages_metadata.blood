@@ -1,0 +1,258 @@
+namespace fuz
+
+priv struct PackagesMfaMeta {
+    found: bool
+    kind: u8
+    value_start_sig: u64
+    value_end_sig: u64
+    mfa_found: bool
+    mfa_start_sig: u64
+    mfa_end_sig: u64
+    mfa_start: u64
+    mfa_end: u64
+    hash_open_sig: u64
+    hash_close_sig: u64
+    is_hash: bool
+}
+
+priv fn packages_find_mfa_pair(tokens: [fuz.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                               start: u64, end: u64) -> Option<PackagesPair> {
+    let cap = std.num.min(end, sig.len())
+    let pos = start
+    let guard: u64 = 0
+    while pos < cap && guard < 2048 {
+        guard += 1
+        if packages_pair_starts_at(tokens, sig, pos, cap) {
+            let .Some(pair) = packages_read_pair(tokens, sig, pairs, lines, pos, cap) else { pos += 1; continue }
+            if pair.key_kind is .Symbol || pair.key_kind is .String {
+                let key = packages_pair_key_value(tokens, sig, pair)
+                if key == "rubygems_mfa_required" && pair.has_value {
+                    return .Some(pair)
+                }
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn packages_mfa_metadata_scan(tokens: [fuz.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                                   block: PackagesSpecBlock) -> PackagesMfaMeta {
+    let best: PackagesMfaMeta = PackagesMfaMeta {
+        found: false, kind: 0, value_start_sig: 0, value_end_sig: 0,
+        mfa_found: false, mfa_start_sig: 0, mfa_end_sig: 0, mfa_start: 0, mfa_end: 0,
+        hash_open_sig: 0, hash_close_sig: 0, is_hash: false,
+    }
+    let best_pos: u64 = std.u64.MAX
+    let k = block.start_sig
+    while k + 2 < block.end_sig && k + 2 < sig.len() {
+        if packages_ident_is(tokens, sig, k, "metadata") && k > 0 {
+            let prev = tokens[sig[k - 1]]
+            if prev.kind is .Punct && (prev.text == "." || prev.text == "::") {
+                // metadata= assignment
+                if tokens[sig[k + 1]].text == "=" {
+                    let rhs_start = k + 2
+                    if rhs_start < sig.len() {
+                        let rhs_end = packages_expr_end(tokens, sig, pairs, lines, rhs_start, block.end_sig)
+                        if rhs_end > rhs_start {
+                            if k < best_pos {
+                                let is_hash = tokens[sig[rhs_start]].text == "{"
+                                    && rhs_start < pairs.len() && pairs[rhs_start] == rhs_end - 1
+                                let meta: PackagesMfaMeta = PackagesMfaMeta {
+                                    found: true, kind: 1,
+                                    value_start_sig: rhs_start, value_end_sig: rhs_end,
+                                    mfa_found: false, mfa_start_sig: 0, mfa_end_sig: 0,
+                                    mfa_start: 0, mfa_end: 0,
+                                    hash_open_sig: rhs_start,
+                                    hash_close_sig: if is_hash { pairs[rhs_start] } else { 0 },
+                                    is_hash: is_hash,
+                                }
+                                // Apply mfa_value logic below on this candidate.
+                                let .Some(resolved) = packages_mfa_resolve(tokens, sig, pairs, lines, meta) else {
+                                    k += 1
+                                    continue
+                                }
+                                best = resolved
+                                best_pos = k
+                            }
+                        }
+                    }
+                } else if tokens[sig[k + 1]].text == "[" {
+                    let open_sig = k + 1
+                    let close = if open_sig < pairs.len() { pairs[open_sig] } else { sig.len() }
+                    if close == open_sig + 2 && close < block.end_sig && close + 1 < sig.len()
+                        && tokens[sig[close]].text == "]" && tokens[sig[close + 1]].text == "=" {
+                        let key_sig = open_sig + 1
+                        let key_tok = tokens[sig[key_sig]]
+                        if (key_tok.kind is .String || key_tok.kind is .Symbol)
+                            && key_tok.value == "rubygems_mfa_required" {
+                            let rhs_start = close + 2
+                            if rhs_start < sig.len() {
+                                let rhs_end = packages_expr_end(tokens, sig, pairs, lines, rhs_start, block.end_sig)
+                                if rhs_end > rhs_start && k < best_pos {
+                                    let meta: PackagesMfaMeta = PackagesMfaMeta {
+                                        found: true, kind: 2,
+                                        value_start_sig: rhs_start, value_end_sig: rhs_end,
+                                        mfa_found: false, mfa_start_sig: 0, mfa_end_sig: 0,
+                                        mfa_start: 0, mfa_end: 0,
+                                        hash_open_sig: 0, hash_close_sig: 0, is_hash: false,
+                                    }
+                                    let .Some(resolved) = packages_mfa_resolve(tokens, sig, pairs, lines, meta) else {
+                                        k += 1
+                                        continue
+                                    }
+                                    best = resolved
+                                    best_pos = k
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    best
+}
+
+priv fn packages_mfa_resolve(tokens: [fuz.mainspring.Token], sig: [u64], pairs: [u64], lines: [u64],
+                             meta0: PackagesMfaMeta) -> Option<PackagesMfaMeta> {
+    let meta = meta0
+    let start = meta.value_start_sig
+    let end = meta.value_end_sig
+    if start >= end || start >= sig.len() { return .Some(meta) }
+    // A single string value is itself the MFA value.
+    if end == start + 1 && tokens[sig[start]].kind is .String && !tokens[sig[start]].dynamic {
+        meta.mfa_found = true
+        meta.mfa_start_sig = start
+        meta.mfa_end_sig = end
+        meta.mfa_start = tokens[sig[start]].span.start
+        meta.mfa_end = tokens[sig[start]].span.end
+        return .Some(meta)
+    }
+    if packages_find_mfa_pair(tokens, sig, pairs, lines, start, end) is .Some(pair) {
+        meta.mfa_found = true
+        meta.mfa_start_sig = pair.value_start_sig
+        meta.mfa_end_sig = pair.value_end_sig
+        meta.mfa_start = pair.value_start
+        meta.mfa_end = pair.value_end
+    }
+    .Some(meta)
+}
+
+priv fn packages_last_metadata_assignment(tokens: [fuz.mainspring.Token], sig: [u64], pairs: [u64],
+                                          lines: [u64], block: PackagesSpecBlock) -> Option<u64> {
+    let best_sig: u64 = 0
+    let best_start_sig: u64 = std.u64.MAX
+    let k = block.start_sig
+    while k + 3 < block.end_sig && k + 3 < sig.len() {
+        if packages_ident_is(tokens, sig, k, "metadata") && k > 0 {
+            let prev = tokens[sig[k - 1]]
+            if prev.kind is .Punct && (prev.text == "." || prev.text == "::") {
+                if tokens[sig[k + 1]].text == "=" {
+                    let rhs_start = k + 2
+                    if rhs_start < sig.len() {
+                        let rhs_end = packages_expr_end(tokens, sig, pairs, lines, rhs_start, block.end_sig)
+                        if rhs_end > rhs_start && k > best_sig {
+                            best_sig = k
+                            best_start_sig = rhs_end
+                        }
+                    }
+                } else if tokens[sig[k + 1]].text == "[" {
+                    let open_sig = k + 1
+                    let close = if open_sig < pairs.len() { pairs[open_sig] } else { sig.len() }
+                    if close == open_sig + 2 && close < sig.len() && tokens[sig[close]].text == "]"
+                        && close + 1 < sig.len() && tokens[sig[close + 1]].text == "=" {
+                        let key_tok = tokens[sig[open_sig + 1]]
+                        if key_tok.kind is .String || key_tok.kind is .Symbol {
+                            let rhs_start = close + 2
+                            if rhs_start < sig.len() {
+                                let rhs_end = packages_expr_end(tokens, sig, pairs, lines, rhs_start, block.end_sig)
+                                if rhs_end > rhs_start && k > best_sig {
+                                    best_sig = k
+                                    best_start_sig = rhs_end
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    if best_start_sig == std.u64.MAX || best_start_sig == 0 { return .None }
+    // A partial RHS (for example a ternary) cannot safely be split by an insertion.
+    if best_start_sig < block.end_sig && tokens[sig[best_start_sig]].text != ";"
+        && !packages_newline_between(tokens, sig, lines, best_start_sig - 1, best_start_sig) {
+        return .None
+    }
+    .Some(tokens[sig[best_start_sig - 1]].span.end)
+}
+
+priv fn packages_check_require_mfa(ctx: RuleContext, tokens: [fuz.mainspring.Token], sig: [u64],
+                                   pairs: [u64], lines: [u64], blocks: [PackagesSpecBlock],
+                                   mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(PACKAGES_REQUIRE_MFA) { return }
+    let msg = "`metadata['rubygems_mfa_required']` must be set to `'true'`."
+    for b in blocks {
+        let var_name = if b.var_sig < sig.len() { tokens[sig[b.var_sig]].text.clone() } else { "" }
+        let meta = packages_mfa_metadata_scan(tokens, sig, pairs, lines, b)
+        if meta.found && meta.mfa_found {
+            // true_string? accepts any string literal whose decoded content is "true".
+            let good = meta.mfa_end_sig == meta.mfa_start_sig + 1
+                && meta.mfa_start_sig < sig.len()
+                && tokens[sig[meta.mfa_start_sig]].kind is .String
+                && tokens[sig[meta.mfa_start_sig]].value == "true"
+            if !good {
+                out.push(Diagnostic.fix(PACKAGES_REQUIRE_MFA, msg,
+                    meta.mfa_start, meta.mfa_end, "'true'"))
+            }
+            continue
+        }
+        // Missing MFA metadata: offense on the whole block.
+        let mut_insert: Option<(u64, str)> = .None
+        if meta.found {
+            if meta.is_hash && meta.hash_open_sig < meta.hash_close_sig {
+                let entries = packages_hash_pairs(tokens, sig, pairs, lines,
+                    meta.hash_open_sig + 1, meta.hash_close_sig)
+                if entries.is_empty() {
+                    let pos = tokens[sig[meta.hash_close_sig]].span.start
+                    mut_insert = .Some((pos, "'rubygems_mfa_required' => 'true'"))
+                } else {
+                    let last = entries[entries.len() - 1]
+                    mut_insert = .Some((last.end, ",\n'rubygems_mfa_required' => 'true'"))
+                }
+            }
+        } else {
+            if packages_last_metadata_assignment(tokens, sig, pairs, lines, b) is .Some(pos) {
+                mut_insert = .Some((pos, "\n${var_name}.metadata['rubygems_mfa_required'] = 'true'"))
+            } else {
+                mut_insert = .Some((b.close_start, "${var_name}.metadata['rubygems_mfa_required'] = 'true'\n"))
+            }
+        }
+        match mut_insert {
+            .Some(insertion) => {
+                let pos = insertion.0
+                let replacement = insertion.1.clone()
+                out.push(Diagnostic.edit(PACKAGES_REQUIRE_MFA, msg, b.node_start, b.node_end,
+                    pos, pos, replacement))
+            },
+            .None => {
+                out.push(Diagnostic.new(PACKAGES_REQUIRE_MFA, msg, b.node_start, b.node_end))
+            },
+        }
+
+    }
+}
+
+@derive(Copy)
+priv struct PackagesSigRange {
+    start_sig: u64
+    end_sig: u64
+}
+
+priv struct PackagesRrResult {
+    dynamic: bool
+    has_version: bool
+    version: str
+}

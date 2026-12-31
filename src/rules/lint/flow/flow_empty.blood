@@ -1,0 +1,199 @@
+namespace fuz
+
+// A comment after the closing keyword still belongs to that line.
+priv fn flow_has_comment_lines(ctx: RuleContext, first: u64, after: u64) -> bool {
+    let starts: [u64] = ctx.syntax.index.line_starts
+    if after <= first || first >= starts.len() { return false }
+    let comments: [fuz.mainspring.Span] = ctx.syntax.comments
+    let i = fuz.mainspring.span_lower_bound(comments, starts[first])
+    i < comments.len() && (after >= starts.len() || comments[i].start < starts[after])
+}
+
+priv fn flow_check_empty_file(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let allow_comments = ctx.flag("Lint/EmptyFile", "AllowComments", true)
+    if ctx.source.is_empty() {
+        out.push(Diagnostic.new("Lint/EmptyFile", "Empty file detected.", 0, 0))
+        return
+    }
+    if allow_comments { return }
+    // Only comments and blank lines.
+    let lines = ctx.source.split("\n")
+    let only_comments = for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if !trimmed.starts_with("#") { break false }
+    } else { true }
+    if only_comments {
+        out.push(Diagnostic.new("Lint/EmptyFile", "Empty file detected.", 0, 0))
+    }
+}
+
+priv fn flow_check_empty_block(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let allow_comments = ctx.flag("Lint/EmptyBlock", "AllowComments", true)
+    let allow_lambdas = ctx.flag("Lint/EmptyBlock", "AllowEmptyLambdas", true)
+    let starts: [u64] = ctx.syntax.index.line_starts
+    for body in ctx.syntax.bodies {
+        if !body.statements.is_empty() || body.next_branch.is_some() { continue }
+        let start = body.opener.start
+        if body.lambda {
+            if allow_lambdas { continue }
+            start = ctx.syntax.scopes[body.scope].span.start
+        } else {
+            let .Some(id) = body.block_call else { continue }
+            let call = ctx.syntax.calls[id]
+            let name = ctx.selector(call)
+            if allow_lambdas {
+                if name == "lambda" || (name == "proc" && call.receiver.is_none()) { continue }
+                if name == "new" && (ctx.receiver(call) == "Proc" || ctx.receiver(call) == "::Proc") { continue }
+            }
+            start = call.span.start
+        }
+        if allow_comments && flow_has_comment_lines(ctx, fuz.mainspring.line_index(starts, start),
+            fuz.mainspring.line_index(starts, body.closing.end) + 1) { continue }
+        out.push(Diagnostic.new("Lint/EmptyBlock", "Empty block detected.", start, body.closing.end))
+    }
+}
+
+priv fn flow_check_empty_class(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let allow_comments = ctx.flag("Lint/EmptyClass", "AllowComments", false)
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if body.primary != i || !body.statements.is_empty() || body.next_branch.is_some() { continue }
+        let .Some(index) = ctx.syntax.scopes[body.scope].definition else { continue }
+        let site = ctx.syntax.definitions[index]
+        if !(site.kind is .Class | .SingletonClass) || site.superclass.is_some() { continue }
+        if site.span.start != body.opener.start { continue }
+        if allow_comments {
+            let starts: [u64] = ctx.syntax.index.line_starts
+            let first = fuz.mainspring.line_index(starts, site.span.start)
+            let last = fuz.mainspring.line_index(starts, site.span.end)
+            if flow_has_comment_lines(ctx, first, last + 1) { continue }
+        }
+        let msg = if site.kind is .Class { "Empty class detected." } else { "Empty metaclass detected." }
+        out.push(Diagnostic.new("Lint/EmptyClass", msg, site.span.start, site.span.end))
+    }
+}
+
+priv fn flow_check_empty_conditional_body(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let allow_comments = ctx.flag("Lint/EmptyConditionalBody", "AllowComments", true)
+    let starts: [u64] = ctx.syntax.index.line_starts
+    let predicates: Map<u64, fuz.mainspring.Span> = Map.new()
+    for condition in ctx.syntax.conditions {
+        if !condition.modifier { predicates.insert(condition.keyword.start, condition.predicate) }
+    }
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if !body.statements.is_empty() { continue }
+        let keyword = ctx.text(body.header)
+        if keyword != "if" && keyword != "unless" && keyword != "elsif" { continue }
+        let start = body.header.start
+        let first = fuz.mainspring.line_index(starts, start)
+        if keyword != "elsif" && first == fuz.mainspring.line_index(starts, ctx.syntax.body_end(i).start) { continue }
+        let stop = fuz.mainspring.line_index(starts, body.closing.start)
+        if allow_comments && flow_has_comment_lines(ctx, first, stop) { continue }
+        let msg = "Avoid `$keyword` branches without a body."
+        let end = body.closing.start
+        if body.next_branch.is_none() {
+            end = body.closing.end
+            // An elsif has no end of its own. Keep its final then or semicolon.
+            if keyword == "elsif" {
+                let last = ctx.before(ctx.syntax.token_at(body.closing.start))
+                if last < ctx.syntax.tokens.len() { end = ctx.syntax.tokens[last].span.end }
+            }
+        }
+        if keyword != "elsif" && body.next_branch is .Some(next) {
+            let other = ctx.syntax.bodies[next]
+            if ctx.text(other.header) == "else" && !other.statements.is_empty()
+                && predicates.get_cloned(start) is .Some(predicate) {
+                let inverse = if keyword == "if" { "unless" } else { "if" }
+                let condition = ctx.text(predicate)
+                let line = fuz.mainspring.line_index(starts, predicate.end - 1)
+                let gap_start = end
+                if line < stop && flow_ecb_keep_gap(ctx, body, other) {
+                    gap_start = starts[line + 1]
+                    if gap_start >= 2 && ctx.source.byte(gap_start - 2) == '\r' { gap_start -= 1 }
+                }
+                let gap = ctx.source[gap_start..end]
+                out.push(Diagnostic.edit("Lint/EmptyConditionalBody", msg, start, end,
+                    start, other.header.end, "$gap$inverse $condition"))
+                continue
+            }
+        }
+        out.push(Diagnostic.new("Lint/EmptyConditionalBody", msg, start, end))
+    }
+}
+
+priv fn flow_ecb_keep_gap(ctx: RuleContext, body: fuz.mainspring.BodySite,
+                          other: fuz.mainspring.BodySite) -> bool {
+    // A single conditional in the else arm keeps the intervening lines.
+    if other.statements.len() == 1 {
+        let stmt = other.statements[0]
+        if stmt.span.end != stmt.expression.end {
+            let token = ctx.after(ctx.before(ctx.syntax.token_at(stmt.expression.end)))
+            if token < ctx.syntax.tokens.len() {
+                let keyword = ctx.syntax.tokens[token].text
+                if keyword == "if" || keyword == "unless" { return true }
+            }
+        }
+        for ternary in ctx.syntax.ternaries {
+            if ternary.span == stmt.span { return true }
+        }
+        if ctx.syntax.body_opened_at(stmt.span.start) is .Some(id) {
+            let keyword = ctx.text(ctx.syntax.bodies[id].opener)
+            if keyword == "if" || keyword == "unless" { return true }
+        }
+    }
+    let .Some(parent) = body.parent else { return true }
+    let owner = ctx.syntax.bodies[parent]
+    if owner.statements.len() != 1 || owner.statements[0].span.start != body.header.start { return false }
+    if owner.parent.is_none() { return true }
+    let keyword = ctx.text(owner.opener)
+    if keyword != "if" && keyword != "unless" { return false }
+    let primary = ctx.syntax.bodies[owner.primary]
+    if primary.statements.is_empty() { return false }
+    if primary.statements.len() != 1 { return true }
+    let .Some(nested) = ctx.syntax.body_opened_at(primary.statements[0].span.start) else { return true }
+    !ctx.syntax.bodies[nested].statements.is_empty()
+}
+
+priv fn flow_check_empty_ensure(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for body in ctx.syntax.bodies {
+        if !body.statements.is_empty() || ctx.text(body.header) != "ensure" { continue }
+        out.push(Diagnostic.fix("Lint/EmptyEnsure", "Empty `ensure` block detected.",
+            body.header.start, body.header.end, ""))
+    }
+}
+
+priv fn flow_check_empty_expression(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for group in ctx.syntax.groupings {
+        if !group.statements.is_empty() { continue }
+        out.push(Diagnostic.new("Lint/EmptyExpression", "Avoid empty expressions.",
+            group.span.start, group.span.end))
+    }
+}
+
+priv fn flow_check_empty_when(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let starts: [u64] = ctx.syntax.index.line_starts
+    for body in ctx.syntax.bodies {
+        if !body.statements.is_empty() || body.closing.start <= body.header.end { continue }
+        let keyword = ctx.text(body.header)
+        if keyword != "when" && keyword != "in" { continue }
+        let code = if keyword == "when" { "Lint/EmptyWhen" } else { "Lint/EmptyInPattern" }
+        if !ctx.enabled(code) { continue }
+        if ctx.flag(code, "AllowComments", true) {
+            let stop = body.closing.start
+            // An else arm counts from its first statement, or end if empty.
+            if body.next_branch is .Some(next) {
+                let branch = ctx.syntax.bodies[next]
+                if ctx.text(branch.header) == "else" {
+                    stop = if branch.statements.is_empty() { branch.closing.start }
+                        else { branch.statements[0].span.start }
+                }
+            }
+            if flow_has_comment_lines(ctx, fuz.mainspring.line_index(starts, body.header.start),
+                fuz.mainspring.line_index(starts, stop)) { continue }
+        }
+        out.push(Diagnostic.new(code, "Avoid `$keyword` branches without a body.",
+            body.header.start, body.case_header_end()))
+    }
+}

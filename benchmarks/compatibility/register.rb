@@ -2,6 +2,9 @@
 
 # Keep rule registration static and deterministic. Run after adding or
 # removing a group. A cop has to be explicitly returned by its group.
+require_relative "generated_rules"
+
+check = GeneratedRules.check_mode(ARGV)
 root = File.expand_path("../../src/rules", __dir__)
 sources = Dir.glob(File.join(root, "**", "*.blood")).reject { |p| p.end_with?("groups.blood", "_tests.blood") }
 text = sources.sort.map { |file| File.read(file) }.join("\n")
@@ -26,5 +29,5 @@ groups.each do |name|
 end
 output << "    let _ = (ctx.file.len(), groups.len(), out.len())\n" if groups.empty?
 output << "}\n"
-File.write(File.join(root, "groups.blood"), output)
-puts "Registered #{groups.length} rule groups"
+GeneratedRules.emit("groups", output, check: check)
+puts "#{groups.length} rule groups"

@@ -1,0 +1,200 @@
+namespace fuz
+
+priv fn measures_default_allowed_method_names() -> Vec<str> {
+    ["call"]
+}
+
+// ---- Naming/MethodName ----
+
+priv fn measures_is_operator_method(name: str) -> bool {
+    match name {
+        "|" | "^" | "&" | "<=>" | "==" | "===" | "=~" | ">" | ">=" | "<" | "<=" | "<<" | ">>"
+        | "+" | "-" | "*" | "/" | "%" | "**" | "~" | "+@" | "-@" | "!@" | "~@" | "[]" | "[]="
+        | "!" | "!=" | "!~" | "`" => true,
+        _ => false,
+    }
+}
+
+priv fn measures_method_call_issue(
+    ctx: RuleContext, code: str, name: str, style: str, span_start: u64, span_end: u64,
+    is_operator_allowed: bool, mut out: Vec<Diagnostic>
+) {
+    if measures_allowed_patterns_ok(ctx, code, name) { return }
+    let forbidden_ids = if ctx.options.contains("$code.ForbiddenIdentifiers") {
+        ctx.values(code, "ForbiddenIdentifiers")
+    } else { measures_default_forbidden_method_ids() }
+    let is_forbidden = forbidden_ids.contains(name) || measures_forbidden_patterns_ok(ctx, code, name)
+    if is_forbidden {
+        out.push(Diagnostic.new(code, "`${name}` is forbidden, use another method name instead.",
+                                span_start, span_end))
+        return
+    }
+    if is_operator_allowed && measures_is_operator_method(name) { return }
+    let valid = if style == "camelCase" { measures_camel_case_valid(name) } else { measures_snake_case_valid(name) }
+    if !valid {
+        out.push(Diagnostic.new(code, "Use ${style} for method names.", span_start, span_end))
+    }
+}
+
+priv fn measures_default_forbidden_method_ids() -> Vec<str> {
+    ["__id__", "__send__"]
+}
+
+priv fn measures_class_emitter(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> bool {
+    if d.name_sig_start <= d.header + 1 || d.name.is_empty() || !measures_has_upper_ascii_byte(d.name.byte(0)) {
+        return false
+    }
+    let parent = scan.blocks[d.block_idx].parent
+    while parent < scan.blocks.len() && scan.blocks[parent].kind is .Def {
+        let enclosing = scan.blocks[parent]
+        let (_, _, _, name, _) = measures_def_name(ctx.source, ctx.syntax.tokens, scan.sig, enclosing.open)
+        if name <= enclosing.open + 1 { break }
+        parent = enclosing.parent
+    }
+    for block in scan.blocks {
+        if block.kind is .Class && block.parent == parent && block.open + 1 < scan.sig.len()
+            && ctx.syntax.tokens[scan.sig[block.open + 1]].text == d.name { return true }
+    }
+    false
+}
+
+priv fn measures_check_method_name(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/MethodName"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "snake_case")
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let defs = scan.defs
+    for d in defs {
+        if measures_class_emitter(ctx, scan, d) { continue }
+        // on_def skips operator methods before checking forbidden names
+        if measures_is_operator_method(d.name) { continue }
+        measures_method_call_issue(ctx, code, d.name, style, d.name_start, d.name_end, true, mut out)
+    }
+    // send macros and aliases
+    let i: u64 = 0
+    while i < sig.len() {
+        let tok = tokens[sig[i]]
+        if !measures_label_before_colon(tokens, sig, i) {
+            let text = tok.text
+            if tok.kind is .Identifier {
+                if (text == "define_method" || text == "define_singleton_method"
+                    || text == "alias_method" || text == "attr_reader" || text == "attr_writer"
+                    || text == "attr_accessor" || text == "attr" || text == "new" || text == "define")
+                    && ctx.syntax.call_at_selector(tok.span) is .Some(call) {
+                    measures_handle_method_send(ctx, code, style, ctx.syntax.calls[call], mut out)
+                }
+            } else if tok.kind is .Keyword && text == "alias" {
+                // alias new_name old_name
+                if i + 1 < sig.len() {
+                    let nt = tokens[sig[i + 1]]
+                    let new_name = ""
+                    let span_start = nt.span.start
+                    let span_end = nt.span.end
+                    if nt.kind is .Identifier && !nt.text.starts_with("$") {
+                        new_name = nt.text.clone()
+                    } else if nt.kind is .Symbol {
+                        new_name = nt.value.clone()
+                    } else if nt.text == ":" && i + 2 < sig.len() && tokens[sig[i + 2]].kind is .Identifier {
+                        new_name = tokens[sig[i + 2]].text.clone()
+                        span_start = tokens[sig[i + 2]].span.start
+                        span_end = tokens[sig[i + 2]].span.end
+                    }
+                    if !new_name.is_empty() {
+                        measures_method_call_issue(ctx, code, new_name, style, span_start, span_end, true, mut out)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// A literal symbol or string argument, never one with interpolation.
+priv fn measures_literal_name(ctx: RuleContext, argument: fuz.mainspring.Span) -> Option<fuz.mainspring.Token> {
+    let .Some(i) = ctx.syntax.single_token(argument) else { return .None }
+    let token = ctx.syntax.tokens[i]
+    if token.dynamic || !(token.kind is .Symbol | .String) { return .None }
+    .Some(token.clone())
+}
+
+priv fn measures_handle_method_send(
+    ctx: RuleContext, code: str, style: str, call: fuz.mainspring.CallSite, mut out: Vec<Diagnostic>
+) {
+    // RuboCop checks ordinary sends only. A safe navigation call is a csend.
+    if call.operator is .Some(operator) && ctx.text(operator) == "&." { return }
+    if call.arguments.is_empty() { return }
+    let text = ctx.text(call.selector)
+    let range_start = call.selector.end + 1
+    let first = measures_literal_name(ctx, call.arguments[0])
+    if text == "define_method" || text == "define_singleton_method" {
+        let .Some(name) = first else { return }
+        measures_handle_dynamic_name(ctx, code, style, name.value, name.span.start, name.span.end, range_start, call.span.end, mut out)
+    } else if text == "alias_method" {
+        let .Some(name) = first else { return }
+        if call.arguments.len() != 2 { return }
+        measures_method_call_issue(ctx, code, name.value, style, name.span.start, name.span.end, true, mut out)
+    } else if text == "new" || text == "define" {
+        let owner = if text == "new" { "Struct" } else { "Data" }
+        let receiver = ctx.receiver(call)
+        if receiver != owner && receiver != "::$owner" { return }
+        for i in 0..call.arguments.len() {
+            let .Some(name) = measures_literal_name(ctx, call.arguments[i]) else { continue }
+            // Struct.new("Name", :a) defines a constant, not a method.
+            if i == 0 && text == "new" && name.kind is .String { continue }
+            measures_method_call_issue(ctx, code, name.value, style, name.span.start, name.span.end, true, mut out)
+        }
+    } else {
+        if call.receiver.is_some() { return }
+        let forbidden_ids = if ctx.options.contains("$code.ForbiddenIdentifiers") {
+            ctx.values(code, "ForbiddenIdentifiers")
+        } else { measures_default_forbidden_method_ids() }
+        let names: Vec<fuz.mainspring.Token> = []
+        for argument in call.arguments {
+            if measures_literal_name(ctx, argument) is .Some(name) { names.push(name.clone()) }
+        }
+        // Offenses share one range per call, and RuboCop reports a range once.
+        let reported_forbidden = false
+        let reported_style = false
+        for item in names {
+            let name = item.value.clone()
+            if measures_allowed_patterns_ok(ctx, code, name) { continue }
+            if forbidden_ids.contains(name) || measures_forbidden_patterns_ok(ctx, code, name) {
+                if !reported_forbidden {
+                    // RuboCop reports the last attr item when any attr name is forbidden
+                    let last = names[names.len() - 1]
+                    out.push(Diagnostic.new(code, "`${last.value}` is forbidden, use another method name instead.",
+                                            last.span.start, last.span.end))
+                    reported_forbidden = true
+                }
+                continue
+            }
+            let valid = if style == "camelCase" { measures_camel_case_valid(name) } else { measures_snake_case_valid(name) }
+            if !valid && !reported_style {
+                out.push(Diagnostic.new(code, "Use ${style} for method names.", range_start, call.span.end))
+                reported_style = true
+            }
+        }
+    }
+}
+
+priv fn measures_handle_dynamic_name(
+    ctx: RuleContext, code: str, style: str, name: str, lit_start: u64, lit_end: u64,
+    range_start: u64, send_end: u64, mut out: Vec<Diagnostic>
+) {
+    if measures_allowed_patterns_ok(ctx, code, name) { return }
+    let forbidden_ids = if ctx.options.contains("$code.ForbiddenIdentifiers") {
+        ctx.values(code, "ForbiddenIdentifiers")
+    } else { measures_default_forbidden_method_ids() }
+    if forbidden_ids.contains(name) || measures_forbidden_patterns_ok(ctx, code, name) {
+        out.push(Diagnostic.new(code, "`${name}` is forbidden, use another method name instead.",
+                                lit_start, lit_end))
+        return
+    }
+    if measures_is_operator_method(name) { return }
+    let valid = if style == "camelCase" { measures_camel_case_valid(name) } else { measures_snake_case_valid(name) }
+    if !valid {
+        let end = std.num.max(range_start, send_end)
+        out.push(Diagnostic.new(code, "Use ${style} for method names.", range_start, end))
+    }
+}

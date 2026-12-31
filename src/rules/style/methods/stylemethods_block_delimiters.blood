@@ -1,0 +1,281 @@
+namespace fuz
+
+// BlockDelimiters
+
+priv fn stylemethods_block_return_value_used(
+    tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, idx: u64
+) -> bool {
+    let r = scan.regions[idx]
+    let sig = scan.sig
+    // Chained after the block: `... end.join`.
+    if r.close != std.u64.MAX && r.close + 1 < sig.len() {
+        let nt = tokens[sig[r.close + 1]].text
+        if nt == "." || nt == "&." || nt == "::" || (nt == "[" && tokens[sig[r.close]].span.end == tokens[sig[r.close + 1]].span.start) { return true }
+        // A scope result permits braces without requiring them for do/end.
+        if r.kind == .BraceBlock && (nt == "&&" || nt == "||" || nt == ".." || nt == "...") { return true }
+        if r.kind == .BraceBlock && r.parent < scan.regions.len() {
+            let parent = scan.regions[r.parent]
+            if (parent.kind is .DoBlock | .BraceBlock | .Def) && parent.close == r.close + 1 { return true }
+        }
+    }
+    if r.call_start == 0 { return false }
+    let prev = tokens[sig[r.call_start - 1]]
+    let pt = prev.text
+    if r.kind == .BraceBlock && scan.lines[r.call_start - 1] == scan.lines[r.call_start]
+        && stylemethods_in_list(["if", "unless", "case", "while", "until", "elsif"], pt) { return true }
+    if fuz.mainspring.assignment_op(pt) { return true }
+    if pt == "." || pt == "&." || pt == "::" { return true }
+    if pt == "(" {
+        if r.call_start >= 2 {
+            let before = tokens[sig[r.call_start - 2]]
+            if before.kind is .Identifier || before.kind is .Keyword { return true }
+        }
+    }
+    if pt == "," || pt == "[" || pt == "{" || pt == "=>" || pt == "return" { return true }
+    false
+}
+
+// Replacing braces by do/end inside an unparenthesized command can give
+// the outer call the block. Follow only the part of the argument that can
+// carry the block up the call chain. Grouping and explicit containers stop it.
+priv fn stylemethods_block_in_command(ctx: RuleContext, scan: StyleMethodsScan,
+                                      close: u64, start: u64, chained: bool) -> bool {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let first = tokens[sig[start]].span.start
+    let last = tokens[sig[close]].span.end
+    for call in ctx.syntax.calls {
+        if call.parenthesized || call.span.start >= first || call.span.end < last || call.assignment.is_some() {
+            continue
+        }
+        for arg in call.arguments {
+            if arg.start > first || arg.end < last { continue }
+            if call.kind is .Index && call.arguments.len() == 1 && arg.start == first && arg.end == last && !chained {
+                continue
+            }
+            let j = start
+            let reaches = true
+            while j > 0 && tokens[sig[j - 1]].span.start >= arg.start {
+                j -= 1
+                let t = tokens[sig[j]]
+                if (t.text == ")" || t.text == "]" || t.text == "}") && scan.pair[j] < j {
+                    j = scan.pair[j]
+                    continue
+                }
+                if t.text == "(" && j > 0 && tokens[sig[j - 1]].span.end == t.span.start
+                    && tokens[sig[j - 1]].kind is .Identifier { continue }
+                if t.text == "[" && j > 0 && tokens[sig[j - 1]].span.end == t.span.start
+                    && t.span.start > arg.start { continue }
+                if t.text == "[" || t.text == "{" || t.text == "(" || t.text == ";" || t.text == "?"
+                    || t.text == "&&" || t.text == "||" || fuz.mainspring.assignment_op(t.text) || t.text == "do"
+                    || (t.span.start == arg.start && (t.text == "*" || t.text == "**" || t.text == "&")) {
+                    reaches = false
+                    break
+                }
+            }
+            if reaches { return true }
+        }
+    }
+    false
+}
+
+priv fn check_stylemethods_block_delimiters(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/BlockDelimiters"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let style = ctx.option(code, "EnforcedStyle", "line_count_based")
+    let allowed_fallback: Vec<str> = ["lambda", "proc", "it"]
+    let allowed = stylemethods_list_option(ctx, code, "AllowedMethods", allowed_fallback)
+    let patterns = stylemethods_list_option(ctx, code, "AllowedPatterns", [])
+    let braces_required = stylemethods_list_option(ctx, code, "BracesRequiredMethods", [])
+    let procedural_fallback: Vec<str> = ["benchmark", "bm", "bmbm", "create", "each_with_object",
+        "measure", "new", "realtime", "tap", "with_object"]
+    let functional_fallback: Vec<str> = ["let", "let!", "subject", "watch"]
+    let procedural = stylemethods_list_option(ctx, code, "ProceduralMethods", procedural_fallback)
+    let functional = stylemethods_list_option(ctx, code, "FunctionalMethods", functional_fallback)
+    let allow_braces_procedural = ctx.flag(code, "AllowBracesOnProceduralOneLiners", false)
+    let blocks = stylemethods_block_regions(scan)
+    let chained_blocks = stylemethods_chained_blocks(scan, blocks)
+    let covered_until: u64 = 0
+    for idx in blocks {
+        let r = scan.regions[idx]
+        let start = r.call_start
+        if r.close == std.u64.MAX { continue }
+        let braces = r.kind == .BraceBlock
+        let multiline = scan.lines[r.open] != scan.lines[r.close]
+        let method_name = if r.lambda_literal {
+            "lambda"
+        } else if r.selector != std.u64.MAX {
+            tokens[sig[r.selector]].text.clone()
+        } else { "" }
+        if stylemethods_in_list(allowed, method_name) || stylemethods_method_allowed(method_name, [], patterns) {
+            continue
+        }
+        let chained = r.close + 1 < sig.len()
+            && (tokens[sig[r.close + 1]].text == "." || tokens[sig[r.close + 1]].text == "&."
+                || tokens[sig[r.close + 1]].text == "::"
+                || (tokens[sig[r.close + 1]].text == "[" && tokens[sig[r.close]].span.end == tokens[sig[r.close + 1]].span.start))
+        // Only a direct collection block is exempt, not blocks in the loop body.
+        if !chained && r.parent < scan.regions.len() && scan.regions[r.parent].kind == .For
+            && start > 0 && tokens[sig[start - 1]].text == "in" { continue }
+        let used = stylemethods_block_return_value_used(tokens, scan, idx)
+        let proper = false
+        let msg = ""
+        if stylemethods_in_list(braces_required, method_name) {
+            proper = braces
+            msg = "Brace delimiters `{...}` required for '${method_name}' method."
+        } else if style == "line_count_based" {
+            proper = multiline != braces
+            msg = if multiline {
+                "Avoid using `{...}` for multi-line blocks."
+            } else { "Prefer `{...}` over `do...end` for single-line blocks." }
+        } else if style == "semantic" {
+            if braces {
+                proper = stylemethods_in_list(functional, method_name) || used
+                    || (allow_braces_procedural && !multiline)
+                msg = "Prefer `do...end` over `{...}` for procedural blocks."
+            } else {
+                proper = stylemethods_in_list(procedural, method_name) || !used
+                msg = "Prefer `{...}` over `do...end` for functional blocks."
+            }
+        } else if style == "braces_for_chaining" {
+            if multiline {
+                proper = if chained { braces } else { !braces }
+                msg = if chained {
+                    "Prefer `{...}` over `do...end` for multi-line chained blocks."
+                } else { "Prefer `do...end` for multi-line blocks without chaining." }
+            } else {
+                proper = braces
+                msg = "Prefer `{...}` over `do...end` for single-line blocks."
+            }
+        } else {
+            // always_braces
+            proper = braces
+            msg = "Prefer `{...}` over `do...end` for blocks."
+        }
+        if proper || r.open < covered_until { continue }
+        // A command argument with braces binds more tightly than do/end.
+        let unsafe_binding = false
+        let report_only = false
+        let wrap_body = false
+        if braces {
+            // RuboCop visits the outer block first and ignores its receiver
+            // when correcting it. Leave the receiver for the next pass.
+            if chained && style == "line_count_based" && multiline {
+                let outer = chained_blocks[r.close]
+                if outer != std.u64.MAX {
+                    let next = scan.regions[outer]
+                    if next.kind == .BraceBlock && next.close < sig.len()
+                        && scan.lines[next.open] != scan.lines[next.close] && next.selector < sig.len()
+                        && !stylemethods_method_allowed(tokens[sig[next.selector]].text, allowed, patterns) {
+                        continue
+                    }
+                }
+            }
+            let j = r.call_start
+            // A leading :: after whitespace belongs to a command argument.
+            if j + 1 < r.open && tokens[sig[j + 1]].text == "::" &&
+                tokens[sig[j]].span.end < tokens[sig[j + 1]].span.start { j += 1 }
+            unsafe_binding = stylemethods_block_in_command(ctx, scan, r.close, j, chained)
+            // The right-hand block itself can become a do/end block. A
+            // chained call on that block is an argument to the operator.
+            while !unsafe_binding && j > 0 {
+                let prev = tokens[sig[j - 1]]
+                let t = prev.text
+                if scan.lines[j - 1] != scan.lines[j] && t != "[" && t != "%" && t != "+" && t != "-" { break }
+                if t == "while" || t == "until" { report_only = true }
+                if (t == "in" && !chained) || t == "yield" || t == "super" {
+                    unsafe_binding = true
+                    break
+                }
+                if stylemethods_slm_is_operator_name(t) {
+                    let splat = t == "*" && j >= 2 && (tokens[sig[j - 2]].text == "[" || tokens[sig[j - 2]].text == ",")
+                    unsafe_binding = chained && !splat && t != "!" && t != "~"
+                    break
+                }
+                if t == ";" || t == "{" || t == "do" || t == "(" || t == "[" || t == "," || fuz.mainspring.assignment_op(t)
+                    || t == "&&" || t == "||" || t == "?" || t == ":" || t == "and" || t == "or" { break }
+                j -= 1
+            }
+        } else {
+            // Braces would bind to the last argument instead of the command.
+            if stylemethods_block_call(ctx.syntax, tokens[sig[r.open]].span.start) is .Some(id) {
+                let call = ctx.syntax.calls[id]
+                if !call.parenthesized && !call.arguments.is_empty() { report_only = true }
+            }
+            let j = r.open + 1
+            while j < r.close {
+                let t = tokens[sig[j]].text
+                if t == "ensure" || (t == "rescue" && (j == r.open + 1 || tokens[sig[j - 1]].text == ";" ||
+                    scan.lines[j - 1] != scan.lines[j])) {
+                    if !multiline { unsafe_binding = true }
+                    else if stylemethods_enclosing_region(scan, j) == idx { wrap_body = true }
+                }
+                j += 1
+            }
+        }
+        if unsafe_binding { covered_until = r.close; continue }
+        covered_until = r.close
+        let begin_tok = tokens[sig[r.open]]
+        let end_tok = tokens[sig[r.close]]
+        if report_only {
+            out.push(Diagnostic.new(code, msg, begin_tok.span.start, begin_tok.span.end))
+            continue
+        }
+        let edits: Vec<(u64, u64, str)> = []
+        if braces {
+            // Move a trailing comment before the receiver, retaining the chain.
+            let j = sig[r.close] + 1
+            while j < tokens.len() && !(tokens[j].kind is .Newline) {
+                let tok = tokens[j]
+                if tok.kind is .Comment {
+                    if !tok.text.contains("rubocop:") && r.call_start < r.open && !source[end_tok.span.end..tok.span.start].contains(";") {
+                        let start = tokens[sig[r.call_start]].span.start
+                        let cut = tok.span.start
+                        while cut > end_tok.span.end && (source.byte(cut - 1) == ' ' || source.byte(cut - 1) == '\t') { cut -= 1 }
+                        edits.push((start, start, "${tok.text}\n"))
+                        let comment_end = tok.span.end
+                        // The comment moves with its newline. Leave a single
+                        // line terminator after the converted block.
+                        while comment_end + 1 < source.len() && source.byte(comment_end) == '\n' &&
+                            source.byte(comment_end + 1) == '\n' { comment_end += 1 }
+                        edits.push((cut, comment_end, ""))
+                    }
+                    break
+                }
+                j += 1
+            }
+            // Braces to do...end.
+            if begin_tok.span.start > 0 && !stylemethods_is_space_byte(source.byte(begin_tok.span.start - 1)) {
+                edits.push((begin_tok.span.start, begin_tok.span.start, " "))
+            }
+            if begin_tok.span.end < source.len() && !stylemethods_is_space_byte(source.byte(begin_tok.span.end)) {
+                edits.push((begin_tok.span.end, begin_tok.span.end, " "))
+            }
+            if end_tok.span.start > 0 && !stylemethods_is_space_byte(source.byte(end_tok.span.start - 1)) {
+                edits.push((end_tok.span.start, end_tok.span.start, " "))
+            }
+            edits.push((begin_tok.span.start, begin_tok.span.end, "do"))
+            edits.push((end_tok.span.start, end_tok.span.end, "end"))
+        } else {
+            // A block-level rescue or ensure requires an explicit begin inside braces.
+            if wrap_body && r.body_start < r.close {
+                let start = tokens[sig[r.body_start]].span.start
+                let stop = end_tok.span.start
+                while stop > start && stylemethods_is_space_byte(source.byte(stop - 1)) { stop -= 1 }
+                edits.push((start, start, "begin\n"))
+                edits.push((stop, stop, "\nend"))
+            }
+            // do...end to braces.
+            if begin_tok.span.end < source.len() && !stylemethods_is_space_byte(source.byte(begin_tok.span.end)) {
+                edits.push((begin_tok.span.end, begin_tok.span.end, " "))
+            }
+            edits.push((begin_tok.span.start, begin_tok.span.end, "{"))
+            edits.push((end_tok.span.start, end_tok.span.end, "}"))
+        }
+        out.push(stylemethods_replace_all_edits(source, edits, begin_tok.span.start, begin_tok.span.end,
+                                                code, msg, true))
+    }
+}

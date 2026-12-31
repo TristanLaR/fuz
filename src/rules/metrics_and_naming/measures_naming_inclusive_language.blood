@@ -1,0 +1,537 @@
+namespace fuz
+
+// ---- Naming/InclusiveLanguage ----
+
+priv fn measures_is_ascii_alnum_byte(b: u8) -> bool {
+    measures_is_ascii_letter(b) || std.text.is_ascii_digit(b)
+}
+
+priv struct MeasuresInclDef {
+    term: str
+    regex: str
+    has_regex: bool
+    whole_word: bool
+    suggestions: Vec<str>
+    allowed: Vec<str>
+}
+
+priv struct MeasuresInclPatch {
+    has_regex: bool
+    regex: str
+    has_whole: bool
+    whole: bool
+    has_suggestions: bool
+    suggestions: Vec<str>
+    has_allowed: bool
+    allowed: Vec<str>
+}
+
+priv struct MeasuresInclPattern {
+    term_index: u64
+    whole_word: bool
+    literal: str
+    program: MeasuresRegexProgram
+}
+
+priv fn measures_incl_default_terms() -> Vec<MeasuresInclDef> {
+    let out: Vec<MeasuresInclDef> = []
+    let w_sugg: Vec<str> = []
+    w_sugg.push("allowlist"); w_sugg.push("permit")
+    let b_sugg: Vec<str> = []
+    b_sugg.push("denylist"); b_sugg.push("block")
+    let s_sugg: Vec<str> = []
+    s_sugg.push("replica"); s_sugg.push("secondary"); s_sugg.push("follower")
+    let none: Vec<str> = []
+    out.push(MeasuresInclDef { term: "whitelist", regex: r#"white[-_\s]?list"#, has_regex: true,
+                               whole_word: false, suggestions: w_sugg, allowed: none.clone() })
+    out.push(MeasuresInclDef { term: "blacklist", regex: r#"black[-_\s]?list"#, has_regex: true,
+                               whole_word: false, suggestions: b_sugg, allowed: none.clone() })
+    out.push(MeasuresInclDef { term: "slave", regex: "", has_regex: false,
+                               whole_word: true, suggestions: s_sugg, allowed: none.clone() })
+    out
+}
+
+priv fn measures_incl_term_index(terms: [MeasuresInclDef], name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < terms.len() {
+        if terms[i].term == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn measures_incl_json_ws(s: str, mut i: u64) {
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == 9 || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+}
+
+priv fn measures_incl_json_string_end(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() || s.byte(start) != '"' { return .None }
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '"' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn measures_incl_json_string(s: str, mut i: u64) -> Option<str> {
+    measures_incl_json_ws(s, mut i)
+    let end = measures_incl_json_string_end(s, i) ?? return .None
+    let piece = s[i..end].clone()
+    i = end
+    let decoded = try { std.json.decode<str>(piece)? } catch { std.json.Bad { .. } => return .None }
+    .Some(decoded)
+}
+
+priv fn measures_incl_json_skip_value(s: str, mut i: u64) -> bool {
+    measures_incl_json_ws(s, mut i)
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    if b == '"' {
+        let end = measures_incl_json_string_end(s, i) ?? return false
+        i = end
+        return true
+    }
+    if b == '{' || b == '[' {
+        let open = b
+        let close: u8 = if open == '{' { '}' } else { ']' }
+        let depth: u64 = 0
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == '"' {
+                let end = measures_incl_json_string_end(s, i) ?? return false
+                i = end
+                continue
+            }
+            if c == open { depth += 1 }
+            if c == close {
+                depth -= 1
+                if depth == 0 { i += 1; return true }
+            }
+            i += 1
+        }
+        return false
+    }
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\n' || c == '\r' || c == 9 { break }
+        i += 1
+    }
+    true
+}
+
+priv fn measures_incl_parse_string_list(s: str, mut i: u64, mut out: Vec<str>) -> bool {
+    measures_incl_json_ws(s, mut i)
+    if i >= s.len() { return false }
+    if s.byte(i) == '"' {
+        let v = measures_incl_json_string(s, mut i) ?? return false
+        out.push(v)
+        return true
+    }
+    if s.byte(i) != '[' { return false }
+    i += 1
+    loop {
+        measures_incl_json_ws(s, mut i)
+        if i < s.len() && s.byte(i) == ']' { i += 1; return true }
+        let v = measures_incl_json_string(s, mut i) ?? return false
+        out.push(v)
+        measures_incl_json_ws(s, mut i)
+        if i < s.len() && s.byte(i) == ',' { i += 1; continue }
+        if i < s.len() && s.byte(i) == ']' { i += 1; return true }
+        return false
+    }
+}
+
+priv fn measures_incl_json_bool(s: str, mut i: u64) -> Option<bool> {
+    measures_incl_json_ws(s, mut i)
+    if i + 4 <= s.len() && rule_starts_at(s, i, "true") { i += 4; return .Some(true) }
+    if i + 5 <= s.len() && rule_starts_at(s, i, "false") { i += 5; return .Some(false) }
+    .None
+}
+
+priv fn measures_incl_parse_def(s: str, mut i: u64) -> MeasuresInclPatch {
+    let empty: Vec<str> = []
+    let patch = MeasuresInclPatch { has_regex: false, regex: "", has_whole: false, whole: false,
+        has_suggestions: false, suggestions: empty.clone(), has_allowed: false, allowed: empty.clone() }
+    measures_incl_json_ws(s, mut i)
+    if i >= s.len() || s.byte(i) != '{' { return patch }
+    i += 1
+    loop {
+        measures_incl_json_ws(s, mut i)
+        if i >= s.len() { return patch }
+        if s.byte(i) == '}' { i += 1; return patch }
+        let key = measures_incl_json_string(s, mut i) ?? return patch
+        measures_incl_json_ws(s, mut i)
+        if i >= s.len() || s.byte(i) != ':' { return patch }
+        i += 1
+        measures_incl_json_ws(s, mut i)
+        if key == "Suggestions" {
+            let list: Vec<str> = []
+            if measures_incl_parse_string_list(s, mut i, mut list) {
+                patch.has_suggestions = true
+                patch.suggestions = list
+            } else {
+                let _ = measures_incl_json_skip_value(s, mut i)
+            }
+        } else if key == "WholeWord" {
+            let parsed = measures_incl_json_bool(s, mut i)
+            if parsed is .Some(v) {
+                patch.has_whole = true
+                patch.whole = v
+            } else {
+                let _ = measures_incl_json_skip_value(s, mut i)
+            }
+        } else if key == "Regex" {
+            let parsed = measures_incl_json_string(s, mut i)
+            if parsed is .Some(v) {
+                patch.has_regex = true
+                patch.regex = v
+            } else {
+                let _ = measures_incl_json_skip_value(s, mut i)
+            }
+        } else if key == "AllowedRegex" {
+            let list: Vec<str> = []
+            if measures_incl_parse_string_list(s, mut i, mut list) {
+                patch.has_allowed = true
+                patch.allowed = list
+            } else {
+                let _ = measures_incl_json_skip_value(s, mut i)
+            }
+        } else {
+            let _ = measures_incl_json_skip_value(s, mut i)
+        }
+        measures_incl_json_ws(s, mut i)
+        if i < s.len() && s.byte(i) == ',' { i += 1; continue }
+        if i < s.len() && s.byte(i) == '}' { i += 1; return patch }
+        return patch
+    }
+}
+
+priv fn measures_incl_merge_patch(terms: Vec<MeasuresInclDef>, name: str, patch: MeasuresInclPatch) -> Vec<MeasuresInclDef> {
+    let out = terms.clone()
+    match measures_incl_term_index(out, name) {
+        .Some(k) => {
+            let cur = out[k]
+            let merged = MeasuresInclDef {
+                term: cur.term.clone(),
+                regex: if patch.has_regex { patch.regex.clone() } else { cur.regex.clone() },
+                has_regex: if patch.has_regex { true } else { cur.has_regex },
+                whole_word: if patch.has_whole { patch.whole } else { cur.whole_word },
+                suggestions: if patch.has_suggestions { patch.suggestions.clone() } else { cur.suggestions.clone() },
+                allowed: if patch.has_allowed { patch.allowed.clone() } else { cur.allowed.clone() },
+            }
+            out[k] = merged
+        },
+        .None => {
+            let empty: Vec<str> = []
+            out.push(MeasuresInclDef {
+                term: name.clone(),
+                regex: patch.regex.clone(), has_regex: patch.has_regex,
+                whole_word: if patch.has_whole { patch.whole } else { false },
+                suggestions: if patch.has_suggestions { patch.suggestions.clone() } else { empty.clone() },
+                allowed: if patch.has_allowed { patch.allowed.clone() } else { empty.clone() },
+            })
+        },
+    }
+    out
+}
+
+priv fn measures_incl_apply_json(terms: Vec<MeasuresInclDef>, raw: str) -> Vec<MeasuresInclDef> {
+    let out = terms.clone()
+    let i: u64 = 0
+    measures_incl_json_ws(raw, mut i)
+    if i >= raw.len() || raw.byte(i) != '{' { return out }
+    i += 1
+    loop {
+        measures_incl_json_ws(raw, mut i)
+        if i >= raw.len() { return out }
+        if raw.byte(i) == '}' { return out }
+        let name = measures_incl_json_string(raw, mut i) ?? return out
+        measures_incl_json_ws(raw, mut i)
+        if i >= raw.len() || raw.byte(i) != ':' { return out }
+        i += 1
+        measures_incl_json_ws(raw, mut i)
+        if i < raw.len() && raw.byte(i) == '{' {
+            let patch = measures_incl_parse_def(raw, mut i)
+            out = measures_incl_merge_patch(out, name, patch)
+        } else {
+            let _ = measures_incl_json_skip_value(raw, mut i)
+        }
+        measures_incl_json_ws(raw, mut i)
+        if i < raw.len() && raw.byte(i) == ',' { i += 1; continue }
+        return out
+    }
+}
+
+priv fn measures_incl_apply_flat(terms: Vec<MeasuresInclDef>, ctx: RuleContext, code: str, names: Vec<str>) -> Vec<MeasuresInclDef> {
+    let out = terms.clone()
+    for name in names {
+        let empty: Vec<str> = []
+        let patch = MeasuresInclPatch { has_regex: false, regex: "", has_whole: false, whole: false,
+            has_suggestions: false, suggestions: empty.clone(), has_allowed: false, allowed: empty.clone() }
+        let base = "$code.FlaggedTerms.$name"
+        if ctx.options.contains("Fuz.Null.$base") {
+            let retained: Vec<MeasuresInclDef> = []
+            for term in move out {
+                if term.term != name { retained.push(term) }
+            }
+            out = retained
+            continue
+        }
+        if ctx.options.contains("$base.Regex") {
+            let v = ctx.option(code, "FlaggedTerms.$name.Regex", "")
+            if !v.is_empty() { patch.has_regex = true; patch.regex = v }
+        }
+        if ctx.options.contains("$base.WholeWord") {
+            let v = ctx.option(code, "FlaggedTerms.$name.WholeWord", "")
+            patch.has_whole = true
+            patch.whole = std.text.eq_ignore_ascii_case(v, "true")
+        }
+        if ctx.options.contains("$base.Suggestions") {
+            patch.has_suggestions = true
+            patch.suggestions = ctx.values(code, "FlaggedTerms.$name.Suggestions")
+        }
+        if ctx.options.contains("$base.AllowedRegex") {
+            patch.has_allowed = true
+            patch.allowed = ctx.values(code, "FlaggedTerms.$name.AllowedRegex")
+        }
+        out = measures_incl_merge_patch(out, name, patch)
+    }
+    out
+}
+
+priv fn measures_incl_terms(ctx: RuleContext, code: str) -> Vec<MeasuresInclDef> {
+    let terms = measures_incl_default_terms()
+    let raw = ctx.values(code, "FlaggedTerms")
+    if raw.is_empty() {
+        if ctx.options.contains("Fuz.Null.$code.FlaggedTerms") { return [] }
+        return terms
+    }
+    if raw.len() == 1 && raw[0].starts_with("{") {
+        return measures_incl_apply_json(terms, raw[0].clone())
+    }
+    measures_incl_apply_flat(terms, ctx, code, raw)
+}
+
+priv fn measures_incl_whole_at(text: str, at: u64, term: str) -> u64 {
+    let tl = term.len()
+    if tl == 0 || at + tl > text.len() || !text.is_char_boundary(at + tl) { return 0 }
+    // The candidate and the configured term need not have the same UTF-8 widths.
+    let i: u64 = 0
+    while i < tl {
+        if measures_ascii_lower(text.byte(at + i)) != measures_ascii_lower(term.byte(i)) { return 0 }
+        i += 1
+    }
+    if at > 0 && measures_is_ascii_alnum_byte(text.byte(at - 1)) { return 0 }
+    if at + tl < text.len() && measures_is_ascii_alnum_byte(text.byte(at + tl)) { return 0 }
+    tl
+}
+
+priv fn measures_incl_matchers(terms: [MeasuresInclDef]) -> Vec<MeasuresInclPattern> {
+    let out: Vec<MeasuresInclPattern> = []
+    let i: u64 = 0
+    while i < terms.len() {
+        let t = terms[i]
+        let whole = !t.has_regex && t.whole_word
+        let pattern = if t.has_regex { t.regex.clone() } else { t.term.clone() }
+        out.push(MeasuresInclPattern { term_index: i, whole_word: whole,
+                                       literal: t.term.clone(), program: measures_regex_program(pattern) })
+        i += 1
+    }
+    out
+}
+
+priv fn measures_incl_allowed(terms: [MeasuresInclDef]) -> Vec<MeasuresRegexProgram> {
+    let out: Vec<MeasuresRegexProgram> = []
+    let i: u64 = 0
+    while i < terms.len() {
+        for pattern in terms[i].allowed.clone() {
+            if !pattern.is_empty() { out.push(measures_regex_program(pattern)) }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn measures_incl_replace_span(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    out.push(s[0..start].clone())
+    let k = start
+    while k < end { measures_push_ascii(mut out, '*'); k += 1 }
+    out.push(s[end..s.len()].clone())
+    out
+}
+
+priv fn measures_incl_mask(text: str, allowed: [MeasuresRegexProgram]) -> str {
+    if allowed.is_empty() { return text.clone() }
+    let masked = text.clone()
+    let pi: u64 = 0
+    while pi < allowed.len() {
+        let prog = allowed[pi]
+        let cursor: u64 = 0
+        loop {
+            let found = measures_regex_program_find(prog, masked, cursor, true)
+            if found is .Some(pair) {
+                let s = pair.0
+                let e = pair.1
+                if e > s {
+                    masked = measures_incl_replace_span(masked, s, e)
+                    cursor = e
+                    continue
+                }
+            }
+            break
+        }
+        pi += 1
+    }
+    masked
+}
+
+priv fn measures_incl_match_at(
+    matchers: [MeasuresInclPattern], text: str, at: u64
+) -> (u64, u64) {
+    let mi: u64 = 0
+    while mi < matchers.len() {
+        let m = matchers[mi]
+        if m.whole_word {
+            let n = measures_incl_whole_at(text, at, m.literal)
+            if n > 0 { return (m.term_index, n) }
+        } else {
+            let found = measures_regex_program_match_at(m.program, text, at, true)
+            if found is .Some(end) { return (m.term_index, end - at) }
+        }
+        mi += 1
+    }
+    (std.u64.MAX, 0)
+}
+
+priv fn measures_incl_suffix(suggestions: Vec<str>) -> str {
+    if suggestions.is_empty() { return " with another term" }
+    let out = " with "
+    if suggestions.len() == 1 {
+        out.push("'${suggestions[0]}'")
+        return out
+    }
+    if suggestions.len() == 2 {
+        out.push("'${suggestions[0]}' or '${suggestions[1]}'")
+        return out
+    }
+    let i: u64 = 0
+    while i + 1 < suggestions.len() {
+        if i > 0 { out.push(", ") }
+        out.push("'${suggestions[i]}'")
+        i += 1
+    }
+    out.push(", or '${suggestions[suggestions.len() - 1]}'")
+    out
+}
+
+priv fn measures_incl_scan_text(
+    code: str, terms: [MeasuresInclDef], matchers: [MeasuresInclPattern],
+    allowed: [MeasuresRegexProgram], text: str, token_start: u64, is_file: bool,
+    mut out: Vec<Diagnostic>, mut seen: Vec<(u64, u64)>
+) {
+    let masked = measures_incl_mask(text, allowed)
+    let pos: u64 = 0
+    let words: Vec<str> = []
+    let word_terms: Vec<u64> = []
+    while pos < masked.len() {
+        if !masked.is_char_boundary(pos) { pos += 1; continue }
+        let found = measures_incl_match_at(matchers, masked, pos)
+        let term_idx = found.0
+        let matched = found.1
+        if matched > 0 && text.is_char_boundary(pos) && text.is_char_boundary(pos + matched) {
+            let word = text[pos..pos + matched].clone()
+            if is_file {
+                words.push(word)
+                word_terms.push(term_idx)
+            } else {
+                let start = token_start + pos
+                let end = start + word.len()
+                let sugg = terms[term_idx].suggestions.clone()
+                let msg = "Consider replacing '${word}'${measures_incl_suffix(sugg)}."
+                if !measures_range_seen(seen, start, end) {
+                    seen.push((start, end))
+                    if sugg.len() == 1 {
+                        out.push(Diagnostic.fix(code, msg, start, end, sugg[0].clone()))
+                    } else {
+                        out.push(Diagnostic.new(code, msg, start, end))
+                    }
+                }
+            }
+            pos += matched
+            continue
+        }
+        pos += 1
+    }
+    if is_file && !words.is_empty() {
+        if words.len() == 1 {
+            let word = words[0].clone()
+            let sugg = terms[word_terms[0]].suggestions.clone()
+            let msg = "Consider replacing '${word}' in file path${measures_incl_suffix(sugg)}."
+            out.push(Diagnostic.new(code, msg, 0, 0))
+        } else {
+            let joined = std.text.join(words, "', '")
+            let msg = "Consider replacing '${joined}' in file path with other terms."
+            out.push(Diagnostic.new(code, msg, 0, 0))
+        }
+    }
+}
+
+priv fn measures_check_inclusive(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/InclusiveLanguage"
+    if !ctx.enabled(code) { return }
+    let check_ids = ctx.flag(code, "CheckIdentifiers", true)
+    let check_consts = ctx.flag(code, "CheckConstants", true)
+    let check_vars = ctx.flag(code, "CheckVariables", true)
+    let check_strings = ctx.flag(code, "CheckStrings", false)
+    let check_symbols = ctx.flag(code, "CheckSymbols", true)
+    let check_comments = ctx.flag(code, "CheckComments", true)
+    let check_paths = ctx.flag(code, "CheckFilepaths", true)
+    let terms = measures_incl_terms(ctx, code)
+    let matchers = measures_incl_matchers(terms)
+    let allowed = measures_incl_allowed(terms)
+    let tokens = ctx.syntax.tokens
+    let seen: Vec<(u64, u64)> = []
+    if check_strings {
+        for doc in measures_heredocs(ctx, scan) {
+            if doc.opener_line >= scan.line_starts.len() { continue }
+            let start = scan.line_starts[doc.opener_line]
+            if start < doc.close_start {
+                measures_incl_scan_text(code, terms, matchers, allowed, ctx.source[start..doc.close_start],
+                    start, false, mut out, mut seen)
+            }
+        }
+    }
+    if check_paths {
+        measures_incl_scan_text(code, terms, matchers, allowed, ctx.file, 0, true, mut out, mut seen)
+    }
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let scan_token = if tok.kind is .Comment { check_comments }
+            else if tok.kind is .String { check_strings }
+            else if tok.kind is .Symbol { check_symbols }
+            else if tok.kind is .Identifier && !tok.text.is_empty() {
+                let first = tok.text.byte(0)
+                if first == '@' || first == '$' { check_vars }
+                else {
+                    let label = i + 1 < tokens.len() && tokens[i + 1].text == ":"
+                        && tokens[i + 1].span.start == tok.span.end
+                    if label { false }
+                    else if first >= 'A' && first <= 'Z' { check_consts }
+                    else { check_ids }
+                }
+            } else { false }
+        if scan_token {
+            measures_incl_scan_text(code, terms, matchers, allowed, tok.text,
+                                    tok.span.start, false, mut out, mut seen)
+        }
+        i += 1
+    }
+}

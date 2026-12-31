@@ -1,0 +1,661 @@
+namespace fuz
+
+// Array and hash analysis
+
+@derive(Copy)
+priv struct LiteralsElem {
+    first: u64
+    last: u64
+    count: u64
+    start: u64
+    end: u64
+}
+
+priv fn literals_tok_is(source: str, tok: LiteralsTok, text: str) -> bool {
+    tok.kind == .Punct && source[tok.start..tok.end] == text
+}
+
+priv fn literals_matching_close(source: str, toks: [LiteralsTok], open_i: u64) -> u64 {
+    let depth: u64 = 1
+    let j = open_i + 1
+    while j < toks.len() {
+        let t = toks[j]
+        if t.kind == .Punct {
+            let t_text = source[t.start..t.end]
+            if t_text == "(" || t_text == "[" || t_text == "{" {
+                depth += 1
+            } else if t_text == ")" || t_text == "]" || t_text == "}" {
+                if depth > 0 { depth -= 1 }
+                if depth == 0 { return j }
+            }
+        }
+        j += 1
+    }
+    toks.len()
+}
+
+// One opening delimiter, in token order.
+@derive(Copy)
+priv struct LiteralsGroup {
+    open: u64
+    // Matching closer, or the token count when there is none.
+    close: u64
+    // Index of the innermost group around this one.
+    parent: u64
+    // Whether WordArray's matrix guard has examined this group, and its answer.
+    checked: bool = false
+    complex: bool = false
+}
+
+// Pair every delimiter in one pass. As in literals_matching_close, any closer
+// ends the innermost group and a closer without one is ignored.
+priv fn literals_groups(source: str, toks: [LiteralsTok]) -> Vec<LiteralsGroup> {
+    let groups: Vec<LiteralsGroup> = []
+    let stack: Vec<u64> = []
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind != .Punct || t.end != t.start + 1 { continue }
+        let b = source.byte(t.start)
+        if b == '(' || b == '[' || b == '{' {
+            let parent = if stack.is_empty() { LITERALS_NONE } else { stack[stack.len() - 1] }
+            stack.push(groups.len())
+            groups.push(LiteralsGroup { open: i, close: toks.len(), parent })
+        } else if b == ')' || b == ']' || b == '}' {
+            if stack.try_pop() is .Some(group) { groups[group].close = i }
+        }
+    }
+    groups
+}
+
+priv fn literals_is_array_open(source: str, toks: [LiteralsTok], i: u64) -> bool {
+    let t = toks[i]
+    if !literals_tok_is(source, t, "[") { return false }
+    let prev = literals_prev_significant(toks, i)
+    if prev is .None { return true }
+    let p = toks[prev ?? 0]
+    if literals_tok_expr_end(source, p) && p.end == t.start { return false }
+    true
+}
+
+priv fn literals_array_elements(source: str, toks: [LiteralsTok], open_i: u64, close_i: u64) -> Vec<LiteralsElem> {
+    let elems: Vec<LiteralsElem> = []
+    let depth: u64 = 0
+    let first: u64 = LITERALS_NONE
+    let last: u64 = LITERALS_NONE
+    let count: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    let j = open_i + 1
+    while j < close_i {
+        let t = toks[j]
+        if t.kind is .Whitespace | .Newline | .Comment {
+            j += 1
+            continue
+        }
+        if t.kind == .Punct {
+            let t_text = source[t.start..t.end]
+            if t_text == "," && depth == 0 {
+                if count > 0 {
+                    elems.push(LiteralsElem { first, last, count, start, end })
+                }
+                first = LITERALS_NONE
+                last = LITERALS_NONE
+                count = 0
+                start = 0
+                end = 0
+                j += 1
+                continue
+            }
+            if t_text == "(" || t_text == "[" || t_text == "{" {
+                depth += 1
+            } else if t_text == ")" || t_text == "]" || t_text == "}" {
+                if depth > 0 { depth -= 1 }
+            }
+        }
+        if first == LITERALS_NONE {
+            first = j
+            start = t.start
+        }
+        last = j
+        count += 1
+        end = t.end
+        j += 1
+    }
+    if count > 0 { elems.push(LiteralsElem { first, last, count, start, end }) }
+    elems
+}
+
+priv fn literals_comments_between(scan: LiteralsScan, start: u64, end: u64) -> bool {
+    // Comments are recorded in source order, including nested ones.
+    let low: u64 = 0
+    let high = scan.comments.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if scan.comments[mid].start < start { low = mid + 1 } else { high = mid }
+    }
+    low < scan.comments.len() && scan.comments[low].start < end
+}
+
+priv fn literals_elem_lit(scan: LiteralsScan, toks: [LiteralsTok], elem: LiteralsElem) -> u64 {
+    if elem.count != 1 { return LITERALS_NONE }
+    let t = toks[elem.first]
+    if t.kind == .String || t.kind == .Symbol || t.kind == .Char || t.kind == .Heredoc
+        || t.kind == .PercentArray || t.kind == .Regexp || t.kind == .Command {
+        t.lit
+    } else { LITERALS_NONE }
+}
+
+priv fn literals_word_char_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128
+}
+
+priv fn literals_word_matches_default(value: str) -> bool {
+    if value.is_empty() { return false }
+    let i: u64 = 0
+    let prev_word = false
+    while i < value.len() {
+        let b = value.byte(i)
+        if b >= 128 {
+            let decoded = std.text.decode_char(value, i)
+            if decoded.len == 0 || !literals_unicode_word(decoded.c.to_u64()) { return false }
+            i += decoded.len
+            prev_word = true
+            continue
+        }
+        if b == '\n' || b == '\t' {
+            prev_word = false
+            i += 1
+            continue
+        }
+        if b == '-' {
+            if !prev_word { return false }
+            let next = i + 1
+            if next >= value.len() { return false }
+            if !literals_word_char_byte(value.byte(next)) { return false }
+            prev_word = false
+            i += 1
+            continue
+        }
+        if literals_word_char_byte(b) {
+            prev_word = true
+            i += 1
+            continue
+        }
+        return false
+    }
+    // A trailing hyphen is impossible here; empty is rejected above.
+    true
+}
+
+priv fn literals_percent_word_complex_space(source: str, lit: LiteralsLit, words: Vec<LiteralsWord>) -> bool {
+    for w in words {
+        if w.interp { continue }
+        if lit.form == 'W' && literals_decode_double_bytes(source, w.start, w.end, true) is .None { return true }
+        let v = literals_word_value(source, lit, w)
+        if v.contains(" ") { return true }
+    }
+    false
+}
+
+// Only unmatched delimiters make a symbol complex. Preserve nested
+// balanced pairs without repeatedly copying the remaining string.
+priv fn literals_unbalanced_delimiters(value: str) -> bool {
+    let closers: Vec<u8> = []
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '[' { closers.push(']') }
+        else if b == '(' { closers.push(')') }
+        else if b == ']' || b == ')' {
+            if closers.is_empty() || closers[closers.len() - 1] != b { return true }
+            let _ = closers.pop() ?? 0
+        } else if !closers.is_empty() && std.text.is_ascii_space(b) { return true }
+    }
+    !closers.is_empty()
+}
+
+priv fn literals_symbol_array_complex(source: str, lit: LiteralsLit, words: Vec<LiteralsWord>) -> bool {
+    for w in words {
+        let raw = source[w.start..w.end]
+        if raw == "[" || raw == "]" || raw == "(" || raw == ")" { return false }
+        let content = if w.interp {
+            raw.clone()
+        } else {
+            literals_word_value(source, lit, w)
+        }
+        if content.contains(" ") { return true }
+        if literals_unbalanced_delimiters(content) { return true }
+    }
+    false
+}
+
+priv fn literals_symbol_complex_value(value: str) -> bool {
+    if value.contains(" ") { return true }
+    literals_unbalanced_delimiters(value)
+}
+
+priv fn literals_build_percent_word_array(source: str, scan: LiteralsScan,
+                                          lit: LiteralsLit, symbol: bool) -> str {
+    let words = literals_percent_words(source, scan, lit)
+    if words.is_empty() { return "[]" }
+    let out = "["
+    out.push(source[lit.body_start..words[0].start].clone())
+    let idx: u64 = 0
+    while idx < words.len() {
+        let w = words[idx]
+        if idx > 0 {
+            out.push(",")
+            // RuboCop repeats the first gap, including its indentation.
+            out.push(source[words[0].end..words[1].start].clone())
+        }
+        if w.interp {
+            let quoted = literals_build_interpolated_word(source, scan, lit, w)
+            if symbol { out.push(":$quoted") } else { out.push(quoted) }
+        } else {
+            let value = literals_word_value(source, lit, w)
+            if !symbol && lit.form == 'W' && literals_decode_double_bytes(source, w.start, w.end, true) is .None {
+                let raw = source[w.start..w.end]
+                let j: u64 = 0
+                out.push("\"")
+                while j < raw.len() {
+                    if raw.byte(j) == '\\' && j + 3 < raw.len() && raw.byte(j + 1) == 'x' &&
+                        literals_hex_val(raw.byte(j + 2)) < 16 && literals_hex_val(raw.byte(j + 3)) < 16 {
+                        out.push("\\x")
+                        out.push(std.text.ascii_upper_str(raw[j + 2..j + 4].clone()))
+                        j += 4
+                    } else {
+                        let stop = j + std.text.decode_char(raw, j).len
+                        if raw.byte(j) == '"' { out.push("\\") }
+                        out.push(raw[j..stop])
+                        j = stop
+                    }
+                }
+                out.push("\"")
+            } else if symbol { out.push(literals_to_symbol_literal(value)) }
+            else { out.push(literals_array_string_literal(value)) }
+        }
+        idx += 1
+    }
+    out.push(source[words[words.len() - 1].end..lit.body_end].clone())
+    out.push("]")
+    out
+}
+
+priv fn literals_check_redundant_capital_w(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .PercentArray || lit.form != 'W' { continue }
+        let words = literals_percent_words(ctx.source, scan, lit)
+        let needs = for w in words {
+            if w.interp { break true }
+            let raw = ctx.source[w.start..w.end]
+            if literals_double_quotes_required(raw) { break true }
+        } else { false }
+        if needs { continue }
+        let delimiter = literals_char_str(lit.open)
+        let begin_end = lit.body_start
+        let new_begin = "%w$delimiter"
+        out.push(Diagnostic.edit(LIT_REDUNDANT_CAPITAL_W,
+            "Do not use `%W` unless interpolation is needed. If not, use `%w`.",
+            lit.start, lit.end, lit.start, begin_end, new_begin))
+    }
+}
+
+// PercentLiteralCorrector helpers
+
+priv fn literals_newlines(source: str, start: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for i in start..end {
+        if source.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn literals_before_first(text: str, needle: str) -> str {
+    if needle.is_empty() { return "" }
+    let pos = text.find(needle) ?? return text.clone()
+    text[0..pos].clone()
+}
+
+priv fn literals_escape_delims(content: str, delims: LiteralsDelims) -> str {
+    let open_s = literals_char_str(delims.open)
+    let close_s = literals_char_str(delims.close)
+    if delims.open != delims.close {
+        let co = std.text.count(content, open_s)
+        let cc = std.text.count(content, close_s)
+        if co == cc { return content.clone() }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < content.len() {
+        let b = content.byte(i)
+        if b == delims.open || b == delims.close {
+            out.push("\\")
+        }
+        if b < 128 { out.push_byte(b) }
+        else {
+            let len = std.text.decode_char(content, i).len
+            out.push(content[i..i + len].clone())
+            i += len
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn literals_fix_percent_content(value: str, escape: bool, delims: LiteralsDelims, symbol: bool) -> str {
+    let content = if escape && symbol {
+        let quoted = literals_inspect_quoted(value, literals_is_ascii(value))
+        quoted[1..quoted.len() - 1].clone().replace("\\\"", "\"")
+    } else if escape { literals_escape_string_interior(value) } else { value.clone() }
+    literals_escape_delims(content, delims)
+}
+
+priv fn literals_end_content(array_source: str) -> str {
+    let lines = array_source.split("\n")
+    if lines.is_empty() { return "" }
+    let last = lines[lines.len() - 1].clone()
+    let i: u64 = 0
+    while i < last.len() && std.text.is_ascii_space(last.byte(i)) { i += 1 }
+    if i < last.len() && last.byte(i) == ']' {
+        return "\n${last[0..i]}"
+    }
+    ""
+}
+
+priv fn literals_build_percent_literal(source: str, array_start: u64, array_end: u64,
+                                       elem_starts: Vec<u64>, elem_ends: Vec<u64>,
+                                       values: Vec<str>, char: u8, escape: bool,
+                                       delims: LiteralsDelims) -> str {
+    if values.is_empty() { return "%${literals_char_str(char)}${literals_char_str(delims.open)}${literals_char_str(delims.close)}" }
+    let fixed: Vec<str> = []
+    for v in values {
+        fixed.push(literals_fix_percent_content(v, escape, delims, char == 'I'))
+    }
+    let multiline = source[array_start..array_end].contains("\n")
+    let contents = ""
+    if !multiline {
+        let idx: u64 = 0
+        while idx < fixed.len() {
+            if idx > 0 { contents.push(" ") }
+            contents.push(fixed[idx].clone())
+            idx += 1
+        }
+    } else {
+        let array_source = source[array_start..array_end].clone()
+        let lines = array_source.split("\n")
+        // Lines are numbered from the array's first line.
+        let at = array_start
+        let line: u64 = 1
+        let prev_line_num: u64 = 1
+        let idx: u64 = 0
+        while idx < fixed.len() {
+            line += literals_newlines(source, at, elem_starts[idx])
+            let word_line = line
+            let breaks = if word_line == prev_line_num {
+                if idx == 0 && word_line == 1 { "" } else { " " }
+            } else {
+                let begin_line = prev_line_num
+                let end_line = word_line
+                let segment = ""
+                let li = begin_line
+                while li < end_line && li < lines.len() {
+                    if li > begin_line { segment.push("\n") }
+                    segment.push(lines[li].clone())
+                    li += 1
+                }
+                let elem_src = source[elem_starts[idx]..elem_ends[idx]]
+                let prefix = literals_before_first(segment, elem_src)
+                "\n$prefix"
+            }
+            contents.push(breaks)
+            contents.push(fixed[idx].clone())
+            at = elem_ends[idx] - 1
+            line += literals_newlines(source, elem_starts[idx], at)
+            prev_line_num = line
+            idx += 1
+        }
+        contents.push(literals_end_content(array_source))
+    }
+    let open_s = literals_char_str(delims.open)
+    let close_s = literals_char_str(delims.close)
+    "%${literals_char_str(char)}$open_s$contents$close_s"
+}
+
+priv fn literals_array_value(source: str, lit: LiteralsLit) -> Option<str> {
+    if lit.kind == .Char || lit.form == '"' || lit.form == '%' || lit.form == 'Q' {
+        return literals_decode_double_bytes(source, lit.body_start, lit.body_end, true)
+    }
+    .Some(literals_decode_literal(source, lit))
+}
+
+priv fn literals_bracket_word_values(source: str, scan: LiteralsScan, toks: [LiteralsTok],
+                                     elems: Vec<LiteralsElem>) -> Option<Vec<str>> {
+    let values: Vec<str> = []
+    for e in elems {
+        if e.count != 1 { return .None }
+        let t = toks[e.first]
+        if !(t.kind is .String | .Char) || t.lit == LITERALS_NONE { return .None }
+        let lit = scan.literals[t.lit]
+        if !(lit.kind is .String | .Char) || lit.flags & LITERALS_F_INTERP != 0 { return .None }
+        values.push(literals_array_value(source, lit) ?? return .None)
+    }
+    .Some(values)
+}
+
+priv fn literals_bracket_symbol_values(source: str, scan: LiteralsScan, toks: [LiteralsTok],
+                                       elems: Vec<LiteralsElem>) -> Option<Vec<str>> {
+    let values: Vec<str> = []
+    for e in elems {
+        if e.count != 1 { return .None }
+        let t = toks[e.first]
+        if t.kind != .Symbol || t.lit == LITERALS_NONE { return .None }
+        let lit = scan.literals[t.lit]
+        if lit.kind != .Symbol || lit.flags & LITERALS_F_INTERP != 0 { return .None }
+        values.push(literals_array_value(source, lit) ?? return .None)
+    }
+    .Some(values)
+}
+
+priv fn literals_elem_starts(elems: Vec<LiteralsElem>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in elems { out.push(e.start) }
+    out
+}
+
+priv fn literals_elem_ends(elems: Vec<LiteralsElem>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in elems { out.push(e.end) }
+    out
+}
+
+// WordArray's matrix guard: arrays whose parent is a 2D matrix whose rows are
+// all bracket arrays and at least one row contains complex content (spaces or
+// non-word characters) are not converted.
+priv fn literals_word_matrix_complex_parent(source: str, scan: LiteralsScan,
+                                            toks: [LiteralsTok], mut groups: Vec<LiteralsGroup>,
+                                            group: u64) -> bool {
+    let parent = groups[group].parent
+    if parent == LITERALS_NONE { return false }
+    if !groups[parent].checked {
+        // Every row asks about the same parent, so examine it once.
+        groups[parent].checked = true
+        groups[parent].complex = literals_word_matrix_complex(source, scan, toks,
+            groups[parent].open, groups[parent].close)
+    }
+    groups[parent].complex
+}
+
+priv fn literals_word_matrix_complex(source: str, scan: LiteralsScan, toks: [LiteralsTok],
+                                     parent: u64, parent_close: u64) -> bool {
+    if !literals_is_array_open(source, toks, parent) { return false }
+    if parent_close >= toks.len() { return false }
+    let rows = literals_array_elements(source, toks, parent, parent_close)
+    if rows.is_empty() { return false }
+    let any_complex = false
+    for row in rows {
+        if row.first >= toks.len() || row.last >= toks.len() { return false }
+        let first_t = toks[row.first]
+        let last_t = toks[row.last]
+        if !literals_tok_is(source, first_t, "[") || !literals_tok_is(source, last_t, "]") {
+            return false
+        }
+        if literals_matching_close(source, toks, row.first) != row.last { return false }
+        let cells = literals_array_elements(source, toks, row.first, row.last)
+        for cell in cells {
+            let li = literals_elem_lit(scan, toks, cell)
+            if li == LITERALS_NONE { continue }
+            let lit = scan.literals[li]
+            if lit.kind != .String || lit.parent_lit != LITERALS_NONE { continue }
+            if literals_lit_has_interp(lit) { continue }
+            let value = literals_array_value(source, lit) ?? return true
+            if value.contains(" ") || !literals_word_matches_default(value) {
+                any_complex = true
+                break
+            }
+        }
+        if any_complex { break }
+    }
+    any_complex
+}
+
+priv fn literals_check_word_array(ctx: RuleContext, scan: LiteralsScan, mut groups: Vec<LiteralsGroup>,
+                                  mut out: Vec<Diagnostic>) {
+    let style = ctx.option(LIT_WORD_ARRAY, "EnforcedStyle", "percent")
+    let percent_style = style == "percent"
+    let min_size = ctx.number(LIT_WORD_ARRAY, "MinSize", 2)
+    let toks = scan.tokens
+
+    // Bracketed arrays.
+    for g in 0..groups.len() {
+        // Bracketed arrays are never reported under the brackets style.
+        if !percent_style { break }
+        let i = groups[g].open
+        if !literals_is_array_open(ctx.source, toks, i) { continue }
+        let close_i = groups[g].close
+        if close_i >= toks.len() { continue }
+        let elems = literals_array_elements(ctx.source, toks, i, close_i)
+        if !elems.is_empty() {
+            if literals_bracket_word_values(ctx.source, scan, toks, elems) is .Some(values) {
+                let skip = false
+                if elems.len() < min_size { skip = true }
+                if literals_comments_between(scan, toks[i].start, toks[close_i].end) { skip = true }
+                let complex = for v in values {
+                    if v.contains(" ") || !literals_word_matches_default(v) { break true }
+                } else { false }
+                if complex { skip = true }
+                if !skip && !literals_word_matrix_complex_parent(ctx.source, scan, toks, mut groups, g) {
+                    let escape = false
+                    for v in values {
+                        if literals_needs_escaping(v) { escape = true }
+                    }
+                    let char: u8 = if escape { 'W' } else { 'w' }
+                    let type_str = if escape { "%W" } else { "%w" }
+                    let delims = literals_preferred_delims(ctx, type_str)
+                    let built = literals_build_percent_literal(ctx.source, toks[i].start, toks[close_i].end,
+                        literals_elem_starts(elems), literals_elem_ends(elems), values, char, escape, delims)
+                    out.push(Diagnostic.fix(LIT_WORD_ARRAY, "Use `%w` or `%W` for an array of words.",
+                        toks[i].start, toks[close_i].end, built))
+                }
+            }
+        }
+    }
+
+    // Percent arrays.
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .PercentArray { continue }
+        if lit.form != 'w' && lit.form != 'W' { continue }
+        let words = literals_percent_words(ctx.source, scan, lit)
+        // Preserve invalid bytes only for simple hex escapes. Requoting more
+        // complex sequences could change escapes or activate interpolation.
+        let unsafe_bytes = false
+        if lit.form == 'W' {
+            for word in words {
+                if word.interp || literals_decode_double_bytes(ctx.source, word.start, word.end, true) is .Some { continue }
+                let j = word.start
+                while j < word.end {
+                    let b = ctx.source.byte(j)
+                    if b == '\\' && j + 3 < word.end && ctx.source.byte(j + 1) == 'x' &&
+                            literals_hex_val(ctx.source.byte(j + 2)) < 16 && literals_hex_val(ctx.source.byte(j + 3)) < 16 {
+                        j += 4
+                    } else if std.text.is_ascii_alnum(b) || b == '_' { j += 1 }
+                    else { unsafe_bytes = true; break }
+                }
+            }
+        }
+        if unsafe_bytes { continue }
+        let complex = literals_percent_word_complex_space(ctx.source, lit, words)
+        if percent_style && !complex { continue }
+        let built = literals_build_percent_word_array(ctx.source, scan, lit, false)
+        let prefer = if built.contains("\n") { "an array literal `[...]`" } else { "`$built`" }
+        let message = "Use $prefer for an array of words."
+        out.push(Diagnostic.fix(LIT_WORD_ARRAY, message, lit.start, lit.end, built))
+    }
+}
+
+priv fn literals_check_symbol_array(ctx: RuleContext, scan: LiteralsScan, groups: [LiteralsGroup],
+                                    mut out: Vec<Diagnostic>) {
+    let style = ctx.option(LIT_SYMBOL_ARRAY, "EnforcedStyle", "percent")
+    let percent_style = style == "percent"
+    let min_size = ctx.number(LIT_SYMBOL_ARRAY, "MinSize", 2)
+    let toks = scan.tokens
+
+    for g in 0..groups.len() {
+        // Bracketed arrays are never reported under the brackets style.
+        if !percent_style { break }
+        let i = groups[g].open
+        if !literals_is_array_open(ctx.source, toks, i) { continue }
+        let close_i = groups[g].close
+        if close_i >= toks.len() { continue }
+        let elems = literals_array_elements(ctx.source, toks, i, close_i)
+        if !elems.is_empty() {
+            if literals_bracket_symbol_values(ctx.source, scan, toks, elems) is .Some(values) {
+                let skip = false
+                if elems.len() < min_size { skip = true }
+                if literals_comments_between(scan, toks[i].start, toks[close_i].end) { skip = true }
+                let complex = for v in values {
+                    if literals_symbol_complex_value(v) { break true }
+                } else { false }
+                if complex { skip = true }
+                if !skip {
+                    let escape = false
+                    for v in values {
+                        if literals_needs_escaping(v) { escape = true }
+                    }
+                    let char: u8 = if escape { 'I' } else { 'i' }
+                    let type_str = if escape { "%I" } else { "%i" }
+                    let delims = literals_preferred_delims(ctx, type_str)
+                    let built = literals_build_percent_literal(ctx.source, toks[i].start, toks[close_i].end,
+                        literals_elem_starts(elems), literals_elem_ends(elems), values, char, escape, delims)
+                    out.push(Diagnostic.fix(LIT_SYMBOL_ARRAY, "Use `%i` or `%I` for an array of symbols.",
+                        toks[i].start, toks[close_i].end, built))
+                }
+            }
+        }
+    }
+
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .PercentArray { continue }
+        if lit.form != 'i' && lit.form != 'I' { continue }
+        let words = literals_percent_words(ctx.source, scan, lit)
+        if lit.form == 'I' {
+            let invalid = for word in words {
+                if !word.interp && literals_decode_double_bytes(ctx.source, word.start, word.end, true) is .None {
+                    break true
+                }
+            } else { false }
+            if invalid { continue }
+        }
+        let complex = literals_symbol_array_complex(ctx.source, lit, words)
+        if percent_style && !complex { continue }
+        let built = literals_build_percent_word_array(ctx.source, scan, lit, true)
+        let prefer = if built.contains("\n") { "an array literal `[...]`" } else { "`$built`" }
+        let message = "Use $prefer for an array of symbols."
+        out.push(Diagnostic.fix(LIT_SYMBOL_ARRAY, message, lit.start, lit.end, built))
+    }
+}

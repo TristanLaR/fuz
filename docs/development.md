@@ -1,5 +1,8 @@
 # Developing Fuz
 
+Start with the [architecture](architecture.md) and [rule walkthrough](first-rule.md)
+for an overview of parsing, rule registration and regression tests.
+
 ## Build from source
 
 The [package manifest](../package.blood) pins the Blood compiler for local builds and CI.
@@ -48,7 +51,7 @@ if [ "$(uname -sm)" = "Darwin arm64" ]; then
 else
   blood test
 fi
-blood lint
+blood lint --dead
 ```
 
 The black-box test driver uses Ruby with Minitest. It copies the executable
@@ -88,11 +91,23 @@ including the release notes, still trigger Linux tests.
   It builds Fuz once, tests the executable, verifies its signature and checks
   offline installation. A Blood toolchain change runs the full Mac suite too.
 
+Linux CI fails on lint findings and dead definitions. Check the group
+dispatcher locally with `ruby benchmarks/compatibility/register.rb --check`.
+With the [reference bundle](../benchmarks/README.md) active, run
+`bundle exec ruby benchmarks/compatibility/catalog.rb --check` for the
+core catalog and defaults. Neither command writes files. To regenerate
+stale tables, omit `--check` and review the diff. Compatibility reports
+are available as workflow artifacts for seven days.
+
 For a release, reuse passing checks on the exact commit you plan to ship.
 If it still needs Mac testing, select **Actions → CI → Run workflow**.
 Choose **targeted** for a routine release or **full** for a compiler upgrade
-or major release. This runs only the Mac checks. CI discards the packages
-and never publishes them.
+or major release. By default this runs only the Mac checks. To prepare
+packages, select **Run both full suites and save packages and checksums
+for review**. This overrides the Mac selection, runs both full suites
+and saves each platform’s gem, archive and checksums for seven days.
+Verify both jobs passed for the same commit before using either artifact.
+CI does not publish releases.
 
 ## Source layout
 
@@ -117,12 +132,40 @@ and its [tests](../src/rules/lint/duplicate_hash_key_tests.blood).
 | [exe](../exe/) and [lib](../lib/) | RubyGems launcher and optional install hook |
 | [script](../script/) | Local release packaging |
 
+For larger groups, start at the dispatcher and follow the check for the
+rule you want to change. For example, [the literal rules](../src/rules/style/literals/literals.blood)
+share [a syntax scan](../src/rules/style/literals/literals_syntax.blood).
+[Numeric literals](../src/rules/style/literals/literals_numbers.blood) and
+[string quoting](../src/rules/style/literals/literals_strings.blood) each
+have their own checks. Keep syntax shared across rule groups in Mainspring.
+
+The [Ruby statement parser](../src/mainspring/grammar.blood) delegates
+[definitions](../src/mainspring/grammar_definitions.blood),
+[parameters](../src/mainspring/grammar_parameters.blood) and
+[control flow](../src/mainspring/grammar_control.blood) to sibling files.
+For configuration issues, start with [the YAML parser](../src/config/yaml.blood)
+and [the configuration loader](../src/config/loader.blood).
+
 Blood tests live next to the code they exercise in files ending in
 `_tests.blood`. Run a focused test from the repository root.
 
 ```sh
 blood test src/rules/lint/duplicate_hash_key_tests.blood
 ```
+
+For rule examples, use the [shared fixture helpers](../src/rules/fixture_tests.blood).
+Build a context with `rule_test_context`, set any rule options, then run the
+rule group. Check the number of findings before indexing them.
+`assert_finding` checks the rule name, byte range and message.
+`assert_edit_safety` also checks that an edit exists.
+
+`apply_fixture_edits` previews one pass of proposed edits, including unsafe
+ones. To test which edits Fuz accepts or how several passes interact, use
+the [correction tests](../src/corrections/) or the
+[CLI tests](../tests/cli.rb).
+
+Run `blood lint --dead` to find unused definitions. It lists helpers used
+only by tests separately.
 
 When adding, removing or renaming a rule group, regenerate
 [the dispatcher](../src/rules/groups.blood) with

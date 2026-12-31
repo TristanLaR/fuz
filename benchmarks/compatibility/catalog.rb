@@ -5,13 +5,14 @@
 require "rubocop"
 require "yaml"
 require "tmpdir"
+require_relative "generated_rules"
 
 abort "Expected RuboCop 1.93.0" unless RuboCop::Version::STRING == "1.93.0"
 
 # Keep presentation data separate from the registry. A normal check never
 # loads or parses this YAML, and --show-cops can retain upstream scalar types,
 # literal blocks, empty lists and the original ordering of each cop's settings.
-def write_defaults(names, config, plugin: false)
+def write_defaults(names, config, plugin: false, check: false)
   kind = plugin ? "plugin" : "core"
   file = plugin ? "plugin_defaults" : "defaults"
   rows = names.map do |name|
@@ -28,7 +29,7 @@ def write_defaults(names, config, plugin: false)
     priv const #{kind.upcase}_DEFAULTS: str = r####"#{rows.join("\t")}"####
   BLOOD
   abort "Absolute path left in settings" if out.include?(Dir.pwd) || out.include?(Dir.tmpdir)
-  File.write(File.expand_path("../../src/rules/#{file}.blood", __dir__), out)
+  GeneratedRules.emit(file, out, check: check)
 end
 
 def catalog_rows(names, config, registry)
@@ -81,13 +82,14 @@ def catalog_rows(names, config, registry)
 end
 
 if $PROGRAM_NAME == __FILE__
+  check = GeneratedRules.check_mode(ARGV)
   config = RuboCop::ConfigLoader.default_configuration
   registry = RuboCop::Cop::Registry.global
   names = registry.names.sort.uniq
   abort "Expected 613 cops" unless names.size == 613
 
   rows = catalog_rows(names, config, registry)
-  write_defaults(names, config)
+  write_defaults(names, config, check: check)
   out = <<~BLOOD
     namespace fuz
 
@@ -96,5 +98,5 @@ if $PROGRAM_NAME == __FILE__
     priv const RUBOCOP_VERSION: str = "1.93.0"
     priv const CORE_CATALOG: str = r###"#{rows.join("\n")}"###
   BLOOD
-  File.write(File.expand_path("../../src/rules/catalog.blood", __dir__), out)
+  GeneratedRules.emit("catalog", out, check: check)
 end

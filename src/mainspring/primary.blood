@@ -1,0 +1,329 @@
+namespace fuz.mainspring
+
+priv fn name_kind(token: Token) -> Expr {
+    if token.text.ends_with("?") || token.text.ends_with("!") { .Method } else { .Name }
+}
+
+priv fn parse_yield_super(
+    tokens: [Token], mut st: ParseState, is_yield: bool, command: bool
+) fails { ParseIssue } {
+    let bare = st.bare_defined && st.defined_operand == .Some(st.pos)
+    let selector = tokens[st.pos].span
+    let index = record_call(mut st, selector.start, .Send, selector, .None, .None)
+    advance(tokens, mut st)
+    if tokens[st.pos].text == "(" && tokens[st.pos].span.start == st.last_end {
+        capture_arguments(tokens, mut st, ")", index)?
+    } else if command && !bare && command_arg_start(tokens, st, selector.start) {
+        capture_arguments(tokens, mut st, "", index)?
+        st.command_end = st.last_end
+    }
+    if is_yield && call_passes_block(tokens, st.calls[index]) {
+        fail malformed(selector, "Block argument should not be given to yield.")
+    }
+}
+
+priv fn primary(tokens: [Token], mut st: ParseState) -> Expr fails { ParseIssue } {
+    let current = tokens[st.pos]
+    if current.kind is .String {
+        advance(tokens, mut st)
+        // Ruby concatenates adjacent string literals, including across a
+        // backslash line continuation.
+        while tokens[st.pos].kind is .String {
+            advance(tokens, mut st)
+        }
+        return .Value
+    }
+    if current.kind is .Symbol | .Number {
+        advance(tokens, mut st)
+        return .Value
+    }
+    if current.kind is .Identifier {
+        advance(tokens, mut st)
+        if !bare_name(current) { return .Variable }
+        if constant_name(current) { return .Constant }
+        if numbered(current.text) && assignment_op(tokens[st.pos].text) {
+            fail malformed(current.span, "Cannot assign to a numbered parameter.")
+        }
+        // An argument list or attached block forces a send. In particular,
+        // RSpec's it { ... } inside a parameterized block does not read the
+        // implicit parameter named it.
+        let next = tokens[st.pos].text
+        let invocation = next == "{" || next == "do" || next == "(" || command_arg_start(tokens, st, current.span.start)
+        if !invocation && !assignment_op(next) { variable_read(current, mut st)? }
+        return name_kind(current)
+    }
+    match current.text {
+        "true" | "false" | "nil" | "self" | "__FILE__" | "__LINE__" | "__ENCODING__" => {
+            advance(tokens, mut st)
+            return .Value
+        },
+        "yield" => {
+            parse_yield_super(tokens, mut st, true, false)?
+            return .Call
+        },
+        "super" => {
+            parse_yield_super(tokens, mut st, false, false)?
+            return .Call
+        },
+        "defined?" => {
+            parse_defined(tokens, mut st)?
+            return .Value
+        },
+        "if" | "unless" => {
+            parse_conditional(tokens, mut st)?
+            return .Value
+        },
+        "case" => {
+            parse_case(tokens, mut st)?
+            return .Value
+        },
+        "begin" => {
+            parse_begin_block(tokens, mut st)?
+            return .Value
+        },
+        "while" | "until" => {
+            parse_while(tokens, mut st)?
+            return .Value
+        },
+        "for" => {
+            parse_for(tokens, mut st)?
+            return .Value
+        },
+        "def" => {
+            parse_method_definition(tokens, mut st)?
+            return .Value
+        },
+        "class" | "module" => {
+            parse_class_definition(tokens, mut st)?
+            return .Value
+        },
+        "return" | "break" | "next" | "redo" | "retry" => {
+            // A jump may be an operand of a short-circuit operator. In
+            // other value positions consume it as one expression, keeping
+            // the enclosing list and any subsequent statements in sync.
+            let top = st.defined_operand == .Some(st.pos)
+            if top && st.bare_defined && !no_args_follows(tokens[next_significant(tokens, st.pos + 1)]) {
+                let next = tokens[next_significant(tokens, st.pos + 1)]
+                fail malformed(next.span, "${unexpected_token(next)}, expecting end-of-input")
+            }
+            // An operand of && or a ternary is an argument, where a jump
+            // takes no values. After 'and' or 'or' it is an expression.
+            let jump = st.jump_at == .Some(st.pos)
+            if jump && !top && st.operand_at != .Some(st.pos) {
+                let arg = next_significant(tokens, st.pos + 1)
+                let next = tokens[arg]
+                if can_start_expression(next) && !no_args_follows(next) {
+                    // A splat cannot stand alone as an assignment expression.
+                    if next.text != "*" && (st.enclosure is .Arguments | .Array) {
+                        // Consume just the forbidden operand. parse_operand
+                        // reports its first token and the list still sees
+                        // its own separator, closing token or modifier.
+                        advance(tokens, mut st)
+                        let _ = parse_assignment(tokens, mut st, false)?
+                        return .Void
+                    }
+                    let (span, unexpected) = argument_lookahead(tokens, arg)
+                    fail malformed(span, "$unexpected, expecting end-of-input")
+                }
+            }
+            let before = st.related_issues.len()
+            parse_jump(tokens, mut st)?
+            if jump { return .Void }
+            // The legacy parser exempts nested jumps throughout the defined? operand.
+            if st.defined_operand.is_some() && !st.version.at_least(3, 3) { return .Value }
+            let tail = tokens[st.pos].text
+            if (!top || binary_op(tail) || tail is "." | "&.") && st.related_issues.len() == before {
+                let span = Span { start: current.span.start, end: st.last_end }
+                st.related_issues.push(malformed(span, "unexpected void value expression"))
+            }
+            return .Value
+        },
+        "::" => {
+            advance(tokens, mut st)
+            if !constant_name(tokens[st.pos]) {
+                let member = tokens[st.pos]
+                if member.kind is .Identifier || (member.text == "(" && member.span.start > current.span.end) {
+                    let root = token_lower_bound(tokens, current.span.start)
+                    let name = if previous_code(tokens, root) is .Some(prior) {
+                        tokens[prior].text == "class" || tokens[prior].text == "module"
+                    } else { false }
+                    if !name {
+                        st.related_issues.push(malformed(member.span, "${unexpected_token(member)}, expecting end-of-input"))
+                    }
+                }
+                fail malformed(point_at(current.span.end), "expected a constant after the `::` operator")
+            }
+            advance(tokens, mut st)
+            // In `describe ::Feature do`, the outer command owns the block.
+            if tokens[st.pos].text == "(" || tokens[st.pos].text == "{" ||
+                    (tokens[st.pos].text == "do" && !st.suppress_do) {
+                fail unsupported(current.span, "Unsupported call on a rooted constant.")
+            }
+            return .Constant
+        },
+        "{" | "[" => {
+            let hash = current.text == "{"
+            let closer = if hash { "}" } else { "]" }
+            let (elements, implicit_hash) = parse_arguments(tokens, mut st, closer, false)?
+            st.collections.push(CollectionSite {
+                span: Span { start: current.span.start, end: st.last_end }, hash, elements, implicit_hash,
+            })
+            return .Value
+        },
+        "not" => {
+            parse_not_operand(tokens, mut st)?
+            return .Value
+        },
+        "(" => {
+            let saved_do = st.suppress_do
+            let enclosing = st.enclosure
+            st.enclosure = .Group
+            st.suppress_do = false
+            defer {
+                st.suppress_do = saved_do
+                st.enclosure = enclosing
+            }
+            advance(tokens, mut st)
+            while separator(tokens[st.pos]) { advance(tokens, mut st) }
+            if consume(tokens, mut st, ")") {
+                st.groupings.push(GroupSite { span: Span { start: current.span.start, end: st.last_end }, statements: [] })
+                return .Value
+            }
+            if tokens[st.pos].kind is .Eof {
+                fail malformed(tokens[st.pos].span, "expected a matching `)`")
+            }
+            if tokens[st.pos].text == "=" || tokens[st.pos].text == "**" ||
+               tokens[st.pos].text == "&&" || tokens[st.pos].text == "||" {
+                fail malformed_group_start(tokens, mut st, current.span)
+            }
+            let saved_predicate = st.allow_predicate
+            let saved_rightward = st.allow_rightward
+            st.allow_predicate = true
+            st.allow_rightward = true
+            let first = tokens[st.pos].span.start
+            let inner: Expr = .Value
+            let multiple_assignment = detect_multiple_assignment(tokens, st)
+            if !multiple_assignment && tokens[st.pos].text == "*" {
+                if stray_list_closer(tokens, st.pos, ")") is .Some(close) {
+                    fail malformed(Span { start: current.span.start, end: close.end }, "unexpected write target")
+                }
+            }
+            // A group is a sequence of Ruby statements. A jump can start
+            // the first statement without becoming a valid assignment RHS.
+            if jump_expression(tokens[st.pos].text) {
+                parse_jump_statement(tokens, mut st, false)?
+                if !modifier_keyword(tokens[st.pos].text) { inner = .Void }
+            } else if multiple_assignment {
+                parse_multiple_assignment(tokens, mut st)?
+            } else if parse_declaration(tokens, mut st)? {
+                // An alias, undef or END has no value of its own.
+            } else {
+                let start = st.pos
+                let before = st.calls.len()
+                st.statement_at = .Some(start)
+                inner = parse_expression_value(tokens, mut st, true)?
+                multiple_assignment = tokens[st.pos].text == ","
+                if !finish_target_list(tokens, mut st, start, before, inner)? {
+                    finish_assignment_list(tokens, mut st, tokens[start].span.start)?
+                }
+            }
+            let modifier = modifier_keyword(tokens[st.pos].text)
+            let _ = parse_modifiers(tokens, mut st, first)?
+            let statements: Vec<Span> = [Span { start: first, end: st.last_end }]
+            if separator(tokens[st.pos]) {
+                // Before the 3.3 parser a spaced defined? argument still
+                // permits modifiers, but not a list of statements.
+                if !st.version.at_least(3, 3) && st.bare_defined &&
+                    st.defined_operand == .Some(token_lower_bound(tokens, current.span.start)) {
+                    let unexpected = if tokens[st.pos].text == ";" { st.pos } else { next_line_token(tokens, st.pos) }
+                    if tokens[unexpected].text != ")" {
+                        st.pos = unexpected
+                        fail malformed(tokens[st.pos].span, "unexpected token ${tokens[st.pos].text}")
+                    }
+                }
+                while separator(tokens[st.pos]) { advance(tokens, mut st) }
+                if tokens[st.pos].text != ")" {
+                    parse_body(tokens, mut st, ")", current.span, .EndOnly)?
+                    for item in st.bodies[st.last_body].statements { statements.push(item.span) }
+                    inner = .Value
+                }
+            }
+            st.allow_predicate = saved_predicate
+            st.allow_rightward = saved_rightward
+            skip_lines(tokens, mut st)
+            if !consume(tokens, mut st, ")") {
+                if tokens[st.pos].kind is .Eof { fail unexpected_eof(tokens[st.pos].span) }
+                fail broken_group(tokens, mut st, current.span, first)
+            }
+            st.groupings.push(GroupSite { span: Span { start: current.span.start, end: st.last_end },
+                                          statements, multiple_assignment, modifier })
+            if inner is .Void { return .Void }
+            return .Value
+        },
+        "->" => {
+            open_scope(mut st, .Lambda, current.span)
+            defer { close_scope(mut st) }
+            advance(tokens, mut st)
+            let parameters = ParameterList {}
+            let has_params = consume(tokens, mut st, "(")
+            if has_params {
+                parameters = parameter_list(tokens, mut st, ")", false)?
+            } else if param_start(tokens[st.pos]) {
+                has_params = true
+                let prior = st.lambda_default_depth
+                st.lambda_default_depth = st.depth + 1
+                let seen: Set<str> = Set.new()
+                let order = ParameterOrder {}
+                loop {
+                    let closer = if tokens[st.pos].text == "do" { "do" } else { "{" }
+                    parameters.parts.push(parse_parameter(tokens, mut st, mut seen, mut order, closer, false)?)
+                    if !consume(tokens, mut st, ",") { break }
+                    skip_lines(tokens, mut st)
+                }
+                st.lambda_default_depth = prior
+            }
+            if tokens[st.pos].text != "{" && tokens[st.pos].text != "do" {
+                st.related_issues.push(malformed(point_at(st.last_end),
+                    "expected a `do` keyword or a `{` to open the lambda block"))
+                if tokens[st.pos].text == ")" {
+                    recover_after_closer(tokens, mut st, st.pos, "")
+                } else if stray_list_closer(tokens, st.pos, "}") is .Some(stop) {
+                    st.related_issues.push(malformed(stop, "unexpected '}', expecting end-of-input"))
+                }
+                if tokens[st.pos].kind is .Identifier || tokens[st.pos].text == ")" {
+                    st.related_issues.push(unexpected_eof(tokens[tokens.len() - 1].span))
+                }
+                fail malformed(current.span, "expected a lambda block beginning with `do` to end with `end`")
+            }
+            parse_block(tokens, mut st, true, has_params, .None)?
+            let primary = st.bodies[st.last_body].primary
+            st.bodies[primary].parameters = parameters
+            return .Value
+        },
+        _ => (),
+    }
+    if current.kind is .Keyword {
+        if current.text == "then" || current.text == "do" {
+            fail malformed(current.span, "unexpected token ${current.text}")
+        }
+        fail unsupported(current.span, "Unsupported Ruby keyword '${current.text}'.")
+    }
+    fail malformed(current.span, "Expected an expression.")
+    .Value
+}
+
+// After an unbound bare name a tight colon starts a symbol argument.
+// A known local or a completed literal cannot take arguments, so the
+// same punctuation separates the two branches of a conditional instead.
+priv fn ternary_symbol_argument(tokens: [Token], st: ParseState) -> bool {
+    let colon = st.pos
+    let next = tokens[colon + 1]
+    if next.kind is .Eof | .Whitespace | .Newline | .Comment { return false }
+    let last = previous_code(tokens, colon) ?? return false
+    let word = tokens[last]
+    if !bare_name(word) { return false }
+    if previous_code(tokens, last) is .Some(op) {
+        if tokens[op].text == "." || tokens[op].text == "&." || tokens[op].text == "::" { return true }
+    }
+    !known_local(st, word.text)
+}

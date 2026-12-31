@@ -1,0 +1,286 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/SlicingWithRange
+// ---------------------------------------------------------------------------
+
+priv fn sc_check_slicing_with_range(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/SlicingWithRange"
+    if !ctx.enabled(code) { return }
+    if !sc_target_at_least(ctx, 2, 6) { return }
+    for call in ctx.syntax.calls {
+        let explicit = sc_call_is(ctx, call, "[]")
+        if (!sc_call_is_index(ctx, call) && !explicit) || call.receiver is .None || call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let (from, to) = ctx.syntax.significant_range(arg.start, arg.end)
+        if from >= to { continue }
+        // Find top-level range operator.
+        let op = SC_NONE
+        let depth: u64 = 0
+        let i = from
+        while i < to {
+            let t = sc_tok_text(ctx, m, i)
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+            else if depth == 0 && (t == ".." || t == "...") { op = i; break }
+            i += 1
+        }
+        if op == SC_NONE { continue }
+        let op_text = sc_tok_text(ctx, m, op).to_owned()
+        let begin_text = if op > from {
+            ctx.source[sc_tok_start(ctx, m, from)..sc_tok_end(ctx, m, op - 1)].trim().clone()
+        } else { "" }
+        let end_text = if op + 1 < to {
+            ctx.source[sc_tok_start(ctx, m, op + 1)..sc_tok_end(ctx, m, to - 1)].trim().clone()
+        } else { "" }
+        let range_start_byte = sc_tok_start(ctx, m, from)
+        let range_end_byte = sc_tok_end(ctx, m, to - 1)
+        let sel_start = if explicit && call.operator is .Some(dot) { dot.start } else { call.selector.start }
+        let sel_end = if explicit { call.span.end } else { call.selector.end }
+        // An indexed write calls []=, not [].
+        if !explicit && sc_tok_text(ctx, m, ctx.syntax.significant_at_or_after(sel_end)) == "=" { continue }
+        let sel_text = ctx.source[sel_start..sel_end].clone()
+        // Case 1: useless [0..-1] / [0..nil] / [0...nil]
+        let useless = (op_text == ".." && begin_text == "0" && (end_text == "-1" || end_text == "nil"))
+            || (op_text == "..." && begin_text == "0" && end_text == "nil")
+        if useless {
+            let msg = "Remove the useless `$sel_text`."
+            let d = Diagnostic.new(code, msg, sel_start, sel_end)
+            d.edit = .Some(Edit { start: sel_start, end: sel_end, replacement: "", safe: false })
+            out.push(d)
+            continue
+        }
+        if explicit && !call.parenthesized { continue }
+        // Case 2: partial endless [start..-1] / [start..nil] / [start...nil]
+        let original = if explicit { ctx.source[range_start_byte..range_end_byte].clone() } else { sel_text.clone() }
+        let literal_begin = begin_text != "" && begin_text != "nil"
+        if literal_begin && ((op_text == ".." && (end_text == "-1" || end_text == "nil"))
+            || (op_text == "..." && end_text == "nil")) {
+            // Remove the range end expression.
+            let end_start = sc_tok_start(ctx, m, op + 1)
+            let end_end = sc_tok_end(ctx, m, to - 1)
+            let prefer = if explicit { "${begin_text}${op_text}" } else { "[${begin_text}${op_text}]" }
+            let msg = "Prefer `$prefer` over `$original`."
+            let d = Diagnostic.new(code, msg, sel_start, sel_end)
+            d.edit = .Some(Edit { start: end_start, end: end_end, replacement: "", safe: false })
+            out.push(d)
+            continue
+        }
+        // Case 3: beginless [nil..42]
+        if op_text == ".." && begin_text == "nil" && end_text != "" && sc_target_at_least(ctx, 2, 7) {
+            let prefer = if explicit { "${op_text}${end_text}" } else { "[${op_text}${end_text}]" }
+            let msg = "Prefer `$prefer` over `$original`."
+            let d = Diagnostic.new(code, msg, sel_start, sel_end)
+            let begin_start = sc_tok_start(ctx, m, from)
+            let begin_end = sc_tok_end(ctx, m, from)
+            d.edit = .Some(Edit { start: begin_start, end: begin_end, replacement: "", safe: false })
+            out.push(d)
+            continue
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/SingleArgumentDig
+// ---------------------------------------------------------------------------
+
+priv fn sc_check_single_argument_dig(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/SingleArgumentDig"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !sc_call_is(ctx, call, "dig") || call.receiver is .None || call.arguments.len() != 1 { continue }
+        if call.kind is .SafeSend || call.block is .Some(_) { continue }
+        let arg = call.arguments[0]
+        let arg_text = ctx.source[arg.start..arg.end].trim()
+        if arg_text.starts_with("*") || arg_text.starts_with("&") || arg_text.starts_with("...") { continue }
+        // Ignore dig chains when DigChain is enabled.
+        if ctx.enabled("Style/DigChain") {
+            let .Some(recv) = call.receiver else { continue }
+            if sc_find_call_span(ctx, recv, "dig") is .Some(_) { continue }
+        }
+        let .Some(recv) = call.receiver else { continue }
+        let recv_text = ctx.source[recv.start..recv.end].trim().clone()
+        let original = ctx.source[call.span.start..call.span.end].trim().clone()
+        let msg = "Use `$recv_text[$arg_text]` instead of `$original`."
+        let edits: Vec<ScEdit> = []
+        if call.parenthesized {
+            // Replace .dig( with [
+            let open_start = recv.end
+            let open = ctx.syntax.significant_at_or_after(call.selector.end)
+            if sc_tok_text(ctx, m, open) != "(" { continue }
+            let open_end = sc_tok_end(ctx, m, open)
+            edits.push(sc_edit(open_start, open_end, "["))
+            let close_start = call.span.end - 1
+            let close_end = call.span.end
+            // Verify closing token is ).
+            let close_pos = sc_pos_before(ctx, m, call.span.end)
+            if close_pos != SC_NONE && sc_tok_text(ctx, m, close_pos) == ")" {
+                edits.push(sc_edit(sc_tok_start(ctx, m, close_pos), sc_tok_end(ctx, m, close_pos), "]"))
+            } else {
+                edits.push(sc_edit(close_start, close_end, "]"))
+            }
+        } else {
+            edits.push(sc_edit(recv.end, arg.start, "["))
+            edits.push(sc_edit(arg.end, arg.end, "]"))
+        }
+        let d = sc_make_unsafe_diag(ctx, code, msg, call.span.start, call.span.end, edits)
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/NegativeArrayIndex
+// ---------------------------------------------------------------------------
+
+priv fn sc_preserving_receiver(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let text = ctx.source[span.start..span.end].trim()
+    if text == "self" { return true }
+    // Simple local/ivar/const without method calls.
+    if !text.contains(".") && !text.contains("(") && !text.contains("[") { return true }
+    let ci = sc_find_call_span(ctx, span, "")
+    if ci is .Some(c) {
+        let call = ctx.syntax.calls[c]
+        let n = sc_call_name(ctx, call)
+        if n != "sort" && n != "reverse" && n != "shuffle" && n != "rotate" { return false }
+        let .Some(recv) = call.receiver else { return true }
+        return sc_preserving_receiver(ctx, recv)
+    }
+    false
+}
+
+priv fn sc_base_receiver(ctx: RuleContext, span: fuz.mainspring.Span) -> fuz.mainspring.Span {
+    let ci = sc_find_call_span(ctx, span, "")
+    if ci is .Some(c) {
+        let call = ctx.syntax.calls[c]
+        if call.receiver is .Some(recv) {
+            return sc_base_receiver(ctx, recv)
+        }
+    }
+    span
+}
+
+priv fn sc_length_subtraction_at(ctx: RuleContext, m: ScModel, from: u64, to: u64) -> Option<(fuz.mainspring.Span, i64, u64)> {
+    // Matches <recv>.length|size|count - n over sig range [from,to).
+    // Returns (length_receiver_span, n, end_byte).
+    if from >= to { return .None }
+    // Find last top-level '-' operator.
+    let depth: u64 = 0
+    let minus = SC_NONE
+    let i = from
+    while i < to {
+        let t = sc_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && t == "-" {
+            if minus != SC_NONE { return .None }
+            minus = i
+        }
+        i += 1
+    }
+    if minus == SC_NONE || minus == from || minus + 1 >= to { return .None }
+    let n_tokens = to - (minus + 1)
+    if n_tokens != 1 { return .None }
+    let n_text = sc_tok_text(ctx, m, minus + 1)
+    let n = sc_int_value(n_text) ?? return .None
+    if n <= 0 { return .None }
+    // Left side must be a call to length/size/count with no arguments.
+    let left_start = sc_tok_start(ctx, m, from)
+    let left_end = sc_tok_end(ctx, m, minus - 1)
+    let left_span = fuz.mainspring.Span { start: left_start, end: left_end }
+    let ci = sc_find_call_span(ctx, left_span, "") ?? return .None
+    let call = ctx.syntax.calls[ci]
+    let name = sc_call_name(ctx, call)
+    if name != "length" && name != "size" && name != "count" { return .None }
+    if !call.arguments.is_empty() || call.block is .Some(_) { return .None }
+    let .Some(recv) = call.receiver else { return .None }
+    .Some((recv, n, sc_tok_end(ctx, m, to - 1)))
+}
+
+priv fn sc_receivers_match(ctx: RuleContext, length_recv: fuz.mainspring.Span, array_recv: fuz.mainspring.Span, strict: bool) -> bool {
+    if strict {
+        return sc_preserving_receiver(ctx, array_recv)
+            && ctx.source[length_recv.start..length_recv.end].trim() == ctx.source[array_recv.start..array_recv.end].trim()
+    }
+    let atxt = ctx.source[array_recv.start..array_recv.end].trim()
+    if atxt == "self" { return true }
+    if !sc_preserving_receiver(ctx, array_recv) || !sc_preserving_receiver(ctx, length_recv) { return false }
+    if ctx.source[length_recv.start..length_recv.end].trim() == atxt { return true }
+    let abase = sc_base_receiver(ctx, array_recv)
+    let lbase = sc_base_receiver(ctx, length_recv)
+    ctx.source[abase.start..abase.end].trim() == ctx.source[lbase.start..lbase.end].trim()
+}
+
+priv fn sc_check_negative_array_index(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/NegativeArrayIndex"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !sc_call_is_index(ctx, call) || call.receiver is .None || call.arguments.is_empty() { continue }
+        let .Some(outer_recv) = call.receiver else { continue }
+        let arg = call.arguments[0]
+        let arg_text = ctx.source[arg.start..arg.end].trim()
+        // Range pattern?
+        let (af, at) = ctx.syntax.significant_range(arg.start, arg.end)
+        if af >= at { continue }
+        let range_op = SC_NONE
+        let depth: u64 = 0
+        let i = af
+        while i < at {
+            let t = sc_tok_text(ctx, m, i)
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+            else if depth == 0 && (t == ".." || t == "...") { range_op = i; break }
+            i += 1
+        }
+        if range_op != SC_NONE {
+            let op_text = sc_tok_text(ctx, m, range_op).to_owned()
+            if range_op == af { continue }
+            let range_start = fuz.mainspring.Span { start: sc_tok_start(ctx, m, af), end: sc_tok_end(ctx, m, range_op - 1) }
+            if ctx.syntax.closing_for(af, "(") != .Some(range_op - 1) && !sc_preserving_receiver(ctx, range_start) { continue }
+            let begin_text = ctx.source[range_start.start..range_start.end].trim().clone()
+            // Range end tokens.
+            let ef = range_op + 1
+            let et = at
+            if ef >= et { continue }
+            let end_parens = false
+            if sc_tok_text(ctx, m, ef) == "(" && sc_tok_text(ctx, m, et - 1) == ")" {
+                let close = ctx.syntax.closing_for(ef, "(") ?? SC_NONE
+                if close == et - 1 { end_parens = true; ef += 1; et -= 1 }
+            }
+            let has_parens = false
+            let .Some(sub) = sc_length_subtraction_at(ctx, m, ef, et) else { continue }
+            let length_recv = sub.0
+            let n = sub.1
+            if !sc_receivers_match(ctx, length_recv, outer_recv, true) { continue }
+            let recv_text = ctx.source[outer_recv.start..outer_recv.end].trim()
+            let range_end_node = fuz.mainspring.Span { start: sc_tok_start(ctx, m, range_op + 1), end: sc_tok_end(ctx, m, at - 1) }
+            let range_end_source = if end_parens {
+                ctx.source[range_end_node.start..range_end_node.end].trim().clone()
+            } else {
+                ctx.source[sc_tok_start(ctx, m, ef)..sc_tok_end(ctx, m, et - 1)].trim().clone()
+            }
+            let current_inner = "${begin_text}${op_text}${range_end_source}"
+            let current = "$recv_text[$current_inner]"
+            let msg_start = if has_parens { "($begin_text" } else { begin_text.clone() }
+            let msg_index = if has_parens { "$n)" } else { "$n" }
+            let msg = "Use `$recv_text[$msg_start$op_text-$msg_index]` instead of `$current`."
+            let replacement = if has_parens { "($begin_text$op_text-$n)" } else { "$begin_text$op_text-$n" }
+            let offense_start = range_end_node.start
+            let offense_end = range_end_node.end
+            let d = Diagnostic.new(code, msg, offense_start, offense_end)
+            d.edit = .Some(Edit { start: arg.start, end: arg.end, replacement: replacement.clone(), safe: false })
+            out.push(d)
+            continue
+        }
+        // Simple index pattern.
+        let .Some(sub) = sc_length_subtraction_at(ctx, m, af, at) else { continue }
+        let length_recv = sub.0
+        let n = sub.1
+        if !sc_receivers_match(ctx, length_recv, outer_recv, false) { continue }
+        let recv_text = ctx.source[outer_recv.start..outer_recv.end].trim()
+        let current = "$recv_text[$arg_text]"
+        let msg = "Use `$recv_text[-$n]` instead of `$current`."
+        let d = Diagnostic.new(code, msg, arg.start, arg.end)
+        d.edit = .Some(Edit { start: arg.start, end: arg.end, replacement: "-$n".clone(), safe: false })
+        out.push(d)
+    }
+}

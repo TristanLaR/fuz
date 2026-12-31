@@ -1,0 +1,275 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/HashTransformKeys and Style/HashTransformValues
+// ---------------------------------------------------------------------------
+
+priv fn sc_expr_uses_ident(ctx: RuleContext, m: ScModel, span: fuz.mainspring.Span, name: str) -> bool {
+    if span.start >= span.end { return false }
+    let (from, to) = ctx.syntax.significant_range(span.start, span.end)
+    return sc_body_uses_ident(ctx, m, from, to, name)
+}
+
+priv fn sc_hash_receiver_known(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let text = ctx.source[span.start..span.end].trim()
+    if text.starts_with("{") && text.ends_with("}") { return true }
+    let ci = ctx.syntax.site_for_expression(span) ?? return false
+    let call = ctx.syntax.calls[ci]
+    let name = sc_call_name(ctx, call)
+    if name == "to_h" || name == "to_hash" || name == "merge" || name == "merge!" || name == "update"
+        || name == "invert" || name == "except" || name == "tally" {
+        return true
+    }
+    if call.block is .Some(_) {
+        if name == "group_by" || name == "to_h" || name == "tally" || name == "transform_keys"
+            || name == "transform_keys!" || name == "transform_values" || name == "transform_values!" {
+            return true
+        }
+        if name == "each_with_object" {
+            if call.arguments.len() == 1 && ctx.source[call.arguments[0].start..call.arguments[0].end].trim().starts_with("{") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sc_parse_pair_array_body(ctx: RuleContext, m: ScModel, b: fuz.mainspring.BlockTokens) -> Option<(fuz.mainspring.Span, fuz.mainspring.Span)> {
+    let (bf, bt) = (b.body_from, b.body_to)
+    if bf >= bt { return .None }
+    if sc_tok_text(ctx, m, bf) != "[" { return .None }
+    let close = ctx.syntax.closing_for(bf, "[") ?? SC_NONE
+    if close != bt - 1 { return .None }
+    let segs = sc_split_commas(ctx, m, bf + 1, close)
+    if segs.len() != 2 { return .None }
+    .Some((fuz.mainspring.Span { start: segs[0].0, end: segs[0].1 },
+            fuz.mainspring.Span { start: segs[1].0, end: segs[1].1 }))
+}
+
+priv fn sc_check_hash_transform(ctx: RuleContext, m: ScModel, code: str, want_keys: bool,
+                                mut out: Vec<Diagnostic>) {
+    if !ctx.enabled(code) { return }
+    let new_name = if want_keys { "transform_keys" } else { "transform_values" }
+    // each_with_object({}) { |(k, v), h| h[key] = value }
+    for call in ctx.syntax.calls {
+        if sc_call_is(ctx, call, "each_with_object") && call.arguments.len() == 1 && call.block is .Some(_) {
+            let .Some(recv) = call.receiver else { continue }
+            if !sc_hash_receiver_known(ctx, recv) { continue }
+            let arg_text = ctx.argument(call, 0).trim()
+            if !arg_text.starts_with("{") || !arg_text.ends_with("}") || !arg_text[1..arg_text.len() - 1].trim().is_empty() { continue }
+            let .Some(block_span) = call.block else { continue }
+            let .Some(b) = collection_block(ctx, block_span) else { continue }
+            let parts = b.parts
+            if parts.len() != 2 { continue }
+            let p1 = ctx.source[parts[0].start..parts[0].end].trim()
+            let p2 = ctx.source[parts[1].start..parts[1].end].trim()
+            let names = sc_param_destructured_names(p1)
+            if names.len() != 2 || p2.contains("(") { continue }
+            let key_var = names[0].clone()
+            let val_var = names[1].clone()
+            let memo = sc_param_name(p2)
+            // Body: memo[key_expr] = value_expr
+            let (bf, bt) = (b.body_from, b.body_to)
+            if bf + 3 >= bt { continue }
+            if sc_tok_text(ctx, m, bf) != memo { continue }
+            if sc_tok_text(ctx, m, bf + 1) != "[" { continue }
+            let close = ctx.syntax.closing_for(bf + 1, "[") ?? SC_NONE
+            if close == SC_NONE || close + 2 >= bt { continue }
+            if sc_tok_text(ctx, m, close + 1) != "=" { continue }
+            if close + 2 != bt - 1 && bt - (close + 2) < 1 { continue }
+            // Ensure assignment ends at body end and no separator.
+            let key_span = fuz.mainspring.Span { start: sc_tok_start(ctx, m, bf + 2), end: sc_tok_end(ctx, m, close - 1) }
+            let value_span = fuz.mainspring.Span { start: sc_tok_start(ctx, m, close + 2), end: sc_tok_end(ctx, m, bt - 1) }
+            let key_expr = ctx.source[key_span.start..key_span.end].trim()
+            let value_expr = ctx.source[value_span.start..value_span.end].trim()
+            if sc_expr_uses_ident(ctx, m, key_span, memo) || sc_expr_uses_ident(ctx, m, value_span, memo) { continue }
+            let ok = false
+            let expr_text = ""
+            if want_keys {
+                if value_expr == val_var && key_expr != key_var
+                    && sc_expr_uses_ident(ctx, m, key_span, key_var)
+                    && !sc_expr_uses_ident(ctx, m, key_span, val_var)
+                    && !key_expr.starts_with("*") {
+                    ok = true; expr_text = key_expr.clone()
+                }
+            } else {
+                if key_expr == key_var && value_expr != val_var
+                    && sc_expr_uses_ident(ctx, m, value_span, val_var)
+                    && !sc_expr_uses_ident(ctx, m, value_span, key_var)
+                    && !value_expr.starts_with("*") {
+                    ok = true; expr_text = value_expr.clone()
+                }
+            }
+            if !ok { continue }
+            let recv_text = ctx.source[recv.start..recv.end].trim()
+            let dot = if call.operator is .Some(op) { ctx.source[op.start..op.end].clone() } else { "." }
+            let param = if want_keys { key_var.clone() } else { val_var.clone() }
+            let .Some(pipes) = b.pipes else { continue }
+            let opening = ctx.source[b.span.start..pipes.start + 1]
+            let middle = ctx.source[pipes.end - 1..b.body.start]
+            let closing = ctx.source[b.body.end..b.span.end]
+            let replacement = "$recv_text$dot$new_name $opening$param$middle$expr_text$closing"
+            let start = call.span.start
+            let end = block_span.end
+            let msg = "Prefer `$new_name` over `each_with_object`."
+            let d = Diagnostic.new(code, msg, start, end)
+            d.edit = .Some(Edit { start, end, replacement: replacement.clone(), safe: false })
+            out.push(d)
+        }
+    }
+    // Hash[hash_receiver.map/collect { |k, v| [key, val] }]
+    for call in ctx.syntax.calls {
+        if !sc_call_is_index(ctx, call) || call.arguments.len() != 1 || !sc_const_receiver(ctx, call, "Hash") { continue }
+        let arg = call.arguments[0]
+        let inner_idx = ctx.syntax.site_for_expression(arg) ?? continue
+        let inner = ctx.syntax.calls[inner_idx]
+        let iname = sc_call_name(ctx, inner)
+        if iname != "map" && iname != "collect" { continue }
+        let .Some(recv) = inner.receiver else { continue }
+        if !sc_hash_receiver_known(ctx, recv) { continue }
+        let .Some(block_span) = inner.block else { continue }
+        let .Some(b) = collection_block(ctx, block_span) else { continue }
+        let parts = b.parts
+        if parts.len() != 2 { continue }
+        let key_var = ctx.source[parts[0].start..parts[0].end].trim()
+        let val_var = ctx.source[parts[1].start..parts[1].end].trim()
+        if key_var.contains("(") || val_var.contains("(") { continue }
+        let .Some(arr) = sc_parse_pair_array_body(ctx, m, b) else { continue }
+        let key_expr = ctx.source[arr.0.start..arr.0.end].trim()
+        let val_expr = ctx.source[arr.1.start..arr.1.end].trim()
+        let ok = false
+        let expr_text = ""
+        if want_keys {
+            if val_expr == val_var && key_expr != key_var
+                && sc_expr_uses_ident(ctx, m, arr.0, key_var)
+                && !sc_expr_uses_ident(ctx, m, arr.0, val_var) && !key_expr.starts_with("*") {
+                ok = true; expr_text = key_expr.clone()
+            }
+        } else {
+            if key_expr == key_var && val_expr != val_var
+                && sc_expr_uses_ident(ctx, m, arr.1, val_var)
+                && !sc_expr_uses_ident(ctx, m, arr.1, key_var) && !val_expr.starts_with("*") {
+                ok = true; expr_text = val_expr.clone()
+                let (vf, vt) = ctx.syntax.significant_range(arr.1.start, arr.1.end)
+                if !sc_parse_hash_pairs(ctx, m, vf, vt).is_empty() { expr_text = "{ $val_expr }" }
+            }
+        }
+        if !ok { continue }
+        let recv_text = ctx.source[recv.start..recv.end].trim()
+        let dot = if inner.operator is .Some(op) { ctx.source[op.start..op.end].clone() } else { "." }
+        let param = if want_keys { key_var.clone() } else { val_var.clone() }
+        let .Some(pipes) = b.pipes else { continue }
+        let opening = ctx.source[b.span.start..pipes.start + 1]
+        let middle = ctx.source[pipes.end - 1..b.body.start]
+        let closing = ctx.source[b.body.end..b.span.end]
+        let replacement = "$recv_text$dot$new_name $opening$param$middle$expr_text$closing"
+        let start = call.span.start
+        let end = call.span.end
+        let msg = "Prefer `$new_name` over `Hash[_.map {...}]`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: replacement.clone(), safe: false })
+        out.push(d)
+    }
+    // map/collect { |k, v| [key, val] }.to_h
+    for call in ctx.syntax.calls {
+        if !sc_call_is(ctx, call, "to_h") || call.receiver is .None { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let inner_idx = ctx.syntax.site_for_expression(recv) ?? continue
+        let inner = ctx.syntax.calls[inner_idx]
+        let iname = sc_call_name(ctx, inner)
+        if iname != "map" && iname != "collect" { continue }
+        let .Some(irecv) = inner.receiver else { continue }
+        if !sc_hash_receiver_known(ctx, irecv) { continue }
+        let .Some(block_span) = inner.block else { continue }
+        let .Some(b) = collection_block(ctx, block_span) else { continue }
+        let parts = b.parts
+        if parts.len() != 2 { continue }
+        let key_var = ctx.source[parts[0].start..parts[0].end].trim()
+        let val_var = ctx.source[parts[1].start..parts[1].end].trim()
+        if key_var.contains("(") || val_var.contains("(") { continue }
+        let .Some(arr) = sc_parse_pair_array_body(ctx, m, b) else { continue }
+        let key_expr = ctx.source[arr.0.start..arr.0.end].trim()
+        let val_expr = ctx.source[arr.1.start..arr.1.end].trim()
+        let ok = false
+        let expr_text = ""
+        if want_keys {
+            if val_expr == val_var && key_expr != key_var
+                && sc_expr_uses_ident(ctx, m, arr.0, key_var)
+                && !sc_expr_uses_ident(ctx, m, arr.0, val_var) && !key_expr.starts_with("*") {
+                ok = true; expr_text = key_expr.clone()
+            }
+        } else {
+            if key_expr == key_var && val_expr != val_var
+                && sc_expr_uses_ident(ctx, m, arr.1, val_var)
+                && !sc_expr_uses_ident(ctx, m, arr.1, key_var) && !val_expr.starts_with("*") {
+                ok = true; expr_text = val_expr.clone()
+                let (vf, vt) = ctx.syntax.significant_range(arr.1.start, arr.1.end)
+                if !sc_parse_hash_pairs(ctx, m, vf, vt).is_empty() { expr_text = "{ $val_expr }" }
+            }
+        }
+        if !ok { continue }
+        let recv_text = ctx.source[irecv.start..irecv.end].trim()
+        let dot = if inner.operator is .Some(op) { ctx.source[op.start..op.end].clone() } else { "." }
+        let param = if want_keys { key_var.clone() } else { val_var.clone() }
+        let .Some(pipes) = b.pipes else { continue }
+        let opening = ctx.source[b.span.start..pipes.start + 1]
+        let middle = ctx.source[pipes.end - 1..b.body.start]
+        let closing = ctx.source[b.body.end..b.span.end]
+        let replacement = "$recv_text$dot$new_name $opening$param$middle$expr_text$closing"
+        let start = inner.span.start
+        let end = call.span.end
+        let msg = "Prefer `$new_name` over `map {...}.to_h`."
+        let d = Diagnostic.new(code, msg, start, end)
+        let edit_end = if call.block is .Some(_) { block_span.end } else { end }
+        d.edit = .Some(Edit { start, end: edit_end, replacement: replacement.clone(), safe: false })
+        out.push(d)
+    }
+    // to_h { |k, v| [key, val] }
+    for call in ctx.syntax.calls {
+        if !sc_call_is(ctx, call, "to_h") || call.block is .None { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if !sc_hash_receiver_known(ctx, recv) { continue }
+        let .Some(block_span) = call.block else { continue }
+        let .Some(b) = collection_block(ctx, block_span) else { continue }
+        let parts = b.parts
+        if parts.len() != 2 { continue }
+        let key_var = ctx.source[parts[0].start..parts[0].end].trim()
+        let val_var = ctx.source[parts[1].start..parts[1].end].trim()
+        if key_var.contains("(") || val_var.contains("(") { continue }
+        let .Some(arr) = sc_parse_pair_array_body(ctx, m, b) else { continue }
+        let key_expr = ctx.source[arr.0.start..arr.0.end].trim()
+        let val_expr = ctx.source[arr.1.start..arr.1.end].trim()
+        let ok = false
+        let expr_text = ""
+        if want_keys {
+            if val_expr == val_var && key_expr != key_var
+                && sc_expr_uses_ident(ctx, m, arr.0, key_var)
+                && !sc_expr_uses_ident(ctx, m, arr.0, val_var) && !key_expr.starts_with("*") {
+                ok = true; expr_text = key_expr.clone()
+            }
+        } else {
+            if key_expr == key_var && val_expr != val_var
+                && sc_expr_uses_ident(ctx, m, arr.1, val_var)
+                && !sc_expr_uses_ident(ctx, m, arr.1, key_var) && !val_expr.starts_with("*") {
+                ok = true; expr_text = val_expr.clone()
+                let (vf, vt) = ctx.syntax.significant_range(arr.1.start, arr.1.end)
+                if !sc_parse_hash_pairs(ctx, m, vf, vt).is_empty() { expr_text = "{ $val_expr }" }
+            }
+        }
+        if !ok { continue }
+        let recv_text = ctx.source[recv.start..recv.end].trim()
+        let dot = if call.operator is .Some(op) { ctx.source[op.start..op.end].clone() } else { "." }
+        let param = if want_keys { key_var.clone() } else { val_var.clone() }
+        let .Some(pipes) = b.pipes else { continue }
+        let opening = ctx.source[b.span.start..pipes.start + 1]
+        let middle = ctx.source[pipes.end - 1..b.body.start]
+        let closing = ctx.source[b.body.end..b.span.end]
+        let replacement = "$recv_text$dot$new_name $opening$param$middle$expr_text$closing"
+        let start = call.span.start
+        let end = block_span.end
+        let msg = "Prefer `$new_name` over `to_h {...}`."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: replacement.clone(), safe: false })
+        out.push(d)
+    }
+}

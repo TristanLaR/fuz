@@ -1,0 +1,262 @@
+namespace fuz
+
+// Style/IdenticalConditionalBranches
+
+priv fn sic_removal_range(ctx: RuleContext, model: SicModel, span: fuz.mainspring.Span) -> (u64, u64) {
+    let expr = ctx.source[span.start..span.end].clone()
+    let (ls, le) = sic_line_span_including_newline(ctx, model, span.start)
+    let line_text = ctx.source[ls..le].clone()
+    if line_text.trim() == expr { return (ls, le) }
+    // Include a leading or trailing semicolon separator if present.
+    let e = span.end
+    while e < ctx.source.len() {
+        let b = ctx.source.byte(e)
+        if b == ' ' || b == '\t' { e += 1 } else { break }
+    }
+    if e < ctx.source.len() && ctx.source.byte(e) == ';' {
+        e += 1
+        while e < ctx.source.len() {
+            let b = ctx.source.byte(e)
+            if b == ' ' || b == '\t' { e += 1 } else { break }
+        }
+        return (span.start, e)
+    }
+    let s = span.start
+    while s > 0 {
+        let b = ctx.source.byte(s - 1)
+        if b == ' ' || b == '\t' { s -= 1 } else { break }
+    }
+    if s > 0 && ctx.source.byte(s - 1) == ';' { return (s - 1, span.end) }
+    // Surrounding right space.
+    let right = span.end
+    while right < ctx.source.len() {
+        let b = ctx.source.byte(right)
+        if b == ' ' || b == '\t' { right += 1 } else { break }
+    }
+    (span.start, right)
+}
+
+priv fn sic_indent_of_offset(ctx: RuleContext, model: SicModel, offset: u64) -> str {
+    let line = sic_line_of(model, offset)
+    ctx.source[sic_line_start(model, line)..offset].clone()
+}
+
+priv fn sic_emit_branch_expression(ctx: RuleContext, model: SicModel, code: str,
+                                   node_span: (u64, u64), node_indent: str,
+                                   stmt: fuz.mainspring.Span, insert_before_cond: bool,
+                                   hoistable: bool, first: bool,
+                                   mut out: Vec<Diagnostic>) {
+    let expr = ctx.source[stmt.start..stmt.end].clone()
+    let msg = "Move `$expr` out of the conditional."
+    let edits: Vec<SicEdit> = []
+    if hoistable {
+        let rr = sic_removal_range(ctx, model, stmt)
+        edits.push(sic_edit(rr.0, rr.1, ""))
+        if first {
+            if insert_before_cond {
+                edits.push(sic_edit(node_span.0, node_span.0, "$expr\n$node_indent"))
+            } else {
+                edits.push(sic_edit(node_span.1, node_span.1, "\n$node_indent$expr"))
+            }
+        }
+    }
+    out.push(sic_diag(code, msg, stmt.start, stmt.end, ctx.source, edits))
+}
+
+// A jump cannot become an assignment value. Jumps inside a block or
+// method belong to that nested scope and can move with it.
+priv fn sic_void_assignment_tail(ctx: RuleContext, model: SicModel, tail: fuz.mainspring.Span) -> bool {
+    let pos = sic_sig_index_at(ctx, model, tail.start)
+    while pos < model.sig.len() && sic_start_byte(ctx, model, pos) < tail.end {
+        let block = model.open_block[pos]
+        if block != SIC_NONE {
+            let nested = model.blocks[block]
+            if nested.close != SIC_NONE && nested.kind is .BraceBlock | .DoBlock | .Def {
+                pos = nested.close + 1
+                continue
+            }
+        }
+        let token = ctx.syntax.tokens[model.sig[pos]]
+        if token.kind is .Keyword {
+            match token.text {
+                "return" | "break" | "next" | "redo" | "retry" => return true,
+                _ => (),
+            }
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn sic_check_branch_list(ctx: RuleContext, model: SicModel, node_span: (u64, u64),
+                              branches: Vec<Vec<fuz.mainspring.Span>>, mut out: Vec<Diagnostic>,
+                              node_is_last: bool) {
+    let code = "Style/IdenticalConditionalBranches"
+    if branches.is_empty() { return }
+    for b in branches { if b.is_empty() { return } }
+    let node_indent = sic_indent_of_offset(ctx, model, node_span.0)
+    // Fragments omit the opening interpolation delimiter and its column.
+    // The closing keyword retains the original indentation.
+    if ctx.flag("Fuz", "Interpolation", false) && node_span.1 >= 3 && node_indent.is_empty() {
+        let closing_indent = sic_indent_of_offset(ctx, model, node_span.1 - 3)
+        if closing_indent.trim().is_empty() { node_indent = closing_indent }
+    }
+    let assignment_start = node_span.0
+    for assignment in ctx.syntax.assignments {
+        if assignment.value.start == node_span.0 && assignment.value.end == node_span.1 && !assignment.multiple {
+            assignment_start = assignment.target.start
+            break
+        }
+    }
+    if assignment_start == node_span.0 && !node_indent.trim().is_empty() {
+        let padding = ""
+        for column in 0..node_indent.len() { padding.push(" ") }
+        node_indent = padding
+    }
+    let open = sic_sig_index_at(ctx, model, node_span.0)
+    if open == SIC_NONE { return }
+    let header_end = sic_header_body_start(ctx, model, open + 1)
+    let hoistable = (assignment_start == node_span.0 || sic_indent_of_offset(ctx, model, assignment_start).trim().is_empty())
+        && header_end > open && sic_mtext(ctx, model, header_end - 1) != "then"
+        && (assignment_start < node_span.0 || open == 0 || !sic_mtext(ctx, model, open - 1).ends_with("="))
+    // Tails: last statement of each branch.
+    let tails: Vec<fuz.mainspring.Span> = []
+    for b in branches { tails.push(b[b.len() - 1]) }
+    let all_tail_equal = true
+    let first_tail_text = ctx.source[tails[0].start..tails[0].end].clone()
+    if first_tail_text == "()" { return }
+    for t in tails {
+        let tt = ctx.source[t.start..t.end].clone()
+        if tt.contains("<<~") || tt.contains("<<-") || sic_call_shape(tt) != sic_call_shape(first_tail_text) { all_tail_equal = false }
+    }
+    if all_tail_equal {
+        let move_tail = hoistable && (assignment_start == node_span.0 || !sic_void_assignment_tail(ctx, model, tails[0]))
+        let count = branches.len()
+        let idx: u64 = 0
+        while idx < count {
+            let b = branches[idx].clone()
+            let t = b[b.len() - 1]
+            // A parenthesized call and a command can have the same AST.
+            // RuboCop moves the source spelling from the first branch.
+            let attach_insert = idx == 0
+            if move_tail && assignment_start < node_span.0 && idx == 0 {
+                let edits: Vec<SicEdit> = [sic_edit(assignment_start, node_span.0, "")]
+                let rr = sic_removal_range(ctx, model, t)
+                edits.push(sic_edit(rr.0, rr.1, ""))
+                let expr = ctx.source[t.start..t.end]
+                let assignment = ctx.source[assignment_start..node_span.0]
+                let indent = sic_indent_of_offset(ctx, model, assignment_start)
+                edits.push(sic_edit(node_span.1, node_span.1, "\n$indent$assignment$expr"))
+                out.push(sic_diag(code, "Move `$expr` out of the conditional.", t.start, t.end, ctx.source, edits))
+                idx += 1
+                continue
+            }
+            sic_emit_branch_expression(ctx, model, code, node_span, node_indent, t,
+                false, move_tail, attach_insert, mut out)
+            idx += 1
+        }
+    }
+    // Heads: first statement of each branch, skipped when the node is last and
+    // any branch has a single statement.
+    let any_single = false
+    for b in branches { if b.len() == 1 { any_single = true } }
+    if node_is_last && any_single { return }
+    let heads: Vec<fuz.mainspring.Span> = []
+    for b in branches { heads.push(b[0]) }
+    let all_head_equal = true
+    let first_head_text = ctx.source[heads[0].start..heads[0].end].clone()
+    for h in heads {
+        let ht = ctx.source[h.start..h.end].clone()
+        if ht.contains("<<~") || ht.contains("<<-") || ht != first_head_text { all_head_equal = false }
+    }
+    if all_head_equal {
+        // Moving a write ahead of a condition that reads its target changes the branch chosen.
+        for assignment in ctx.syntax.assignments {
+            if assignment.target.start != heads[0].start { continue }
+            let target = ctx.source[assignment.target.start..assignment.target.end]
+            let header = ctx.source[node_span.0..heads[0].start]
+            if header.contains(target) { return }
+        }
+        // Avoid duplicate when tails and heads are the same single statement.
+        if branches[0].len() == 1 && all_tail_equal { return }
+        let first = true
+        for b in branches {
+            let h = b[0]
+            let indent = if assignment_start < node_span.0 { sic_indent_of_offset(ctx, model, assignment_start) } else { node_indent.clone() }
+            sic_emit_branch_expression(ctx, model, code, (assignment_start, node_span.1), indent, h,
+                true, hoistable, first, mut out)
+            first = false
+        }
+    }
+}
+
+priv fn styleconditional_check_identical_conditional_branches(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/IdenticalConditionalBranches"
+    if !ctx.enabled(code) { return }
+    for t in model.ternaries {
+        let lhs = sic_slice(ctx, model, t.true_start, t.true_end + 1)
+        let rhs = sic_slice(ctx, model, t.false_start, t.false_end + 1)
+        if lhs.is_empty() || lhs != rhs || lhs == "()" { continue }
+        let message = "Move `$lhs` out of the conditional."
+        out.push(Diagnostic.new(code, message, sic_start_byte(ctx, model, t.true_start), sic_end_byte(ctx, model, t.true_end)))
+        out.push(Diagnostic.new(code, message, sic_start_byte(ctx, model, t.false_start), sic_end_byte(ctx, model, t.false_end)))
+    }
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        if kind is .If {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let segs = sic_segments(ctx, model, i)
+                let has_else = sic_segment_with_kind(ctx, model, segs, "else").is_some()
+                if has_else {
+                    let branches: Vec<Vec<fuz.mainspring.Span>> = []
+                    let ok = true
+                    for seg in segs {
+                        if seg.kind == "else" || seg.kind == "if" || seg.kind == "elsif" || seg.kind == "unless" {
+                            let stmts = sic_direct_statement_spans(ctx, model, seg)
+                            // RuboCop expands an else containing a modifier into two branches.
+                            // The implicit nil branch prevents a shared tail.
+                            if seg.kind == "else" && stmts.len() == 1 {
+                                for pos in seg.body_start..seg.body_end {
+                                    if sic_is_modifier_keyword(ctx, model, pos)
+                                        && (sic_mtext(ctx, model, pos) == "if" || sic_mtext(ctx, model, pos) == "unless") { ok = false }
+                                }
+                            }
+                            if stmts.is_empty() { ok = false } else { branches.push(stmts) }
+                        }
+                    }
+                    if ok && branches.len() >= 2 {
+                        // Skip if any branch body is nil/comment-only; covered above.
+                        let span = sic_block_span(ctx, model, i)
+                        let node_is_last = true
+                        sic_check_branch_list(ctx, model, span, branches, mut out, node_is_last)
+                    }
+                }
+            }
+        } else if kind is .Case {
+            let b = model.blocks[i]
+            if b.close != SIC_NONE {
+                let segs = sic_segments(ctx, model, i)
+                let has_else = sic_segment_with_kind(ctx, model, segs, "else").is_some()
+                if has_else {
+                    let branches: Vec<Vec<fuz.mainspring.Span>> = []
+                    let ok = true
+                    let seen = false
+                    for seg in segs {
+                        if seg.kind == "when" || seg.kind == "in" || seg.kind == "else" {
+                            seen = true
+                            let stmts = sic_direct_statement_spans(ctx, model, seg)
+                            if stmts.is_empty() { ok = false } else { branches.push(stmts) }
+                        }
+                    }
+                    if ok && seen && branches.len() >= 2 {
+                        let span = sic_block_span(ctx, model, i)
+                        sic_check_branch_list(ctx, model, span, branches, mut out, true)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,141 @@
+namespace fuz
+
+// ---- Block call helpers ----
+
+priv fn measures_find_sig_at_byte(ctx: RuleContext, scan: MeasuresScan, byte: u64) -> u64 {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let i: u64 = 0
+    let high = sig.len()
+    while i < high {
+        let mid = i + (high - i) / 2
+        if tokens[sig[mid]].span.start < byte { i = mid + 1 } else { high = mid }
+    }
+    if i < sig.len() && tokens[sig[i]].span.start == byte { return i }
+    std.u64.MAX
+}
+
+// The parsed extent of a block, from the start of its call or lambda to
+// its closing token.
+@derive(Copy)
+priv struct MeasuresBlockSite {
+    call: Option<u64>
+    start: u64
+    end: u64
+}
+
+// Keyed by the position of the block's opener.
+priv fn measures_block_sites(ctx: RuleContext) -> Map<u64, MeasuresBlockSite> {
+    let sites: Map<u64, MeasuresBlockSite> = Map.new()
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        let block = call.block ?? continue
+        let _ = sites.insert(block.start, MeasuresBlockSite { call: .Some(i), start: call.span.start, end: block.end })
+    }
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if !body.lambda { continue }
+        let _ = sites.insert(body.opener.start, MeasuresBlockSite { call: .None,
+            start: ctx.syntax.scopes[body.scope].span.start, end: ctx.syntax.body_end(i).end })
+    }
+    sites
+}
+
+// The token scan can stop short of a receiver chain's start, and it takes
+// the brace of a hash directly inside a block for the end of that block.
+priv fn measures_block(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
+) -> MeasuresBlock {
+    let b = scan.blocks[bidx]
+    if !(b.kind is .DoBlock | .BraceBlock) { return b }
+    let site = sites.get_cloned(ctx.syntax.tokens[scan.sig[b.open]].span.start) ?? return b
+    b.span_start = site.start
+    if b.span_end == site.end { return b }
+    let width: u64 = if b.kind is .BraceBlock { 1 } else { 3 }
+    let close = measures_find_sig_at_byte(ctx, scan, site.end - width)
+    if close == std.u64.MAX || close <= b.open { return b }
+    b.close = close
+    b.body_end = close - 1
+    b.span_end = site.end
+    b
+}
+
+priv fn measures_block_call_info(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
+) -> (bool, str, str) {
+    // returns (ok, method_name, receiver_text)
+    let b = scan.blocks[bidx]
+    let tokens = ctx.syntax.tokens
+    if sites.get_cloned(tokens[scan.sig[b.open]].span.start) is .Some(found) {
+        let .Some(index) = found.call else { return (false, "", "") }
+        let site = ctx.syntax.calls[index]
+        return (true, ctx.selector(site).to_owned(), ctx.receiver(site).to_owned())
+    }
+    let sig = scan.sig
+    let start = measures_find_sig_at_byte(ctx, scan, b.span_start)
+    if start == std.u64.MAX { return (false, "", "") }
+    // Walk a receiver/call chain from start up to the block opener.
+    let mut_pos = start
+    let limit = b.open
+    let method = ""
+    let mut_dot_pos = std.u64.MAX
+    // skip leading group / receiver
+    let first = tokens[sig[mut_pos]]
+    if first.text == "(" || first.text == "[" || first.text == "{" {
+        let close = measures_matching_close(tokens, sig, mut_pos, first.text)
+        mut_pos = close + 1
+    } else if first.kind is .String || first.kind is .Number || first.kind is .Symbol {
+        mut_pos += 1
+    } else if first.text == "->" {
+        return (false, "", "")
+    } else if first.kind is .Identifier || first.kind is .Keyword {
+        method = first.text.clone()
+        mut_pos += 1
+    }
+    loop {
+        if mut_pos >= limit || mut_pos >= sig.len() { break }
+        let t = tokens[sig[mut_pos]].text
+        if (t == "." || t == "&." || t == "::") && mut_pos + 1 < limit {
+            let nt = tokens[sig[mut_pos + 1]]
+            if nt.kind is .Identifier || nt.kind is .Keyword {
+                // previous selector becomes receiver
+                mut_dot_pos = mut_pos
+                method = nt.text.clone()
+                mut_pos += 2
+                continue
+            }
+            if t == "::" { mut_pos += 2; continue }
+        }
+        if t == "(" {
+            let close = measures_matching_close(tokens, sig, mut_pos, "(")
+            mut_pos = close + 1
+            continue
+        }
+        if t == "[" || t == "{" {
+            let close = measures_matching_close(tokens, sig, mut_pos, t)
+            mut_pos = close + 1
+            continue
+        }
+        break
+    }
+    if method.is_empty() { return (false, "", "") }
+    let receiver = ""
+    if mut_dot_pos != std.u64.MAX {
+        let rs = tokens[sig[start]].span.start
+        let re = tokens[sig[mut_dot_pos]].span.start
+        if re > rs { receiver = ctx.source[rs..re].trim().clone() }
+    }
+    (true, method, receiver)
+}
+
+priv fn measures_block_is_class_constructor(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
+) -> bool {
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, bidx)
+    if !ok { return false }
+    if receiver == "Data" || receiver == "::Data" {
+        return method == "define"
+    }
+    (receiver == "Class" || receiver == "::Class" || receiver == "Module" || receiver == "::Module"
+        || receiver == "Struct" || receiver == "::Struct") && method == "new"
+}

@@ -1,0 +1,311 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/ParenthesesAroundCondition
+// ---------------------------------------------------------------------------
+
+priv fn sic_range_with_space_left(ctx: RuleContext, start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    while s > 0 {
+        let b = ctx.source.byte(s - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { s -= 1 } else { break }
+    }
+    (s, end)
+}
+
+priv fn sic_range_with_space_right(ctx: RuleContext, start: u64, end: u64) -> (u64, u64) {
+    let e = end
+    while e < ctx.source.len() {
+        let b = ctx.source.byte(e)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { e += 1 } else { break }
+    }
+    (start, e)
+}
+
+priv fn sic_condition_has_top_assignment(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    sic_expr_has_assignment_top(ctx, model, from, to)
+        && !sic_expr_has_top_token(ctx, model, from, to, "and")
+        && !sic_expr_has_top_token(ctx, model, from, to, "or")
+}
+
+priv fn sic_process_paren_condition(ctx: RuleContext, model: SicModel, kw_pos: u64, kw_text: str,
+                                    cond_start: u64, cond_end: u64, mut out: Vec<Diagnostic>) {
+    let code = "Style/ParenthesesAroundCondition"
+    if cond_start >= cond_end { return }
+    if sic_mtext(ctx, model, cond_start) != "(" { return }
+    if ctx.syntax.index.matching_close(cond_start) != .Some(cond_end - 1) { return }
+    if sic_end_byte(ctx, model, kw_pos) == sic_start_byte(ctx, model, cond_start) { return }
+    let inner_start = cond_start + 1
+    let inner_end = cond_end - 1
+    if inner_start >= inner_end { return }
+    // Multiple statements or modifier/rescue expressions inside the condition.
+    let k = inner_start
+    let depth: u64 = 0
+    while k < inner_end {
+        let t = sic_mtext(ctx, model, k)
+        if depth == 0 {
+            if (kw_text == "while" || kw_text == "until") && t == "do" { return }
+            if k > inner_start && model.lines[k] > model.lines[k - 1]
+                && !sic_continues_after(sic_mtext(ctx, model, k - 1)) && t != "." && t != "&." && t != "end" { return }
+            if t == ";" || t == "," { return }
+            if t == "rescue" { return }
+            if (t == "if" || t == "unless" || t == "while" || t == "until") && k > inner_start {
+                return
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        k += 1
+    }
+    let safe_assignment = sic_condition_has_top_assignment(ctx, model, inner_start, inner_end)
+    if safe_assignment {
+        let value = false
+        for j in inner_start..inner_end - 1 {
+            let name = ctx.syntax.tokens[model.sig[j]]
+            if name.text == "=" { value = true; continue }
+            if !value || (!(name.kind is .Identifier) && name.text != "yield" && name.text != "super") { continue }
+            let arg = ctx.syntax.tokens[model.sig[j + 1]]
+            if name.span.end < arg.span.start && (arg.kind is .Number | .String | .Identifier) { return }
+        }
+    }
+    let allow_safe = ctx.flag(code, "AllowSafeAssignment", true)
+    let allow_multiline = ctx.flag(code, "AllowInMultilineConditions", false)
+    let multiline = model.lines[cond_start] != model.lines[cond_end - 1]
+        || model.lines[inner_start] != model.lines[inner_end - 1]
+    if (safe_assignment && allow_safe) || (multiline && allow_multiline) { return }
+    let open_tok = ctx.syntax.tokens[model.sig[cond_start]]
+    let close_tok = ctx.syntax.tokens[model.sig[cond_end - 1]]
+    let off_start = open_tok.span.start
+    let off_end = close_tok.span.end
+    let article = if kw_text == "while" { "a" } else { "an" }
+    let msg = "Don't use parentheses around the condition of $article `$kw_text`."
+    let open_range = sic_range_with_space_right(ctx, open_tok.span.start, open_tok.span.end)
+    let close_range = sic_range_with_space_left(ctx, close_tok.span.start, close_tok.span.end)
+    let combined: Vec<SicEdit> = [
+        sic_edit(open_range.0, open_range.1, ""),
+        sic_edit(close_range.0, close_range.1, ""),
+    ]
+    out.push(sic_diag(code, msg, off_start, off_end, ctx.source, combined))
+}
+
+priv fn styleconditional_check_parens_condition(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ParenthesesAroundCondition"
+    if !ctx.enabled(code) { return }
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        let kind = model.blocks[i].kind
+        if kind is .If | .Unless | .While | .Until {
+            let segs = sic_segments(ctx, model, i)
+            for seg in segs {
+                if seg.kind == "if" || seg.kind == "unless" || seg.kind == "elsif"
+                    || seg.kind == "while" || seg.kind == "until" {
+                    sic_process_paren_condition(ctx, model, seg.keyword, seg.kind,
+                        seg.cond_start, seg.cond_end, mut out)
+                }
+            }
+        }
+        i += 1
+    }
+    for j in model.modifiers {
+        let kw = sic_mtext(ctx, model, j).to_owned()
+        let ce = sic_modifier_cond_end(ctx, model, j)
+        sic_process_paren_condition(ctx, model, j, kw, j + 1, ce + 1, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/TernaryParentheses
+// ---------------------------------------------------------------------------
+
+priv fn sic_ternary_condition_parenthesized(ctx: RuleContext, model: SicModel, t: SicTernary) -> bool {
+    if t.cond_start >= t.q { return false }
+    if sic_mtext(ctx, model, t.cond_start) != "(" { return false }
+    ctx.syntax.index.matching_close(t.cond_start) == .Some(t.q - 1)
+}
+
+priv fn sic_ternary_cond_complex(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    if sic_mtext(ctx, model, from) == "("
+        && ctx.syntax.index.matching_close(from) == .Some(to - 1) {
+        return sic_ternary_cond_complex(ctx, model, from + 1, to - 1)
+    }
+    if to == from + 1 {
+        let tok = ctx.syntax.tokens[model.sig[from]]
+        // Ruby represents numbered regexp captures as nth_ref, not variables.
+        if tok.text.len() > 1 && tok.text.byte(0) == '$'
+            && tok.text.byte(1) >= '1' && tok.text.byte(1) <= '9' { return true }
+        if tok.kind is .Identifier | .Keyword { return false }
+        return true
+    }
+    // A plain method or variable chain (foo, foo.bar?, foo[0], foo(x)) is non-complex.
+    let i = from
+    let depth: u64 = 0
+    while i < to {
+        let t = sic_mtext(ctx, model, i)
+        if depth == 0 && i > from {
+            match t {
+                "&&" | "||" | "and" | "or" | "+" | "-" | "*" | "/" | "%" | "**" | "<<" | ">>"
+                | "&" | "|" | "^" | "==" | "!=" | "===" | "=~" | "!~" | "<=>" | "<" | "<="
+                | ">" | ">=" | "?" | ":" | ".." | "..." | "=" | "+=" | "-=" | "*=" | "/="
+                | "||=" | "&&=" | "=>" | "!" | "~" => return true,
+                _ => (),
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    false
+}
+
+priv fn sic_ternary_has_safe_assignment(ctx: RuleContext, model: SicModel, t: SicTernary) -> bool {
+    if !sic_ternary_condition_parenthesized(ctx, model, t) { return false }
+    let from = t.cond_start + 1
+    let to = t.q - 1
+    sic_expr_has_top_token(ctx, model, from, to, "=")
+        && !sic_expr_has_top_token(ctx, model, from, to, "||")
+        && !sic_expr_has_top_token(ctx, model, from, to, "&&")
+}
+
+priv fn sic_ternary_condition_modifier(ctx: RuleContext, model: SicModel, t: SicTernary) -> bool {
+    if !sic_ternary_condition_parenthesized(ctx, model, t) { return false }
+    let i = t.cond_start + 1
+    while i < t.q - 1 {
+        let txt = sic_mtext(ctx, model, i)
+        if (txt == "if" || txt == "unless" || txt == "while" || txt == "until") && i > t.cond_start + 1 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Whether a command inside the group would take the ternary as an argument.
+// Only a command spanning the whole condition can be parenthesized instead.
+priv fn sic_ternary_open_command(ctx: RuleContext, start: u64, end: u64, operand: str) -> bool {
+    let open = false
+    for site_id in ctx.syntax.selector_at_or_after(start)..ctx.syntax.selector_at_or_after(end) {
+        let call = ctx.syntax.calls[site_id]
+        if call.span.start < start || call.span.end > end || call.parenthesized || call.arguments.is_empty() { continue }
+        let first = call.arguments[0].start
+        if first <= call.selector.end || !ctx.source[call.selector.end..first].trim().is_empty() { continue }
+        let last = call.arguments[call.arguments.len() - 1].end
+        if call.span.start == start && last == end { return operand.starts_with("(") }
+        if call.span.start == start || last == end { open = true }
+    }
+    open
+}
+
+// Whether the condition binds looser than the ternary, or is not one expression.
+priv fn sic_ternary_needs_group(ctx: RuleContext, model: SicModel, t: SicTernary, operand: str) -> bool {
+    let from = t.cond_start + 1
+    let to = t.q - 1
+    if from >= to || sic_mtext(ctx, model, to - 1) == ";" { return true }
+    let open = sic_start_byte(ctx, model, t.cond_start)
+    for group in ctx.syntax.groupings {
+        if group.span.start == open && group.statements.len() != 1 { return true }
+    }
+    let start = sic_start_byte(ctx, model, from)
+    let end = sic_end_byte(ctx, model, to - 1)
+    for site in ctx.syntax.logical {
+        if site.span.start != start || site.span.end != end { continue }
+        let word = ctx.text(site.operator)
+        if word == "and" || word == "or" { return true }
+    }
+    for site in ctx.syntax.operators {
+        if site.span.start == start && site.span.end == end && site.operator.start == start
+            && ctx.text(site.operator) == "not" { return true }
+    }
+    sic_ternary_open_command(ctx, start, end, operand)
+}
+
+priv fn styleconditional_check_ternary_parentheses(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/TernaryParentheses"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "require_no_parentheses")
+    let allow_safe = ctx.flag(code, "AllowSafeAssignment", true)
+    for t in model.ternaries {
+        let parens = sic_ternary_condition_parenthesized(ctx, model, t)
+        if parens && t.cond_start > 0 && sic_mtext(ctx, model, t.cond_start - 1) == "defined?" { continue }
+        // In not(x) the parentheses belong to the operator.
+        if parens && t.cond_start > 0 && sic_mtext(ctx, model, t.cond_start - 1) == "not"
+            && sic_end_byte(ctx, model, t.cond_start - 1) == sic_start_byte(ctx, model, t.cond_start) { continue }
+        if sic_ternary_condition_modifier(ctx, model, t)
+            || (parens && sic_expr_has_top_token(ctx, model, t.cond_start + 1, t.q - 1, "in")) { continue }
+        let cond_text = sic_slice(ctx, model, t.cond_start, t.q)
+        let lines = cond_text.split("\n")
+        if lines.len() > 0 && lines[lines.len() - 1] == ")" { continue }
+        let safe_assignment = sic_ternary_has_safe_assignment(ctx, model, t)
+        let complex = sic_ternary_cond_complex(ctx, model, t.cond_start, t.q)
+        let offense = false
+        let msg = ""
+        if safe_assignment {
+            offense = !allow_safe
+            if style == "require_parentheses_when_complex" {
+                msg = if parens {
+                    "Only use parentheses for ternary expressions with complex conditions."
+                } else {
+                    "Use parentheses for ternary expressions with complex conditions."
+                }
+            } else {
+                let cmd = if style == "require_parentheses" { "Use" } else { "Omit" }
+                msg = "$cmd parentheses for ternary conditions.".clone()
+            }
+        } else if style == "require_parentheses_when_complex" {
+            offense = if complex { !parens } else { parens }
+            msg = if parens {
+                "Only use parentheses for ternary expressions with complex conditions."
+            } else {
+                "Use parentheses for ternary expressions with complex conditions."
+            }
+        } else if style == "require_parentheses" {
+            offense = !parens
+            msg = "Use parentheses for ternary conditions."
+        } else {
+            offense = parens
+            msg = "Omit parentheses for ternary conditions."
+        }
+        if !offense { continue }
+        let edits: Vec<SicEdit> = []
+        let operand = if parens { sic_ternary_operand(ctx, model, t.cond_start + 1, t.q - 1) } else { "" }
+        let unsafe_removal = parens && (sic_expr_has_assignment_top(ctx, model, t.cond_start + 1, t.q - 1)
+            || sic_top_token(ctx, model, t.cond_start + 1, t.q - 1, ["?", "rescue"], false).is_some()
+            || sic_ternary_needs_group(ctx, model, t, operand))
+        if !unsafe_removal {
+            if parens {
+                let open_tok = ctx.syntax.tokens[model.sig[t.cond_start]]
+                let close_tok = ctx.syntax.tokens[model.sig[t.q - 1]]
+                let inner = t.cond_start + 1
+                let original = sic_slice(ctx, model, inner, t.q - 1)
+                if inner + 1 < t.q - 1 && sic_mtext(ctx, model, inner) == "defined?" && sic_mtext(ctx, model, inner + 1) != "(" {
+                    let argument = sic_slice(ctx, model, inner + 1, t.q - 1)
+                    edits.push(sic_edit(open_tok.span.end, close_tok.span.start, "defined?($argument)"))
+                } else if operand != original && !operand.starts_with("(") {
+                    edits.push(sic_edit(open_tok.span.end, close_tok.span.start, operand))
+                }
+                edits.push(sic_edit(open_tok.span.start, open_tok.span.end, ""))
+                edits.push(sic_edit(close_tok.span.start, close_tok.span.end, ""))
+                if close_tok.span.end < ctx.source.len() {
+                    let next = ctx.source.byte(close_tok.span.end)
+                    if next != ' ' && next != '\t' && next != '\n' && next != '\r' {
+                        edits.push(sic_edit(close_tok.span.end, close_tok.span.end, " "))
+                    }
+                }
+            } else {
+                let cs = sic_start_byte(ctx, model, t.cond_start)
+                let ce = sic_end_byte(ctx, model, t.q - 1)
+                edits.push(sic_edit(cs, cs, "("))
+                edits.push(sic_edit(ce, ce, ")"))
+            }
+        }
+        // A ternary in the true branch ends before its parent's colon.
+        let end = t.end_byte
+        for parent in model.ternaries {
+            if parent.q < t.q && parent.colon > t.colon && parent.true_end < t.false_end {
+                let limit = sic_end_byte(ctx, model, parent.true_end)
+                if limit < end { end = limit }
+            }
+        }
+        out.push(sic_diag(code, msg, t.start_byte, end, ctx.source, edits))
+    }
+}

@@ -1,0 +1,412 @@
+namespace fuz
+
+// ---- Metrics/MethodLength / BlockLength / ClassLength / ModuleLength ----
+
+priv fn measures_body_end(tokens: [fuz.mainspring.Token], last: u64) -> u64 {
+    let end_byte = tokens[last].span.end
+    // Heredoc bodies follow the newline and are absent from significant tokens.
+    let trailing = last + 1
+    while trailing < tokens.len() {
+        let token = tokens[trailing]
+        if token.kind is .Data { end_byte = token.span.end }
+        else if !(token.kind is .Whitespace | .Newline | .Comment) { break }
+        trailing += 1
+    }
+    end_byte
+}
+
+// True when the body is one expression whose own delimiter is its last token,
+// rather than the delimiter of something nested inside the expression.
+priv fn measures_closes_body(ctx: RuleContext, scan: MeasuresScan, start: u64, close_sig: u64) -> bool {
+    let close = ctx.syntax.tokens[scan.sig[close_sig]]
+    let whole = fuz.mainspring.Span { start, end: close.span.end }
+    if close.text == "end" || close.text == "}" {
+        for block in scan.blocks {
+            if block.close == close_sig && block.span_start == start { return true }
+        }
+        for call in ctx.syntax.calls {
+            if call.block.is_some() && call.expression() == whole { return true }
+        }
+    }
+    if close.text == "]" || close.text == "}" {
+        for site in ctx.syntax.collections { if site.span == whole { return true } }
+    }
+    if close.text == ")" || close.text == "]" {
+        for site in ctx.syntax.groupings { if site.span == whole { return true } }
+        for call in ctx.syntax.calls {
+            if call.span == whole && (call.parenthesized || call.kind is .Index) { return true }
+        }
+    }
+    false
+}
+
+// With a heredoc in the body, RuboCop measures up to the last descendant.
+// A sole expression is not its own descendant, so its closing token is out.
+priv fn measures_heredoc_body_end(
+    ctx: RuleContext, scan: MeasuresScan, body_start_sig: u64, body_end_sig: u64
+) -> Option<u64> {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let start = tokens[sig[body_start_sig]].span.start
+    let stop = tokens[sig[body_end_sig]].span.end
+    let last_body: u64 = 0
+    for doc in ctx.syntax.heredocs {
+        if doc.opener.start >= start && doc.opener.start < stop { last_body = std.num.max(last_body, doc.body.end) }
+    }
+    if last_body == 0 { return .None }
+    // For a sole no-argument send the receiver is the last child. Its
+    // selector, even when written below the heredoc terminator, is not.
+    let whole = fuz.mainspring.Span { start, end: stop }
+    if ctx.syntax.call_for(whole) is .Some(index) {
+        let call = ctx.syntax.calls[index]
+        if call.arguments.is_empty() && call.block.is_none() && call.receiver is .Some(recv) {
+            return .Some(std.num.max(last_body, recv.end))
+        }
+    }
+    if !measures_closes_body(ctx, scan, start, body_end_sig) { return .None }
+    let last = body_end_sig
+    while last > body_start_sig {
+        last -= 1
+        let text = tokens[sig[last]].text
+        if text != "," && text != ";" && text != "else" && text != "then" { break }
+    }
+    .Some(std.num.max(last_body, tokens[sig[last]].span.end))
+}
+
+priv fn measures_body_line_count(
+    ctx: RuleContext, scan: MeasuresScan, body_start_sig: u64, body_end_sig: u64,
+    code: str, skip_classlike: bool
+) -> u64 {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    if body_start_sig > body_end_sig || body_end_sig >= sig.len() { return 0 }
+    let start_byte = tokens[sig[body_start_sig]].span.start
+    // A bare heredoc is the body itself, not a descendant. Its source
+    // range includes only the opener.
+    if body_start_sig == body_end_sig && tokens[sig[body_start_sig]].kind is .String
+        && tokens[sig[body_start_sig]].text.starts_with("<<") { return 1 }
+    let end_byte = measures_body_end(tokens, sig[body_end_sig])
+    end_byte = measures_heredoc_body_end(ctx, scan, body_start_sig, body_end_sig) ?? end_byte
+    let count_comments = ctx.flag(code, "CountComments", false)
+    let length = measures_count_span_lines(ctx.source, scan.line_starts, start_byte, end_byte, count_comments)
+    let (arr, hash, heredoc, call) = measures_fold_types(ctx, code)
+    if !(arr || hash || call) { return length }
+    measures_apply_fold(ctx, scan, length, body_start_sig, body_end_sig, count_comments,
+                        arr, hash, call, skip_classlike)
+}
+
+priv fn measures_text_length_issue(
+    ctx: RuleContext, code: str, label: str, max: u64, length: u64,
+    span_start: u64, span_end: u64, mut out: Vec<Diagnostic>
+) {
+    if length > max {
+        out.push(Diagnostic.new(code, "${label} has too many lines. [${length}/${max}]", span_start, span_end))
+    }
+}
+
+priv fn measures_allowed_method_config(ctx: RuleContext, code: str, defaults: Vec<str>) -> Vec<str> {
+    if ctx.options.contains("$code.AllowedMethods") { ctx.values(code, "AllowedMethods") } else { defaults }
+}
+
+priv fn measures_block_allowed_receiver(
+    ctx: RuleContext, code: str, method: str, receiver: str, allowed: Vec<str>
+) -> bool {
+    for entry in allowed {
+        let dot = entry.find(".") ?? std.u64.MAX
+        if dot != std.u64.MAX {
+            let recv_part = entry[0..dot].clone()
+            let meth_part = entry[dot + 1..entry.len()].clone()
+            if meth_part == method && recv_part == receiver { return true }
+        } else {
+            if entry == method { return true }
+        }
+    }
+    false
+}
+
+// The shared header scanner permits :: continuations in expressions.
+// At the top level after a def signature, a new line starting with ::
+// instead begins the body with an absolute constant.
+priv fn measures_method_body_start(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> u64 {
+    if d.endless { return d.body_start_sig }
+    let depth: u64 = 0
+    for i in d.name_sig_end..d.body_start_sig {
+        let text = ctx.syntax.tokens[scan.sig[i]].text
+        if text == "::" && depth == 0 && scan.lines[i] != scan.lines[i - 1]
+            && ctx.syntax.tokens[scan.sig[i - 1]].text != "," { return i }
+        if text == "(" || text == "[" || text == "{" { depth += 1 }
+        if depth > 0 && (text == ")" || text == "]" || text == "}") { depth -= 1 }
+    }
+    d.body_start_sig
+}
+
+priv fn measures_check_method_length(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/MethodLength"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 10)
+    let tokens = ctx.syntax.tokens
+    let defs = scan.defs
+    let defs_allowed = measures_allowed_method_config(ctx, code, [])
+    let sites = scan.sites
+    for d in defs {
+        if defs_allowed.contains(d.name)
+            || measures_allowed_patterns_ok(ctx, code, d.name) { continue }
+        let start = measures_method_body_start(ctx, scan, d)
+        let length = measures_body_line_count(ctx, scan, start, d.body_end_sig, code, false)
+        let b = scan.blocks[d.block_idx]
+        measures_text_length_issue(ctx, code, "Method", max, length, b.span_start, b.span_end, mut out)
+    }
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = measures_block(ctx, scan, sites, bi)
+        if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let (ok, mname, _) = measures_block_call_info(ctx, scan, sites, bi)
+            if ok && mname == "define_method" {
+                let method_name = ""
+                // first argument literal
+                let open = b.open
+                if open > 0 {
+                    let prev = open - 1
+                    if tokens[scan.sig[prev]].kind is .Symbol || tokens[scan.sig[prev]].kind is .String {
+                        method_name = tokens[scan.sig[prev]].value.clone()
+                    } else if tokens[scan.sig[prev]].text == ")" {
+                        let op = measures_matching_open(tokens, scan.sig, prev, ")")
+                        if op + 1 < prev {
+                            let arg = tokens[scan.sig[op + 1]]
+                            if arg.kind is .Symbol || arg.kind is .String { method_name = arg.value.clone() }
+                        }
+                    }
+                }
+                if !method_name.is_empty() {
+                    if defs_allowed.contains(method_name)
+                        || measures_allowed_patterns_ok(ctx, code, method_name) { bi += 1; continue }
+                }
+                let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
+                let length = measures_body_line_count(ctx, scan, body_start, b.body_end, code, false)
+                measures_text_length_issue(ctx, code, "Method", max, length, b.span_start, b.span_end, mut out)
+            }
+        }
+        bi += 1
+    }
+}
+
+priv fn measures_default_refine() -> Vec<str> {
+    ["refine"]
+}
+
+priv fn measures_check_block_length(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/BlockLength"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 25)
+    let allowed = measures_allowed_method_config(ctx, code, measures_default_refine())
+    let sites = scan.sites
+    // A hash that opens a method body follows the method's name, which
+    // looks like a brace block to the token scan.
+    let hashes: Set<u64> = Set.new()
+    for site in ctx.syntax.collections {
+        if site.hash { let _ = hashes.insert(site.span.start) }
+    }
+    let found: Vec<Diagnostic> = []
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = measures_block(ctx, scan, sites, bi)
+        if (b.kind is .DoBlock || b.kind is .BraceBlock)
+            && !hashes.contains(ctx.syntax.tokens[scan.sig[b.open]].span.start) {
+            let (ok, mname, receiver) = measures_block_call_info(ctx, scan, sites, bi)
+            if ok {
+                if allowed.contains(mname)
+                    || measures_allowed_patterns_ok(ctx, code, mname)
+                    || measures_block_allowed_receiver(ctx, code, mname, receiver, allowed) {
+                    bi += 1; continue
+                }
+            }
+            if measures_block_is_class_constructor(ctx, scan, sites, bi) { bi += 1; continue }
+            let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
+            let length = measures_body_line_count(ctx, scan, body_start, b.body_end, code, false)
+            measures_text_length_issue(ctx, code, "Block", max, length, b.span_start, b.span_end, mut found)
+        }
+        bi += 1
+    }
+    // RuboCop reports one offense per position and message. The outermost
+    // call of a chain is visited first, so its range is the one it keeps.
+    for i in 0..found.len() {
+        let covered = false
+        for other in found {
+            if other.start == found[i].start && other.end > found[i].end && other.message == found[i].message { covered = true }
+        }
+        if !covered { out.push(found[i].clone()) }
+    }
+    // A block inside an interpolation has a token stream of its own.
+    for fragment in ctx.fragments {
+        let origin = fragment.span.start
+        let text = ctx.source[origin..fragment.span.end]
+        if text.count("\n") + 1 <= max { continue }
+        let inner = RuleContext { file: ctx.file.clone(), source: text.clone(), syntax: fragment.syntax.clone(),
+            selected: ctx.selected.clone(), options: ctx.options.clone() }
+        let nested: Vec<Diagnostic> = []
+        let inner_scan = measures_scan(inner)
+        inner_scan.sites = measures_block_sites(inner)
+        measures_check_block_length(inner, inner_scan, mut nested)
+        for d in nested { out.push(Diagnostic.new(code, d.message, origin + d.start, origin + d.end)) }
+    }
+}
+
+priv fn measures_classlike_length(ctx: RuleContext, scan: MeasuresScan, bidx: u64, code: str) -> u64 {
+    let b = scan.blocks[bidx]
+    if b.close == std.u64.MAX { return 0 }
+    // namespace module/class: body is exactly one class/module
+    let children = measures_child_blocks(scan, bidx)
+    if children.len() == 1 {
+        let ch = scan.blocks[children[0]]
+        if (ch.kind is .Class || ch.kind is .Module) && ch.open == b.body_start && ch.close == b.body_end
+            && !(ch.kind is .Class && ch.open + 1 < scan.sig.len() && ctx.syntax.tokens[scan.sig[ch.open + 1]].text == "<<") {
+            return 0
+        }
+    }
+    let starts = scan.line_starts
+    let total_lines = measures_line_count(starts, ctx.source)
+    let first_line = scan.lines[b.open]
+    let last_line = scan.lines[b.close]
+    // mark inner class/module line ranges
+    let excluded: Set<u64> = Set.new()
+    let k: u64 = 0
+    while k < scan.blocks.len() {
+        let inner = scan.blocks[k]
+        if k != bidx && (inner.kind is .Class || inner.kind is .Module)
+            && !(inner.kind is .Class && inner.open + 1 < scan.sig.len() && ctx.syntax.tokens[scan.sig[inner.open + 1]].text == "<<")
+            && inner.open > b.open && inner.close < b.close && inner.close != std.u64.MAX {
+            let il1 = scan.lines[inner.open]
+            let il2 = scan.lines[inner.close]
+            let ln = il1
+            while ln <= il2 {
+                let _ = excluded.insert(ln)
+                ln += 1
+            }
+        }
+        k += 1
+    }
+    let count_comments = ctx.flag(code, "CountComments", false)
+    let length: u64 = 0
+    let line = first_line + 1
+    while line < last_line {
+        if !excluded.contains(line) {
+            // RuboCop 1.93 indexes processed_source (0-based) with the 1-based line number.
+            let check_line = line + 1
+            if check_line <= total_lines {
+                let text = measures_line_text(ctx.source, starts, check_line)
+                if !measures_line_irrelevant(text, count_comments) { length += 1 }
+            }
+        }
+        line += 1
+    }
+    let (arr, hash, heredoc, call) = measures_fold_types(ctx, code)
+    if arr || hash || call {
+        let from = if b.body_start <= b.body_end { b.body_start } else { b.close }
+        return measures_apply_fold(ctx, scan, length, from, b.body_end, count_comments,
+                                   arr, hash, call, true)
+    }
+    length
+}
+
+priv fn measures_block_body_length(ctx: RuleContext, scan: MeasuresScan, b: MeasuresBlock, code: str) -> u64 {
+    let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
+    measures_body_line_count(ctx, scan, body_start, b.body_end, code, false)
+}
+
+priv fn measures_casgn_block_info(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, bidx: u64
+) -> (bool, str, u64, u64) {
+    // If this block is attached to a constant assignment's Class/Struct/Module.new call,
+    // return (ok, lhs_name, lhs_start, lhs_end).
+    let b = measures_block(ctx, scan, sites, bidx)
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, bidx)
+    if !ok || method != "new" { return (false, "", 0, 0) }
+    let global = receiver == "Class" || receiver == "::Class" || receiver == "Struct"
+        || receiver == "::Struct" || receiver == "Module" || receiver == "::Module"
+    if !global { return (false, "", 0, 0) }
+    // `Class.new { ... }.new` assigns an instance, not the class.
+    if b.close != std.u64.MAX && b.close + 1 < scan.sig.len()
+        && measures_member_before(ctx.syntax.tokens, scan.sig, b.close + 2) { return (false, "", 0, 0) }
+    let start_sig = measures_find_sig_at_byte(ctx, scan, b.span_start)
+    if start_sig == std.u64.MAX || start_sig < 2 { return (false, "", 0, 0) }
+    let eq = start_sig - 1
+    if ctx.syntax.tokens[scan.sig[eq]].text != "=" && ctx.syntax.tokens[scan.sig[eq]].text != "||=" { return (false, "", 0, 0) }
+    let lhs = ctx.syntax.tokens[scan.sig[start_sig - 2]]
+    if !(lhs.kind is .Identifier) || lhs.text.is_empty() { return (false, "", 0, 0) }
+    let first = lhs.text.byte(0)
+    if !(first >= 'A' && first <= 'Z') { return (false, "", 0, 0) }
+    if start_sig >= 3 {
+        let before = ctx.syntax.tokens[scan.sig[start_sig - 3]].text
+        if before == "::" || before == "." { return (false, "", 0, 0) }
+    }
+    (true, receiver, lhs.span.start, lhs.span.end)
+}
+
+priv fn measures_singleton_class(tokens: [fuz.mainspring.Token], sig: [u64], open: u64) -> bool {
+    open + 1 < sig.len() && (tokens[sig[open + 1]].text == "<<"
+        || (tokens[sig[open + 1]].text == "<" && open + 2 < sig.len() && tokens[sig[open + 2]].text == "<"))
+}
+
+priv fn measures_check_class_length(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/ClassLength"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 100)
+    let sites = scan.sites
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = measures_block(ctx, scan, sites, bi)
+        if b.kind is .Class {
+            if measures_singleton_class(tokens, sig, b.open) {
+                let in_class = false
+                let p = b.parent
+                while p != std.u64.MAX && p < scan.blocks.len() {
+                    let outer = scan.blocks[p]
+                    p = outer.parent
+                    if outer.kind is .Class && !measures_singleton_class(tokens, sig, outer.open) {
+                        in_class = true
+                        break
+                    }
+                }
+                if !in_class {
+                    let length = measures_block_body_length(ctx, scan, b, code)
+                    measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
+                }
+            } else {
+                let length = measures_classlike_length(ctx, scan, bi, code)
+                measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
+            }
+        } else if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, sites, bi)
+            if ok && (receiver == "Class" || receiver == "::Class" || receiver == "Struct" || receiver == "::Struct") {
+                let length = measures_block_body_length(ctx, scan, b, code)
+                measures_text_length_issue(ctx, code, "Class", max, length, b.span_start, b.span_end, mut out)
+            }
+            let _ = (lhs_start, lhs_end)
+        }
+        bi += 1
+    }
+}
+
+priv fn measures_check_module_length(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/ModuleLength"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 100)
+    let sites = scan.sites
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = measures_block(ctx, scan, sites, bi)
+        if b.kind is .Module {
+            let length = measures_classlike_length(ctx, scan, bi, code)
+            measures_text_length_issue(ctx, code, "Module", max, length, b.span_start, b.span_end, mut out)
+        } else if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let (ok, receiver, lhs_start, lhs_end) = measures_casgn_block_info(ctx, scan, sites, bi)
+            if ok && (receiver == "Module" || receiver == "::Module") {
+                let length = measures_block_body_length(ctx, scan, b, code)
+                measures_text_length_issue(ctx, code, "Module", max, length, lhs_start, lhs_end, mut out)
+            }
+        }
+        bi += 1
+    }
+}

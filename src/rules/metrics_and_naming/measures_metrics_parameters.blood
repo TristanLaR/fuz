@@ -1,0 +1,126 @@
+namespace fuz
+
+// ---- Metrics/ParameterLists ----
+
+priv fn measures_block_params_span(
+    ctx: RuleContext, scan: MeasuresScan, bidx: u64
+) -> (u64, u64, u64) {
+    // returns (start_byte, end_byte, has_list)
+    let b = scan.blocks[bidx]
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let p = b.open + 1
+    if p >= sig.len() { return (0, 0, 0) }
+    let t = tokens[sig[p]].text
+    if t == "||" { return (tokens[sig[p]].span.start, tokens[sig[p]].span.end, 1) }
+    if t != "|" { return (0, 0, 0) }
+    let close = p + 1
+    let depth: u64 = 0
+    while close < sig.len() {
+        let q = tokens[sig[close]].text
+        if q == "|" && depth == 0 { break }
+        if q == "(" || q == "[" || q == "{" { depth += 1 }
+        if (q == ")" || q == "]" || q == "}") && depth > 0 { depth -= 1 }
+        close += 1
+    }
+    if close >= sig.len() { close = sig.len() - 1 }
+    (tokens[sig[p]].span.start, tokens[sig[close]].span.end, 1)
+}
+
+priv fn measures_param_count(ctx: RuleContext, code: str, params: Vec<MeasuresParam>) -> u64 {
+    let count_kw = ctx.flag(code, "CountKeywordArgs", true)
+    let n: u64 = 0
+    for p in params {
+        if p.kind is .BlockArg { continue }
+        if !count_kw && (p.kind is .KwArg || p.kind is .KwOptArg) { continue }
+        n += 1
+    }
+    n
+}
+
+priv fn measures_struct_initialize_args(
+    ctx: RuleContext, scan: MeasuresScan, sites: Map<u64, MeasuresBlockSite>, d: MeasuresDef
+) -> bool {
+    // `def initialize` directly inside a Struct.new / Data.define block
+    if d.name != "initialize" { return false }
+    let b = scan.blocks[d.block_idx]
+    if b.parent == std.u64.MAX || b.parent >= scan.blocks.len() { return false }
+    let parent = scan.blocks[b.parent]
+    if !(parent.kind is .DoBlock || parent.kind is .BraceBlock) { return false }
+    // A sibling statement wraps the method in a begin node.
+    if parent.body_start != d.header || b.close == std.u64.MAX || b.close + 1 != parent.close { return false }
+    let (ok, method, receiver) = measures_block_call_info(ctx, scan, sites, b.parent)
+    if !ok { return false }
+    return (receiver == "Struct" || receiver == "::Struct") && method == "new"
+        || (receiver == "Data" || receiver == "::Data") && method == "define"
+}
+
+priv fn measures_check_parameter_lists(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/ParameterLists"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 5)
+    let max_opt = ctx.number(code, "MaxOptionalParameters", 3)
+    let sites = scan.sites
+    let tokens = ctx.syntax.tokens
+    let defs = scan.defs
+    for d in defs {
+        let params = d.params.clone()
+        let s = d.name_end
+        let e = s
+        if d.param_open < scan.sig.len() && d.param_close < scan.sig.len() {
+            s = tokens[scan.sig[d.param_open]].span.start
+            e = tokens[scan.sig[d.param_close]].span.end
+        } else if d.has_params {
+            for site in ctx.syntax.definitions {
+                if site.name.start != d.name_start { continue }
+                let .Some(span) = site.parameters else { break }
+                s = span.start
+                e = span.end
+                let stop = d.name_sig_end
+                while stop < scan.sig.len() && tokens[scan.sig[stop]].span.start < e { stop += 1 }
+                params = measures_params_in_range(ctx.source, tokens, scan.sig, d.name_sig_end, stop)
+                break
+            }
+        }
+        // optional parameter check on defs
+        let opt_count: u64 = 0
+        for p in params { if p.kind is .OptArg { opt_count += 1 } }
+        if opt_count > max_opt {
+            let (s, e) = if d.block_idx < scan.blocks.len() {
+                (scan.blocks[d.block_idx].span_start, scan.blocks[d.block_idx].span_end)
+            } else { (d.name_start, d.name_end) }
+            out.push(Diagnostic.new(code, "Method has too many optional parameters. [${opt_count}/${max_opt}]", s, e))
+        }
+        if measures_struct_initialize_args(ctx, scan, sites, d) { continue }
+        let count = measures_param_count(ctx, code, params)
+        if count > max {
+            if e > s {
+                out.push(Diagnostic.new(code, "Avoid parameter lists longer than ${max} parameters. [${count}/${max}]", s, e))
+            }
+        }
+    }
+    // block parameter lists
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if b.kind is .DoBlock || b.kind is .BraceBlock {
+            // skip lambda/proc blocks
+            let (ok, mname, _) = measures_block_call_info(ctx, scan, sites, bi)
+            let skip_lambda = ok && (mname == "lambda" || mname == "proc")
+            if b.kind is .BraceBlock && b.open > 0
+                && (tokens[scan.sig[b.open - 1]].text == "proc" || tokens[scan.sig[b.open - 1]].text == "lambda")
+                && !measures_member_before(tokens, scan.sig, b.open - 1) { skip_lambda = true }
+            if !skip_lambda {
+                let ps = measures_block_params(ctx.source, tokens, scan, bi)
+                let count = measures_param_count(ctx, code, ps)
+                if count > max {
+                    let (s, e, has) = measures_block_params_span(ctx, scan, bi)
+                    if has != 0 && e > s {
+                        out.push(Diagnostic.new(code, "Avoid parameter lists longer than ${max} parameters. [${count}/${max}]", s, e))
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+}

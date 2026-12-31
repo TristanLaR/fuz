@@ -1,0 +1,222 @@
+namespace fuz
+
+// ---- Lint/RedundantRegexpQuantifiers ----
+
+priv struct LintRQExpr {
+    kind: u8 // 0 terminal, 1 set, 2 passive group, 3 other group/alternation
+    start: u64
+    end: u64
+    body_end: u64
+    q_start: u64
+    q_end: u64
+    q_char: u8 // 0 none, else '*', '?', '+'
+    q_text: str
+}
+
+priv fn lintstrings_rq_parse_quantifier(source: str, at: u64, limit: u64) -> (u64, u64, u64, u8, str) {
+    // Returns end, q_start, q_end, normalized char, raw text. q_start=end when none.
+    if at >= limit { return (at, at, at, 0, "") }
+    let b = source.byte(at)
+    let stop = at
+    let base = ""
+    if b == '*' {
+        stop = at + 1
+        base = source[at..at + 1].clone()
+    } else if b == '+' {
+        stop = at + 1
+        base = source[at..at + 1].clone()
+    } else if b == '?' {
+        stop = at + 1
+        base = source[at..at + 1].clone()
+    } else if b == '{' {
+        let p = at + 1
+        let min_start = p
+        while p < limit && std.text.is_ascii_digit(source.byte(p)) { p += 1 }
+        if p < limit && (p > min_start || source.byte(p) == ',') {
+            if source.byte(p) == '}' {
+                stop = p + 1
+            } else if source.byte(p) == ',' {
+                p += 1
+                while p < limit && std.text.is_ascii_digit(source.byte(p)) { p += 1 }
+                if p < limit && source.byte(p) == '}' { stop = p + 1 }
+            }
+            if stop > at { base = source[at..stop].clone() }
+        }
+    }
+    if stop == at { return (at, at, at, 0, "") }
+    let greedy = true
+    let mut_end = stop
+    if stop < limit && (source.byte(stop) == '?' || source.byte(stop) == '+') {
+        greedy = false
+        mut_end = stop + 1
+    }
+    if !greedy { return (mut_end, at, mut_end, 0, base) }
+    let ch: u8 = 0
+    let first = base.byte(0)
+    if first == '*' { ch = '*' }
+    else if first == '+' { ch = '+' }
+    else if first == '?' { ch = '?' }
+    else if first == '{' && base.len() >= 2 {
+        let inner = base[1..base.len() - 1].clone()
+        if inner.contains(",") {
+            let parts = inner.split(",")
+            let min_t = parts[0].trim()
+            let max_t = if parts.len() > 1 { parts[1].trim() } else { "" }
+            let min = std.num.parse_u64(min_t) ?? 0
+            if max_t.is_empty() {
+                if min == 1 { ch = '+' }
+                else if min == 0 { ch = '*' }
+            } else {
+                let max = std.num.parse_u64(max_t) ?? 0
+                if min == 0 && max == 1 { ch = '?' }
+            }
+        }
+    }
+    (mut_end, at, mut_end, ch, base)
+}
+
+priv fn lintstrings_rq_skip_space(source: str, start: u64, limit: u64, extended: bool) -> u64 {
+    let at = start
+    while extended && at < limit && lintstrings_lex_space(source.byte(at)) { at += 1 }
+    at
+}
+
+priv fn lintstrings_rq_parse_seq(source: str, from: u64, limit: u64, stop_paren: bool, extended: bool,
+                                 mut exprs: Vec<LintRQExpr>) -> u64 {
+    let at = from
+    while at < limit {
+        at = lintstrings_rq_skip_space(source, at, limit, extended)
+        if at >= limit { break }
+        if extended && source.byte(at) == '#' {
+            while at < limit && source.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        let b = source.byte(at)
+        if b == ')' {
+            if stop_paren { return at + 1 }
+            at += 1
+            continue
+        }
+        if b == '|' {
+            exprs.push(LintRQExpr {
+                kind: 3, start: at, end: at + 1, body_end: at + 1,
+                q_start: at + 1, q_end: at + 1, q_char: 0, q_text: "",
+            })
+            at += 1
+            continue
+        }
+        let start = at
+        let kind: u8 = 0
+        let body_stop = at + 1
+        if b == '\\' {
+            body_stop = at + 1
+            if body_stop < limit { body_stop += lintstrings_regex_char_width(source.byte(body_stop)) }
+            kind = 0
+        } else if b == '[' {
+            let (after, _empty) = lintstrings_regex_class_end(source, at, limit)
+            body_stop = after
+            kind = 1
+        } else if b == '(' {
+            // Determine group type.
+            let passive = at + 2 < limit && source.byte(at + 1) == '?' && source.byte(at + 2) == ':'
+            let comment = at + 2 < limit && source.byte(at + 1) == '?' && source.byte(at + 2) == '#'
+            if comment {
+                let p = at + 3
+                while p < limit && source.byte(p) != ')' {
+                    if source.byte(p) == '\\' && p + 1 < limit { p += 2 } else { p += 1 }
+                }
+                body_stop = if p < limit { p + 1 } else { limit }
+                kind = 3
+            } else {
+                let inner_start = if passive { at + 3 } else { at + 1 }
+                let child_exprs: Vec<LintRQExpr> = []
+                let after = lintstrings_rq_parse_seq(source, inner_start, limit, true, extended, mut child_exprs)
+                body_stop = after
+                // Entries are in pre-order. Descendants of the first child
+                // end inside it, while a sibling extends beyond it.
+                let count = child_exprs.len()
+                kind = if passive && count > 0 && child_exprs[count - 1].end <= child_exprs[0].end { 2 } else { 3 }
+                let group_idx = exprs.len()
+                exprs.push(LintRQExpr {
+                    kind, start, end: body_stop, body_end: body_stop,
+                    q_start: 0, q_end: 0, q_char: 0, q_text: "",
+                })
+                for child in child_exprs { exprs.push(child.clone()) }
+                // Parse quantifier after group and attach to group record.
+                let (qe, qs, qend, ch, raw) = lintstrings_rq_parse_quantifier(source, lintstrings_rq_skip_space(source, body_stop, limit, extended), limit)
+                exprs[group_idx].end = qe
+                exprs[group_idx].q_start = qs
+                exprs[group_idx].q_end = qend
+                exprs[group_idx].q_char = ch
+                exprs[group_idx].q_text = raw
+                at = qe
+                continue
+            }
+        } else {
+            body_stop = std.num.min(at + lintstrings_regex_char_width(b), limit)
+            kind = 0
+        }
+        let (qe, qs, qend, ch, raw) = lintstrings_rq_parse_quantifier(source, lintstrings_rq_skip_space(source, body_stop, limit, extended), limit)
+        exprs.push(LintRQExpr {
+            kind, start, end: qe, body_end: body_stop,
+            q_start: qs, q_end: qend, q_char: ch, q_text: raw,
+        })
+        at = qe
+    }
+    limit
+}
+
+priv fn lintstrings_rq_char_text(c: u8) -> str {
+    match c {
+        '+' => "+",
+        '*' => "*",
+        '?' => "?",
+        _ => "",
+    }
+}
+
+priv fn lintstrings_rq_quantifiable(e: LintRQExpr) -> bool {
+    e.kind == 0 || e.kind == 1 || e.kind == 2
+}
+
+priv fn lintstrings_rq_message(inner: str, outer: str, replacement: str) -> str {
+    "Replace redundant quantifiers `$inner` and `$outer` with a single `$replacement`."
+}
+
+priv fn lintstrings_rq_scan(source: str, cs: u64, ce: u64, extended: bool, mut out: Vec<Diagnostic>) {
+    let exprs: Vec<LintRQExpr> = []
+    let _ = lintstrings_rq_parse_seq(source, cs, ce, false, extended, mut exprs)
+    // Fix up parent/child association by spans: descendants have start beyond
+    // the parent's '(' and end before the parent's body_end.
+    let seen: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < exprs.len() {
+        let group = exprs[i]
+        if group.kind != 2 || group.q_char == 0 || group.body_end <= group.start + 3 { i += 1; continue }
+        if seen.contains(i) { i += 1; continue }
+        let child = i + 1
+        while child < exprs.len() && exprs[child].start < group.body_end {
+            let e = exprs[child]
+            let _ = seen.insert(child)
+            if !lintstrings_rq_quantifiable(e) { break }
+            if e.q_char != 0 {
+                let merged = if e.q_char == group.q_char { e.q_char } else { '*' }
+                let repl = lintstrings_rq_char_text(merged)
+                let msg = lintstrings_rq_message(e.q_text, group.q_text, repl)
+                let replacement = "${repl}${source[e.q_end..group.q_start]}"
+                out.push(Diagnostic.fix(LINTSTRINGS_REDUNDANT_QUANTIFIERS,
+                    msg, e.q_start, group.q_end, replacement))
+            }
+            child += 1
+        }
+        i += 1
+    }
+}
+
+priv fn check_lintstrings_redundant_quantifiers(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    for tok in scan.tokens {
+        if !(tok.kind is .Regexp) { continue }
+        if tok.interp { continue }
+        lintstrings_rq_scan(ctx.source, tok.content_start, tok.content_end, ctx.source[tok.content_end..tok.end].contains("x"), mut out)
+    }
+}

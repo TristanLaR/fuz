@@ -1,0 +1,421 @@
+namespace fuz.mainspring
+
+@derive(Copy)
+priv struct MethodSegment {
+    span: Span
+    receiver: bool
+    setter: bool = false
+}
+
+priv fn parse_method_segment(
+    tokens: [Token], mut st: ParseState
+) -> MethodSegment fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.kind is .Identifier {
+        if numbered(token.text) {
+            fail malformed(token.span, "${token.text} is reserved for numbered parameter")
+        }
+        advance(tokens, mut st)
+        let span = token.span
+        if tokens[st.pos].text == "=" && tokens[st.pos].span.start == st.last_end {
+            advance(tokens, mut st)
+            span.end = st.last_end
+        }
+        let receiver = !token.text.ends_with("?") && !token.text.ends_with("!") && span.end == token.span.end
+        return MethodSegment { span, receiver, setter: span.end != token.span.end }
+    }
+    if token.kind is .Keyword {
+        advance(tokens, mut st)
+        let receiver = token.text == "self" || token.text == "nil" || token.text == "true" || token.text == "false"
+        return MethodSegment { span: token.span, receiver }
+    }
+    if token.text == "[" && tokens[st.pos + 1].text == "]"
+        && tokens[st.pos + 1].span.start == token.span.end {
+        advance(tokens, mut st)
+        advance(tokens, mut st)
+        let span = token.span
+        span.end = st.last_end
+        if tokens[st.pos].text == "=" && tokens[st.pos].span.start == st.last_end {
+            advance(tokens, mut st)
+            span.end = st.last_end
+        }
+        return MethodSegment { span, receiver: false, setter: span.end - span.start == 3 }
+    }
+    if is_operator_method(token.text) {
+        advance(tokens, mut st)
+        return MethodSegment { span: token.span, receiver: false }
+    }
+    fail malformed(token.span, "${unexpected_token(token)}; expected a method name")
+}
+
+// A rejected command block leaves its end orphaned at top level. Parse
+// it separately so nested blocks consume their own ends without moving
+// the primary error past the rejected do.
+priv fn recover_endless_block(tokens: [Token], mut st: ParseState) {
+    if st.replay || st.suppress_do { return }
+    let body = st.body ?? return
+    if st.bodies[body].parent.is_some() { return }
+    let probe = ParseState { keys: [], statements: [], version: st.version, pos: st.pos, depth: st.depth }
+    open_scope(mut probe, .File, tokens[st.pos].span)
+    try {
+        parse_block(tokens, mut probe, false, false, .None)?
+    } catch {
+        ParseIssue { .. } => return,
+    }
+    let close = probe.bodies[probe.last_body].closing
+    st.related_issues.push(malformed(close, "unexpected token end"))
+}
+
+// An endless method owns a single expression. Its body ends at the end of
+// that expression, with no 'end' token. Keep returns and writes in the new
+// method's scope, including when the definition itself is an argument.
+priv fn parse_endless_body(tokens: [Token], mut st: ParseState, open: Span) fails { ParseIssue } {
+    let outer = st.body
+    let body = st.bodies.len()
+    let start = tokens[st.pos].span.start
+    st.bodies.push(BodySite { scope: st.scope, opener: open, header: open, closing: open, parent: outer, primary: body })
+    st.body = .Some(body)
+    let outer_endless = st.endless_depth
+    st.endless_depth = st.depth + 1
+    defer {
+        st.body = outer
+        st.endless_depth = outer_endless
+    }
+    // An endless body may be a command. In an ordinary expression the
+    // lower precedence 'and', 'or', 'in' and '=>' belong outside the def.
+    if jump_expression(tokens[st.pos].text) {
+        parse_jump_statement(tokens, mut st, true)?
+    } else if low_not(tokens, st.pos) {
+        let _ = parse_expression_value(tokens, mut st, true)?
+    } else {
+        if tokens[st.pos].text == "*" { fail invalid_splat_operand(tokens, mut st, "could not parse the endless method body") }
+        let _ = parse_assignment(tokens, mut st, true)?
+    }
+    let command_body = after_command(st)
+    while tokens[st.pos].text == "rescue" {
+        let protected = Span { start, end: st.last_end }
+        let keyword = tokens[st.pos].span
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if operand_boundary(tokens[st.pos]) { fail missing_modifier(tokens, mut st, keyword, "rescue") }
+        let fallback = tokens[st.pos].span.start
+        let _ = rescue_expression(tokens, mut st, true, false)?
+        st.rescue_modifiers.push(RescueModifier { protected, keyword,
+            fallback: Span { start: fallback, end: st.last_end } })
+    }
+    if command_body { st.write_end = st.last_end }
+    let span = Span { start, end: st.last_end }
+    st.bodies[body].statements.push(StatementSite { span, expression: span })
+    st.bodies[body].closing = Span { start: st.last_end, end: st.last_end }
+    st.last_body = body
+}
+
+priv fn parse_method_definition(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    advance(tokens, mut st)
+    skip_lines(tokens, mut st)
+    let name = tokens[st.pos].span
+    let receiver_start = name.start
+    let setter = false
+    let receiver: Option<Span> = .None
+    // A parenthesized singleton receiver executes outside the new method.
+    if tokens[st.pos].text == "(" {
+        if st.version.at_least(3, 3) && missing_method_name(tokens, mut st) is .Some(issue) { fail issue }
+        let _ = primary(tokens, mut st)?
+        receiver = .Some(Span { start: receiver_start, end: st.last_end })
+        if !consume(tokens, mut st, ".") && !consume(tokens, mut st, "::") {
+            let next = tokens[st.pos]
+            if next.text == "=" {
+                st.related_issues.push(malformed(next.span, "unexpected '='; expected a method name"))
+            } else if tokens[next_line_token(tokens, st.pos)].kind is .Eof {
+                unfinished_signature(tokens, mut st, open)
+            }
+            fail malformed(point_at(st.last_end), "expected a `.` or `::` after the receiver in a method definition")
+        }
+        skip_lines(tokens, mut st)
+    }
+    if receiver.is_none() && tokens[st.pos].text == "." {
+        st.related_issues.push(malformed(point_at(open.end), "expected a delimiter to close the parameters"))
+        let start = st.pos
+        unbound_forwarding(tokens, mut st, start)
+    }
+    let segment_start = st.pos
+    loop {
+        segment_start = st.pos
+        let segment = parse_method_segment(tokens, mut st)?
+        name = segment.span
+        setter = segment.setter
+        if tokens[st.pos].text == "." || tokens[st.pos].text == "::" {
+            if receiver.is_some() || !segment.receiver {
+                let keyword = tokens[segment_start].text
+                if receiver.is_none() && (keyword == "__FILE__" || keyword == "__LINE__" || keyword == "__ENCODING__") {
+                    fail malformed(segment.span, "cannot define a singleton method for a literal")
+                }
+                fail invalid_receiver_tail(tokens, mut st, open, name)
+            }
+            receiver = .Some(Span { start: receiver_start, end: segment.span.end })
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if tokens[st.pos].kind is .Eof {
+                fail malformed(open, "Expected a method name.")
+            }
+            continue
+        }
+        break
+    }
+    if tokens[segment_start].text.starts_with("@") {
+        if !separator(tokens[st.pos]) {
+            st.related_issues.push(malformed(point_at(name.end), "expected a delimiter to close the parameters"))
+            st.related_issues.push(malformed(tokens[st.pos].span, "unexpected token ${tokens[st.pos].text}"))
+        }
+        fail malformed(name, "unexpected instance variable; expected a method name")
+    }
+    let index = st.definitions.len()
+    st.definitions.push(DefinitionSite { kind: .Method, span: open, name, receiver })
+    open_scope(mut st, .Method, open)
+    st.scopes[st.scope].definition = .Some(index)
+    st.definitions[index].scope = st.scope
+    defer { close_scope(mut st) }
+    let parameter_start = tokens[st.pos].span.start
+    let outer_def = st.definition
+    let outer_params = st.parameters
+    let outer_splat = st.allow_splat
+    let outer_kw_splat = st.allow_kw_splat
+    let outer_block_forward = st.allow_block_forward
+    let outer_all_forward = st.allow_all_forward
+    st.allow_splat = false
+    st.allow_kw_splat = false
+    st.allow_block_forward = false
+    st.allow_all_forward = false
+    let parameters = ParameterList {}
+    let has_paren = false
+    if tokens[st.pos].text == "(" {
+        has_paren = true
+        advance(tokens, mut st)
+        let unfinished = true
+        defer {
+            if unfinished && tokens[st.pos].kind is .Eof { unfinished_signature(tokens, mut st, open) }
+        }
+        parameters = parameter_list(tokens, mut st, ")", true)?
+        unfinished = false
+    } else if param_start(tokens[st.pos]) || (tokens[st.pos].kind is .Keyword && label_at(tokens, st.pos)) {
+        let unfinished = true
+        defer {
+            if unfinished {
+                let next = tokens[st.pos]
+                // A rejected closing delimiter can still be followed by the
+                // declaration's own end. Do not blame a complete outer scope.
+                if next.kind is .Eof || next.text == "," ||
+                    (!(next.text == "end" || next.text == ";") &&
+                     tokens[next_line_token(tokens, st.pos + 1)].kind is .Eof) {
+                    unfinished_signature(tokens, mut st, open)
+                }
+            }
+        }
+        parameters = bare_parameter_list(tokens, mut st)?
+        unfinished = false
+    }
+    if st.last_end > parameter_start {
+        st.definitions[index].parameters = .Some(Span { start: parameter_start, end: st.last_end })
+    }
+    if has_paren && tokens[st.pos].kind is .Newline {
+        let next = next_line_token(tokens, st.pos)
+        if tokens[next].text == "=" { st.pos = next }
+    }
+    if tokens[st.pos].text == "=" {
+        if setter && st.version.at_least(3, 0) {
+            st.related_issues.push(malformed(name, "setter method cannot be defined in an endless method definition"))
+        }
+        st.definitions[index].endless = true
+        let eq = tokens[st.pos].span
+        if !has_paren && st.version.at_least(3, 0) && st.last_end > parameter_start {
+            fail malformed(eq, "could not parse the endless method parameters")
+        }
+        require_version(mut st, eq, 3, 0, "Endless method definitions")
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].kind is .Eof || separator(tokens[st.pos]) || dangling_operator(tokens[st.pos].text) {
+            if tokens[st.pos].kind is .Eof { st.related_issues.push(unexpected_eof(tokens[st.pos].span)) }
+            fail malformed(eq, "could not parse the endless method body")
+        }
+        st.definition = .Method
+        st.parameters = .Outside
+        let first_call = st.calls.len()
+        let body_start = tokens[st.pos].span.start
+        parse_endless_body(tokens, mut st, open)?
+        if tokens[st.pos].text == "do" && after_command(st) { recover_endless_block(tokens, mut st) }
+        st.bodies[st.last_body].parameters = parameters
+        // Ruby 3.0 introduced endless methods with expression bodies.
+        // A bare command argument at the top level arrived in 3.1.
+        if st.version.at_least(3, 0) && !st.version.at_least(3, 1) {
+            for j in first_call..st.calls.len() {
+                let call = st.calls[j]
+                if call.span.start != body_start || call.parenthesized || call.arguments.is_empty()
+                    || call.kind is .Index || call.selector.end >= call.arguments[0].start { continue }
+                let token = tokens[token_lower_bound(tokens, call.arguments[0].start)]
+                require_version(mut st, token.span, 3, 1, "Endless command methods")
+                break
+            }
+        }
+        st.definition = outer_def
+        st.parameters = outer_params
+        st.definitions[index].span.end = st.last_end
+        st.allow_splat = outer_splat
+        st.allow_kw_splat = outer_kw_splat
+        st.allow_block_forward = outer_block_forward
+        st.allow_all_forward = outer_all_forward
+        return
+    }
+    if !separator(tokens[st.pos]) && tokens[st.pos].text != "end" && !has_paren {
+        let issue = malformed(point_at(name.end), "expected a delimiter to close the parameters")
+        if tokens[st.pos].kind is .Eof {
+            st.related_issues.push(malformed(open, "expected an `end` to close the `def` statement"))
+        }
+        if tokens[st.pos].text == ")" {
+            let next = next_significant(tokens, st.pos + 1)
+            if tokens[next].text == "=" {
+                st.related_issues.push(issue)
+                st.related_issues.push(malformed(tokens[next].span, "unexpected token ="))
+                recover_signature_block(tokens, mut st, next, false)
+                fail malformed(open, "expected an `end` to close the `def` statement")
+            }
+        } else if tokens[st.pos].text == "," {
+            recover_parameter_tail(tokens, mut st, false)
+        }
+        fail issue
+    }
+    st.definition = .Method
+    st.parameters = .Outside
+    parse_body(tokens, mut st, "end", open, .ClauseBody)?
+    st.bodies[st.last_body].parameters = parameters
+    parse_clauses(tokens, mut st, open)?
+    st.definition = outer_def
+    st.parameters = outer_params
+    st.allow_splat = outer_splat
+    st.allow_kw_splat = outer_kw_splat
+    st.allow_block_forward = outer_block_forward
+    st.allow_all_forward = outer_all_forward
+    if !consume(tokens, mut st, "end") {
+        fail malformed(open, "Missing 'end' after definition.")
+    }
+    st.definitions[index].span.end = st.last_end
+}
+
+priv fn parse_class_definition(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    enter(mut st, open)?
+    defer { st.depth -= 1 }
+    let is_class = tokens[st.pos].text == "class"
+    let keyword = tokens[st.pos].text.clone()
+    if st.definition is .Method && !(is_class && tokens[next_significant(tokens, st.pos + 1)].text == "<<") {
+        fail malformed(open, "$keyword definition in method body")
+    }
+    advance(tokens, mut st)
+    skip_lines(tokens, mut st)
+    let index = st.definitions.len()
+    let kind = if is_class { DefinitionKind.Class } else { DefinitionKind.Module }
+    st.definitions.push(DefinitionSite { kind, span: open, name: tokens[st.pos].span })
+    if is_class && tokens[st.pos].text == "<<" {
+        st.definitions[index].kind = .SingletonClass
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].kind is .Eof {
+            fail malformed(open, "Missing singleton class receiver.")
+        }
+        let start = tokens[st.pos].span.start
+        let receiver = parse_expression_value(tokens, mut st, true)?
+        if receiver is .Void { fail malformed(open, "Void value expression.") }
+        st.definitions[index].name = Span { start, end: st.last_end }
+        if !separator(tokens[st.pos]) && !(tokens[st.pos].kind is .Eof) {
+            let (span, unexpected) = argument_lookahead(tokens, st.pos)
+            fail malformed(span, "$unexpected; expected a newline or a ';' after the singleton class")
+        }
+    } else {
+        // The namespace may be an expression (obj.class::Inner or
+        // factory()::Thing). Only the final path component is a constant.
+        let first = tokens[st.pos]
+        if first.kind is .Eof || first.text == "<" || first.text == ";" || first.text == "end" {
+            if first.kind is .Eof { st.related_issues.push(unexpected_eof(first.span)) }
+            if first.text == "end" && !is_class {
+                st.related_issues.push(malformed(first.span, "unexpected 'end', expecting end-of-input"))
+            }
+            if first.text == ";" {
+                let next = tokens[next_line_token(tokens, st.pos + 1)]
+                if next.text == "end" { st.related_issues.push(malformed(next.span, "unexpected token end")) }
+            }
+            fail malformed(open, "class or module name must be a constant literal")
+        }
+        let name = parse_operand(tokens, mut st, false)?
+        if !(name is .Constant) {
+            let start = st.definitions[index].name.start
+            let span = if previous_code(tokens, st.pos) is .Some(i) { tokens[i].span }
+                       else { Span { start, end: st.last_end } }
+            if first.span == span && first.kind is .String | .Symbol {
+                let text = first.text
+                if text.ends_with("\"") || text.ends_with("'") {
+                    span = at_byte(first.span.end - 1)
+                } else if first.kind is .Symbol && text.len() > 1 && text.starts_with(":") &&
+                    !std.text.is_ascii_upper(text.byte(1)) {
+                    span.start += 1
+                }
+            }
+            if tokens[st.pos].kind is .Symbol {
+                let tail = tokens[next_significant(tokens, st.pos + 1)]
+                if tail.text == "," { st.related_issues.push(malformed(tail.span, "unexpected ',', expecting end-of-input")) }
+            }
+            // After a trailing scope operator, a keyword on the next
+            // line is consumed as the last component of the path.
+            let last = st.pos
+            while last > 0 && tokens[last - 1].span.end > st.last_end { last -= 1 }
+            if last > 0 && tokens[last - 1].text == "end" && start < tokens[last - 1].span.start {
+                span = tokens[last - 1].span
+                if next_line_token(tokens, st.pos) == tokens.len() - 1 {
+                    st.related_issues.push(malformed(open, "expected an `end` to close the `$keyword` statement"))
+                    st.related_issues.push(unexpected_eof(tokens[tokens.len() - 1].span))
+                }
+            }
+            fail malformed(span, "class or module name must be a constant literal")
+        }
+        st.definitions[index].name.end = st.last_end
+        if is_class && tokens[st.pos].text == "<" {
+            let angle = tokens[st.pos].span
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if tokens[st.pos].kind is .Eof || tokens[st.pos].text == "end" || tokens[st.pos].text == ";" {
+                if tokens[st.pos].text == "end" {
+                    st.related_issues.push(malformed(point_at(angle.end), "unexpected `end`, expecting ';' or '\\n'"))
+                }
+                fail malformed(angle, "expected a superclass after `<`")
+            }
+            let start = tokens[st.pos].span.start
+            let superclass = parse_expression_value(tokens, mut st, true)?
+            if superclass is .Void { fail malformed(open, "Void value expression.") }
+            st.definitions[index].superclass = .Some(Span { start, end: st.last_end })
+            if !separator(tokens[st.pos]) && !(tokens[st.pos].kind is .Eof) {
+                fail malformed(point_at(st.last_end), "unexpected `end`, expecting ';' or '\\n'")
+            }
+        }
+    }
+    let outer_def = st.definition
+    let outer_params = st.parameters
+    open_scope(mut st, .ClassBody, open)
+    st.scopes[st.scope].definition = .Some(index)
+    st.definitions[index].scope = st.scope
+    defer { close_scope(mut st) }
+    // Ruby 3.4 restricts a return in a singleton class to the case
+    // where its directly enclosing definition is a method. Earlier
+    // grammars permit it regardless of the enclosing class.
+    let singleton = st.definitions[index].kind is .SingletonClass
+    st.definition = if singleton && (outer_def is .Method || !st.version.at_least(3, 4)) {
+        .Singleton
+    } else { .ClassBody }
+    st.parameters = .Outside
+    parse_body(tokens, mut st, "end", open, .ClauseBody)?
+    parse_clauses(tokens, mut st, open)?
+    st.definition = outer_def
+    st.parameters = outer_params
+    if !consume(tokens, mut st, "end") {
+        fail malformed(open, "Missing 'end' after $keyword.")
+    }
+    st.definitions[index].span.end = st.last_end
+}

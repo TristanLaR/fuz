@@ -1,0 +1,333 @@
+namespace fuz
+
+// DotPosition
+
+priv fn check_alignment_dot_position(ctx: RuleContext, model: alignment_Model,
+                                     mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/DotPosition") { return }
+    let style = ctx.option("Layout/DotPosition", "EnforcedStyle", "leading")
+    let n = model.sig.len()
+    for i in 0..n {
+        let text = alignment_text(ctx, model, i)
+        if text != "." && text != "&." { continue }
+        let prev = alignment_prev_code(model, i)
+        if prev == alignment_none() { continue }
+        let sel = alignment_next_code(model, i + 1)
+        if sel >= n { continue }
+        // Ensure receiver and selector are on the same expression (not ranges).
+        let dot_line = model.sig[i].line
+        let sel_line = model.sig[sel].line
+        let recv_line = model.sig[prev].end_line
+        if sel_line == recv_line { continue }
+        let max_line = alignment_larger(recv_line, dot_line)
+        if sel_line > max_line + 1 {
+            let heredoc = for h in model.heredocs {
+                if h.open_line == dot_line && h.closing_line + 1 == sel_line { break true }
+            } else { false }
+            if !heredoc { continue }
+        }
+        let proper = if style == "leading" { dot_line == sel_line } else { dot_line != sel_line }
+        if proper { continue }
+        let msg = if style == "leading" {
+            "Place the $text on the next line, together with the method name.".replace("$text", text)
+        } else {
+            "Place the $text on the previous line, together with the method call receiver.".replace("$text", text)
+        }
+        let dot = model.sig[i]
+        // Determine whether the dot alone occupies its line.
+        let dot_line_text = alignment_line_text(ctx.source, model.starts, dot_line)
+        let dot_range_start = if dot_line_text.trim() == "." {
+            alignment_line_start(model.starts, dot_line)
+        } else { dot.start }
+        let dot_range_end = if dot_line_text.trim() == "." {
+            let next_l = alignment_next_line_start(ctx.source, alignment_line_start(model.starts, dot_line))
+            std.num.min(next_l, ctx.source.len())
+        } else { dot.end }
+        if style == "leading" {
+            let selector_start = model.sig[sel].start
+            let gap = ctx.source[dot_range_end..selector_start].clone()
+            let replacement = ""
+            replacement.push(gap)
+            replacement.push(text)
+            out.push(Diagnostic.edit(
+                "Layout/DotPosition", msg, dot.start, dot.end,
+                dot_range_start, selector_start, replacement,
+            ))
+        } else {
+            let recv_end = model.sig[prev].end
+            let gap = ctx.source[recv_end..dot_range_start].clone()
+            let replacement = ""
+            replacement.push(text)
+            replacement.push(gap)
+            out.push(Diagnostic.edit(
+                "Layout/DotPosition", msg, dot.start, dot.end,
+                recv_end, dot_range_end, replacement,
+            ))
+        }
+    }
+}
+
+// ConditionPosition
+
+priv fn check_alignment_condition_position(ctx: RuleContext, model: alignment_Model,
+                                           mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/ConditionPosition") { return }
+    let predicates: Map<u64, fuz.mainspring.Span> = Map.new()
+    for site in ctx.syntax.conditions {
+        if !site.modifier { predicates.insert(site.keyword.start, site.predicate) }
+    }
+    for block in model.blocks {
+        if !(block.kind is .If | .Unless | .While | .Until) { continue }
+        for seg in block.segments {
+            if !(seg.kind is .Main | .Elsif) { continue }
+            let kw = model.sig[seg.kw_sig]
+            let .Some(c_range) = predicates.get_cloned(kw.start) else { continue }
+            let c_start = alignment_sig_at(model, c_range.start)
+            let last_idx = alignment_prev_code(model, alignment_sig_at(model, c_range.end))
+            if c_start >= model.sig.len() || last_idx == alignment_none() { continue }
+            let c_line = model.sig[c_start].line
+            if c_line == kw.line { continue }
+            let keyword = alignment_text(ctx, model, seg.kw_sig)
+            let msg = "Place the condition on the same line as `$keyword`.".replace("$keyword", keyword)
+            // Removal range.
+            let cond_last_line = model.sig[last_idx].end_line
+            // First statement of body.
+            let stmts = seg.statements
+            let removal_start = c_range.start
+            let removal_end = c_range.end
+            let shares = false
+            if !stmts.is_empty() {
+                let st = stmts[0]
+                let body_start_byte = model.sig[st.start_sig].start
+                let body_line = fuz.mainspring.line_number(model.starts, body_start_byte)
+                if body_line == cond_last_line {
+                    shares = true
+                    removal_start = c_range.start
+                    removal_end = body_start_byte
+                }
+            }
+            if !shares {
+                removal_start = alignment_line_start(model.starts, fuz.mainspring.line_number(model.starts, c_range.start))
+                let next_l = alignment_next_line_start(ctx.source,
+                    alignment_line_start(model.starts, cond_last_line))
+                removal_end = std.num.min(next_l, ctx.source.len())
+            }
+            if removal_start < kw.end { removal_start = kw.end }
+            let cond_text = ctx.source[c_range.start..c_range.end].clone()
+            let middle = ctx.source[kw.end..removal_start].clone()
+            let replacement = " "
+            replacement.push(cond_text)
+            replacement.push(middle)
+            out.push(Diagnostic.edit(
+                "Layout/ConditionPosition", msg, c_range.start, c_range.end,
+                kw.end, removal_end, replacement,
+            ))
+        }
+    }
+}
+
+// LineContinuationSpacing
+
+priv fn alignment_token_contains_backslash_literal(ctx: RuleContext, at: u64) -> bool {
+    for doc in ctx.syntax.heredocs {
+        if doc.body.start <= at && at < doc.body.end { return true }
+    }
+    for i in 0..ctx.syntax.tokens.len() {
+        let tok = ctx.syntax.tokens[i]
+        if tok.kind is .Comment | .String | .Symbol {
+            if tok.span.start <= at && at < tok.span.end { return true }
+        }
+        if tok.kind is .Identifier {
+            let text = ctx.source[tok.span.start..tok.span.end]
+            if text == "$\\" && tok.span.start <= at && at < tok.span.end { return true }
+        }
+    }
+    false
+}
+
+priv fn check_alignment_line_continuation_spacing(ctx: RuleContext, model: alignment_Model,
+                                                   mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/LineContinuationSpacing") { return }
+    let style = ctx.option("Layout/LineContinuationSpacing", "EnforcedStyle", "space")
+    let no_space = style == "no_space"
+    let total = model.starts.len()
+    let last_line = if model.sig.is_empty() { total } else {
+        let last = model.sig[model.sig.len() - 1]
+        if last.kind is .Newline { last.line } else { last.end_line }
+    }
+    let line: u64 = 1
+    while line <= total && line <= last_line {
+        let a = alignment_line_start(model.starts, line)
+        let b = alignment_line_end_in(ctx.source, model.starts, line)
+        if b > a && ctx.source.byte(b - 1) == '\\' {
+            let bs = b - 1
+            let k: u64 = 0
+            while bs > a && alignment_ascii_space(ctx.source.byte(bs - 1 - k)) && bs - 1 - k >= a {
+                let c = ctx.source.byte(bs - 1 - k)
+                if !(c == ' ' || c == '\t' || c == 11 || c == 12) { break }
+                k += 1
+            }
+            let bad = if no_space { k >= 1 } else { k == 0 || k >= 2 }
+            if bad && !alignment_token_contains_backslash_literal(ctx, bs) {
+                let mstart: u64 = bs
+                let off_len: u64 = 1
+                let repl: str = ""
+                let msg: str = ""
+                if no_space {
+                    mstart = bs - k
+                    off_len = k + 1
+                    repl = "\\"
+                    msg = "Use zero spaces in front of backslash."
+                } else {
+                    if k == 0 {
+                        mstart = bs
+                        off_len = 1
+                    } else {
+                        mstart = bs - k
+                        off_len = k + 1
+                    }
+                    repl = " \\"
+                    msg = "Use one space in front of backslash."
+                }
+                out.push(Diagnostic.fix(
+                    "Layout/LineContinuationSpacing", msg,
+                    mstart, mstart + off_len, repl,
+                ))
+            }
+        }
+        line += 1
+    }
+}
+
+// LineContinuationLeadingSpace
+
+priv fn alignment_line_continuation_pair(ctx: RuleContext, model: alignment_Model,
+                                          t2: u64) -> Option<(u64, u64)> {
+    // Returns (previous string sig index, closing quote byte of previous string).
+    if !(model.sig[t2].kind is .String) { return .None }
+    let t = model.sig[t2]
+    if t.line != t.end_line { return .None }
+    if !alignment_begins_line(ctx.source, model.starts, t.start) { return .None }
+    let line2 = t.line
+    if line2 <= 1 { return .None }
+    let line2_start = alignment_line_start(model.starts, line2)
+    // Nothing but whitespace between line start and token.
+    let i = line2_start
+    while i < t.start {
+        let c = ctx.source.byte(i)
+        if c != ' ' && c != '\t' { return .None }
+        i += 1
+    }
+    // The previous string must end on the preceding line.
+    let p = alignment_prev_code(model, t2)
+    if p == alignment_none() { return .None }
+    let prev = model.sig[p]
+    if !(prev.kind is .String) { return .None }
+    if prev.end_line != line2 - 1 { return .None }
+    let q = prev.end - 1
+    if ctx.source.byte(q) != '\'' && ctx.source.byte(q) != '"' { return .None }
+    // Between the two strings only whitespace tokens (including backslash
+    // continuations) may appear.
+    let ok = true
+    let idx = prev.tok + 1
+    while idx < t.tok {
+        let k = ctx.syntax.tokens[idx].kind
+        if !(k is .Whitespace | .Newline) { ok = false; break }
+        idx += 1
+    }
+    if !ok { return .None }
+    // First line suffix after the closing quote must be spaces then `\` then newline.
+    let line1_end = alignment_line_end_in(ctx.source, model.starts, line2 - 1)
+    if line1_end == 0 || ctx.source.byte(line1_end - 1) != '\\' { return .None }
+    let j = q + 1
+    while j + 1 < line1_end {
+        let c = ctx.source.byte(j)
+        if c != ' ' && c != '\t' { return .None }
+        j += 1
+    }
+    .Some((p, q))
+}
+
+priv fn check_alignment_line_continuation_leading(ctx: RuleContext, model: alignment_Model,
+                                                   mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/LineContinuationLeadingSpace") { return }
+    let style = ctx.option("Layout/LineContinuationLeadingSpace", "EnforcedStyle", "trailing")
+    let leading_style = style == "leading"
+    for t2 in 0..model.sig.len() {
+        let pair = alignment_line_continuation_pair(ctx, model, t2)
+        if pair is .None { continue }
+        let (p, q) = pair ?? (0, 0)
+        let t = model.sig[t2]
+        alignment_move_string_spaces(ctx, model.sig[p].start, q, t.start, t.end, leading_style, mut out)
+    }
+    for fragment in ctx.fragments {
+        let previous = alignment_none()
+        for token in fragment.syntax.tokens {
+            if token.kind is .Whitespace | .Newline { continue }
+            let start = fragment.span.start + token.span.start
+            let end = fragment.span.start + token.span.end
+            if token.kind is .String && end > start + 1 {
+                if previous != alignment_none() {
+                    let gap = ctx.source[previous..start]
+                    if gap.contains("\n") && gap.trim() == "\\" {
+                        alignment_move_string_spaces(ctx, fragment.span.start, previous - 1, start, end, leading_style, mut out)
+                    }
+                }
+                previous = end
+            } else { previous = alignment_none() }
+        }
+    }
+}
+
+priv fn alignment_move_string_spaces(ctx: RuleContext, first: u64, q: u64, second: u64,
+                                     last: u64, leading_style: bool, mut out: Vec<Diagnostic>) {
+    if !(ctx.source.byte(q) == 39 || ctx.source.byte(q) == 34)
+        || !(ctx.source.byte(second) == 39 || ctx.source.byte(second) == 34) { return }
+    if leading_style {
+        // trailing spaces inside the first string before its closing quote
+        let trail: u64 = 0
+        while trail + first + 1 < q {
+            let c = ctx.source.byte(q - 1 - trail)
+            if c == ' ' || c == '\t' || c == 11 || c == 12 { trail += 1 } else { break }
+        }
+        if trail > 0 {
+            let offense_start = q - trail
+            let offense_end = q
+            let insert_pos = second + 1
+            let middle = ctx.source[q..insert_pos].clone()
+            let spaces = ctx.source[offense_start..offense_end].clone()
+            let replacement = ""
+            replacement.push(middle)
+            replacement.push(spaces)
+            out.push(Diagnostic.edit(
+                "Layout/LineContinuationLeadingSpace",
+                "Move trailing spaces to the start of the next line.",
+                offense_start, offense_end, offense_start, insert_pos, replacement,
+            ))
+        }
+    } else {
+        // leading spaces after the second string's opening quote
+        let quote = second
+        let lead: u64 = 0
+        let limit = last - 1
+        while quote + 1 + lead < limit {
+            let c = ctx.source.byte(quote + 1 + lead)
+            if c == ' ' || c == '\t' || c == 11 || c == 12 { lead += 1 } else { break }
+        }
+        if lead > 0 {
+            let offense_start = quote + 1
+            let offense_end = offense_start + lead
+            let insert_pos = q
+            let middle = ctx.source[insert_pos..offense_start].clone()
+            let spaces = ctx.source[offense_start..offense_end].clone()
+            let replacement = ""
+            replacement.push(spaces)
+            replacement.push(middle)
+            out.push(Diagnostic.edit(
+                "Layout/LineContinuationLeadingSpace",
+                "Move leading spaces to the end of the previous line.",
+                offense_start, offense_end, insert_pos, offense_end, replacement,
+            ))
+        }
+    }
+}

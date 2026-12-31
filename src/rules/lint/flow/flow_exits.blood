@@ -1,0 +1,161 @@
+namespace fuz
+
+// A return crosses ordinary blocks, but belongs to the innermost method or lambda.
+priv fn flow_exit_boundary(ctx: RuleContext, scope: u64) -> bool {
+    let owner = ctx.syntax.scopes[scope]
+    if owner.kind is .Method | .Lambda { return true }
+    if owner.block_call is .Some(id) { return ctx.selector(ctx.syntax.calls[id]) == "lambda" }
+    false
+}
+
+priv fn flow_check_ensure_return(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for site in ctx.syntax.returns {
+        let id = site.body
+        while id < ctx.syntax.bodies.len() {
+            let body = ctx.syntax.bodies[id]
+            if ctx.text(body.header) == "ensure" {
+                out.push(Diagnostic.new("Lint/EnsureReturn", "Do not return from an `ensure` block.",
+                    site.span.start, site.span.end))
+            }
+            let .Some(parent) = body.parent else { break }
+            if body.scope != ctx.syntax.bodies[parent].scope && flow_exit_boundary(ctx, body.scope) { break }
+            id = parent
+        }
+    }
+}
+
+priv fn flow_check_next_without_accumulator(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for body in ctx.syntax.bodies {
+        let .Some(id) = body.block_call else { continue }
+        if body.statements.len() < 2 { continue }
+        let call = ctx.syntax.calls[id]
+        if !(ctx.selector(call) is "reduce" | "inject") || call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let token = ctx.syntax.tokens[ctx.syntax.token_at(arg.start)]
+        if token.kind is .Symbol && token.span == arg { continue }
+        for jump in ctx.syntax.jumps {
+            if jump.span != jump.keyword || ctx.text(jump.keyword) != "next" { continue }
+            if ctx.syntax.bodies[jump.body].scope != body.scope { continue }
+            out.push(Diagnostic.new("Lint/NextWithoutAccumulator",
+                "Use `next` with an accumulator argument in a `reduce`.",
+                jump.keyword.start, jump.keyword.end))
+            break
+        }
+    }
+}
+
+priv fn flow_exit_assigned_begin(ctx: RuleContext, opener: fuz.mainspring.Span) -> bool {
+    for write in ctx.syntax.assignments {
+        if write.value.start > opener.start || write.value.end < opener.end { continue }
+        if ctx.text(write.operator) == "=" && ctx.syntax.call_for(write.target) is .Some(id)
+            && ctx.syntax.calls[id].assignment.is_some() { continue }
+        return true
+    }
+    false
+}
+
+priv fn flow_check_no_return_in_begin_end(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for site in ctx.syntax.returns {
+        let id = site.body
+        while id < ctx.syntax.bodies.len() {
+            let body = ctx.syntax.bodies[id]
+            if ctx.text(body.opener) == "begin" && flow_exit_assigned_begin(ctx, body.opener) {
+                out.push(Diagnostic.new("Lint/NoReturnInBeginEndBlocks",
+                    "Do not `return` in `begin..end` blocks in assignment contexts.",
+                    site.span.start, site.span.end))
+                break
+            }
+            let .Some(parent) = body.parent else { break }
+            if body.scope != ctx.syntax.bodies[parent].scope && flow_exit_boundary(ctx, body.scope) { break }
+            id = parent
+        }
+    }
+}
+
+priv fn flow_exit_iterator_args(ctx: RuleContext, scope: u64) -> bool {
+    let owner = ctx.syntax.scopes[scope]
+    if owner.numbered_parameters { return true }
+    if owner.names.get_cloned("it") is .Some(id) && ctx.syntax.locals[id].kind is .Implicit { return true }
+    let .Some(body) = ctx.syntax.body_opened_at(owner.span.start) else { return false }
+    !ctx.syntax.bodies[body].parameters.parts.is_empty()
+}
+
+priv fn flow_check_non_local_exit(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let msg = "Non-local exit from iterator, without return value. `next`, `break`, `Array#find`, `Array#any?`, etc. is preferred."
+    for site in ctx.syntax.returns {
+        if !site.arguments.is_empty() { continue }
+        let scope = ctx.syntax.bodies[site.body].scope
+        while scope < ctx.syntax.scopes.len() {
+            let owner = ctx.syntax.scopes[scope]
+            if flow_exit_boundary(ctx, scope) { break }
+            if owner.block_call is .Some(id) {
+                let call = ctx.syntax.calls[id]
+                if ctx.selector(call) is "define_method" | "define_singleton_method" { break }
+                if call.receiver.is_some() && flow_exit_iterator_args(ctx, scope) {
+                    out.push(Diagnostic.new("Lint/NonLocalExitFromIterator", msg, site.keyword.start, site.keyword.end))
+                    break
+                }
+            }
+            let .Some(parent) = owner.parent else { break }
+            scope = parent
+        }
+    }
+}
+
+priv fn flow_check_return_in_void_context(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for site in ctx.syntax.returns {
+        if site.arguments.is_empty() || site.body >= ctx.syntax.bodies.len() { continue }
+        let scope = ctx.syntax.bodies[site.body].scope
+        while scope < ctx.syntax.scopes.len() {
+            let enclosing = ctx.syntax.scopes[scope]
+            if enclosing.kind is .Method {
+                let .Some(id) = enclosing.definition else { break }
+                if id >= ctx.syntax.definitions.len() { break }
+                let defn = ctx.syntax.definitions[id]
+                let name = ctx.text(defn.name)
+                if (name == "initialize" && defn.receiver.is_none()) || flow_is_assignment_method_name(name) {
+                    out.push(Diagnostic.new("Lint/ReturnInVoidContext", "Do not return a value in `$name`.",
+                        site.keyword.start, site.keyword.end))
+                }
+                break
+            }
+            if !(enclosing.kind is .Block) { break }
+            if enclosing.block_call is .Some(id) {
+                if id >= ctx.syntax.calls.len() { break }
+                let method = ctx.selector(ctx.syntax.calls[id])
+                if method == "lambda" || method == "define_method" || method == "define_singleton_method" {
+                    break
+                }
+            }
+            let .Some(parent) = enclosing.parent else { break }
+            scope = parent
+        }
+    }
+}
+
+priv fn flow_exit_empty_group(ctx: RuleContext, arg: fuz.mainspring.Span) -> bool {
+    for group in ctx.syntax.groupings {
+        if group.span == arg { return group.statements.is_empty() }
+    }
+    false
+}
+
+priv fn flow_check_top_level_return(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    for site in ctx.syntax.returns {
+        if site.arguments.is_empty() { continue }
+        if site.arguments.len() == 1 && flow_exit_empty_group(ctx, site.arguments[0]) { continue }
+        let scope = ctx.syntax.bodies[site.body].scope
+        while ctx.syntax.scopes[scope].kind is .ClassBody {
+            let .Some(parent) = ctx.syntax.scopes[scope].parent else { break }
+            scope = parent
+        }
+        if !(ctx.syntax.scopes[scope].kind is .File) { continue }
+        let safe = true
+        for arg in site.arguments {
+            if !flow_discardable(ctx, arg) { safe = false }
+        }
+        out.push(flow_edit("Lint/TopLevelReturnWithArgument",
+            "Top level return with argument detected.",
+            site.span.start, site.span.end, site.span.start, site.span.end, "return", safe))
+    }
+}

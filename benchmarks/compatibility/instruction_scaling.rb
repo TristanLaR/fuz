@@ -112,6 +112,26 @@ module InstructionScaling
       findings: gold.size, stdout_sha256: digest, samples: samples }
   end
 
+  def median_instructions(samples)
+    counts = samples.map { |sample| sample.fetch(:instructions) }.sort
+    middle = counts.size / 2
+    (counts.fetch((counts.size - 1) / 2) + counts.fetch(middle)) / 2.0
+  end
+
+  # Evaluate each input independently so improvements on one shape cannot
+  # conceal a regression on another. Keep the raw samples in the report.
+  def regressions(results, limit)
+    results.filter_map do |result|
+      samples = result.fetch(:samples)
+      before = median_instructions(samples.fetch(:before))
+      after = median_instructions(samples.fetch(:after))
+      growth = 100 * (after - before) / before
+      next if growth <= limit
+
+      format("%s increased retired instructions by %.2f%% (budget %g%%)", result.fetch(:path), growth, limit)
+    end
+  end
+
   def run(binaries, shapes, sizes, runs, only)
     raise "Choose from #{SHAPES.join(',')}" if shapes.empty? || (shapes - SHAPES).any? || shapes.uniq != shapes
     unless runs.positive? && sizes.any? && sizes.all?(&:positive?) && sizes == sizes.sort.uniq
@@ -152,5 +172,14 @@ if $PROGRAM_NAME == __FILE__
   files = { before: ENV.fetch("BASE_FUZ_BIN"), after: ENV.fetch("FUZ_BIN") }.transform_values { |p| File.realpath(p) }
   shapes = ENV.fetch("SHAPES", "mixed").split(",")
   sizes = ENV.fetch("SIZES", "100,200,400").split(",").map { |n| Integer(n) }
-  puts JSON.pretty_generate(InstructionScaling.run(files, shapes, sizes, Integer(ENV.fetch("RUNS", "2")), ENV.fetch("ONLY", "")))
+  if ENV.key?("MAX_INSTRUCTION_GROWTH_PCT")
+    limit = Float(ENV.fetch("MAX_INSTRUCTION_GROWTH_PCT"), exception: false)
+    abort "Expected a nonnegative finite percentage" unless limit&.finite? && limit >= 0
+  end
+  report = InstructionScaling.run(files, shapes, sizes, Integer(ENV.fetch("RUNS", "2")), ENV.fetch("ONLY", ""))
+  puts JSON.pretty_generate(report)
+  if limit
+    failures = InstructionScaling.regressions(report.fetch(:results), limit)
+    abort failures.join("\n") unless failures.empty?
+  end
 end

@@ -1,0 +1,469 @@
+namespace fuz
+
+// Style/StringLiterals + StringLiteralsInInterpolation
+
+priv fn literals_check_string_literals(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let single_style = literals_style_single(ctx, LIT_STRING_LITERALS, "single_quotes")
+    let message = if single_style {
+        "Prefer single-quoted strings when you don't need string interpolation or special symbols."
+    } else {
+        "Prefer double-quoted strings unless you need single quotes to avoid extra backslashes for escaping."
+    }
+    let consistent = ctx.flag(LIT_STRING_LITERALS, "ConsistentQuotesInMultiline", false)
+    let toks = scan.tokens
+    let i: u64 = 0
+    while i < toks.len() {
+        let tok = toks[i]
+        if tok.kind != .String || tok.lit == LITERALS_NONE {
+            i += 1
+            continue
+        }
+        let lit = scan.literals[tok.lit]
+        if lit.parent_interp != LITERALS_NONE || !literals_is_plain_quote_string(lit) {
+            i += 1
+            continue
+        }
+        if !consistent {
+            // Multi-part physical lines form a dstr. A lone trailing newline
+            // still belongs to the first string segment.
+            if lit.body_end > lit.body_start && (ctx.source.find_from("\n", lit.body_start) ?? lit.body_end) + 1 < lit.body_end {
+                i += 1
+                continue
+            }
+            if lit.flags & LITERALS_F_INTERP == 0 && literals_wrong_quotes(ctx.source, tok.start, tok.end, single_style) {
+                let replacement = literals_string_literal_replacement(ctx.source, lit, single_style)
+                out.push(Diagnostic.fix(LIT_STRING_LITERALS, message, tok.start, tok.end, replacement))
+            }
+            i += 1
+            continue
+        }
+        // Build a run of string literals continued across lines with `\` or
+        // directly adjacent.
+        let run: Vec<u64> = [i]
+        let j = i + 1
+        while j < toks.len() {
+            let k = j
+            let has_cont = false
+            let bad = false
+            let direct = false
+            if toks[k].kind != .Whitespace {
+                if toks[k].kind == .String {
+                    direct = toks[k].start == toks[j - 1].end
+                } else { bad = true }
+            } else {
+                while k < toks.len() && toks[k].kind == .Whitespace {
+                    let w = ctx.source[toks[k].start..toks[k].end]
+                    if w.contains("\\\n") || w.contains("\\\r\n") { has_cont = true }
+                    k += 1
+                }
+            }
+            if bad || k >= toks.len() || toks[k].kind != .String || toks[k].lit == LITERALS_NONE {
+                break
+            }
+            if !has_cont && !direct { break }
+            let next_lit = scan.literals[toks[k].lit]
+            if !literals_is_plain_quote_string(next_lit) { break }
+            run.push(k)
+            j = k + 1
+        }
+        if run.len() == 1 {
+            if lit.flags & LITERALS_F_INTERP == 0 && literals_wrong_quotes(ctx.source, tok.start, tok.end, single_style) {
+                let replacement = literals_string_literal_replacement(ctx.source, lit, single_style)
+                out.push(Diagnostic.fix(LIT_STRING_LITERALS, message, tok.start, tok.end, replacement))
+            }
+            i = j
+            continue
+        }
+        let start = toks[run[0]].start
+        let end = toks[run[run.len() - 1]].end
+        let has_single = false
+        let has_double = false
+        let any_interp = false
+        let any_needs_double = false
+        let all_wrong_double_style = true
+        for idx in run {
+            let t = toks[idx]
+            let child = scan.literals[t.lit]
+            let src = ctx.source[t.start..t.end]
+            if src.starts_with("'") { has_single = true } else { has_double = true }
+            if child.flags & LITERALS_F_INTERP != 0 { any_interp = true }
+            if literals_double_quotes_required(src) { any_needs_double = true }
+            if !literals_wrong_quotes(ctx.source, t.start, t.end, false) {
+                all_wrong_double_style = false
+            }
+        }
+        if has_single && has_double {
+            out.push(Diagnostic.new(LIT_STRING_LITERALS, "Inconsistent quote style.", start, end))
+        } else if single_style && has_double {
+            if !any_interp && !any_needs_double {
+                out.push(Diagnostic.new(LIT_STRING_LITERALS, message, start, end))
+            }
+        } else if !single_style && has_single {
+            if all_wrong_double_style {
+                out.push(Diagnostic.new(LIT_STRING_LITERALS, message, start, end))
+            }
+        }
+        i = j
+    }
+}
+
+priv fn literals_check_string_literals_in_interp(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    // The file scan already descends into each nested interpolation.
+    if ctx.options.contains("Fuz.Interpolation") { return }
+    let single_style = literals_style_single(ctx, LIT_STRING_LITERALS_IN_INTERP, "single_quotes")
+    let message = if single_style {
+        "Prefer single-quoted strings inside interpolations."
+    } else {
+        "Prefer double-quoted strings inside interpolations."
+    }
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_interp == LITERALS_NONE { continue }
+        if !literals_is_plain_quote_string(lit) { continue }
+        if lit.flags & LITERALS_F_INTERP != 0 { continue }
+        if literals_wrong_quotes(ctx.source, lit.start, lit.end, single_style) {
+            let replacement = literals_string_literal_replacement(ctx.source, lit, single_style)
+            out.push(Diagnostic.fix(LIT_STRING_LITERALS_IN_INTERP, message, lit.start, lit.end, replacement))
+        }
+    }
+}
+
+// Style/QuotedSymbols + Style/SymbolLiteral + Style/CharacterLiteral
+
+priv fn literals_quoted_symbol_unfriendly(src: str) -> bool {
+    // Equivalent to /" | (?<!\\)\\[aAbcdefkMnprsStuUxzZ0-7] | \#[@{$]/x
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '"' { return true }
+        if b == '\\' && i + 1 < src.len() {
+            let prev_bs = i > 0 && src.byte(i - 1) == '\\'
+            if !prev_bs {
+                let n = src.byte(i + 1)
+                if n == 'a' || n == 'A' || n == 'b' || n == 'c' || n == 'd' || n == 'e'
+                    || n == 'f' || n == 'k' || n == 'M' || n == 'n' || n == 'p' || n == 'r'
+                    || n == 's' || n == 'S' || n == 't' || n == 'u' || n == 'U' || n == 'x'
+                    || n == 'z' || n == 'Z' || (n >= '0' && n <= '7') {
+                    return true
+                }
+            }
+        }
+        if b == '#' && i + 1 < src.len() {
+            let n = src.byte(i + 1)
+            if n == '@' || n == '{' || n == '$' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn literals_check_quoted_symbols(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let style = ctx.option(LIT_QUOTED_SYMBOLS, "EnforcedStyle", "same_as_string_literals")
+    if style == "same_as_string_literals" {
+        if ctx.enabled(LIT_STRING_LITERALS) {
+            style = ctx.option(LIT_STRING_LITERALS, "EnforcedStyle", "single_quotes")
+        } else {
+            style = "single_quotes"
+        }
+    }
+    let single_style = style == "single_quotes"
+    let message = if single_style {
+        "Prefer single-quoted symbols when you don't need string interpolation or special symbols."
+    } else {
+        "Prefer double-quoted symbols unless you need single quotes to avoid extra backslashes for escaping."
+    }
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .Symbol { continue }
+        if lit.form != '\'' && lit.form != '"' { continue }
+        if lit.flags & LITERALS_F_INTERP != 0 { continue }
+        // Empty quoted symbols and labels are dynamic symbol nodes in the Ruby AST.
+        if lit.body_start == lit.body_end { continue }
+        let label = lit.flags & LITERALS_F_LABEL_COLON != 0
+        let src = ctx.source[lit.start..lit.end]
+        if src.contains("\n") { continue }
+        let wrong = if single_style {
+            if label {
+                literals_wrong_quotes(ctx.source, lit.start, lit.end, true)
+            } else {
+                literals_wrong_quotes(ctx.source, lit.start + 1, lit.end, true)
+            }
+        } else {
+            if label {
+                literals_wrong_quotes(ctx.source, lit.start, lit.end, false)
+                    || !literals_quoted_symbol_unfriendly(src)
+            } else {
+                literals_wrong_quotes(ctx.source, lit.start + 1, lit.end, false)
+                    || !literals_quoted_symbol_unfriendly(src)
+            }
+        }
+        if !wrong { continue }
+        let value_str = literals_decode_literal(ctx.source, lit)
+        let quoted = if single_style { literals_to_string_literal(value_str) } else { literals_inspect_str(value_str) }
+        let replacement = if label { quoted } else { ":$quoted" }
+        out.push(Diagnostic.fix(LIT_QUOTED_SYMBOLS, message, lit.start, lit.end, replacement))
+    }
+}
+
+priv fn literals_ascii_word_symbol(src: str) -> bool {
+    // Matches \A:["'][A-Za-z_]\w*["']\z
+    if src.len() < 5 { return false }
+    let quote = src.byte(1)
+    if src.byte(0) != ':' || (quote != '\'' && quote != '"') { return false }
+    if src.byte(src.len() - 1) != quote { return false }
+    let first = src.byte(2)
+    if !(std.text.is_ascii_alpha(first) || first == '_') { return false }
+    let i: u64 = 3
+    while i + 1 < src.len() {
+        let b = src.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return false }
+        i += 1
+    }
+    i + 1 == src.len()
+}
+
+priv fn literals_check_symbol_literal(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .Symbol { continue }
+        if lit.form != '\'' && lit.form != '"' { continue }
+        if lit.flags & LITERALS_F_LABEL_COLON != 0 { continue }
+        if lit.flags & LITERALS_F_INTERP != 0 { continue }
+        let src = literals_lit_text(ctx.source, lit)
+        if !literals_ascii_word_symbol(src) { continue }
+        let replacement = ":${src[2..src.len() - 1]}"
+        out.push(Diagnostic.fix(LIT_SYMBOL_LITERAL, "Do not use strings for word-like symbol literals.",
+            lit.start, lit.end, replacement))
+    }
+}
+
+priv fn literals_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let len = std.text.decode_char(s, at).len
+        if len == 0 { break }
+        at += len
+        n += 1
+    }
+    n
+}
+
+priv fn literals_check_character_literal(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .Char { continue }
+        let body = ctx.source[lit.body_start..lit.body_end].clone()
+        let count = literals_char_count(body)
+        if count < 1 || count > 2 { continue }
+        let replacement = if count == 2 || body == "'" {
+            "\"$body\""
+        } else {
+            "'$body'"
+        }
+        out.push(Diagnostic.fix(LIT_CHARACTER_LITERAL,
+            "Do not use the character literal - use string literal instead.",
+            lit.start, lit.end, replacement))
+    }
+}
+
+// Style/StringMethods + Style/StringChars
+
+priv fn literals_check_string_methods(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let toks = scan.tokens
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok.kind != .Ident { continue }
+        // The identifier must be a method selector (preceded by . or &. or
+        // called on a receiver) to avoid flagging local variables.
+        let .Some(prev) = literals_prev_significant(toks, i) else { continue }
+        if !literals_tok_is(ctx.source, toks[prev], ".") && !literals_tok_is(ctx.source, toks[prev], "&.") { continue }
+        let name = literals_tok_text(ctx.source, tok)
+        let preferred = ""
+        let found = false
+        if name == "intern" {
+            preferred = "to_sym"
+            found = true
+        }
+        // Config overrides: PreferredMethods.<from> = <to>
+        let configured = ctx.option(LIT_STRING_METHODS, "PreferredMethods.$name", "")
+        if !configured.is_empty() { preferred = configured }
+        found = found || !preferred.is_empty()
+        if !found { continue }
+        let msg = "Prefer `$preferred` over `$name`."
+        out.push(Diagnostic.fix(LIT_STRING_METHODS, msg, tok.start, tok.end, preferred))
+    }
+}
+
+priv fn literals_prev_significant(toks: [LiteralsTok], from: u64) -> Option<u64> {
+    let j = from
+    while j > 0 {
+        j -= 1
+        if toks[j].kind is .Whitespace | .Newline | .Comment { continue }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn literals_next_significant(toks: [LiteralsTok], from: u64) -> Option<u64> {
+    let j = from + 1
+    while j < toks.len() {
+        if toks[j].kind is .Whitespace | .Newline | .Comment { j += 1; continue }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn literals_check_string_chars(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let toks = scan.tokens
+    let i: u64 = 0
+    while i < toks.len() {
+        let tok = toks[i]
+        if tok.kind != .Ident || literals_tok_text(ctx.source, tok) != "split" {
+            i += 1
+            continue
+        }
+        let prev = literals_prev_significant(toks, i)
+        if prev.is_none() {
+            i += 1
+            continue
+        }
+        let p = toks[prev ?? 0]
+        let ptext = literals_tok_text(ctx.source, p)
+        if p.kind != .Punct || (ptext != "." && ptext != "&.") {
+            i += 1
+            continue
+        }
+        let next = literals_next_significant(toks, i)
+        if next.is_none() {
+            i += 1
+            continue
+        }
+        let n = toks[next ?? 0]
+        let ntext = literals_tok_text(ctx.source, n)
+        let arg_start: u64 = 0
+        let arg_end: u64 = 0
+        let call_end: u64 = 0
+        let ok = false
+        if n.kind == .Punct && ntext == "(" && n.start == tok.end {
+            let arg = literals_next_significant(toks, next ?? 0)
+            if arg.is_none() { i += 1; continue }
+            let a = toks[arg ?? 0]
+            let after = literals_next_significant(toks, arg ?? 0)
+            if after.is_some() {
+                let close = toks[after ?? 0]
+                if close.kind == .Punct && literals_tok_text(ctx.source, close) == ")" {
+                    arg_start = a.start
+                    arg_end = a.end
+                    call_end = close.end
+                    ok = true
+                }
+            }
+        } else {
+            arg_start = n.start
+            arg_end = n.end
+            call_end = n.end
+            ok = true
+        }
+        if !ok {
+            i += 1
+            continue
+        }
+        let arg_src = ctx.source[arg_start..arg_end].clone()
+        let bad = arg_src == "//" || arg_src == "''" || arg_src == "\"\""
+        if bad {
+            let start = tok.start
+            let current = ctx.source[start..call_end].clone()
+            let msg = "Use `chars` instead of `$current`."
+            out.push(Diagnostic.unsafe_fix(LIT_STRING_CHARS, msg, start, call_end, "chars"))
+        }
+        i += 1
+    }
+}
+
+// Style/RedundantStringEscape
+
+priv fn literals_is_alnum_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b >= 128
+}
+
+priv fn literals_check_redundant_string_escape(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind is .Char | .Regexp | .Command { continue }
+        if lit.kind == .PercentArray {
+            // Redundant escapes inside %w/%W words are checked only for the
+            // interpolating %W form, matching RuboCop's str children.
+            if lit.form != 'W' { continue }
+        }
+        if lit.kind == .Symbol && lit.form == 0 { continue }
+        let single_like = (lit.kind == .String && (lit.form == '\'' || lit.form == 'q'))
+            || (lit.kind == .Symbol && (lit.form == '\'' || lit.form == 's'))
+            || (lit.kind == .Heredoc && (lit.form == '\'' || lit.flags & LITERALS_F_HEREDOC_SINGLE != 0))
+            || (lit.kind == .PercentArray && lit.form == 'w')
+        if single_like { continue }
+        let start = if lit.kind == .Heredoc { lit.body_start } else { lit.body_start }
+        let end = if lit.kind == .Heredoc { lit.body_end } else { lit.body_end }
+        // For plain quoted strings, the body excludes the delimiters already.
+        let content_start = if lit.kind is .String && (lit.form == '\'' || lit.form == '"') {
+            lit.body_start
+        } else { start }
+        let content_end = if lit.kind is .String && (lit.form == '\'' || lit.form == '"') {
+            lit.body_end
+        } else { end }
+        let at = content_start
+        let next_interp = lit.first_interp
+        while at + 1 < content_end {
+            if ctx.source.byte(at) != '\\' {
+                at += 1
+                continue
+            }
+            while next_interp != LITERALS_NONE && scan.interps[next_interp].end <= at {
+                next_interp = scan.interps[next_interp].next
+            }
+            if next_interp != LITERALS_NONE && scan.interps[next_interp].start <= at {
+                at = scan.interps[next_interp].end
+                continue
+            }
+            let esc = ctx.source.byte(at + 1)
+            let next_at = at + 2
+            let next_byte: u8 = if next_at < content_end { ctx.source.byte(next_at) } else { 0 }
+            let allowed = false
+            if esc == '\n' || esc == '\\' || literals_is_alnum_byte(esc) { allowed = true }
+            if esc == ' ' && (lit.kind == .Heredoc || lit.kind == .PercentArray) { allowed = true }
+            if esc == ' ' && lit.kind == .PercentArray { allowed = true }
+            // Escapes disabling interpolation: \#{ \#$ \#@
+            if esc == '#' && (next_byte == '{' || next_byte == '$' || next_byte == '@') { allowed = true }
+            // #\{ #$$ #\@
+            if esc == '{' || esc == '$' || esc == '@' {
+                if at > 0 && ctx.source.byte(at - 1) == '#' &&
+                    !(at > 1 && ctx.source.byte(at - 2) == '\\') { allowed = true }
+            }
+            // \#\{ : allow \# when directly followed by \{.
+            if esc == '#' && next_byte == '\\' && next_at + 1 < content_end &&
+                (ctx.source.byte(next_at + 1) == '{' || ctx.source.byte(next_at + 1) == '$' ||
+                 ctx.source.byte(next_at + 1) == '@') { allowed = true }
+            if !allowed {
+                // Delimiter escapes are allowed in double-like and percent
+                // forms.
+                if lit.kind == .String && lit.form == '"' && esc == '"' { allowed = true }
+                if lit.kind == .String && (lit.form == '%' || lit.form == 'Q') &&
+                    (esc == lit.open || esc == lit.close) { allowed = true }
+                if lit.kind == .PercentArray && (esc == lit.open || esc == lit.close) { allowed = true }
+                if lit.kind == .Symbol && lit.form == '"' && esc == '"' { allowed = true }
+            }
+            if !allowed {
+                let stop = at + 1 + std.text.decode_char(ctx.source, at + 1).len
+                let ch = ctx.source[at + 1..stop].clone()
+                let msg = "Redundant escape of $ch inside string literal."
+                out.push(Diagnostic.edit(LIT_REDUNDANT_STRING_ESCAPE, msg, at, stop,
+                    at, at + 1, ""))
+            }
+            at += 2
+        }
+    }
+}

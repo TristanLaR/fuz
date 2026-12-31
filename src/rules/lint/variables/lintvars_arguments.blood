@@ -1,0 +1,182 @@
+namespace fuz
+
+@derive(Copy)
+priv struct LintvarsArg {
+    start: u64
+    end: u64
+    byte_start: u64
+    byte_end: u64
+    hash: bool
+    braced: bool
+}
+
+priv fn lintvars_segment_pair(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    if a >= b { return false }
+    let first = tokens[scan.sig[a]]
+    if first.text == "{" { return false }
+    if first.text == "**" { return true }
+    if lint_label_at(tokens, scan.sig, a) { return true }
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+            && scan.brackets[i] < b {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        if t == "=>" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_split_args(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64, to: u64
+) -> Vec<LintvarsArg> {
+    let segs: Vec<LintvarsArg> = []
+    let n = std.num.min(to, scan.sig.len())
+    let seg_start = from
+    let i = from
+    while i <= n {
+        let split = if i == n {
+            true
+        } else {
+            let t = tokens[scan.sig[i]].text
+            if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+                && scan.brackets[i] < n {
+                i = scan.brackets[i] + 1
+                continue
+            }
+            let bi = scan.open_block[i]
+            if bi != std.u64.MAX
+                && (scan.blocks[bi].kind is .DoBlock || scan.blocks[bi].kind is .BraceBlock)
+                && scan.blocks[bi].close < n {
+                i = scan.blocks[bi].close + 1
+                continue
+            }
+            t == ","
+        }
+        if split {
+            // The comma and closing parenthesis can be on different lines.
+            // Exclude boundary trivia when classifying keywords and edits.
+            let a = seg_start
+            let b = i
+            while a < b && tokens[scan.sig[a]].kind is .Newline { a += 1 }
+            while b > a && tokens[scan.sig[b - 1]].kind is .Newline { b -= 1 }
+            if b > a {
+                let bs = tokens[scan.sig[a]].span.start
+                let be = tokens[scan.sig[b - 1]].span.end
+                let first = tokens[scan.sig[a]].text
+                let braced = first == "{" && scan.brackets[a] != std.u64.MAX
+                segs.push(LintvarsArg {
+                    start: a, end: b, byte_start: bs, byte_end: be,
+                    hash: braced, braced,
+                })
+            }
+            if i == n { break }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    // Group trailing keyword pairs into one hash argument.
+    let out: Vec<LintvarsArg> = []
+    let first_pair = std.u64.MAX
+    let k: u64 = 0
+    while k < segs.len() {
+        if !segs[k].braced && lintvars_segment_pair(tokens, scan, segs[k].start, segs[k].end) {
+            first_pair = k
+            break
+        }
+        out.push(LintvarsArg {
+            start: segs[k].start, end: segs[k].end, byte_start: segs[k].byte_start,
+            byte_end: segs[k].byte_end, hash: segs[k].hash, braced: segs[k].braced,
+        })
+        k += 1
+    }
+    if first_pair != std.u64.MAX {
+        let last = segs.len() - 1
+        out.push(LintvarsArg {
+            start: segs[first_pair].start, end: segs[last].end,
+            byte_start: segs[first_pair].byte_start, byte_end: segs[last].byte_end,
+            hash: true, braced: false,
+        })
+    }
+    out
+}
+
+// Project the parser's byte ranges onto the newline-preserving rule view.
+// Keyword pairs form one argument, even when followed by a block pass.
+priv fn lintvars_arguments(ctx: RuleContext, scan: LintvarsScan, call: fuz.mainspring.CallSite) -> Vec<LintvarsArg> {
+    let args: Vec<LintvarsArg> = []
+    let tokens = ctx.syntax.tokens
+    for argument in call.arguments {
+        let span = argument
+        let keyword = false
+        if call.implicit_hash is .Some(id) {
+            let group = ctx.syntax.implicit_hashes[id].span
+            if group.contains(argument) {
+                if argument.start != group.start { continue }
+                span = group
+                keyword = true
+            }
+        }
+        let start = lintvars_token_at(tokens, scan.sig, span.start)
+        let end = lintvars_token_at(tokens, scan.sig, span.end)
+        if start >= end { continue }
+        let braced = tokens[scan.sig[start]].text == "{" && scan.brackets[start] == end - 1
+        args.push(LintvarsArg { start, end, byte_start: span.start, byte_end: span.end,
+                               hash: keyword || braced, braced })
+    }
+    args
+}
+
+priv fn lintvars_call_args(ctx: RuleContext, scan: LintvarsScan, pos: u64) -> (Vec<LintvarsArg>, bool, u64) {
+    let selector = ctx.syntax.tokens[scan.sig[pos]].span
+    let id = ctx.syntax.call_at_selector(selector) ?? return ([], false, selector.end)
+    let call = ctx.syntax.calls[id]
+    (lintvars_arguments(ctx, scan, call), call.parenthesized, call.span.end)
+}
+
+// Find the beginning of the statement (or argument expression) containing pos.
+priv fn lintvars_stmt_start_sig(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> u64 {
+    if pos == 0 { return 0 }
+    let i = pos
+    while i > 0 {
+        let q = i - 1
+        let t = tokens[scan.sig[q]].text
+        if t == ")" || t == "]" || t == "}" {
+            let m = scan.brackets[q]
+            if m != std.u64.MAX && m < q { i = m; continue }
+        }
+        if t == "(" || t == "[" || t == "{" { return q + 1 }
+        if tokens[scan.sig[q]].kind is .Newline { return q + 1 }
+        if t == ";" || t == "then" || t == "do" || t == "else" || t == "elsif"
+            || t == "when" || t == "in" || t == "begin" || t == "ensure" || t == "rescue"
+            || t == "=>" || t == "=" || t == "||=" || t == "&&=" || t == "+=" || t == "-="
+            || t == "*=" || t == "**=" || t == "|=" || t == "&=" || t == "^=" || t == ">>="
+            || t == "&&" || t == "||" || t == "and" || t == "or" || t == "not"
+            || t == "+" || t == "-" || t == "*" || t == "?" || t == ":" || t == "return"
+            || t == "yield" {
+            return q + 1
+        }
+        i = q
+    }
+    0
+}
+
+priv fn lintvars_block_method(ctx: RuleContext, block: LintvarsBlock) -> str {
+    if block.lambda { return "lambda" }
+    let id = block.block_call ?? return ""
+    ctx.text(ctx.syntax.calls[id].selector)
+}
+
+priv fn lintvars_block_receiver(ctx: RuleContext, block: LintvarsBlock) -> str {
+    let id = block.block_call ?? return ""
+    let receiver = ctx.syntax.calls[id].receiver ?? return ""
+    let name = ctx.text(receiver)
+    if name.starts_with("::") { name[2..].clone() } else { name.to_owned() }
+}

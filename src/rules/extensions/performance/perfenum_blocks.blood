@@ -23,25 +23,16 @@ priv fn pe_check_flat_map(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         let flatten = ctx.selector(outer).to_owned()
         if flatten != "flatten" && flatten != "flatten!" { continue }
         let .Some(recv) = outer.receiver else { continue }
-        let .Some(inner_idx) = pe_find_call_receiver(ctx, recv) else { continue }
+        let .Some(inner_idx) = ctx.syntax.site_for_expression(recv) else { continue }
         let inner = ctx.syntax.calls[inner_idx]
         if !pe_call_is_send_like(inner) { continue }
         let method = ctx.selector(inner).to_owned()
         if method != "map" && method != "collect" { continue }
-        let inner_ok = false
-        if inner.block is .Some(_) {
-            if inner.arguments.is_empty() &&
-                inner.span.start == recv.start && pe_call_full_end(inner) == recv.end {
-                inner_ok = true
-            }
-        } else {
-            if inner.arguments.len() == 1 &&
-                pe_call_is_block_pass(ctx, inner.arguments[0]) &&
-                inner.span == recv {
-                inner_ok = true
-            }
+        if inner.block.is_some() {
+            if !inner.arguments.is_empty() { continue }
+        } else if inner.arguments.len() != 1 || !pe_call_is_block_pass(ctx, inner.arguments[0]) {
+            continue
         }
-        if !inner_ok { continue }
         let level_none = false
         let level_one = false
         if outer.arguments.is_empty() {
@@ -67,12 +58,11 @@ priv fn pe_check_flat_map(ctx: RuleContext, mut out: Vec<Diagnostic>) {
             out.push(pe_diag(code, message, start, end))
             continue
         }
-        let inner_full_end = pe_call_full_end(inner)
+        let inner_full_end = inner.expression().end
         let edits: Vec<PeEdit> = []
         edits.push(pe_seed(inner.selector.start, inner.selector.end, "flat_map", true))
         edits.push(pe_seed(inner_full_end, outer.span.end, "", true))
         out.push(pe_combine(ctx, code, message, start, end, edits))
-        let _ = m
     }
 }
 
@@ -108,7 +98,7 @@ priv fn pe_literal_item_spans(ctx: RuleContext, m: PeModel, span: fuz.mainspring
     let out: Vec<fuz.mainspring.Span> = []
     let kind = pe_literal_kind(ctx, m, span)
     if kind != "array" && kind != "hash" { return out }
-    let (from, to) = pe_span_sig(ctx, m, span)
+    let (from, to) = ctx.syntax.significant_range(span.start, span.end)
     if to <= from { return out }
     let tokens = ctx.syntax.tokens
     if to == from + 1 && tokens[m.sig[from]].kind is .String { return out }
@@ -139,7 +129,7 @@ priv fn pe_literal_item_spans(ctx: RuleContext, m: PeModel, span: fuz.mainspring
 
 priv fn pe_hash_pair_parts(ctx: RuleContext, m: PeModel, span: fuz.mainspring.Span) -> (bool, u64, u64, u64, u64) {
     // returns (ok, key_start, key_end, value_start, value_end)
-    let (from, to) = pe_span_sig(ctx, m, span)
+    let (from, to) = ctx.syntax.significant_range(span.start, span.end)
     if to <= from { return (false, 0, 0, 0, 0) }
     if pe_tok_text(ctx, m, from) == "**" { return (false, 0, 0, 0, 0) }
     let depth: u64 = 0
@@ -175,7 +165,7 @@ priv fn pe_hash_pair_parts(ctx: RuleContext, m: PeModel, span: fuz.mainspring.Sp
 priv fn pe_recursive_basic_literal(ctx: RuleContext, m: PeModel, span: fuz.mainspring.Span) -> bool {
     let kind = pe_literal_kind(ctx, m, span)
     if kind == "array" {
-        let (from, to) = pe_span_sig(ctx, m, span)
+        let (from, to) = ctx.syntax.significant_range(span.start, span.end)
         if to == from + 1 && ctx.syntax.tokens[m.sig[from]].kind is .String {
             let text = ctx.syntax.tokens[m.sig[from]].text
             if text.starts_with("%w") || text.starts_with("%i") { return true }
@@ -211,16 +201,16 @@ priv fn pe_optimized_include_arg(ctx: RuleContext, m: PeModel, span: fuz.mainspr
     let kind = pe_literal_kind(ctx, m, span)
     if kind == "str" { return true }
     if kind != "other" { return false }
-    if pe_find_call_exact(ctx, span) is .Some(ci) {
+    if ctx.syntax.site_at_span(span) is .Some(ci) {
         let c = ctx.syntax.calls[ci]
         if c.kind is .SafeSend || c.kind is .Index || c.kind is .Invoke { return false }
         if c.block is .Some(_) { return false }
-        if pe_logical_arg_count(ctx, c) != 0 { return false }
+        if !c.arguments.is_empty() { return false }
         if c.receiver is .Some(r) { return pe_optimized_include_arg(ctx, m, r) }
         // Receiverless call with no arguments (send type).
         return true
     }
-    let (from, to) = pe_span_sig(ctx, m, span)
+    let (from, to) = ctx.syntax.significant_range(span.start, span.end)
     if to != from + 1 { return false }
     let tok = ctx.syntax.tokens[m.sig[from]]
     if tok.text == "self" { return true }
@@ -315,11 +305,8 @@ priv fn pe_check_collection_literal_in_loop(ctx: RuleContext, mut out: Vec<Diagn
         if pe_literal_element_count(ctx, m, recv) < min_size { continue }
         if !pe_recursive_basic_literal(ctx, m, recv) { continue }
         if target >= 30400 && kind == "array" && name == "include?" {
-            if pe_logical_arg_count(ctx, call) == 1 {
-                if call.arguments.len() >= 1 {
-                    let arg = call.arguments[0]
-                    if pe_optimized_include_arg(ctx, m, arg) { continue }
-                }
+            if pe_single_argument(ctx, call).is_some() && pe_optimized_include_arg(ctx, m, call.arguments[0]) {
+                continue
             }
         }
         if !pe_in_loop(ctx, m, recv) { continue }
@@ -373,7 +360,7 @@ priv fn pe_reordered_conditions(ctx: RuleContext, conds: Vec<PeCaseCond>, indice
 }
 
 priv fn pe_case_indent(ctx: RuleContext, m: PeModel, offset: u64) -> str {
-    let start = pe_line_start(ctx, m, offset)
+    let start = pe_line_start(m, offset)
     std.text.repeat(" ", offset - start)
 }
 
@@ -443,7 +430,7 @@ priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
             if bf < close_start { cond_end = bf } else { cond_end = close_start }
         }
         let cond_region = fuz.mainspring.Span { start: when_end, end: cond_end }
-        let (from, to) = pe_span_sig(ctx, m, cond_region)
+        let (from, to) = ctx.syntax.significant_range(cond_region.start, cond_region.end)
         let cond_spans: Vec<fuz.mainspring.Span> = []
         if to > from {
             let cdepth: u64 = 0
@@ -468,7 +455,7 @@ priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         let branch_idx = branches.len()
         let cfrom = conds.len()
         for cs in cond_spans {
-            let (cf, ct) = pe_span_sig(ctx, m, cs)
+            let (cf, ct) = ctx.syntax.significant_range(cs.start, cs.end)
             let is_splat = ct > cf && pe_tok_text(ctx, m, cf) == "*"
             let array_splat = false
             if is_splat && cf + 1 < ct {
@@ -490,7 +477,6 @@ priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
         branches.push(PeCaseBranch { when_start, when_end, branch_end: close_start,
             cond_from: cfrom, cond_to: cto, source_end, has_body, body_start, body_end })
         group_to[g] = branches.len()
-        let _ = bf
     }
     // Remove empty groups.
     for g in 0..group_keys.len() {
@@ -542,7 +528,7 @@ priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                 let new_condition = pe_reordered_conditions(ctx, conds, br.cond_from, br.cond_to)
                 let insertion = ""
                 let same_line = br.has_body &&
-                    pe_line_for(ctx, m, br.when_start) == pe_line_for(ctx, m, br.body_start)
+                    fuz.mainspring.line_number(m.line_starts, br.when_start) == fuz.mainspring.line_number(m.line_starts, br.body_start)
                 let indent_when = pe_case_indent(ctx, m, br.when_start)
                 let body_src = if br.has_body {
                     ctx.source[br.body_start..br.body_end].clone()
@@ -558,7 +544,7 @@ priv fn pe_check_case_when_splat(ctx: RuleContext, mut out: Vec<Diagnostic>) {
                         // A comment-only branch has no statement span. Preserve
                         // the original lines, including indentation and blank lines.
                         insertion = new_branch
-                        let line_end = pe_line_start(ctx, m, next_br.when_start)
+                        let line_end = pe_line_start(m, next_br.when_start)
                         if br.source_end < line_end {
                             let tail = ctx.source[br.source_end..line_end]
                             if tail.contains("#") {

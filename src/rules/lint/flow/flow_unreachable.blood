@@ -3,6 +3,9 @@ namespace fuz
 // Index whole expressions once. A send inside another call (including
 // percent strings and their interpolation) is not an adjacent statement.
 priv struct FlowExits {
+    terminating: Set<fuz.mainspring.Span>
+    continuing: Set<fuz.mainspring.Span>
+    groups: Map<fuz.mainspring.Span, u64>
     calls: Map<fuz.mainspring.Span, u64>
     branches: Map<fuz.mainspring.Span, u64>
     ternaries: Map<fuz.mainspring.Span, u64>
@@ -18,11 +21,19 @@ priv fn flow_exit_name(name: str) -> bool {
 }
 
 priv fn flow_exit_index(ctx: RuleContext) -> FlowExits {
-    let exits = FlowExits { calls: Map.new(), branches: Map.new(), ternaries: Map.new(),
+    let exits = FlowExits {
+        terminating: Set.new(), continuing: Set.new(), groups: Map.new(),
+        calls: Map.new(), branches: Map.new(), ternaries: Map.new(),
         definitions: Map.new(), redefined: Set.new() }
+    for site in ctx.syntax.returns { exits.terminating.insert(site.span) }
+    for jump in ctx.syntax.jumps {
+        if ctx.text(jump.keyword) == "break" { exits.terminating.insert(jump.span) }
+        else { exits.continuing.insert(jump.span) }
+    }
+    for i in 0..ctx.syntax.groupings.len() { exits.groups.insert(ctx.syntax.groupings[i].span, i) }
     for i in 0..ctx.syntax.calls.len() {
         let site = ctx.syntax.calls[i]
-        if site.kind is .SafeSend || site.assignment.is_some() || site.block.is_some() { continue }
+        if site.local.is_some() || site.kind is .SafeSend || site.assignment.is_some() || site.block.is_some() { continue }
         if !flow_exit_name(ctx.selector(site)) { continue }
         exits.calls.insert(site.span, i)
     }
@@ -52,60 +63,72 @@ priv fn flow_in_instance_eval(ctx: RuleContext, body: u64) -> bool {
     }
 }
 
-priv fn flow_body_exits(ctx: RuleContext, body: u64, mut exits: FlowExits) -> bool {
-    for item in ctx.syntax.bodies[body].statements {
-        if flow_statement_exits(ctx, body, item, mut exits) { return true }
-    }
-    false
+// A next or redo ends a statement sequence but can start another iteration.
+// The containing body also determines how to resolve a bare exit call.
+@derive(Copy)
+priv enum FlowExitTarget {
+    Statements(u64),
+    Loop,
 }
 
-priv fn flow_expression_exits(ctx: RuleContext, body: u64, span: fuz.mainspring.Span,
-        mut exits: FlowExits) -> bool {
-    let token = ctx.syntax.token_at(span.start)
-    if token >= ctx.syntax.tokens.len() { return false }
-    let first = ctx.syntax.tokens[token].text
-    if first == "return" || first == "next" || first == "break" || first == "redo" || first == "retry" {
-        return true
+priv fn flow_sequence_exit(ctx: RuleContext, id: u64, target: FlowExitTarget,
+                           mut exits: FlowExits) -> Option<fuz.mainspring.Span> {
+    let inner = if target is .Loop { FlowExitTarget.Loop } else { FlowExitTarget.Statements(id) }
+    for item in ctx.syntax.bodies[id].statements {
+        if item.expression == item.span && flow_expression_exits(ctx, inner, item.span, mut exits) {
+            return .Some(item.span)
+        }
+        if target is .Loop && flow_loop_continue(ctx, item.span) { break }
     }
+    .None
+}
+
+priv fn flow_expression_exits(ctx: RuleContext, target: FlowExitTarget, span: fuz.mainspring.Span,
+                             mut exits: FlowExits) -> bool {
+    if exits.terminating.contains(span) { return true }
+    if exits.continuing.contains(span) { return target is .Statements }
     if exits.calls.get_cloned(span) is .Some(call) {
         let site = ctx.syntax.calls[call]
         if site.receiver.is_some() {
             let receiver = ctx.receiver(site)
             return receiver == "Kernel" || receiver == "::Kernel"
         }
+        let .Statements(body) = target else { return true }
         return !exits.redefined.contains(ctx.selector(site)) && !flow_in_instance_eval(ctx, body)
     }
-    if exits.definitions.get_cloned(span) is .Some(id) {
+    if target is .Statements && exits.definitions.get_cloned(span) is .Some(id) {
         let _ = exits.redefined.insert(ctx.text(ctx.syntax.definitions[id].name).to_owned())
         return false
     }
     if exits.ternaries.get_cloned(span) is .Some(id) {
         let conditional = ctx.syntax.ternaries[id]
-        return flow_expression_exits(ctx, body, conditional.positive, mut exits)
-            && flow_expression_exits(ctx, body, conditional.negative, mut exits)
+        return flow_expression_exits(ctx, target, conditional.positive, mut exits)
+            && flow_expression_exits(ctx, target, conditional.negative, mut exits)
+    }
+    if exits.groups.get_cloned(span) is .Some(group) {
+        for statement in ctx.syntax.groupings[group].statements {
+            if flow_expression_exits(ctx, target, statement, mut exits) { return true }
+            if target is .Loop && flow_loop_continue(ctx, statement) { return false }
+        }
+        return false
     }
     let .Some(root) = exits.branches.get_cloned(span) else { return false }
-    if first == "begin" || first == "(" {
-        return ctx.syntax.bodies[root].next_branch.is_none() && flow_body_exits(ctx, root, mut exits)
+    let keyword = ctx.text(ctx.syntax.bodies[root].opener)
+    if keyword == "begin" {
+        return ctx.syntax.bodies[root].next_branch.is_none()
+            && flow_sequence_exit(ctx, root, target, mut exits).is_some()
     }
-    if first != "if" && first != "unless" && first != "case" { return false }
+    if !(keyword is "if" | "unless" | "case") { return false }
     let id = root
     loop {
-        if !flow_body_exits(ctx, id, mut exits) { return false }
-        if ctx.text(ctx.syntax.bodies[id].header) == "else" { return true }
-        let .Some(next) = ctx.syntax.bodies[id].next_branch else { return false }
+        if flow_sequence_exit(ctx, id, target, mut exits).is_none() { return false }
+        let branch = ctx.syntax.bodies[id]
+        let .Some(next) = branch.next_branch else { return ctx.text(branch.header) == "else" }
         id = next
     }
 }
 
-priv fn flow_statement_exits(ctx: RuleContext, body: u64, item: fuz.mainspring.StatementSite,
-        mut exits: FlowExits) -> bool {
-    if item.expression != item.span { return false }
-    flow_expression_exits(ctx, body, item.span, mut exits)
-}
-
-priv fn flow_check_unreachable_code(ctx: RuleContext, mut out: Vec<Diagnostic>) {
-    let exits = flow_exit_index(ctx)
+priv fn flow_check_unreachable_code(ctx: RuleContext, mut exits: FlowExits, mut out: Vec<Diagnostic>) {
     for id in 0..ctx.syntax.bodies.len() {
         let body = ctx.syntax.bodies[id]
         let count = body.statements.len()
@@ -117,7 +140,8 @@ priv fn flow_check_unreachable_code(ctx: RuleContext, mut out: Vec<Diagnostic>) 
                 out.push(Diagnostic.new("Lint/UnreachableCode", "Unreachable code detected.",
                     statement.span.start, statement.span.end))
             } else if i + 1 < count {
-                reached = flow_statement_exits(ctx, id, statement, mut exits)
+                reached = statement.expression == statement.span
+                    && flow_expression_exits(ctx, .Statements(id), statement.span, mut exits)
             }
         }
     }

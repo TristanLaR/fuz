@@ -1,0 +1,157 @@
+namespace fuz
+
+// Regexps and ranges have special semantics in Ruby conditions. Both
+// are literals in a case subject, but neither has constant truthiness.
+@derive(Copy, Eq)
+priv enum FlowLiteral {
+    Other,
+    Truthy,
+    Falsey,
+    Regexp,
+    Range,
+    Collection,
+    Dynamic,
+    Command,
+}
+
+priv struct FlowLiteralIndex {
+    collections: Map<fuz.mainspring.Span, u64>
+    keys: Map<u64, u64>
+    ranges: Set<fuz.mainspring.Span>
+}
+
+priv fn flow_literal_index(ctx: RuleContext) -> FlowLiteralIndex {
+    let index = FlowLiteralIndex { collections: Map.new(), keys: Map.new(), ranges: Set.new() }
+    for i in 0..ctx.syntax.collections.len() { index.collections.insert(ctx.syntax.collections[i].span, i) }
+    for i in 0..ctx.syntax.keys.len() { index.keys.insert(ctx.syntax.keys[i].span.start, i) }
+    for span in ctx.syntax.ranges { index.ranges.insert(span) }
+    index
+}
+
+priv fn flow_literal(ctx: RuleContext, index: FlowLiteralIndex, span: fuz.mainspring.Span) -> FlowLiteral {
+    if ctx.syntax.single_token(span) is .Some(i) {
+        let token = ctx.syntax.tokens[i]
+        if token.text is "false" | "nil" { return .Falsey }
+        if token.text == "true" || token.kind is .Number { return .Truthy }
+        if token.kind is .String | .Symbol {
+            let text = token.text
+            if text.starts_with("/") || text.starts_with("%r") { return .Regexp }
+            if text.starts_with("`") || text.starts_with("%x") || text.starts_with("<<`")
+                || text.starts_with("<<~`") || text.starts_with("<<-`") { return .Command }
+            if token.dynamic { return .Dynamic }
+            return .Truthy
+        }
+        return .Other
+    }
+    if index.collections.get_cloned(span).is_some() { return .Collection }
+    if index.ranges.contains(span) { return .Range }
+    if ctx.syntax.numeric_token(span).is_some() { return .Truthy }
+    .Other
+}
+
+priv fn flow_truth(kind: FlowLiteral) -> Option<bool> {
+    match kind {
+        .Falsey => .Some(false),
+        .Truthy | .Dynamic | .Command | .Collection => .Some(true),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FlowLiteralUse { Void, Assignment, CaseArray }
+
+// Both rules inspect every key and value, including implicit hash pairs
+// in an array. Only a discarded value may be wrapped in a freeze call.
+priv fn flow_literal_tree(ctx: RuleContext, index: FlowLiteralIndex, original: fuz.mainspring.Span,
+                          usage: FlowLiteralUse, depth: u64) -> bool {
+    if depth > 96 { return false }
+    let span = original
+    if usage == .Void {
+        while ctx.syntax.site_for_expression(span) is .Some(id) {
+            let call = ctx.syntax.calls[id]
+            if ctx.selector(call) != "freeze" || call.block.is_some() || !call.arguments.is_empty() { break }
+            let .Some(receiver) = call.receiver else { return false }
+            if receiver.end >= span.end { return false }
+            span = receiver
+        }
+        if ctx.text(span) is "__LINE__" | "__FILE__" { return true }
+        if depth == 0 && ctx.text(span) == "nil" { return false }
+    }
+    let kind = flow_literal(ctx, index, span)
+    if usage == .CaseArray && kind != .Collection { return kind is .Truthy | .Falsey }
+    if kind == .Dynamic { return usage == .Void }
+    if kind == .Range { return usage == .Assignment }
+    if kind != .Collection { return kind is .Truthy | .Falsey | .Regexp }
+    let .Some(id) = index.collections.get_cloned(span) else { return false }
+    let collection = ctx.syntax.collections[id]
+    if usage == .CaseArray && (collection.hash || collection.implicit_hash.is_some()) { return false }
+    for element in collection.elements {
+        if index.keys.get_cloned(element.start) is .Some(k) {
+            let key = ctx.syntax.keys[k]
+            let .Some(value) = key.expression else { return false }
+            if value.end != element.end { return false }
+            if !(key.kind is .Symbol) && !flow_literal_tree(ctx, index, key.span, usage, depth + 1) { return false }
+            if !flow_literal_tree(ctx, index, value, usage, depth + 1) { return false }
+        } else if !flow_literal_tree(ctx, index, element, usage, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn flow_check_literal_assignment_in_condition(ctx: RuleContext, index: FlowLiteralIndex,
+                                                    mut out: Vec<Diagnostic>) {
+    for condition in ctx.syntax.conditions {
+        if condition.first_assignment == condition.after_assignment { continue }
+        if flow_post_loop(ctx, condition).is_some() { continue }
+        for i in condition.first_assignment..condition.after_assignment {
+            let site = ctx.syntax.assignments[i]
+            if ctx.text(site.operator) != "=" || !flow_encloses(condition.predicate, site.span()) { continue }
+            let scope = ctx.syntax.scopes[site.scope]
+            if !(scope.kind is .File) && flow_encloses(condition.predicate, scope.span) { continue }
+            if ctx.syntax.call_for(site.target) is .Some(id) && ctx.syntax.calls[id].assignment.is_some() { continue }
+            if !flow_literal_tree(ctx, index, site.value, .Assignment, 0) { continue }
+            let lit = ctx.text(site.value)
+            let msg = "Don't use literal assignment `= $lit` in conditional, should be `==` or non-literal operand."
+            out.push(Diagnostic.new("Lint/LiteralAssignmentInCondition", msg, site.operator.start, site.value.end))
+        }
+    }
+}
+
+priv fn flow_literal_diagnostic(ctx: RuleContext, span: fuz.mainspring.Span) -> Diagnostic {
+    let text = ctx.text(span)
+    Diagnostic.new("Lint/LiteralAsCondition", "Literal `$text` appeared as a condition.", span.start, span.end)
+}
+
+priv fn flow_case_binds(ctx: RuleContext, first: u64) -> bool {
+    let id = first
+    loop {
+        let body = ctx.syntax.bodies[id]
+        if body.pattern is .Some(pattern) && pattern.binds { return true }
+        let .Some(next) = body.next_branch else { return false }
+        id = next
+    }
+}
+
+priv fn flow_literal_cases(ctx: RuleContext, index: FlowLiteralIndex, mut out: Vec<Diagnostic>) {
+    for i in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        if body.case_subject is .Some(subject) {
+            let kind = flow_literal(ctx, index, subject)
+            if kind is .Other | .Dynamic { continue }
+            if kind == .Collection && ctx.text(subject).starts_with("[")
+                && !flow_literal_tree(ctx, index, subject, .CaseArray, 0) { continue }
+            if ctx.text(body.header) == "in" && flow_case_binds(ctx, i) { continue }
+            out.push(flow_literal_diagnostic(ctx, subject))
+        } else if ctx.text(body.header) == "when" && ctx.syntax.bodies[body.primary].case_subject.is_none() {
+            if body.when_values.is_empty() { continue }
+            let literals = for value in body.when_values {
+                if flow_literal(ctx, index, value) == .Other { break false }
+            } else { true }
+            if literals {
+                let last = body.when_values[body.when_values.len() - 1]
+                out.push(flow_literal_diagnostic(ctx, fuz.mainspring.Span {
+                    start: body.when_values[0].start, end: last.end
+                }))
+            }
+        }
+    }
+}

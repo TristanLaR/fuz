@@ -1,0 +1,517 @@
+namespace fuz
+
+// Percent literals, arrays and command literals
+
+@derive(Copy)
+priv struct LiteralsDelims {
+    open: u8
+    close: u8
+}
+
+@derive(Copy)
+priv struct LiteralsWord {
+    start: u64
+    end: u64
+    interp: bool
+}
+
+priv fn literals_char_str(b: u8) -> str {
+    std.text.from_scalar(b.to_u32())
+}
+
+priv fn literals_trim_delimiter_value(raw: str) -> str {
+    let v = raw.trim()
+    if v.len() >= 2 && (v.starts_with("'") || v.starts_with("\"")) && v.ends_with(v[0..1].clone()) {
+        return v[1..v.len() - 1].clone()
+    }
+    v
+}
+
+priv fn literals_delims_from_value(v: str) -> LiteralsDelims {
+    let s = literals_trim_delimiter_value(v)
+    if s.len() == 0 { return LiteralsDelims { open: '(', close: ')' } }
+    if s.len() == 1 { return LiteralsDelims { open: s.byte(0), close: s.byte(0) } }
+    LiteralsDelims { open: s.byte(0), close: s.byte(s.len() - 1) }
+}
+
+priv fn literals_config_delimiter(ctx: RuleContext, key: str) -> str {
+    let direct = ctx.option(LIT_PERCENT_LITERAL_DELIMITERS, "PreferredDelimiters.$key", "")
+    if !direct.is_empty() { return direct }
+    let entries = ctx.values(LIT_PERCENT_LITERAL_DELIMITERS, "PreferredDelimiters")
+    for entry in entries {
+        let e = entry.trim()
+        // Entries may be "key: value" or "key=value" or "key=>value".
+        let sep = e.find(":") ?? e.find("=") ?? e.len()
+        if sep >= e.len() { continue }
+        let k = e[0..sep].trim()
+        if k != key { continue }
+        let rest = e[sep..e.len()].trim()
+        let value = if rest.starts_with(":") || rest.starts_with("=") {
+            rest[1..rest.len()].trim()
+        } else { rest }
+        return value.clone()
+    }
+    ""
+}
+
+priv fn literals_preferred_delims(ctx: RuleContext, type_str: str) -> LiteralsDelims {
+    let default_raw = literals_config_delimiter(ctx, "default")
+    let d = if type_str == "%r" {
+        LiteralsDelims { open: '{', close: '}' }
+    } else if !default_raw.is_empty() {
+        literals_delims_from_value(default_raw)
+    } else if type_str == "%i" || type_str == "%I" || type_str == "%w" || type_str == "%W" {
+        LiteralsDelims { open: '[', close: ']' }
+    } else {
+        LiteralsDelims { open: '(', close: ')' }
+    }
+    let raw = literals_config_delimiter(ctx, type_str)
+    if !raw.is_empty() { d = literals_delims_from_value(raw) }
+    d
+}
+
+priv fn literals_lit_percent_type(lit: LiteralsLit) -> str {
+    if lit.kind == .String {
+        if lit.form == '%' { return "%" }
+        if lit.form == 'q' { return "%q" }
+        if lit.form == 'Q' { return "%Q" }
+        return ""
+    }
+    if lit.kind == .PercentArray {
+        if lit.form == 'w' { return "%w" }
+        if lit.form == 'W' { return "%W" }
+        if lit.form == 'i' { return "%i" }
+        if lit.form == 'I' { return "%I" }
+        return ""
+    }
+    if lit.kind == .Regexp && lit.form == 'r' { return "%r" }
+    if lit.kind == .Symbol && lit.form == 's' { return "%s" }
+    if lit.kind == .Command && lit.form == 'x' { return "%x" }
+    ""
+}
+
+// Interpolation starting at an offset. The cursor begins at the literal's
+// first_interp and only moves forward, so offsets must not decrease.
+priv fn literals_interp_at(scan: LiteralsScan, mut cursor: u64, at: u64) -> Option<u64> {
+    while cursor != LITERALS_NONE && scan.interps[cursor].start < at { cursor = scan.interps[cursor].next }
+    if cursor != LITERALS_NONE && scan.interps[cursor].start == at { return .Some(cursor) }
+    .None
+}
+
+priv fn literals_body_contains_char(source: str, scan: LiteralsScan, lit: LiteralsLit, ch: u8) -> bool {
+    let at = lit.body_start
+    let end = lit.body_end
+    let next_interp = lit.first_interp
+    while at < end {
+        let b = source.byte(at)
+        if b == ch { return true }
+        if b == '\\' && at + 1 < end {
+            if source.byte(at + 1) == ch { return true }
+            at += 2
+            continue
+        }
+        if b == '#' {
+            if literals_interp_at(scan, mut next_interp, at) is .Some(i) {
+                at = scan.interps[i].end
+                continue
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn literals_body_has_escaped_delim(source: str, start: u64, end: u64, open: u8, close: u8) -> bool {
+    let at = start
+    while at + 1 < end {
+        if source.byte(at) == '\\' {
+            let c = source.byte(at + 1)
+            if c == open || c == close { return true }
+            at += 2
+            continue
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn literals_percent_words(source: str, scan: LiteralsScan, lit: LiteralsLit) -> Vec<LiteralsWord> {
+    let words: Vec<LiteralsWord> = []
+    let enabled = lit.form == 'W' || lit.form == 'I'
+    let at = lit.body_start
+    let end = lit.body_end
+    let next_interp = lit.first_interp
+    while at < end {
+        while at < end && std.text.is_ascii_space(source.byte(at)) { at += 1 }
+        if at >= end { break }
+        let start = at
+        let interp = false
+        while at < end {
+            let b = source.byte(at)
+            if b == '\\' && at + 1 < end {
+                at += 2
+                continue
+            }
+            if std.text.is_ascii_space(b) { break }
+            if enabled && b == '#' {
+                if literals_interp_at(scan, mut next_interp, at) is .Some(i) {
+                    interp = true
+                    at = scan.interps[i].end
+                    continue
+                }
+            }
+            at += 1
+        }
+        words.push(LiteralsWord { start, end: at, interp })
+    }
+    words
+}
+
+priv fn literals_decode_word_single(source: str, start: u64, end: u64, open: u8, close: u8) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let at = start
+    while at < end {
+        let b = source.byte(at)
+        if b == '\\' && at + 1 < end {
+            let c = source.byte(at + 1)
+            if c == '\\' || c == open || c == close || std.text.is_ascii_space(c) {
+                bytes.push_byte(c)
+                at += 2
+                continue
+            }
+            bytes.push_byte('\\')
+            at += 1
+            continue
+        }
+        bytes.push_byte(b)
+        at += 1
+    }
+    bytes.into_str() ?? ""
+}
+
+priv fn literals_word_value(source: str, lit: LiteralsLit, word: LiteralsWord) -> str {
+    if lit.form == 'W' || lit.form == 'I' {
+        return literals_decode_double_bytes(source, word.start, word.end, true) ?? ""
+    }
+    literals_decode_word_single(source, word.start, word.end, lit.open, lit.close)
+}
+
+priv fn literals_build_interpolated_word(source: str, scan: LiteralsScan,
+                                         lit: LiteralsLit, word: LiteralsWord) -> str {
+    let out = "\""
+    let at = word.start
+    let next_interp = lit.first_interp
+    while at < word.end {
+        if source.byte(at) == '#' {
+            if literals_interp_at(scan, mut next_interp, at) is .Some(ii) {
+                let it = scan.interps[ii]
+                if it.is_var {
+                    out.push("#{")
+                    out.push(source[it.code_start..it.code_end].clone())
+                    out.push("}")
+                } else {
+                    out.push(source[it.start..it.end].clone())
+                }
+                at = it.end
+                continue
+            }
+        }
+        // Gather text up to the next interpolation or word end.
+        let seg_start = at
+        at += 1
+        while at < word.end {
+            if source.byte(at) == '\\' && at + 1 < word.end { at += 2; continue }
+            if source.byte(at) == '#' && literals_interp_at(scan, mut next_interp, at).is_some() { break }
+            at += 1
+        }
+        let value = literals_decode_double_content(source, seg_start, at)
+        out.push(literals_inspect_interior(value))
+    }
+    out.push("\"")
+    out
+}
+
+// RuboCop removes one escape before a double quote after doubling
+// backslashes in single-quoted array elements.
+priv fn literals_array_string_literal(value: str) -> str {
+    let quoted = literals_to_string_literal(value)
+    if quoted.starts_with("'") { return quoted.replace("\\\"", "\"") }
+    quoted
+}
+
+priv fn literals_to_symbol_literal(value: str) -> str {
+    if literals_symbol_without_quote(value) { return ":$value" }
+    ":${literals_array_string_literal(value)}"
+}
+
+priv fn literals_ascii_word_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn literals_symbol_without_quote(value: str) -> bool {
+    if value.is_empty() { return false }
+    // SymbolArray quotes setter names but accepts a trailing ? or !.
+    let b0 = value.byte(0)
+    if std.text.is_ascii_alpha(b0) || b0 == '_' {
+        let i: u64 = 1
+        while i < value.len() && literals_ascii_word_char(value.byte(i)) { i += 1 }
+        if i == value.len() { return true }
+        if i + 1 == value.len() && (value.byte(i) == '?' || value.byte(i) == '!') {
+            return true
+        }
+        return false
+    }
+    // Instance and class variables.
+    if b0 == '@' {
+        let i: u64 = 1
+        if i < value.len() && value.byte(i) == '@' { i += 1 }
+        if i >= value.len() { return false }
+        let c = value.byte(i)
+        if !(std.text.is_ascii_alpha(c) || c == '_') { return false }
+        i += 1
+        while i < value.len() && literals_ascii_word_char(value.byte(i)) { i += 1 }
+        return i == value.len()
+    }
+    // Global variables.
+    if b0 == '$' {
+        if value.len() < 2 { return false }
+        let c = value.byte(1)
+        if c >= '1' && c <= '9' {
+            let i: u64 = 2
+            while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+            return i == value.len()
+        }
+        if std.text.is_ascii_alpha(c) || c == '_' {
+            let i: u64 = 2
+            while i < value.len() && literals_ascii_word_char(value.byte(i)) { i += 1 }
+            return i == value.len()
+        }
+        if literals_special_global(value) { return true }
+        return false
+    }
+    // Redefinable operators.
+    if value == "|" || value == "^" || value == "&" || value == "<=>" || value == "=="
+        || value == "===" || value == "=~" || value == ">" || value == ">=" || value == "<"
+        || value == "<=" || value == "<<" || value == ">>" || value == "+" || value == "-"
+        || value == "*" || value == "/" || value == "%" || value == "**" || value == "~"
+        || value == "+@" || value == "-@" || value == "[]" || value == "[]=" || value == "`"
+        || value == "!" || value == "!=" || value == "!~" {
+        return true
+    }
+    false
+}
+
+priv fn literals_special_global(value: str) -> bool {
+    if value.len() == 2 && value.byte(0) == '$' {
+        match value.byte(1) {
+            '!' | '"' | '$' | '&' | '\'' | '*' | '+' | ',' | '/' | ';' | ':' | '.'
+            | '<' | '=' | '>' | '?' | '@' | '\\' | '_' | '`' | '~' | '0' => return true,
+            _ => (),
+        }
+    }
+    match value {
+        "$-0" | "$-F" | "$-I" | "$-K" | "$-W" | "$-a" | "$-d" | "$-i" | "$-l"
+        | "$-p" | "$-v" | "$-w" => true,
+        _ => false,
+    }
+}
+
+// Style/PercentQLiterals + Style/BarePercentLiterals + Style/RedundantPercentQ
+
+priv fn literals_check_percent_q_literals(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let style = ctx.option(LIT_PERCENT_Q_LITERALS, "EnforcedStyle", "lower_case_q")
+    let lower = style == "lower_case_q"
+    let message = if lower {
+        "Do not use `%Q` unless interpolation is needed. Use `%q`."
+    } else {
+        "Use `%Q` instead of `%q`."
+    }
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .String { continue }
+        if lit.form != 'q' && lit.form != 'Q' { continue }
+        let want_q = lower && lit.form == 'Q'
+        let want_Q = !lower && lit.form == 'q'
+        if !want_q && !want_Q { continue }
+        let body = ctx.source[lit.body_start..lit.body_end]
+        if want_Q && (body.contains("#{") || body.contains("#@") || body.contains("#$$")) { continue }
+        if literals_lit_has_interp(lit) { continue }
+        if want_q {
+            let dbl = literals_decode_double_content(ctx.source, lit.body_start, lit.body_end)
+            let sgl = literals_decode_single_content(ctx.source, lit.body_start, lit.body_end, lit.open, lit.close)
+            if dbl != sgl { continue }
+        } else {
+            let sgl = literals_decode_single_content(ctx.source, lit.body_start, lit.body_end, lit.open, lit.close)
+            let dbl = literals_decode_double_content(ctx.source, lit.body_start, lit.body_end)
+            if sgl != dbl { continue }
+        }
+        let ch = if want_q { "q" } else { "Q" }
+        let replacement = "%${ch}${ctx.source[lit.start + 2..lit.end]}"
+        out.push(Diagnostic.edit(LIT_PERCENT_Q_LITERALS, message, lit.start, lit.body_start,
+            lit.start, lit.end, replacement))
+    }
+}
+
+priv fn literals_check_bare_percent_literals(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    let style = ctx.option(LIT_BARE_PERCENT_LITERALS, "EnforcedStyle", "bare_percent")
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .String { continue }
+        if lit.form != '%' && lit.form != 'q' && lit.form != 'Q' { continue }
+        if lit.flags & LITERALS_F_HEREDOC != 0 { continue }
+        let begin_end = lit.body_start
+        let percent_q_style = style == "percent_q"
+        let requires_percent_q = percent_q_style && lit.form == '%'
+        let requires_bare = !percent_q_style && lit.form == 'Q'
+        if !requires_percent_q && !requires_bare { continue }
+        let replacement = if requires_percent_q {
+            "%Q${ctx.source[lit.start + 1..begin_end]}"
+        } else {
+            "%${ctx.source[lit.start + 2..begin_end]}"
+        }
+        let message = if requires_percent_q {
+            "Use `%Q` instead of `%`."
+        } else {
+            "Use `%` instead of `%Q`."
+        }
+        out.push(Diagnostic.fix(LIT_BARE_PERCENT_LITERALS, message, lit.start, begin_end, replacement))
+    }
+}
+
+priv fn literals_src_has_interpolation(src: str) -> bool {
+    let i: u64 = 0
+    while i + 2 < src.len() {
+        if src.byte(i) == '#' && src.byte(i + 1) == '{' {
+            let close = src.find_from("}", i + 2) ?? src.len()
+            if close > i + 2 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+@derive(Copy)
+priv struct LiteralsQuoteStates {
+    escaped: bool
+    unescaped: bool
+}
+
+priv fn literals_quote_escape_states(src: str) -> LiteralsQuoteStates {
+    // Returns (escaped double quote, unescaped double quote) using odd/even
+    // backslash runs before a double quote.
+    let escaped_quote = false
+    let unescaped_quote = false
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\\' {
+            let n: u64 = 0
+            while i < src.len() && src.byte(i) == '\\' {
+                n += 1
+                i += 1
+            }
+            if i < src.len() && src.byte(i) == '"' {
+                if n % 2 == 1 { escaped_quote = true } else { unescaped_quote = true }
+                i += 1
+            }
+            continue
+        }
+        if b == '"' { unescaped_quote = true }
+        i += 1
+    }
+    LiteralsQuoteStates { escaped: escaped_quote, unescaped: unescaped_quote }
+}
+
+priv fn literals_check_redundant_percent_q(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        if lit.kind != .String { continue }
+        if lit.form != 'q' && lit.form != 'Q' { continue }
+        let src = literals_lit_text(ctx.source, lit)
+        let has_single = src.contains("'")
+        let has_double = src.contains("\"")
+        if has_single && has_double { continue }
+        let acceptable = false
+        if lit.form == 'q' {
+            let has_interp_like = literals_src_has_interpolation(src) || src.contains("#@") || src.contains("#$$")
+            if has_interp_like && has_single { acceptable = true }
+            if !acceptable {
+                let i: u64 = lit.body_start
+                while i + 1 < lit.body_end {
+                    if ctx.source.byte(i) == '\\' {
+                        if ctx.source.byte(i + 1) != '\\' { acceptable = true; break }
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                }
+            }
+        } else {
+            if has_double {
+                let interp = literals_src_has_interpolation(src)
+                let static_needs = lit.flags & LITERALS_F_INTERP == 0 && literals_double_quotes_required(src)
+                let quote_states = literals_quote_escape_states(src)
+                let has_escaped_quote = quote_states.escaped
+                let has_unescaped_quote = quote_states.unescaped
+                if interp || static_needs || (has_escaped_quote && has_unescaped_quote) {
+                    acceptable = true
+                }
+            }
+        }
+        if acceptable { continue }
+        let q_type = if lit.form == 'q' { "%q" } else { "%Q" }
+        let extra = if lit.form == 'Q' { ", or for dynamic strings that contain double quotes" } else { "" }
+        let message = "Use `$q_type` only for strings that contain both single quotes and double quotes$extra."
+        let use_double = (lit.form == 'Q' && (!has_double || !literals_quote_escape_states(src).unescaped)) || has_single
+        let delim = if use_double { "\"" } else { "'" }
+        let body = ctx.source[lit.body_start..lit.body_end].clone()
+        let replacement = "$delim$body$delim"
+        out.push(Diagnostic.fix(LIT_REDUNDANT_PERCENT_Q, message, lit.start, lit.end, replacement))
+    }
+}
+
+// Style/PercentLiteralDelimiters
+
+priv fn literals_check_percent_delimiters(ctx: RuleContext, scan: LiteralsScan, mut out: Vec<Diagnostic>) {
+    for idx in 0..scan.literals.len() {
+        let lit = scan.literals[idx]
+        if lit.parent_lit != LITERALS_NONE { continue }
+        let type_str = literals_lit_percent_type(lit)
+        if type_str.is_empty() { continue }
+        let preferred = literals_preferred_delims(ctx, type_str)
+        if preferred.open == lit.open { continue }
+        let preferred_open_str = literals_char_str(preferred.open)
+        let preferred_close_str = literals_char_str(preferred.close)
+        if literals_body_contains_char(ctx.source, scan, lit, preferred.open) { continue }
+        if literals_body_contains_char(ctx.source, scan, lit, preferred.close) { continue }
+        // Same character as the delimiter currently in use.
+        let used_open = lit.open
+        let used_close = lit.close
+        if type_str == "%w" || type_str == "%i" {
+            if literals_body_contains_char(ctx.source, scan, lit, used_open) { continue }
+            if literals_body_contains_char(ctx.source, scan, lit, used_close) { continue }
+        } else if type_str == "%q" || type_str == "%s" || type_str == "%r" {
+            if literals_body_has_escaped_delim(ctx.source, lit.body_start, lit.body_end, used_open, used_close) {
+                continue
+            }
+        }
+        let message = "`$type_str`-literals should be delimited by `$preferred_open_str` and `$preferred_close_str`."
+        let body = ctx.source[lit.body_start..lit.body_end].clone()
+        let suffix = ""
+        if lit.body_end < lit.end && lit.end > lit.body_end + 1 {
+            suffix = ctx.source[lit.body_end + 1..lit.end].clone()
+        }
+        let replacement = "$type_str$preferred_open_str$body$preferred_close_str$suffix"
+        let change = Diagnostic.fix(LIT_PERCENT_LITERAL_DELIMITERS, message, lit.start, lit.end, replacement)
+        // Reserve only the delimiters. Escape fixes in the body and option
+        // fixes after the closing delimiter can run on this same snapshot.
+        change.parts = [
+            Edit { start: lit.start, end: lit.body_start, replacement: "$type_str$preferred_open_str" },
+            Edit { start: lit.body_end, end: lit.body_end + 1, replacement: preferred_close_str.clone() },
+        ]
+        out.push(move change)
+    }
+}

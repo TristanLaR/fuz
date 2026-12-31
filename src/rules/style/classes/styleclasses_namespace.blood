@@ -1,0 +1,238 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/ClassAndModuleChildren
+// ---------------------------------------------------------------------------
+
+priv fn styleclasses_camc_style(ctx: RuleContext, code: str, kind: str) -> str {
+    let style = ctx.option(code, "EnforcedStyle", "nested")
+    if kind == "class" {
+        let v = ctx.option(code, "EnforcedStyleForClasses", "")
+        if !v.is_empty() && v != "~" { return v }
+    } else {
+        let v = ctx.option(code, "EnforcedStyleForModules", "")
+        if !v.is_empty() && v != "~" { return v }
+    }
+    style
+}
+
+priv fn styleclasses_camc_parent_is_direct_block(
+    ctx: RuleContext, model: StyleclassesModel, defs: [StyleclassesDefInfo], idx: u64
+) -> bool {
+    let d = defs[idx]
+    let mut_outer = STYLECLASSES_NONE
+    let mut_len: u64 = STYLECLASSES_NONE
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let o = defs[mut_i]
+        if (o.kind is .Class | .Module) && o.span.start < d.span.start && d.span.end <= o.span.end {
+            let len = o.span.end - o.span.start
+            if len < mut_len { mut_len = len; mut_outer = mut_i }
+        }
+        mut_i += 1
+    }
+    if mut_outer == STYLECLASSES_NONE { return false }
+    let outer = defs[mut_outer]
+    // A sole direct statement must contain every other statement in the body.
+    let found = false
+    for s in ctx.syntax.statements {
+        if s.start < outer.body_start || s.end > outer.body_end { continue }
+        if s.start < d.span.start || s.end > d.span.end { return false }
+        if s.start == d.span.start && s.end == d.span.end {
+            if found { return false }
+            found = true
+        }
+    }
+    found
+}
+
+// RuboCop considers only the immediate left sibling of the definition.
+// That sibling may itself wrap a class in a conditional or a namespace.
+priv fn styleclasses_camc_previous(ctx: RuleContext, target: fuz.mainspring.Span) -> Option<fuz.mainspring.Span> {
+    for body in ctx.syntax.bodies {
+        for i in 0..body.statements.len() {
+            if body.statements[i].span != target { continue }
+            if i > 0 { return .Some(body.statements[i - 1].span) }
+            if body.statements.len() == 1 && ctx.text(body.header) == "else" && ctx.text(body.opener) == "if" {
+                let first = ctx.syntax.bodies[body.primary]
+                if first.closing == body.header {
+                    return .Some(fuz.mainspring.Span { start: first.header.end, end: body.header.start })
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn styleclasses_camc_heuristic_keyword(
+    ctx: RuleContext, defs: [StyleclassesDefInfo], idx: u64
+) -> str {
+    let d = defs[idx]
+    let name = ctx.text(d.name)
+    let at = name.rfind("::") ?? return "module"
+    let prefix = name[..at].trim()
+    let previous = styleclasses_camc_previous(ctx, d.span) ?? return "module"
+    for other in defs {
+        if other.kind is .Class && other.span.start >= previous.start && other.span.end <= previous.end
+            && ctx.text(other.name) == prefix { return "class" }
+    }
+    "module"
+}
+
+priv fn styleclasses_check_class_and_module(ctx: RuleContext, model: StyleclassesModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ClassAndModuleChildren"
+    if !ctx.enabled(code) { return }
+    let defs = model.defs
+    let mut_i: u64 = 0
+    while mut_i < defs.len() {
+        let d = defs[mut_i]
+        if !(d.kind is .Class | .Module) { mut_i += 1; continue }
+        let kind_str = if d.kind is .Class { "class" } else { "module" }
+        let style = styleclasses_camc_style(ctx, code, kind_str)
+        if d.kind is .Class && d.superclass is .Some(_) && style != "nested" { mut_i += 1; continue }
+        let name = ctx.text(d.name).to_owned()
+        if !styleclasses_const_path_span(ctx, model, d.name) { mut_i += 1; continue }
+        let parent_blocked = styleclasses_camc_parent_is_direct_block(ctx, model, defs, mut_i)
+        if style == "nested" {
+            if !name.contains("::") || (name.starts_with("::") && !name[2..].contains("::")) { mut_i += 1; continue }
+            if parent_blocked { mut_i += 1; continue }
+            let mut_edits: Vec<StyleclassesEdit> = []
+            let kw = styleclasses_camc_heuristic_keyword(ctx, defs, mut_i)
+            if styleclasses_camc_style(ctx, code, kw) == "compact" {
+                out.push(Diagnostic.new(code, "Use nested module/class definitions instead of compact style.", d.name.start, d.name.end))
+                mut_i += 1; continue
+            }
+            let padding = styleclasses_padding(ctx, model, d)
+            let padding_end = styleclasses_padding_for_end(ctx, model, d, padding)
+            mut_edits.push(styleclasses_edit(d.keyword_start, d.keyword_end, kw))
+            // Split the final separator, leaving the whole namespace on
+            // the new outer definition. On a later pass it can split again.
+            let accessed = ctx.syntax.significant_at_or_after(d.name.start)
+            let stop = ctx.syntax.significant_at_or_after(d.name.end)
+            let mut_p = stop
+            while mut_p > accessed + 1 {
+                mut_p -= 1
+                if styleclasses_text(ctx, model, mut_p) == "::" {
+                    let kw_source = ctx.source[d.keyword_start..d.keyword_end].clone()
+                    let repl = "\n${padding}$kw_source "
+                    mut_edits.push(styleclasses_edit(styleclasses_start_byte(ctx, model, mut_p),
+                        styleclasses_end_byte(ctx, model, mut_p), repl))
+                    break
+                }
+            }
+            let leading = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+            let end_repl = "${padding_end}end\n${leading}end"
+            mut_edits.push(styleclasses_edit(d.end_start, d.end_end, end_repl))
+            out.push(styleclasses_diag(code, "Use nested module/class definitions instead of compact style.",
+                d.name.start, d.name.end, ctx.source, mut_edits, false))
+            mut_i += 1
+            continue
+        }
+        // Compact style.
+        if parent_blocked { mut_i += 1; continue }
+        if !d.has_body { mut_i += 1; continue }
+        let stmts = styleclasses_direct_statements(ctx, d.body_start, d.body_end)
+        if stmts.len() != 1 { mut_i += 1; continue }
+        let child_stmt = stmts[0]
+        let mut_child = STYLECLASSES_NONE
+        let mut_j: u64 = 0
+        while mut_j < defs.len() {
+            let o = defs[mut_j]
+            if (o.kind is .Class | .Module) && o.span.start == child_stmt.start
+                && o.span.end == child_stmt.end {
+                mut_child = mut_j
+            }
+            mut_j += 1
+        }
+        if mut_child == STYLECLASSES_NONE { mut_i += 1; continue }
+        let child = defs[mut_child]
+        let child_kind = if child.kind is .Class { "class" } else { "module" }
+        if styleclasses_camc_style(ctx, code, child_kind) == "nested" {
+            out.push(Diagnostic.new(code, "Use compact module/class definition instead of nested style.", d.name.start, d.name.end))
+            mut_i += 1; continue
+        }
+        let mut_edits: Vec<StyleclassesEdit> = []
+        let child_name = ctx.text(child.name).to_owned()
+        let compact_name = "$name::$child_name"
+        let replacement = ""
+        let leading = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+        for comment in ctx.syntax.comments {
+            if comment.start >= d.name.end && comment.end <= child.span.start {
+                replacement.push(ctx.source[comment.start..comment.end])
+                replacement.push("\n")
+                replacement.push(leading)
+            }
+        }
+        replacement.push("$child_kind $compact_name")
+        mut_edits.push(styleclasses_edit(d.span.start, child.name.end, replacement))
+        // Remove the child `end` line (or inline range).
+        let end_line = styleclasses_line_of(model, child.end_start)
+        if !styleclasses_line_has_code_before(ctx.source, model, child.end_start) {
+            let start = styleclasses_line_start(model, end_line)
+            let stop = styleclasses_whole_lines_end(ctx.source, model, end_line)
+            mut_edits.push(styleclasses_edit(start, stop, ""))
+        } else {
+            let line_start = styleclasses_line_start(model, end_line)
+            let mut_pos = child.end_start
+            while mut_pos > line_start && ctx.source.byte(mut_pos - 1) == ' ' { mut_pos -= 1 }
+            if mut_pos > line_start && ctx.source.byte(mut_pos - 1) == ';' { mut_pos -= 1 }
+            mut_edits.push(styleclasses_edit(mut_pos, child.end_end, ""))
+        }
+        // Unindent body lines when nested body is present.
+        if child.has_body {
+            let target = leading.len() + ctx.number("Layout/IndentationWidth", "Width", 2)
+            let cur = styleclasses_leading_whitespace(ctx.source, model, child.body_start).len()
+            if cur > target {
+                let delta = cur - target
+                let first_line = styleclasses_line_of(model, child.name.start) + 1
+                let last_line = styleclasses_line_of(model, child.end_start) - 1
+                let mut_ln = first_line
+                while mut_ln <= last_line {
+                    let ls = styleclasses_line_start(model, mut_ln)
+                    let le = styleclasses_line_end(ctx.source, model, mut_ln)
+                    let mut_cut: u64 = 0
+                    while mut_cut < delta && ls + mut_cut < le && ctx.source.byte(ls + mut_cut) == ' ' { mut_cut += 1 }
+                    if mut_cut > 0 { mut_edits.push(styleclasses_edit(ls, ls + mut_cut, "")) }
+                    mut_ln += 1
+                }
+            }
+        }
+        out.push(styleclasses_diag(code, "Use compact module/class definition instead of nested style.",
+            d.name.start, d.name.end, ctx.source, mut_edits, false))
+        mut_i += 1
+    }
+}
+
+priv fn styleclasses_column(source: str, model: StyleclassesModel, offset: u64) -> u64 {
+    let line = styleclasses_line_of(model, offset)
+    offset - styleclasses_line_start(model, line)
+}
+
+priv fn styleclasses_padding(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo) -> str {
+    let out = ""
+    let col = styleclasses_column(ctx.source, model, d.span.start)
+    let mut_i: u64 = 0
+    while mut_i < col { out.push(" "); mut_i += 1 }
+    out.push("  ")
+    let leading = styleclasses_leading_whitespace(ctx.source, model, d.span.start)
+    out.push(leading)
+    out
+}
+
+priv fn styleclasses_padding_for_end(ctx: RuleContext, model: StyleclassesModel, d: StyleclassesDefInfo, padding: str) -> str {
+    let end_col = styleclasses_column(ctx.source, model, d.end_start)
+    let remove = ""
+    let mut_i: u64 = 0
+    while mut_i < end_col { remove.push(" "); mut_i += 1 }
+    let padding_owned = padding.clone()
+    if remove.is_empty() { return padding_owned }
+    if padding_owned.contains(remove) {
+        // Ruby String#sub replaces the first occurrence.
+        let idx = padding_owned.find(remove) ?? return padding_owned
+        let out = padding_owned[..idx].clone()
+        out.push(padding_owned[idx + remove.len()..].clone())
+        return out
+    }
+    padding_owned
+}

@@ -1,0 +1,193 @@
+namespace fuz.mainspring
+
+priv fn dispatch_member(
+    tokens: [Token], mut st: ParseState, sep: Token
+) -> Expr fails { ParseIssue } {
+    let member = tokens[st.pos]
+    if sep.text == "::" && constant_name(member) {
+        advance(tokens, mut st)
+        return .Constant
+    }
+    if bare_name(member) || member.kind is .Keyword {
+        advance(tokens, mut st)
+        return name_kind(member)
+    }
+    if member.text == "[" && tokens[st.pos + 1].text == "]"
+        && tokens[st.pos + 1].span.start == member.span.end {
+        advance(tokens, mut st)
+        advance(tokens, mut st)
+        if tokens[st.pos].text == "=" && tokens[st.pos].span.start == st.last_end {
+            advance(tokens, mut st)
+        }
+        return .Name
+    }
+    if is_operator_method(member.text) {
+        advance(tokens, mut st)
+        return .Method
+    }
+    if sep.text == "::" {
+        if member.kind is .Number || member.text is ")" | "]" | "}" {
+            st.related_issues.push(malformed(member.span, "${unexpected_token(member)}, expecting end-of-input"))
+        }
+        fail malformed(point_at(sep.span.end), "expected a constant after the `::` operator")
+    }
+    let span = member.span
+    if member.kind is .String | .Symbol {
+        let quoted = member.text.starts_with(":\"") || member.text.starts_with(":'")
+        span.end = span.start + if quoted { 2 } else { 1 }
+    }
+    fail malformed(span, "${unexpected_token(member)}; expecting a message to send to the receiver")
+}
+
+priv fn is_operator_method(text: str) -> bool {
+    match text {
+        "+" | "-" | "*" | "/" | "%" | "**" | "==" | "===" | "!=" | "=~" | "!~" | "<" | ">"
+        | "<=" | ">=" | "<=>" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!"
+        | "+@" | "-@" | "~@" | "!@" | "`" => true,
+        _ => false,
+    }
+}
+
+// A leading dot or safe navigation operator continues the receiver across
+// comment-only lines. A blank line ends the statement. Rule callers can pass
+// the public token stream, which need not include an EOF sentinel.
+pub fn chain_after_newline(tokens: [Token], at: u64) -> Option<u64> {
+    if at >= tokens.len() || !(tokens[at].kind is .Newline) { return .None }
+    let i = at + 1
+    let comment = false
+    while i < tokens.len() {
+        let kind = tokens[i].kind
+        if kind is .Comment {
+            comment = true
+        } else if kind is .Newline {
+            if !comment { return .None }
+            comment = false
+        } else if !(kind is .Whitespace | .Data) {
+            if tokens[i].text is "." | "&." { return .Some(i) }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_suffixes(
+    tokens: [Token], mut st: ParseState, mut result: Expr, command: bool, primary_span: Span, existing: Option<u64>
+) -> Expr fails { ParseIssue } {
+    let origin = primary_span.start
+    let current = existing
+    let commanded = existing.is_some() && after_command(st)
+    defer { if commanded { st.command_end = st.last_end } }
+    // parse_operand resolves bare names after checking for an explicit call.
+    if current.is_none() && (result is .Name | .Method) && !assignment_op(tokens[st.pos].text) {
+        current = .Some(record_call(mut st, origin, .Bare, primary_span, .None, .None))
+    }
+    loop {
+        if tokens[st.pos].kind is .Newline {
+            st.pos = chain_after_newline(tokens, st.pos) ?? return result
+        }
+        let next = tokens[st.pos]
+        if result is .Void && (next.text == "." || next.text == "&." || next.text == "::" || next.text == "[") {
+            fail void_expression(tokens, st, origin)
+        }
+        // Whitespace before :: starts a rooted command argument for
+        // a method, but a resolved local or other value is a receiver.
+        // Where no command can occur the argument is left unconsumed.
+        let rooted_argument = next.text == "::" && next.span.start > st.last_end &&
+            (result is .Method | .Constant || (result is .Name &&
+                !known_local(st, tokens[token_lower_bound(tokens, origin)].text)))
+        if next.text == "." || next.text == "&." || (next.text == "::" && !rooted_argument) {
+            if next.text == "&." { require_version(mut st, next.span, 2, 3, "Safe navigation") }
+            let receiver = Span { start: origin, end: st.last_end }
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            if tokens[st.pos].text == "(" {
+                let index = record_call(mut st, origin, .Invoke, next.span, .Some(receiver), .Some(next.span))
+                capture_arguments(tokens, mut st, ")", index)?
+                current = .Some(index)
+                result = .Call
+                continue
+            }
+            let name = tokens[st.pos].span
+            if next.text != "::" && tokens[st.pos].text == "{" {
+                // After a missing selector the next expression is a hash, not a block.
+                st.related_issues.push(malformed(name, "unexpected '{'; expecting a message to send to the receiver"))
+                result = primary(tokens, mut st)?
+                current = .None
+                continue
+            }
+            // An assignment after a bare receiver separator has no
+            // selector. A plus or minus can name a method on its own,
+            // so the assignment fails at the following equals sign.
+            let op = tokens[st.pos]
+            if next.text != "::" && assignment_op(op.text) && op.text != "=" {
+                if op.text != "+=" && op.text != "-=" {
+                    st.related_issues.push(malformed(Span { start: origin, end: next.span.end }, "unexpected write target"))
+                } else {
+                    fail malformed(Span { start: op.span.end - 1, end: op.span.end }, "unexpected write target")
+                }
+            }
+            result = dispatch_member(tokens, mut st, next)?
+            current = .None
+            if !(result is .Constant) {
+                let kind = if next.text == "&." { CallKind.SafeSend } else { CallKind.Send }
+                let selector = Span { start: name.start, end: st.last_end }
+                current = .Some(record_call(mut st, origin, kind, selector, .Some(receiver), .Some(next.span)))
+            }
+            continue
+        }
+        if next.text == "(" && (result is .Name | .Constant | .Method)
+            && next.span.start == st.last_end {
+            let selector = Span { start: origin, end: st.last_end }
+            let index = current ?? record_call(mut st, origin, .Send, selector, .None, .None)
+            capture_arguments(tokens, mut st, ")", index)?
+            current = .Some(index)
+            result = .Call
+            continue
+        }
+        if next.text == "[" && (next.span.start == st.last_end || result is .Variable | .Value | .Call ||
+                (result is .Name && primary_span.end == st.last_end &&
+                    known_local(st, tokens[token_lower_bound(tokens, origin)].text))) {
+            let receiver = Span { start: origin, end: st.last_end }
+            let index = record_call(mut st, origin, .Index, next.span, .Some(receiver), .None)
+            capture_arguments(tokens, mut st, "]", index)?
+            st.calls[index].selector.end = st.last_end
+            current = .Some(index)
+            result = .Variable
+            continue
+        }
+        if next.text == "do" && commanded && st.endless_depth == st.depth { return result }
+        if (next.text == "{" || (next.text == "do" && !st.suppress_do))
+            && st.lambda_default_depth != st.depth
+            && ((result is .Name | .Constant | .Method | .Call) || (result is .Variable && current.is_some())) {
+            let selector = Span { start: origin, end: st.last_end }
+            let index = current ?? record_call(mut st, origin, .Send, selector, .None, .None)
+            if existing == .Some(index) && tokens[token_lower_bound(tokens, origin)].text == "yield" {
+                fail malformed(next.span, "Block should not be given to yield.")
+            }
+            let passed = call_passes_block(tokens, st.calls[index])
+            parse_block(tokens, mut st, false, false, .Some(index))?
+            if passed {
+                fail malformed(Span { start: next.span.start, end: st.last_end },
+                               "both block argument and literal block are passed")
+            }
+            st.calls[index].block = .Some(Span { start: next.span.start, end: st.last_end })
+            if st.calls[index].kind is .Bare { st.calls[index].kind = .Send }
+            current = .None
+            result = .Value
+            continue
+        }
+        if command && (result is .Name | .Constant | .Method)
+            && (command_arg_start(tokens, st, origin) || (result is .Method && next.kind is .Identifier | .Number)) {
+            let selector = Span { start: origin, end: st.last_end }
+            let index = current ?? record_call(mut st, origin, .Send, selector, .None, .None)
+            capture_arguments(tokens, mut st, "", index)?
+            commanded = true
+            current = .Some(index)
+            result = .Call
+            continue
+        }
+        return result
+    }
+    result
+}

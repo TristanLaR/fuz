@@ -1,0 +1,240 @@
+namespace fuz
+
+// BlockAlignment
+
+priv fn alignment_format_loc(source: str, line: u64, col: u64) -> str {
+    "`$source` at $line, $col"
+}
+
+// When the left operand ends on the receiver's line, align the closing
+// delimiter with the receiver. The left operand may itself be a sum.
+priv fn alignment_follows_multiline_operand(ctx: RuleContext, model: alignment_Model, anchor: alignment_Tok) -> bool {
+    let owner = model.owners.get_cloned(anchor.start) ?? return false
+    let left = match owner {
+        .Logical(id) => ctx.syntax.logical[id].left,
+        .Operator(id) => ctx.syntax.operators[id].receiver,
+        _ => return false,
+    }
+    fuz.mainspring.line_number(model.starts, left.start) < anchor.line
+        && fuz.mainspring.line_number(model.starts, left.end - 1) == anchor.line
+}
+
+priv fn check_alignment_block_alignment(ctx: RuleContext, model: alignment_Model,
+                                        source: str, starts: [u64], line_offset: u64,
+                                        mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/BlockAlignment") { return }
+    let style = ctx.option("Layout/BlockAlignment", "EnforcedStyleAlignWith", "either")
+    let using_tabs = alignment_indentation_style_tabs(ctx)
+    for b in 1..model.blocks.len() {
+        let kind = model.blocks[b].kind
+        if !(kind is .DoBlock | .BraceBlock) { continue }
+        let close = model.blocks[b].close_sig
+        if close >= model.sig.len() { continue }
+        let end_tok = model.sig[close]
+        if !alignment_begins_line(ctx.source, model.starts, end_tok.start) { continue }
+        let open_sig = model.blocks[b].open_sig
+        let do_tok = model.sig[open_sig]
+        let owner = alignment_block_anchor(ctx, model, b)
+        let anchor_sig = owner.start
+        if style == "start_of_line" {
+            while anchor_sig > 0 && model.sig[anchor_sig - 1].line == model.sig[anchor_sig].line {
+                if alignment_text(ctx, model, anchor_sig - 1) == ";" { break }
+                anchor_sig -= 1
+            }
+        }
+        let anchor = model.sig[anchor_sig]
+        let anchor_col = anchor.col
+        let anchor_line = anchor.line
+        let anchor_line_end = alignment_line_end_in(ctx.source, model.starts, anchor_line)
+        if owner.assignment is .Some(id) {
+            let site = ctx.syntax.assignments[id]
+            let op = ctx.text(site.operator)
+            if site.target.end <= anchor_line_end && (site.multiple || !(op is "=" | "||=" | "&&=")) {
+                anchor_line_end = site.target.end
+            }
+        }
+        let anchor_source = ctx.source[anchor.start..anchor_line_end].clone()
+        let do_line = do_tok.line
+        if alignment_block_call(ctx, model, b) is .Some(id) {
+            let call = ctx.syntax.calls[id]
+            let selector = alignment_sig_at(model, call.selector.start)
+            if call.parenthesized && model.sig[selector].line < do_line
+                && !alignment_begins_line(ctx.source, model.starts, call.span.end - 1) {
+                if style == "either" && end_tok.col == alignment_line_indent_width(source, starts, do_line + line_offset) { continue }
+                do_line = model.sig[selector].line
+            }
+        }
+        let do_indent = alignment_line_indent_width(source, starts, do_line + line_offset)
+        let do_line_a = alignment_line_start(starts, do_line + line_offset)
+        let do_line_end = alignment_line_end_in(source, starts, do_line + line_offset)
+        let do_source = source[do_line_a + do_indent..do_line_end].clone()
+        // Permitted do-line alignment column.
+        let permitted = do_indent
+        if end_tok.col == permitted && style != "start_of_line" { continue }
+        let end_text = alignment_text(ctx, model, close)
+        let current_src = alignment_format_loc(end_text, end_tok.line + line_offset, end_tok.col)
+        let prefer_source = anchor_source
+        let prefer_line = anchor_line
+        let prefer_col = anchor_col
+        // A second block in the chain stops the ancestor walk before the assignment.
+        // Keep the original line anchor for indentation and autocorrection.
+        if style != "start_of_line" && alignment_following_call(ctx, model, b) is .Some(id)
+            && ctx.syntax.calls[id].block.is_some() {
+            let expr = model.sig[alignment_block_expr_start(ctx, model, b)]
+            if expr.line == anchor_line {
+                prefer_col = expr.col
+                prefer_source = ctx.source[expr.start..alignment_line_end_in(ctx.source, model.starts, anchor_line)].clone()
+            }
+        }
+        if prefer_col == end_tok.col && style != "start_of_block" { continue }
+        if style == "start_of_block" {
+            prefer_source = do_source.clone()
+            prefer_line = do_line
+            prefer_col = do_indent
+        }
+        let alt = ""
+        if style == "either" && !(prefer_line == do_line && prefer_col == do_indent) {
+            alt = " or "
+            alt.push(alignment_format_loc(do_source, do_line + line_offset, do_indent))
+        }
+        let prefer_src = alignment_format_loc(prefer_source, prefer_line + line_offset, prefer_col)
+        let msg = "$current_src is not aligned with $prefer_src$alt."
+        // An argument on a continuation line has no same-line call ancestor.
+        // Earlier arguments can end on that line before the block receiver.
+        let parent = model.blocks[b].parent
+        let continuation = (parent != 0 && model.blocks[parent].kind is .Paren | .Bracket
+            && model.sig[model.blocks[parent].open_sig].line < anchor_line)
+            || alignment_follows_multiline_operand(ctx, model, anchor)
+        let target_col = if style == "start_of_block" || continuation { prefer_col } else {
+            alignment_line_indent_width(source, starts, anchor_line + line_offset)
+        }
+        let line_a = alignment_line_start(model.starts, end_tok.line)
+        let indent: str = if using_tabs && (!continuation || style == "start_of_block" || alignment_begins_line(ctx.source, model.starts, anchor.start)) {
+            let physical = prefer_line + line_offset
+            let bl_a = alignment_line_start(starts, physical)
+            let lead = alignment_line_indent_width(source, starts, physical)
+            source[bl_a..bl_a + lead].clone()
+        } else { alignment_spaces(target_col) }
+        out.push(Diagnostic.edit(
+            "Layout/BlockAlignment", msg, end_tok.start, end_tok.end,
+            line_a, end_tok.start, indent,
+        ))
+    }
+}
+
+// shared indentation helpers
+
+priv fn alignment_body_node_col(ctx: RuleContext, model: alignment_Model,
+                                 block: u64) -> u64 {
+    if block == 0 { return 0 }
+    let kind = model.blocks[block].kind
+    if kind is .DoBlock | .BraceBlock {
+        let a = alignment_block_expr_start(ctx, model, block)
+        alignment_display_col(ctx.source, model.starts, model.sig[a].start)
+    } else {
+        let open_sig = model.blocks[block].open_sig
+        alignment_display_col(ctx.source, model.starts, model.sig[open_sig].start)
+    }
+}
+
+priv fn alignment_display_column_of_stmt(ctx: RuleContext, model: alignment_Model,
+                                          st: alignment_Item) -> u64 {
+    alignment_display_col(ctx.source, model.starts, model.sig[st.start_sig].start)
+}
+
+// IndentationConsistency
+
+priv fn check_alignment_indentation_consistency(ctx: RuleContext, model: alignment_Model,
+                                                 mut out: Vec<Diagnostic>) {
+    if !ctx.enabled("Layout/IndentationConsistency") { return }
+    let style = ctx.option("Layout/IndentationConsistency", "EnforcedStyle", "normal")
+    for b in 0..model.blocks.len() {
+        for segment in model.blocks[b].segments {
+            alignment_consistency_body(ctx, model, b, segment.statements, style, mut out)
+        }
+    }
+}
+
+priv fn alignment_consistency_body(ctx: RuleContext, model: alignment_Model,
+                                    block: u64, stmts: Vec<alignment_Item>,
+                                    style: str, mut out: Vec<Diagnostic>) {
+    if stmts.len() < 2 { return }
+    if style == "indented_internal_methods" {
+        // Split into groups separated by bare access modifiers.
+        let groups: Vec<Vec<alignment_Item>> = []
+        let cur: Vec<alignment_Item> = []
+        groups.push(cur)
+        for st in stmts {
+            if alignment_stmt_is_bare_modifier(ctx, model, st) {
+                let empty: Vec<alignment_Item> = []
+                groups.push(empty)
+            } else {
+                let gi = groups.len() - 1
+                groups[gi].push(st)
+            }
+        }
+        for g in groups {
+            alignment_consistency_align(ctx, model, g, alignment_none(), mut out)
+        }
+        return
+    }
+    // normal style
+    let items: Vec<alignment_Item> = []
+    for st in stmts {
+        if !alignment_stmt_is_bare_modifier(ctx, model, st) { items.push(st) }
+    }
+    if items.is_empty() { return }
+    let base: u64 = alignment_none()
+    // base_column_for_normal_style
+    let first_child = stmts[0]
+    if alignment_stmt_is_bare_modifier(ctx, model, first_child) {
+        let access_indent = alignment_display_column_of_stmt(ctx, model, first_child)
+        if block == 0 { base = access_indent } else {
+            let module_indent = alignment_body_node_col(ctx, model, block)
+            if access_indent > module_indent { base = access_indent }
+        }
+    }
+    alignment_consistency_align(ctx, model, items, base, mut out)
+}
+
+priv fn alignment_consistency_align(ctx: RuleContext, model: alignment_Model,
+                                     items: Vec<alignment_Item>, base_opt: u64,
+                                     mut out: Vec<Diagnostic>) {
+    if items.is_empty() { return }
+    let base = if base_opt == alignment_none() {
+        alignment_display_column_of_stmt(ctx, model, items[0])
+    } else { base_opt }
+    let prev_line: u64 = 0
+    let first_item = true
+    for st in items {
+        let t = model.sig[st.start_sig]
+        if first_item || t.line > prev_line {
+            if alignment_begins_line(ctx.source, model.starts, t.start) {
+                let col = alignment_display_column_of_stmt(ctx, model, st)
+                if col != base {
+                    let delta = alignment_i64_delta(base, col)
+                    let span = alignment_span_of_item(model, st)
+                    // Correct enclosing statements first. A subsequent pass
+                    // recomputes the columns of their nested statements.
+                    let nested = false
+                    let j = out.len()
+                    while j > 0 {
+                        j -= 1
+                        if out[j].code != "Layout/IndentationConsistency" { break }
+                        if out[j].start <= span.start && span.end <= out[j].end {
+                            nested = true
+                            break
+                        }
+                    }
+                    let d = Diagnostic.new("Layout/IndentationConsistency",
+                        "Inconsistent indentation detected.", span.start, span.end)
+                    if nested { out.push(move d) } else {
+                        out.push(alignment_shift(ctx, model, move d, span.start, span.end, delta))
+                    }
+                }
+            }
+        }
+        prev_line = t.line
+        first_item = false
+    }
+}

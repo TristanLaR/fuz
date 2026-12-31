@@ -1,0 +1,490 @@
+namespace fuz
+
+// Layout/LineLength
+
+priv fn spacing_rstrip_len(text: str) -> u64 {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b == 0 || spacing_is_ascii_space(b) { end -= 1 } else { break }
+    }
+    spacing_char_count(text, 0, end)
+}
+
+priv fn spacing_comment_on_line(ctx: RuleContext, lines: SpacingLines, line_idx: u64) -> Option<SpacingSpan> {
+    if line_idx >= lines.starts.len() { return .None }
+    let lo: u64 = 0
+    let hi = ctx.syntax.comments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spacing_comment_span(ctx, mid).start < lines.raw_ends[line_idx] { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 {
+        let span = spacing_comment_span(ctx, lo - 1)
+        if span.start >= lines.starts[line_idx] { return .Some(span) }
+    }
+    .None
+}
+
+priv fn spacing_ws_skip(text: str, start: u64) -> u64 {
+    let j = start
+    while j < text.len() && spacing_is_ascii_space(text.byte(j)) { j += 1 }
+    j
+}
+
+priv fn spacing_word_at(text: str, at: u64, word: str) -> bool {
+    rule_starts_at(text, at, word)
+}
+
+priv fn spacing_directive_offset(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '#' {
+            let j = spacing_ws_skip(text, i + 1)
+            if spacing_word_at(text, j, "rubocop") {
+                j = spacing_ws_skip(text, j + 7)
+                if j < text.len() && text.byte(j) == ':' {
+                    j = spacing_ws_skip(text, j + 1)
+                    let modes = ["disable-next", "todo-next", "enable-next", "disable", "enable",
+                                 "todo", "push", "pop", "next"]
+                    let m: u64 = 0
+                    while m < modes.len() {
+                        let mode = modes[m]
+                        if spacing_word_at(text, j, mode) {
+                            let after = j + mode.len()
+                            let ok = after >= text.len() || {
+                                let b = text.byte(after)
+                                !(std.text.is_ascii_alnum(b) || b == '_')
+                            }
+                            if ok { return .Some(i) }
+                        }
+                        m += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn spacing_pre_is_hash_ws(text: str, end: u64) -> bool {
+    if end == 0 || text.byte(0) != '#' { return false }
+    let i: u64 = 1
+    while i < end {
+        if !spacing_is_ascii_space(text.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn spacing_pattern_literal_match(line: str, pattern: str) -> bool {
+    // Literal substring, or a simple anchored literal pattern. This covers
+    // the common configuration values without introducing a regex engine.
+    let begin = 0
+    let end = pattern.len()
+    let anchored_start = false
+    let anchored_end = false
+    if begin < end && pattern.byte(begin) == '^' { anchored_start = true; begin += 1 }
+    if end > begin && pattern.byte(end - 1) == '$' { anchored_end = true; end -= 1 }
+    let literal = pattern[begin..end].clone()
+    let has_meta = false
+    let i: u64 = 0
+    while i < literal.len() {
+        let b = literal.byte(i)
+        if b == '.' || b == '*' || b == '+' || b == '?' || b == '[' || b == ']' || b == '(' || b == ')'
+            || b == '{' || b == '}' || b == '|' || b == '\\' {
+            has_meta = true
+            break
+        }
+        i += 1
+    }
+    if has_meta { return false }
+    if anchored_start && anchored_end { return line == literal }
+    if anchored_start { return line.starts_with(literal) }
+    if anchored_end { return line.ends_with(literal) }
+    line.contains(literal)
+}
+
+priv fn spacing_allowed_pattern_match(line: str, patterns: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < patterns.len() {
+        if spacing_pattern_literal_match(line, patterns[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn spacing_indentation_difference(line: str, tab_width: u64) -> u64 {
+    if tab_width <= 1 || line.is_empty() { return 0 }
+    if line.byte(0) != '\t' { return 0 }
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == '\t' { i += 1 }
+    if i >= line.len() { return 0 }
+    i * (tab_width - 1)
+}
+
+// Each part of a URI permits its own punctuation beside these characters
+// and percent escapes.
+priv fn spacing_uri_run(line: str, start: u64, extra: str) -> u64 {
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '%' {
+            if i + 2 >= line.len() || std.num.digit_value(line.byte(i + 1)) >= 16
+                || std.num.digit_value(line.byte(i + 2)) >= 16 { break }
+            i += 3
+            continue
+        }
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' {
+            let k: u64 = 0
+            while k < extra.len() && extra.byte(k) != b { k += 1 }
+            if k == extra.len() { break }
+        }
+        i += 1
+    }
+    i
+}
+
+// The host is optional, and one with other characters ends the URI early.
+priv fn spacing_uri_authority(line: str, start: u64) -> u64 {
+    let user = spacing_uri_run(line, start, "_!~*'();:&=+$,")
+    let host = if user < line.len() && line.byte(user) == '@' { user + 1 } else { start }
+    let end = host
+    if host < line.len() && line.byte(host) == '[' {
+        let i = host + 1
+        while i < line.len() && (std.num.digit_value(line.byte(i)) < 16 || line.byte(i) == ':' || line.byte(i) == '.') { i += 1 }
+        if i > host + 1 && i < line.len() && line.byte(i) == ']' { end = i + 1 }
+    } else { end = spacing_uri_run(line, host, "") }
+    if end > host && end < line.len() && line.byte(end) == ':' {
+        end += 1
+        while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+    }
+    end
+}
+
+priv fn spacing_uri_scheme_at(line: str, pos: u64, schemes: Vec<str>) -> u64 {
+    let i: u64 = 0
+    while i < schemes.len() {
+        let scheme = schemes[i]
+        if spacing_word_at(line, pos, scheme) {
+            let after = pos + scheme.len()
+            if after < line.len() && line.byte(after) == ':' { return scheme.len() }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn spacing_last_uri(line: str, schemes: Vec<str>) -> Option<SpacingSpan> {
+    let found: Option<SpacingSpan> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        let sl = spacing_uri_scheme_at(line, i, schemes)
+        if sl > 0 {
+            let j = i + sl + 1
+            let valid = true
+            if j < line.len() && line.byte(j) != '/' {
+                j = spacing_uri_run(line, j, "_!~*'();?:@&=+$,")
+                if j > i + sl + 1 { j = spacing_uri_run(line, j, "_!~*'();/?:@&=+$,[]") }
+                // URI.parse only permits brackets in the query.
+                let opaque = line[i + sl + 1..j]
+                let path = opaque.find("?") ?? opaque.len()
+                valid = !opaque[0..path].contains("[") && !opaque[0..path].contains("]")
+            } else {
+                if spacing_word_at(line, j, "//") {
+                    let host = j + 2
+                    j = spacing_uri_authority(line, host)
+                    let authority = line[host..j]
+                    // URI.parse rejects brackets around anything but an IPv6 address.
+                    if authority.contains("[") { valid = authority.contains("::") || authority.count(":") >= 7 }
+                }
+                if j < line.len() && line.byte(j) == '/' { j = spacing_uri_run(line, j, "_!~*'();/:@&=+$,") }
+                if j < line.len() && line.byte(j) == '?' { j = spacing_uri_run(line, j + 1, "_!~*'();/?:@&=+$,[]") }
+            }
+            if j < line.len() && line.byte(j) == '#' {
+                let fragment = j + 1
+                j = spacing_uri_run(line, fragment, "_!~*'();/?:@&=+$,[]")
+                // URI.parse rejects either raw bracket in a fragment.
+                if line[fragment..j].contains("[") || line[fragment..j].contains("]") { valid = false }
+            }
+            if valid {
+                // URI matching in the RFC parser is case-sensitive for the
+                // configured scheme list; we already checked that.
+                // extend_end_position: include a trailing YARD title and the
+                // rest of the current non-space word.
+                let end = j
+                if line.ends_with("}") && line.contains("{") { end = line.len() }
+                if end < line.len() && !spacing_is_ascii_space(line.byte(end)) {
+                    while end < line.len() && !spacing_is_ascii_space(line.byte(end)) { end += 1 }
+                }
+                let start_col = spacing_char_count(line, 0, i)
+                let end_col = spacing_char_count(line, 0, end)
+                found = .Some(SpacingSpan { start: start_col, end: end_col })
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn spacing_is_ident_char(b: u8) -> bool {
+    b == '_' || std.text.is_ascii_alnum(b)
+}
+
+priv fn spacing_qualified_name_at(line: str, pos: u64) -> Option<SpacingSpan> {
+    if pos >= line.len() { return .None }
+    let b = line.byte(pos)
+    if !(b >= 'A' && b <= 'Z') { return .None }
+    let i = pos
+    let pairs: u64 = 0
+    loop {
+        if i >= line.len() { return .None }
+        let sb = line.byte(i)
+        let upper = sb >= 'A' && sb <= 'Z'
+        if !upper && sb != '_' && !(sb >= 'a' && sb <= 'z') { return .None }
+        let j = i + 1
+        while j < line.len() && spacing_is_ident_char(line.byte(j)) { j += 1 }
+        if upper && j + 2 < line.len() && line.byte(j) == ':' && line.byte(j + 1) == ':'
+            && (std.text.is_ascii_alpha(line.byte(j + 2)) || line.byte(j + 2) == '_') {
+            i = j + 2
+            pairs += 1
+        } else {
+            if pairs == 0 { return .None }
+            return .Some(SpacingSpan { start: pos, end: j })
+        }
+    }
+    .None
+}
+
+priv fn spacing_last_qualified_name(line: str) -> Option<SpacingSpan> {
+    let found: Option<SpacingSpan> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        let boundary = i == 0 || !spacing_is_ident_char(line.byte(i - 1))
+        if boundary && line.byte(i) >= 'A' && line.byte(i) <= 'Z' {
+            let matched = spacing_qualified_name_at(line, i)
+            if matched is .Some(span) {
+                found = .Some(span)
+                i = span.end
+                continue
+            }
+        }
+        i += 1
+    }
+    // Extend only the last match. A YARD title can itself contain another name.
+    let .Some(last) = found else { return .None }
+    let end = last.end
+    if line.ends_with("}") && line.contains("{") { end = line.len() }
+    while end < line.len() && !spacing_is_ascii_space(line.byte(end)) { end += 1 }
+    .Some(SpacingSpan { start: spacing_char_count(line, 0, last.start),
+                        end: spacing_char_count(line, 0, end) })
+}
+
+priv fn spacing_line_length_msg(length: u64, max: u64) -> str {
+    spacing_msg_u64_pair("Line is too long. [", length, "/", max, "]")
+}
+
+// A Data token covers an entire outer heredoc. Re-lex interpolated
+// expressions with their following bodies to recover queued inner heredocs.
+priv fn spacing_nested_allowed_lines(ctx: RuleContext, lines: SpacingLines,
+                                     heredocs: Vec<SpacingHeredoc>, allowed: Vec<str>) -> Set<u64> {
+    let result: Set<u64> = Set.new()
+    for span in ctx.syntax.interpolations {
+        let expr = ctx.source[span.start..span.end].clone()
+        if !expr.contains("<<") { continue }
+        let line = spacing_line_index(lines, span.end)
+        let .Some(outer) = spacing_heredoc_for_line(heredocs, line) else { continue }
+        let body = lines.starts[line + 1]
+        let input = expr.clone()
+        input.push("\n")
+        let base = input.len()
+        input.push(ctx.source[body..lines.starts[outer.term_line]])
+        let syntax = fuz.mainspring.parse_ruby(input)
+        let next = base
+        for token in syntax.tokens {
+            if token.span.start < base { continue }
+            if !(token.kind is .Data) || token.span.start != next { break }
+            let first = spacing_line_index(lines, body + next - base)
+            next = token.span.end
+            let term = spacing_line_index(lines, body + next - base - 1)
+            if allowed.contains(ctx.source[lines.starts[term]..lines.ends[term]].trim()) {
+                for row in first..term { let _ = result.insert(row) }
+            }
+        }
+    }
+    result
+}
+
+priv fn spacing_check_line_length(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>, mut out: Vec<Diagnostic>) {
+    let code = "Layout/LineLength"
+    if !ctx.enabled(code) { return }
+    let first = out.len()
+    let max = ctx.number(code, "Max", 120)
+    let allow_uri = ctx.flag(code, "AllowURI", true)
+    let allow_qualified = ctx.flag(code, "AllowQualifiedName", true)
+    let allow_directives = ctx.flag(code, "AllowCopDirectives", true)
+    let allow_rbs = ctx.flag(code, "AllowRBSInlineAnnotation", false)
+    let patterns = ctx.values(code, "AllowedPatterns")
+    let schemes_raw = ctx.values(code, "URISchemes")
+    let schemes: Vec<str> = if schemes_raw.is_empty() {
+        ["http", "https"].to_vec()
+    } else {
+        schemes_raw
+    }
+    let tab_width = ctx.number("Layout/IndentationWidth", "Width", 2)
+    let source = ctx.source
+    let count = lines.starts.len()
+    let heredocs = spacing_heredocs(ctx, lines)
+    let raw_heredoc = ctx.values(code, "AllowHeredoc")
+    let allow_all_heredoc = raw_heredoc.is_empty()
+        || (raw_heredoc.len() == 1 && std.text.eq_ignore_ascii_case(raw_heredoc[0], "true"))
+    let disallow_heredoc = raw_heredoc.len() == 1
+        && std.text.eq_ignore_ascii_case(raw_heredoc[0], "false")
+    let nested: Set<u64> = if allow_all_heredoc || disallow_heredoc { Set.new() } else {
+        spacing_nested_allowed_lines(ctx, lines, heredocs, raw_heredoc)
+    }
+    // The whole header takes precedence over URI, qualified-name and
+    // trailing comment exemptions, even if its body ends on another line.
+    let endless: Map<u64, u64> = Map.new()
+    for i in 0..ctx.syntax.definitions.len() {
+        let site = ctx.syntax.definitions[i]
+        if site.endless { endless.insert(spacing_line_index(lines, site.span.start), i) }
+    }
+    let line_idx: u64 = 0
+    while line_idx < count {
+        if !disallow_heredoc {
+            if spacing_heredoc_for_line(heredocs, line_idx) is .Some(hd) {
+                let allowed = allow_all_heredoc || nested.contains(line_idx) || {
+                    let ts = lines.starts[hd.term_line]
+                    let te = lines.ends[hd.term_line]
+                    let p = ts
+                    while p < te && spacing_is_ascii_space(source.byte(p)) { p += 1 }
+                    let q = te
+                    while q > p && spacing_is_ascii_space(source.byte(q - 1)) { q -= 1 }
+                    let delim = source[p..q].clone()
+                    raw_heredoc.contains(delim)
+                }
+                if allowed && line_idx < lines.ends.len() {
+                    line_idx += 1
+                    continue
+                }
+            }
+        }
+        let ls = lines.starts[line_idx]
+        let le = lines.ends[line_idx]
+        let line = source[ls..le]
+        let indent_diff = spacing_indentation_difference(line, tab_width)
+        // A UTF-8 character uses at least one byte. Only the remaining
+        // rows can exceed the configured character limit.
+        if indent_diff <= max && le - ls <= max - indent_diff { line_idx += 1; continue }
+        let char_len = spacing_char_count(source, ls, le)
+        let length = char_len + indent_diff
+        if length > max {
+            let skip = spacing_allowed_pattern_match(line, patterns)
+            if !skip && line_idx == 0 && line.starts_with("#!") { skip = true }
+            let header = endless.contains(line_idx)
+            if !skip && !header && allow_rbs {
+                if spacing_comment_on_line(ctx, lines, line_idx) is .Some(cspan) {
+                    let ctext = spacing_comment_text(ctx, cspan)
+                    if spacing_rbs_comment(ctext) { skip = true }
+                }
+            }
+            if !skip && !header && allow_directives {
+                if spacing_comment_on_line(ctx, lines, line_idx) is .Some(cspan) {
+                    let ctext = spacing_comment_text(ctx, cspan)
+                    if spacing_directive_offset(ctext) is .Some(offset) {
+                        if !spacing_pre_is_hash_ws(ctext, offset) {
+                            let match_abs = cspan.start + offset
+                            let before = source[ls..match_abs].clone()
+                            let without = spacing_rstrip_len(before)
+                            if without <= max {
+                                skip = true
+                            } else {
+                                let start_col = std.num.min(max, char_len)
+                                let end_col = std.num.min(without, char_len)
+                                let sbyte = spacing_byte_at_char(source, ls, le, start_col)
+                                let ebyte = spacing_byte_at_char(source, ls, le, end_col)
+                                out.push(Diagnostic.new(code, spacing_line_length_msg(without, max), sbyte, ebyte))
+                                skip = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !skip && !header && (allow_uri || allow_qualified) {
+                let uri: Option<SpacingSpan> = if allow_uri { spacing_last_uri(line, schemes) } else { .None }
+                let qual: Option<SpacingSpan> = if allow_qualified { spacing_last_qualified_name(line) } else { .None }
+                if uri is .Some(u) && u.end + indent_diff < max { uri = .None }
+                if qual is .Some(q) && q.end + indent_diff < max { qual = .None }
+                let allowed = match uri {
+                    .Some(u) => {
+                        let ub = u.start + indent_diff
+                        let ue = u.end + indent_diff
+                        let uok = ub < max && ue == length
+                        match qual {
+                            .Some(q) => {
+                                let qb = q.start + indent_diff
+                                let qe = q.end + indent_diff
+                                uok && qb < max && qe == length
+                            },
+                            .None => uok,
+                        }
+                    },
+                    .None => match qual {
+                        .Some(q) => {
+                            let qb = q.start + indent_diff
+                            let qe = q.end + indent_diff
+                            qb < max && qe == length
+                        },
+                        .None => false,
+                    },
+                }
+                if !allowed {
+                    let excessive: u64 = if max > indent_diff { max - indent_diff } else { 0 }
+                    match uri {
+                        .Some(u) => {
+                            if u.start + indent_diff < max {
+                                excessive = u.end + indent_diff
+                            } else {
+                                excessive = if max > indent_diff { max - indent_diff } else { 0 }
+                            }
+                        },
+                        .None => match qual {
+                            .Some(q) => {
+                                if q.start + indent_diff < max {
+                                    excessive = q.end + indent_diff
+                                } else {
+                                    excessive = if max > indent_diff { max - indent_diff } else { 0 }
+                                }
+                            },
+                            .None => (),
+                        },
+                    }
+                    let start_col = std.num.min(excessive, char_len)
+                    let end_col = std.num.min(length, char_len)
+                    let sbyte = spacing_byte_at_char(source, ls, le, start_col)
+                    let ebyte = spacing_byte_at_char(source, ls, le, end_col)
+                    let offense = Diagnostic.new(code, spacing_line_length_msg(length, max), sbyte, ebyte)
+                    offense.report_extension = length - end_col
+                    out.push(offense)
+                }
+                skip = true
+            }
+            if !skip {
+                let excessive: u64 = if max > indent_diff { max - indent_diff } else { 0 }
+                let start_col = std.num.min(excessive, char_len)
+                let end_col = std.num.min(length, char_len)
+                let sbyte = spacing_byte_at_char(source, ls, le, start_col)
+                let ebyte = spacing_byte_at_char(source, ls, le, end_col)
+                let offense = Diagnostic.new(code, spacing_line_length_msg(length, max), sbyte, ebyte)
+                offense.report_extension = length - end_col
+                out.push(offense)
+            }
+        }
+        line_idx += 1
+    }
+    spacing_line_breaks(ctx, lines, toks, max, first, endless, mut out)
+}

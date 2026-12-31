@@ -1,0 +1,231 @@
+namespace fuz
+
+// Style/ConditionalAssignment
+
+priv fn sic_assignment_tail_info(ctx: RuleContext, model: SicModel, stmt: fuz.mainspring.Span)
+    -> Option<(str, str, u64, u64, str)> {
+    // A comparison or shovel send must occupy the entire branch tail.
+    // An operator in an argument, modifier or longer expression cannot
+    // be moved outside the conditional independently.
+    for send in ctx.syntax.operators {
+        if send.span != stmt { continue }
+        let .Some(value) = send.argument else { continue }
+        let op = ctx.text(send.operator)
+        if !(op == "<<" || op == "=~" || op == "!~" || op == "<=>" || op == "==" ||
+             op == "===" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") { continue }
+        if !ctx.source[send.operator.end..value.start].trim_view().is_empty() { return .None }
+        let prefix = "${ctx.text(send.receiver)} $op "
+        return .Some((prefix, "send", value.start, value.end, ctx.text(value).to_owned()))
+    }
+    for site in ctx.syntax.assignments {
+        if site.multiple || site.target.start != stmt.start || site.value.end != stmt.end { continue }
+        let target = ctx.text(site.target)
+        let op = ctx.text(site.operator)
+        if target.contains("&.") || target.contains("\n") || site.value.start < site.operator.end ||
+            !ctx.source[site.operator.end..site.value.start].trim_view().is_empty() { return .None }
+        let rhs = ctx.text(site.value).to_owned()
+        let from = sic_sig_index_at(ctx, model, site.value.start)
+        let to = sic_sig_index_at(ctx, model, site.value.end - 1)
+        if from != SIC_NONE && to != SIC_NONE && sic_expr_has_top_token(ctx, model, from, to + 1, ",") {
+            rhs = "[$rhs]"
+        }
+        let prefix = "$target $op "
+        return .Some((prefix, "assignment", site.value.start, site.value.end, rhs))
+    }
+    .None
+}
+
+priv fn sic_conditional_branch_bodies(ctx: RuleContext, model: SicModel, block_idx: u64)
+    -> (bool, Vec<SicSegment>, Option<SicSegment>) {
+    let segs = sic_segments(ctx, model, block_idx)
+    let else_seg = sic_segment_with_kind(ctx, model, segs, "else")
+    let branches: Vec<SicSegment> = []
+    let has_elsif = false
+    for s in segs {
+        if s.kind == "elsif" { has_elsif = true }
+        if s.kind == "if" || s.kind == "unless" || s.kind == "elsif"
+            || s.kind == "when" || s.kind == "in" {
+            branches.push(s.clone())
+        }
+    }
+    (has_elsif, branches, else_seg)
+}
+
+priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
+                              code: str, mut out: Vec<Diagnostic>) -> bool {
+    let branch_info = sic_conditional_branch_bodies(ctx, model, block_idx)
+    let branches = branch_info.1
+    let else_opt = branch_info.2
+    if else_opt is .None { return false }
+    if branches.len() == 0 { return false }
+    let .Some(else_seg) = else_opt else { return false }
+    let single_line_only = ctx.flag(code, "SingleLineConditionsOnly", true)
+    let all_segs: Vec<SicSegment> = []
+    for b in branches { all_segs.push(b.clone()) }
+    all_segs.push(else_seg.clone())
+    let tails: Vec<fuz.mainspring.Span> = []
+    let infos: Vec<(str, str, u64, u64, str)> = []
+    let expected_lhs = ""
+    let expected_kind = ""
+    for seg in all_segs {
+        let stmts = sic_direct_statement_spans(ctx, model, seg)
+        if stmts.is_empty() { return false }
+        if single_line_only && stmts.len() > 1 { return false }
+        let tail = stmts[stmts.len() - 1]
+        let info_opt = sic_assignment_tail_info(ctx, model, tail)
+        if info_opt is .None { return false }
+        if info_opt is .Some(info) {
+            if expected_lhs.is_empty() {
+                expected_lhs = info.0.clone()
+                expected_kind = info.1.clone()
+            } else if expected_lhs != info.0 || expected_kind != info.1 {
+                return false
+            }
+            tails.push(tail)
+            infos.push(info)
+        }
+    }
+    if tails.len() < 2 { return false }
+    let span = sic_block_span(ctx, model, block_idx)
+    let first_lhs = infos[0].0.clone()
+    if sic_max_line_length_opt(ctx) is .Some(limit) {
+        let width = std.text.char_count(first_lhs)
+        for line in ctx.source[span.0..span.1].clone().split("\n") {
+            let body = line.trim_start()
+            let remaining = if body.starts_with(first_lhs) { body[first_lhs.len()..] } else { line }
+            if width + std.text.char_count(remaining) > limit { return false }
+        }
+    }
+    let edits: Vec<SicEdit> = []
+    // Insert the lhs before the conditional.
+    let insert_lhs = if model.blocks[block_idx].kind is .Case {
+        infos[infos.len() - 1].0.clone()
+    } else { first_lhs };
+    edits.push(sic_edit(span.0, span.0, insert_lhs));
+    // Replace each branch tail with the RHS source.
+    let idx: u64 = 0
+    while idx < tails.len() {
+        let info = infos[idx].clone();
+        edits.push(sic_edit(tails[idx].start, tails[idx].end, info.4));
+        idx += 1;
+    }
+    // Indent end keyword when EndAlignment aligns with keyword.
+    let align = ctx.option("Layout/EndAlignment", "EnforcedStyleAlignWith", "keyword");
+    let end_tok = ctx.syntax.tokens[model.sig[model.blocks[block_idx].close]];
+    let indent_text = if align == "keyword" {
+        let pad = ""
+        let p: u64 = 0
+        let width = std.text.char_count(insert_lhs)
+        while p < width { pad.push(" "); p += 1 }
+        pad
+    } else { "" };
+    edits.push(sic_edit(end_tok.span.start, end_tok.span.start, indent_text));
+    out.push(sic_diag(code,
+        "Use the return of the conditional for variable assignment and comparison.",
+        span.0, span.1, ctx.source, edits));
+    true
+}
+
+priv fn sic_move_inside_replacement(ctx: RuleContext, model: SicModel, block_idx: u64, code: str)
+    -> Option<(u64, u64, str)> {
+    let span = sic_block_span(ctx, model, block_idx)
+    let block_span = fuz.mainspring.Span { start: span.0, end: span.1 }
+    let strict = ctx.syntax.statement_containing(block_span)
+    let .Some(stmt) = strict else { return .None }
+    if stmt.start >= span.0 { return .None }
+    if stmt.end != span.1 { return .None }
+    let .Some(lhs) = sic_inside_prefix(ctx, stmt, span.0) else { return .None }
+    let branches = sic_conditional_branch_bodies(ctx, model, block_idx)
+    let segments = branches.1.clone()
+    if branches.2 is .Some(other) { segments.push(other) }
+    else if !branches.0 { return .None }
+    if segments.len() < 2 { return .None }
+    let column = sic_leading_indent(ctx, model, stmt.start).len()
+    let edits: Vec<SicEdit> = [sic_edit(stmt.start, span.0, "")]
+    for seg in segments {
+        let stmts = sic_direct_statement_spans(ctx, model, seg)
+        if stmts.is_empty() { return .None }
+        if stmts.len() > 1 && ctx.flag(code, "SingleLineConditionsOnly", true) { return .None }
+        if seg.keyword != model.blocks[block_idx].open {
+            sic_inside_indent(ctx, model, sic_start_byte(ctx, model, seg.keyword), column, mut edits)
+        }
+        for part in stmts {
+            sic_inside_indent(ctx, model, part.start, column + 2, mut edits)
+        }
+        let tail = stmts[stmts.len() - 1]
+        let first = sic_sig_index_at(ctx, model, tail.start)
+        if first == SIC_NONE { return .None }
+        match sic_mtext(ctx, model, first) {
+            "return" | "next" | "break" | "redo" | "retry" => return .None,
+            _ => (),
+        }
+        edits.push(sic_edit(tail.start, tail.start, lhs))
+    }
+    sic_inside_indent(ctx, model, sic_start_byte(ctx, model, model.blocks[block_idx].close), column, mut edits)
+    let combined = sic_combined_edit(ctx.source, edits)
+    .Some((stmt.start, span.1, "${combined.2}${ctx.source[combined.1..span.1]}"))
+}
+
+priv fn styleconditional_check_conditional_assignment(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ConditionalAssignment"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "assign_to_condition")
+    let include_ternary = ctx.flag(code, "IncludeTernaryExpressions", true)
+    let i: u64 = 0
+    if style == "assign_to_condition" {
+        while i < model.blocks.len() {
+            let kind = model.blocks[i].kind
+            let close = model.blocks[i].close
+            if (kind is .If | .Unless | .Case) && close != SIC_NONE
+                && (sic_node_is_direct_statement(ctx, i, model)
+                    || (close + 1 < model.sig.len() && sic_is_modifier_keyword(ctx, model, close + 1))) {
+                // The conditional must not have an elsif node as parent itself.
+                let _ = sic_move_outside_edit(ctx, model, i, code, mut out)
+            }
+            i += 1
+        }
+
+    } else {
+        while i < model.blocks.len() {
+            let kind = model.blocks[i].kind
+            if (kind is .If | .Unless | .Case) && model.blocks[i].close != SIC_NONE {
+                let info = sic_move_inside_replacement(ctx, model, i, code)
+                if info is .Some(spot) {
+                    out.push(sic_diag(code, "Assign variables inside of conditionals.",
+                        spot.0, spot.1, ctx.source, [sic_edit(spot.0, spot.1, spot.2)]))
+                }
+            }
+            i += 1
+        }
+    }
+    if include_ternary {
+        for t in model.ternaries {
+            sic_assignment_ternary(ctx, model, t, code, style, mut out)
+        }
+    }
+}
+
+priv fn sic_condition_local_assignment(ctx: RuleContext, model: SicModel, seg: SicSegment) -> bool {
+    for p in seg.cond_start..seg.cond_end {
+        if p > seg.cond_start && sic_expr_has_assignment_top(ctx, model, p, p + 1)
+            && ctx.syntax.tokens[model.sig[p - 1]].kind is .Identifier {
+            if p >= 2 && sic_mtext(ctx, model, p - 2) == "." { continue }
+            let name = ctx.syntax.tokens[model.sig[p - 1]]
+            if name.text.starts_with("@") || name.text.starts_with("$$") || sic_is_constant_token(name) { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn sic_call_shape(text: str) -> str {
+    let open = text.find("(") ?? return text.clone()
+    if !text.ends_with(")") || open == 0 { return text.clone() }
+    let method = text[0..open].clone()
+    for i in 0..method.len() {
+        let c = method.byte(i)
+        if !(c >= 'a' && c <= 'z') && c != '_' { return text.clone() }
+    }
+    let args = text[open + 1..text.len() - 1].clone()
+    "$method $args"
+}

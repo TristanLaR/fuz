@@ -1,0 +1,206 @@
+namespace fuz
+
+// ---- Lint/ArrayLiteralInRegexp ----
+
+priv fn lintstrings_regexp_escape(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        let special = b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '('
+            || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$'
+            || b == '|' || b == '-' || b == '#' || b == ' ' || b == '\t' || b == '\n'
+            || b == '\r' || b == 12 || b == 11
+        if special && b < 128 { out.push("\\") }
+        let width = lintstrings_regex_char_width(b)
+        let stop = std.num.min(at + width, s.len())
+        out.push(s[at..stop].clone())
+        at = stop
+    }
+    out
+}
+
+priv fn lintstrings_float_to_s(text: str) -> str {
+    let clean = text.replace("_", "")
+    let v = std.num.parse_f64(clean) ?? 0.0
+    // Ruby Float#to_s always keeps a fractional part for integral values.
+    let s = "${v}"
+    if s.contains(".") || s.contains("e") || s.contains("E") || s.contains("n") {
+        return s
+    }
+    "${s}.0"
+}
+
+priv fn lintstrings_int_to_s(text: str) -> str {
+    let clean = text.replace("_", "")
+    let radix: u64 = 10
+    let mut_s = clean.clone()
+    let raw = clean
+    if raw.len() > 2 && raw.byte(0) == '0' {
+        let b = raw.byte(1)
+        if b == 'x' || b == 'X' { radix = 16; mut_s = raw[2..].clone() }
+        else if b == 'b' || b == 'B' { radix = 2; mut_s = raw[2..].clone() }
+        else if b == 'o' || b == 'O' { radix = 8; mut_s = raw[2..].clone() }
+        else if b == 'd' || b == 'D' { radix = 10; mut_s = raw[2..].clone() }
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < mut_s.len() {
+        let d = std.num.digit_value(mut_s.byte(i))
+        if d < radix { v = v * radix + d.to_u64() }
+        i += 1
+    }
+    "${v}"
+}
+
+priv fn lintstrings_array_elem_value(source: str, tokens: [LintToken], sig: [u64], from: u64, to: u64)
+    -> Option<str> {
+    if from >= to { return .None }
+    if to == from + 1 {
+        let t = tokens[sig[from]]
+        if t.kind is .String && (t.form is .Single | .Double | .Percent) && !t.interp {
+            if t.form is .Percent && (t.pct == "w" || t.pct == "W" || t.pct == "i" || t.pct == "I") {
+                return .None
+            }
+            return .Some(t.value.clone())
+        }
+        if t.kind is .Symbol && !t.interp {
+            return .Some(t.value.clone())
+        }
+        if t.kind is .Number {
+            let last = t.text.byte(t.text.len() - 1)
+            if last == 'r' || last == 'i' { return .None }
+            if t.floating { return .Some(lintstrings_float_to_s(t.text)) }
+            return .Some(lintstrings_int_to_s(t.text))
+        }
+        if t.kind is .Keyword {
+            if t.text == "true" || t.text == "false" { return .Some(t.text.clone()) }
+            if t.text == "nil" { return .Some("nil") }
+        }
+        return .None
+    }
+    // Negative numeric literals fold into numbers.
+    if to == from + 2 {
+        let a = tokens[sig[from]]
+        let b = tokens[sig[from + 1]]
+        if a.kind is .Punct && (a.text == "-" || a.text == "+") && b.kind is .Number {
+            if b.text.ends_with("r") || b.text.ends_with("i") { return .None }
+            let num = if b.floating { lintstrings_float_to_s(b.text) }
+                else { lintstrings_int_to_s(b.text) }
+            return .Some("${a.text}${num}")
+        }
+    }
+    .None
+}
+
+priv fn lintstrings_array_values_from_expr(ctx: RuleContext, from: u64, to: u64)
+    -> (bool, bool, Vec<str>) {
+    let text = ctx.source[from..to]
+    let span = fuz.mainspring.Span { start: from, end: to }
+    if fuz.mainspring.fragment_at(ctx.fragments, span) is .Some(id) {
+        return lintstrings_array_values(text, ctx.fragments[id].syntax)
+    }
+    lintstrings_array_values(text, fuz.mainspring.parse_ruby(text))
+}
+
+priv fn lintstrings_array_values(text: str, syntax: fuz.mainspring.RubySyntax)
+    -> (bool, bool, Vec<str>) {
+    let empty: Vec<str> = []
+    let scan = lintstrings_syntax_scan(text, syntax)
+    let tokens = scan.tokens
+    let sig = scan.sig
+    if sig.len() == 0 { return (false, false, empty) }
+    let first = tokens[sig[0]]
+    // Percent array literal.
+    if sig.len() == 1 && first.kind is .String && first.form is .Percent
+        && (first.pct == "w" || first.pct == "W" || first.pct == "i" || first.pct == "I") {
+        if first.interp { return (true, false, empty) }
+        let items = lintstrings_lex_percent_items(text, first)
+        let vals: Vec<str> = []
+        for item in items { vals.push(item.value.clone()) }
+        return (true, true, vals)
+    }
+    if !(first.kind is .Punct && first.text == "[") { return (false, false, empty) }
+    // Matching closing bracket must be the last significant token.
+    let close = lintstrings_close(scan, 0)
+    if close != sig.len() - 1 { return (false, false, empty) }
+    let vals: Vec<str> = []
+    let all_lit = true
+    let seg_start: u64 = 1
+    let p: u64 = 1
+    let depth: u64 = 0
+    while p < close {
+        let t = tokens[sig[p]]
+        if t.kind is .Punct {
+            if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+            else if t.text == ")" || t.text == "]" || t.text == "}" { if depth > 0 { depth -= 1 } }
+            else if depth == 0 && t.text == "," {
+                if p > seg_start {
+                    if lintstrings_array_elem_value(text, tokens, sig, seg_start, p) is .Some(v) {
+                        vals.push(v)
+                    } else {
+                        all_lit = false
+                    }
+                }
+                seg_start = p + 1
+            }
+        }
+        p += 1
+    }
+    if seg_start < close {
+        if lintstrings_array_elem_value(text, tokens, sig, seg_start, close) is .Some(v) {
+            vals.push(v)
+        } else {
+            all_lit = false
+        }
+    }
+    (true, all_lit, vals)
+}
+
+priv fn check_lintstrings_array_literal_in_regexp(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let source = ctx.source
+    for tok in scan.tokens {
+        if !(tok.kind is .Regexp) { continue }
+        let extents = lintstrings_regexp_interp_extents(source, ctx.syntax.interpolations, tok)
+        for ext in extents {
+            // Skip shorthand `#@var`/`#$var`: their expression is a variable.
+            if !(ext.start + 1 < source.len() && source.byte(ext.start) == '#'
+                && source.byte(ext.start + 1) == '{') { continue }
+            let from = ext.start + 2
+            let to = ext.end - 1
+            if from >= to { continue }
+            let (is_array, all_lit, vals) = lintstrings_array_values_from_expr(ctx, from, to)
+            if !is_array { continue }
+            if !all_lit {
+                out.push(Diagnostic.new(LINTSTRINGS_ARRAY_IN_REGEXP,
+                    "Use alternation or a character class instead of interpolating an array in a regexp.",
+                    ext.start, ext.end))
+                continue
+            }
+            let single = true
+            for v in vals {
+                if lintstrings_regex_char_count(v) != 1 { single = false }
+            }
+            if single {
+                let body = ""
+                for v in vals { body.push(lintstrings_regexp_escape(v)) }
+                let repl = "[$body]"
+                out.push(Diagnostic.unsafe_fix(LINTSTRINGS_ARRAY_IN_REGEXP,
+                    "Use a character class instead of interpolating an array in a regexp.",
+                    ext.start, ext.end, repl))
+            } else {
+                let body = ""
+                let first = true
+                for v in vals {
+                    if !first { body.push("|") }
+                    first = false
+                    body.push(lintstrings_regexp_escape(v))
+                }
+                let repl = "(?:$body)"
+                out.push(Diagnostic.unsafe_fix(LINTSTRINGS_ARRAY_IN_REGEXP,
+                    "Use alternation instead of interpolating an array in a regexp.",
+                    ext.start, ext.end, repl))
+            }
+        }
+    }
+}

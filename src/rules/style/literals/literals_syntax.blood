@@ -6,8 +6,7 @@ namespace fuz
 // literals and heredoc openers), and `ctx.syntax.interpolations` supplies the
 // exact embedded-expression ranges. Only the interior of a literal token is
 // inspected here to recover delimiters and bodies. Nested literals inside an
-// interpolation are discovered by parsing that Mainspring expression span with
-// Mainspring as well.
+// interpolation come from its bound fragment, with offsets relative to that span.
 
 @derive(Copy)
 priv struct LiteralsInterpExtent {
@@ -98,22 +97,12 @@ priv fn literals_syntax_delim_end(source: str, body_start: u64, token_end: u64,
 
 // First interpolation starting at or after an offset. The lexer records the
 // spans of one source in order, without overlap.
-priv fn literals_syntax_first_interp(interps: [fuz.mainspring.Span], from: u64) -> u64 {
-    let low: u64 = 0
-    let high = interps.len()
-    while low < high {
-        let mid = low + (high - low) / 2
-        if interps[mid].start < from { low = mid + 1 } else { high = mid }
-    }
-    low
-}
-
 priv fn literals_syntax_collect_extents(source: str,
                                         interps: [fuz.mainspring.Span],
                                         base: u64, win_start: u64,
                                         win_end: u64) -> Vec<LiteralsInterpExtent> {
     let out: Vec<LiteralsInterpExtent> = []
-    for i in literals_syntax_first_interp(interps, win_start - base)..interps.len() {
+    for i in fuz.mainspring.span_lower_bound(interps, win_start - base)..interps.len() {
         let s = base + interps[i].start
         let e = base + interps[i].end
         if e > win_end { break }
@@ -299,14 +288,14 @@ priv fn literals_syntax_finish_literal(source: str,
     }
 }
 
-priv fn literals_syntax_process_interps(source: str,
+priv fn literals_syntax_process_interps(source: str, fragments: [fuz.mainspring.Fragment],
                                         interps: [fuz.mainspring.Span],
                                         base: u64, lit_idx: u64,
                                         win_start: u64, win_end: u64,
                                         parent_interp: u64, depth: u64,
                                         mut scan: LiteralsScan) {
     let last = LITERALS_NONE
-    for i in literals_syntax_first_interp(interps, win_start - base)..interps.len() {
+    for i in fuz.mainspring.span_lower_bound(interps, win_start - base)..interps.len() {
         let s = base + interps[i].start
         let e = base + interps[i].end
         if e > win_end { break }
@@ -314,22 +303,25 @@ priv fn literals_syntax_process_interps(source: str,
         let rec_idx = scan.interps.len()
         rec.lits_start = scan.literals.len()
         rec.lits_end = rec.lits_start
-        scan.interps.push(rec)
+        let start = rec.code_start
+        let end = rec.code_end
+        let is_var = rec.is_var
+        scan.interps.push(move rec)
         if last == LITERALS_NONE {
             scan.literals[lit_idx].first_interp = rec_idx
         } else {
             scan.interps[last].next = rec_idx
         }
         last = rec_idx
-        if !rec.is_var && rec.code_end > rec.code_start && depth < 64 {
-            let expr = source[rec.code_start..rec.code_end].clone()
-            let child = fuz.mainspring.parse_ruby(expr)
-            if child.issues.is_empty() {
-                let child_toks: Vec<LiteralsTok> = []
-                literals_syntax_scan_into(source, child.tokens, child.interpolations,
-                    rec.code_start, lit_idx, rec_idx, depth + 1, mut scan, mut child_toks)
-                scan.interps[rec_idx].lits_end = scan.literals.len()
-            }
+        if !is_var && end > start && depth < 64 {
+            let span = fuz.mainspring.Span { start, end }
+            let idx = fuz.mainspring.fragment_at(fragments, span) ?? continue
+            let child = fragments[idx].syntax
+            if !child.issues.is_empty() { continue }
+            let child_toks: Vec<LiteralsTok> = []
+            literals_syntax_scan_into(source, fragments, child.tokens, child.interpolations,
+                start, lit_idx, rec_idx, depth + 1, mut scan, mut child_toks)
+            scan.interps[rec_idx].lits_end = scan.literals.len()
         }
     }
     if last != LITERALS_NONE { scan.literals[lit_idx].flags |= LITERALS_F_INTERP }
@@ -373,7 +365,8 @@ priv fn literals_syntax_lit_kind(lit: LiteralsLit) -> LiteralsKind {
     }
 }
 
-priv fn literals_syntax_scan_into(source: str, tokens: [fuz.mainspring.Token],
+priv fn literals_syntax_scan_into(source: str, fragments: [fuz.mainspring.Fragment],
+                                  tokens: [fuz.mainspring.Token],
                                   interps: [fuz.mainspring.Span], base: u64,
                                   parent_lit: u64, parent_interp: u64, depth: u64,
                                   mut scan: LiteralsScan, mut local_toks: Vec<LiteralsTok>) {
@@ -418,7 +411,7 @@ priv fn literals_syntax_scan_into(source: str, tokens: [fuz.mainspring.Token],
                 scan.literals[lit_idx].body_end = line_start
                 scan.literals[lit_idx].heredoc_end_start = line_start
                 scan.literals[lit_idx].heredoc_end_end = body_content_end
-                literals_syntax_process_interps(source, interps, base, lit_idx,
+                literals_syntax_process_interps(source, fragments, interps, base, lit_idx,
                     t_start, line_start, parent_interp, depth, mut scan)
             } else {
                 local_toks.push(LiteralsTok { kind: .Data, start: t_start, end: t_end })
@@ -466,14 +459,15 @@ priv fn literals_syntax_scan_into(source: str, tokens: [fuz.mainspring.Token],
             }
             let lit = literals_syntax_parse_literal(source, t_start, t_end, tok.kind,
                 label_colon, parent_lit, parent_interp)
-            let lit_idx = literals_add_lit(mut scan, lit)
+            let lit_idx = scan.literals.len()
+            scan.literals.push(move lit)
             literals_syntax_finish_literal(source, interps, base, lit_idx, mut scan)
             let kind = literals_syntax_lit_kind(scan.literals[lit_idx])
             local_toks.push(LiteralsTok { kind, start: t_start, end: t_end, lit: lit_idx })
             if kind == .Heredoc {
                 pending.push(lit_idx)
             } else {
-                literals_syntax_process_interps(source, interps, base, lit_idx,
+                literals_syntax_process_interps(source, fragments, interps, base, lit_idx,
                     t_start, t_end, parent_interp, depth, mut scan)
             }
             i += 1
@@ -488,7 +482,7 @@ priv fn literals_syntax_scan_into(source: str, tokens: [fuz.mainspring.Token],
 priv fn literals_syntax_scan(ctx: RuleContext) -> LiteralsScan {
     let scan = LiteralsScan { tokens: [], literals: [], interps: [], comments: [] }
     let toks: Vec<LiteralsTok> = []
-    literals_syntax_scan_into(ctx.source, ctx.syntax.tokens, ctx.syntax.interpolations,
+    literals_syntax_scan_into(ctx.source, ctx.fragments, ctx.syntax.tokens, ctx.syntax.interpolations,
         0, LITERALS_NONE, LITERALS_NONE, 0, mut scan, mut toks)
     scan.tokens = toks
     scan

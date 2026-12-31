@@ -1,0 +1,153 @@
+namespace fuz
+
+// --- UselessConstantScoping -------------------------------------------------
+
+priv fn lintvars_const_assignment_stmt(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, stmt: LintvarsStmt
+) -> (bool, str, u64, u64, u64, u64) {
+    // returns (is_casgn, const_name, start_byte, end_byte, eq_sig, rhs_start_sig)
+    let sig = scan.sig
+    let s = stmt.start
+    if s >= stmt.end || s >= sig.len() { return (false, "", 0, 0, 0, 0) }
+    if tokens[sig[s]].text == "::" { s += 1 }
+    if s >= stmt.end || s >= sig.len() { return (false, "", 0, 0, 0, 0) }
+    let first = tokens[sig[s]]
+    if !(first.kind is .Identifier) {
+        return (false, "", 0, 0, 0, 0)
+    }
+    let start_byte = tokens[sig[stmt.start]].span.start
+    let name = first.text.clone()
+    let q = s + 1
+    while q + 1 < stmt.end && tokens[sig[q]].text == "::"
+        && tokens[sig[q + 1]].kind is .Identifier {
+        name = tokens[sig[q + 1]].text.clone()
+        q += 2
+    }
+    if q >= stmt.end || q >= sig.len() { return (false, "", 0, 0, 0, 0) }
+    // The final component determines constant assignment, even for obj::Name.
+    if !lintvars_is_const_name(name) || tokens[sig[q]].text != "=" {
+        return (false, "", 0, 0, 0, 0)
+    }
+    let rhs_start = lintvars_skip_newlines(tokens, scan, q + 1)
+    let rhs_end = if rhs_start < stmt.end {
+        lintvars_value_end(tokens, scan, rhs_start, false)
+    } else {
+        rhs_start
+    }
+    let cap = std.num.min(rhs_end, stmt.end)
+    let end_byte = if cap > q {
+        tokens[sig[cap - 1]].span.end
+    } else {
+        tokens[sig[q]].span.end
+    }
+    (true, name, start_byte, end_byte, q, rhs_start)
+}
+
+priv fn lintvars_rhs_class_constructor(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, rhs_start: u64, limit: u64
+) -> bool {
+    let sig = scan.sig
+    let q = rhs_start
+    if q >= limit || q >= sig.len() { return false }
+    if tokens[sig[q]].text == "::" { q += 1 }
+    if q >= limit || q >= sig.len() { return false }
+    let recv = tokens[sig[q]]
+    if !(recv.kind is .Identifier) || !lintvars_is_const_name(recv.text) { return false }
+    let name = recv.text
+    if name != "Class" && name != "Module" && name != "Struct" && name != "Data" { return false }
+    if q + 2 >= limit || tokens[sig[q + 1]].text != "." { return false }
+    let method = tokens[sig[q + 2]].text
+    (name == "Data" && method == "define") || (name != "Data" && method == "new")
+}
+
+priv fn lintvars_const_private_constant_after(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, stmts: [LintvarsStmt],
+    from_idx: u64, const_name: str
+) -> bool {
+    let i = from_idx + 1
+    while i < stmts.len() {
+        let stmt = stmts[i]
+        let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+        if bounds.0 < bounds.1 {
+            let first = tokens[scan.sig[bounds.0]]
+            if first.kind is .Identifier && first.text == "private_constant"
+                && !lint_member_before(tokens, scan.sig, bounds.0) {
+                let q = bounds.0 + 1
+                while q < bounds.1 {
+                    let t = tokens[scan.sig[q]]
+                    if (t.kind is .Symbol || t.kind is .String) && t.value == const_name {
+                        return true
+                    }
+                    q += 1
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_lintvars_useless_constant_scoping(
+    ctx: RuleContext, scan: LintvarsScan, mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_USELESS_CONSTANT_SCOPING
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if bi != 0 && !(b.kind is .Class | .Module | .Sclass | .DoBlock | .BraceBlock) {
+            bi += 1
+            continue
+        }
+        let stmts = lintvars_body_stmts(tokens, scan, bi)
+        let i: u64 = 0
+        while i < stmts.len() {
+            let stmt = stmts[i]
+            let info = lintvars_const_assignment_stmt(tokens, scan, stmt)
+            if info.0 {
+                // Last bare access modifier among left siblings must be private.
+                let last_mod_sig = std.u64.MAX
+                let last_mod_name = ""
+                let j: u64 = 0
+                while j < i {
+                    let prev = stmts[j]
+                    if prev.block == std.u64.MAX {
+                        if lintvars_modifier_method(
+                            tokens, scan, prev.start, prev.end,
+                        ) is .Some(m) {
+                            if lintvars_modifier_is_bare(m) {
+                                let pb = lintvars_stmt_token_bounds(
+                                    tokens, scan, prev.start, prev.end,
+                                )
+                                last_mod_sig = pb.0
+                                last_mod_name = m
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                let after_private = last_mod_sig != std.u64.MAX && last_mod_name == "private"
+                if after_private
+                    && !lintvars_const_private_constant_after(tokens, scan, stmts, i, info.1)
+                    && !lintvars_rhs_class_constructor(tokens, scan, info.5, stmt.end) {
+                    // A continued value can extend beyond the first statement line.
+                    let end_byte = info.3
+                    for assignment in ctx.syntax.assignments {
+                        if assignment.target.start == info.2
+                            && assignment.target.end == tokens[scan.sig[info.4 - 1]].span.end {
+                            end_byte = assignment.value.end
+                            break
+                        }
+                    }
+                    out.push(Diagnostic.new(
+                        code, "Useless `private` access modifier for constant scope.",
+                        info.2, end_byte,
+                    ))
+                }
+            }
+            i += 1
+        }
+        bi += 1
+    }
+}
