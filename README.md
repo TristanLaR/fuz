@@ -106,7 +106,7 @@ Fuz targets RuboCop 1.93.0. It currently includes **613 core rules** and
 **424 rules from nine extensions** covering Rails, RSpec, RSpec Rails,
 Performance, Minitest, Capybara, Factory Bot, Rake and Thread Safety.
 
-Fuz can’t currently execute arbitrary Ruby plugins or configuration code.
+Fuz can’t currently execute arbitrary Ruby plugins or configuration code (yet!).
 Some fixes are more conservative, so compare results on your project before
 switching CI.
 
