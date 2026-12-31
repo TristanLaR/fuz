@@ -32,6 +32,24 @@ def group(label, targets, root: config, extra: {}, cwd: ".", report: false)
   end
 end
 
+scripts = {
+  "scripts/tool" => "#!/usr/bin/ruby3.3",
+  "scripts/hyphen" => "#!/usr/bin/ruby-3.3.0",
+  "scripts/dev" => "#!/usr/bin/ruby3.3-dev",
+  "scripts/wrapper" => "#!/usr/bin/env -S bundle exec ruby",
+  "scripts/shell" => "#!/bin/bash",
+  "sub/scripts/job" => "#!/usr/bin/env customvm",
+  "sub/scripts/task" => "#!/usr/bin/env ruby",
+  "vendor/scripts/ignored" => "#!/usr/bin/env ruby"
+}.transform_values { |line| "#{line}\nputs 1  \n" }
+scripts["sub/.rubocop.yml"] = config({ RubyInterpreters: %w[customvm] })
+group("scripts", {
+  root: %w[.], pinned: %w[--config .rubocop.yml .],
+  recognized: %w[--only-recognized-file-types sub/scripts/job sub/scripts/task]
+}, extra: scripts)
+group("scripts-report", { nested: %w[scripts sub], pinned: %w[--config .rubocop.yml scripts sub] },
+      extra: scripts, report: true)
+
 hidden = %w[.tools/check.rb lib/.local.rb lib/.cache/data.rb].to_h { |path| [path, "puts 1  \n"] }
 group("walk", {
   default: [], hidden: %w[.tools lib/.cache], dotfiles: %w[lib/.local.rb lib/.cache/data.rb],

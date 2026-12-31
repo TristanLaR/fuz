@@ -1,0 +1,321 @@
+namespace fuz
+
+priv struct MinitestIfInfo {
+    keyword: str
+    condition: fuz.mainspring.Span
+}
+
+// Each successive modifier includes the preceding ones in its target.
+// Only the first can modify the bare statement expression directly.
+priv fn minitest_postfix_if(ctx: RuleContext, expression: fuz.mainspring.Span) -> Option<MinitestIfInfo> {
+    for site in ctx.syntax.conditions {
+        if site.modified != .Some(expression) { continue }
+        let keyword = ctx.text(site.keyword)
+        if keyword == "if" || keyword == "unless" {
+            return .Some(MinitestIfInfo { keyword: keyword.to_owned(), condition: site.predicate })
+        }
+    }
+    .None
+}
+
+priv fn minitest_conditions_equal(ctx: RuleContext, a: fuz.mainspring.Span, b: fuz.mainspring.Span) -> bool {
+    let ta = minitest_sig_tokens_in(ctx, a)
+    let tb = minitest_sig_tokens_in(ctx, b)
+    if ta.len() != tb.len() { return false }
+    let i: u64 = 0
+    while i < ta.len() {
+        if ctx.syntax.tokens[ta[i]].text != ctx.syntax.tokens[tb[i]].text { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn minitest_group_if_info(ctx: RuleContext, primary: u64, branch: u64) -> Option<MinitestIfInfo> {
+    let opener_tok = ctx.syntax.token_at(ctx.syntax.bodies[primary].opener.start)
+    if opener_tok >= ctx.syntax.tokens.len() { return .None }
+    let opener_text = ctx.syntax.tokens[opener_tok].text
+    if opener_text != "if" && opener_text != "unless" { return .None }
+    let header = minitest_body_header_text(ctx, branch)
+    let keyword = if header == "elsif" { "elsif" }
+        else { opener_text.clone() }
+    let start = if header == "elsif" { ctx.syntax.bodies[branch].header.start } else { ctx.syntax.bodies[primary].opener.start }
+    let cond = ctx.syntax.predicate_at(start) ?? return .None
+    .Some(MinitestIfInfo { keyword, condition: cond })
+}
+
+priv fn minitest_statement_location_containing(ctx: RuleContext, off: u64) -> Option<MinitestLocation> {
+    let best: Option<MinitestLocation> = .None
+    let best_len: u64 = 0
+    let bi: u64 = 0
+    while bi < ctx.syntax.bodies.len() {
+        let stmts = ctx.syntax.bodies[bi].statements
+        let si: u64 = 0
+        while si < stmts.len() {
+            let sp = stmts[si].span
+            if off >= sp.start && off < sp.end {
+                let len = sp.end - sp.start
+                if best.is_none() || len < best_len {
+                    best = .Some(MinitestLocation { body: bi, statement: si })
+                    best_len = len
+                }
+            }
+            si += 1
+        }
+        bi += 1
+    }
+    best
+}
+
+priv fn minitest_nearest_if_ancestor(ctx: RuleContext, off: u64) -> Option<MinitestIfInfo> {
+    // Postfix modifier on the enclosing statement is the nearest if/unless.
+    if minitest_statement_location_containing(ctx, off) is .Some(loc) {
+        let stmts = ctx.syntax.bodies[loc.body].statements
+        let st = stmts[loc.statement]
+        if st.span.end > st.expression.end || st.repeated {
+            if minitest_postfix_if(ctx, st.expression) is .Some(info) { return .Some(info) }
+        }
+    }
+    // Innermost enclosing if/unless body group.
+    let best: Option<MinitestIfInfo> = .None
+    let best_start: u64 = 0
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.primary == i {
+            let tok = ctx.syntax.token_at(b.opener.start)
+            if tok < ctx.syntax.tokens.len() {
+                let text = ctx.syntax.tokens[tok].text
+                if text == "if" || text == "unless" {
+                    let end = minitest_group_end(ctx, i)
+                    if off >= b.opener.start && off < end {
+                        if best.is_none() || b.opener.start >= best_start {
+                            let branches = minitest_branch_bodies(ctx, i)
+                            let branch = {
+                                let chosen: u64 = i
+                                for bi in branches {
+                                    let stmts = ctx.syntax.bodies[bi].statements
+                                    for st in stmts {
+                                        if off >= st.span.start && off < st.span.end { chosen = bi }
+                                    }
+                                }
+                                chosen
+                            }
+                            let info = minitest_group_if_info(ctx, i, branch)
+                            if info is .Some(inf) {
+                                best = .Some(inf)
+                                best_start = b.opener.start
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn minitest_ensure_branch_if_info(ctx: RuleContext, ensure_bi: u64) -> Option<MinitestIfInfo> {
+    let stmts = ctx.syntax.bodies[ensure_bi].statements
+    if stmts.len() != 1 { return .None }
+    let st = stmts[0]
+    if st.span.end > st.expression.end || st.repeated
+        || st.span.start != st.expression.start {
+        return minitest_postfix_if(ctx, st.expression)
+    }
+    let group = ctx.syntax.body_opened_at(st.expression.start) ?? return .None
+    minitest_group_if_info(ctx, group, group)
+}
+
+priv fn minitest_inside_rescue_construct(ctx: RuleContext, off: u64) -> bool {
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.primary == i {
+            let branches = minitest_branch_bodies(ctx, i)
+            let has_rescue = false
+            for bi in branches {
+                if minitest_body_header_text(ctx, bi) == "rescue" { has_rescue = true }
+            }
+            if has_rescue {
+                let end = minitest_group_end(ctx, i)
+                if off >= b.opener.start && off < end { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn minitest_skip_call_in_try_body(ctx: RuleContext, primary: u64,
+                                       ensure_start: u64) -> Option<u64> {
+    let branches = minitest_branch_bodies(ctx, primary)
+    // A single direct `skip` statement is the root node itself, and RuboCop's
+    // descendants search excludes the root.
+    if branches.len() == 1 {
+        let stmts = ctx.syntax.bodies[primary].statements
+        if stmts.len() == 1 {
+            let st = stmts[0]
+            if st.span.start == st.expression.start && st.span.end == st.expression.end {
+                if ctx.syntax.site_for_expression(st.expression) is .Some(ci) {
+                    let c = ctx.syntax.calls[ci]
+                    if c.block.is_none() && c.receiver.is_none() && ctx.text(c.selector) == "skip" {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    let opener = ctx.syntax.bodies[primary].opener.start
+    let span = fuz.mainspring.Span { start: opener, end: ensure_start }
+    let cs = minitest_calls_in(ctx, span)
+    for ci in cs {
+        let c = ctx.syntax.calls[ci]
+        if c.block.is_none() && c.receiver.is_none() && !(c.kind is .SafeSend)
+            && ctx.text(c.selector) == "skip" {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn minitest_check_skip_ensure(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/SkipEnsure"
+    if !ctx.enabled(code) { return }
+    let bi: u64 = 0
+    while bi < ctx.syntax.bodies.len() {
+        let header = ctx.syntax.bodies[bi].header
+        let htext = ctx.text(header)
+        if htext == "ensure" {
+            let primary = ctx.syntax.bodies[bi].primary
+            match minitest_skip_call_in_try_body(ctx, primary, header.start) {
+                .Some(skip_ci) => {
+                    let skip_off = ctx.syntax.calls[skip_ci].span.start
+                    let in_rescue = minitest_inside_rescue_construct(ctx, skip_off)
+                    let valid = false
+                    if !in_rescue {
+                        if minitest_nearest_if_ancestor(ctx, skip_off) is .Some(skip_if) {
+                            if minitest_ensure_branch_if_info(ctx, bi) is .Some(ens_if) {
+                                let keyword_ok = if ens_if.keyword == "if" {
+                                    skip_if.keyword == "if"
+                                } else { skip_if.keyword == "unless" }
+                                if keyword_ok && minitest_conditions_equal(ctx, skip_if.condition, ens_if.condition) {
+                                    valid = true
+                                }
+                            }
+                        }
+                    }
+                    if !in_rescue && !valid {
+                        out.push(Diagnostic.new(code,
+                            "`ensure` is called even though the test is skipped.",
+                            header.start, header.end))
+                    }
+                },
+                .None => (),
+            }
+        }
+        bi += 1
+    }
+}
+
+priv fn minitest_statement_location_for_expression(ctx: RuleContext, span: fuz.mainspring.Span) -> Option<MinitestLocation> {
+    let bi: u64 = 0
+    while bi < ctx.syntax.bodies.len() {
+        let stmts = ctx.syntax.bodies[bi].statements
+        let si: u64 = 0
+        while si < stmts.len() {
+            let e = stmts[si].expression
+            if e.start == span.start && e.end == span.end {
+                return .Some(MinitestLocation { body: bi, statement: si })
+            }
+            si += 1
+        }
+        bi += 1
+    }
+    .None
+}
+
+priv fn minitest_skip_branch_is_direct_skip(ctx: RuleContext, bi: u64) -> bool {
+    let stmts = ctx.syntax.bodies[bi].statements
+    if stmts.len() != 1 { return false }
+    let st = stmts[0]
+    if st.span.start != st.expression.start || st.span.end != st.expression.end { return false }
+    let ci = ctx.syntax.site_for_expression(st.expression) ?? return false
+    let c = ctx.syntax.calls[ci]
+    c.block.is_none() && ctx.text(c.selector) == "skip"
+}
+
+priv fn minitest_skip_only_branches_from(ctx: RuleContext, primary: u64, from: u64) -> bool {
+    let branches = minitest_branch_bodies(ctx, primary)
+    let count: u64 = 0
+    let all_skip = true
+    let i: u64 = 0
+    while i < branches.len() {
+        if i >= from {
+            let stmts = ctx.syntax.bodies[branches[i]].statements
+            if !stmts.is_empty() {
+                count += 1
+                if !minitest_skip_branch_is_direct_skip(ctx, branches[i]) { all_skip = false }
+            }
+        }
+        i += 1
+    }
+    count > 1 && all_skip
+}
+
+priv fn minitest_check_skip_without_reason(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/SkipWithoutReason"
+    if !ctx.enabled(code) { return }
+    let ci: u64 = 0
+    while ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[ci]
+        if call.receiver.is_none() && !(call.kind is .SafeSend) && ctx.text(call.selector) == "skip" {
+            let blank = if call.arguments.is_empty() { true }
+                else { minitest_is_empty_string_arg(ctx, call.arguments[0]) }
+            if blank {
+                let suppress = false
+                let loc = minitest_statement_location_for_expression(ctx, call.span)
+                if loc is .Some(l) {
+                    let stmts = ctx.syntax.bodies[l.body].statements
+                    let st = stmts[l.statement]
+                    if st.span.end > st.expression.end || st.span.start != st.expression.start || st.repeated {
+                        // Postfix modifiers: conditional parent suppresses
+                        // unless every branch is a skip.
+                        suppress = minitest_postfix_if(ctx, st.expression).is_some()
+                    } else if stmts.len() == 1 {
+                        let group = ctx.syntax.bodies[l.body].primary
+                        let opener_tok = ctx.syntax.token_at(ctx.syntax.bodies[group].opener.start)
+                        let opener = if opener_tok < ctx.syntax.tokens.len() {
+                            ctx.syntax.tokens[opener_tok].text.clone()
+                        } else { "" }
+                        let header = minitest_body_header_text(ctx, l.body)
+                        if opener == "if" || opener == "unless" {
+                            let branches = minitest_branch_bodies(ctx, group)
+                            let j: u64 = 0
+                            let pos: u64 = 0
+                            let i2: u64 = 0
+                            while i2 < branches.len() {
+                                if branches[i2] == l.body { pos = i2 }
+                                i2 += 1
+                            }
+                            j = if header == "else" && pos > 0 { pos - 1 } else { pos }
+                            if !minitest_skip_only_branches_from(ctx, group, j) { suppress = true }
+                        } else if opener == "case" {
+                            if header != "in" {
+                                if !minitest_skip_only_branches_from(ctx, group, 0) { suppress = true }
+                            }
+                        } else if header == "rescue" {
+                            suppress = true
+                        }
+                    }
+                }
+                if !suppress {
+                    out.push(Diagnostic.new(code,
+                        "Add a reason explaining why the test is skipped.",
+                        call.span.start, call.span.end))
+                }
+            }
+        }
+        ci += 1
+    }
+}

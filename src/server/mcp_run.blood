@@ -1,23 +1,5 @@
 namespace fuz
 
-// Never traverse a link, including a link in an intermediate directory.
-// Missing components are permitted only for a virtual editor document.
-priv fn mcp_confined(cwd: str, path: str, virtual: bool) -> bool needs { std.sys.Fs } {
-    if path == cwd { return true }
-    let relative = std.path.relative(cwd, path)
-    if relative.starts_with("/") || relative.split("/").contains("..") { return false }
-    let real = std.sys.Fs.resolve(path) ?? return false
-    if std.path.normalize(real) != path { return false }
-    let current = cwd.clone()
-    for part in relative.split("/") {
-        current = std.path.normalize(std.path.join(current, part))
-        let stat = std.sys.Fs.lstat(current) ?? return virtual
-        if stat.kind is .Dir { continue }
-        return current == path && stat.kind is .File
-    }
-    true
-}
-
 // Probe one component at a time. Return unsafe candidates for the confined
 // loader to reject instead of silently falling back to default selection.
 priv fn mcp_config_candidate(dir: str, name: str) -> str needs { std.sys.Fs } {
@@ -61,32 +43,20 @@ priv fn mcp_config_path(opts: CheckOptions, cwd: str, absolute: str) -> str need
     }
 }
 
-priv fn mcp_read_settings(cwd: str, path: str, mut issues: Vec<str>) -> Option<fuz.config.Settings>
-    needs { std.sys.Fs } {
-    if !mcp_confined(cwd, path, false) {
-        issues.push("Unsafe configuration path: $path")
-        return .None
-    }
-    let source = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => { issues.push("Cannot read $path"); return .None },
-        std.Malformed { .. } => { issues.push("Invalid UTF-8 in $path"); return .None },
-    }
-    .Some(fuz.config.mcp_settings(path, source))
-}
-
 priv fn mcp_project(opts: CheckOptions, registry: Registry, cwd: str, path: str) -> Project needs { std.sys.Fs } {
     let base = if path.is_empty() { cwd.clone() } else { parent_directory(path) }
     let project = Project { base, config: path.clone(), options: Map.new() }
     let name = std.path.file_name(path) ?? ""
     if !name.starts_with(".rubocop") { project.pattern_base = cwd.clone() }
     if !path.is_empty() {
-        let .Some(settings) = mcp_read_settings(cwd, path, mut project.issues) else { return project }
+        let settings = fuz.config.mcp_settings(cwd, path)
         for issue in settings.issues { project.issues.push("${issue.file}:${issue.line}: ${issue.message}") }
+        if !project.issues.is_empty() { return project }
         for entry in settings.entries { add_entry(mut project, registry, entry) }
         if !opts.ignore_parent {
             let root = mcp_root_config(cwd, project.base)
             if !root.is_empty() && root != path {
-                let .Some(parent) = mcp_read_settings(cwd, root, mut project.issues) else { return project }
+                let parent = fuz.config.mcp_settings(cwd, root)
                 apply_root_excludes(mut project, parent)
             }
         }
@@ -96,8 +66,10 @@ priv fn mcp_project(opts: CheckOptions, registry: Registry, cwd: str, path: str)
         let dept = department(name)
         if registry.plugins.contains(dept) && !project.plugins.contains(dept) { project.plugins.push(dept.clone()) }
     }
+    // The config load validated every component of project.base. Version
+    // discovery reads regular files only and must stop at the workspace.
+    if !opts.isolated && opts.target_ruby.is_empty() { infer_ruby_version(mut project, cwd) }
     configure_project(mut project, registry, opts)
-    if needs_project_index(project) { project.issues.push("Project indexing is unavailable over MCP.") }
     project
 }
 
@@ -160,7 +132,7 @@ priv fn mcp_record(mut report: McpReport, args: McpArgs, result: CheckedFile) {
 
 priv fn mcp_finish(report: McpReport, args: McpArgs, cwd: str) -> str needs { std.sys.Fs, std.sys.Signals } {
     for result in report.writes {
-        if !mcp_confined(cwd, absolute_path(cwd, result.file), false) {
+        if !fuz.config.confined_path(cwd, absolute_path(cwd, result.file), false) {
             return mcp_content("Unsafe file path: ${result.file}", true)
         }
     }
@@ -213,7 +185,7 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
         if path.byte(b) < 32 { return mcp_content("Invalid file path.", true) }
     }
     let root = absolute_path(cwd, path)
-    if !mcp_confined(cwd, root, inline || !args.names.is_empty()) { return mcp_content("Unsafe file path: $path", true) }
+    if !fuz.config.confined_path(cwd, root, inline || !args.names.is_empty()) { return mcp_content("Unsafe file path: $path", true) }
     if !args.names.is_empty() {
         options.command = .ShowCops
         let project = mcp_project(options, registry, cwd, mcp_config_path(opts, cwd, root))
@@ -230,7 +202,7 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
     let projects: Map<str, Project> = Map.new()
     let files: Vec<str> = [root.clone()]
     if !inline {
-        let found = fuz.discovery.walk(files)
+        let found = fuz.discovery.walk_confined(files)
         if !found.errors.is_empty() { return mcp_content(std.text.join(found.errors, "\n"), true) }
         let single = found.files.len() == 1 && found.files[0] == root
         let anchor = if single { root.clone() } else { std.path.join(root, "placeholder.rb") }
@@ -246,7 +218,7 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
         files.clear()
         for file in found.files {
             // Check confinement before recognition can read an extensionless script.
-            if !mcp_confined(cwd, file, false) { continue }
+            if !fuz.config.confined_path(cwd, file, false) { continue }
             if single {
                 if excluded_file(top, file) { continue }
                 if !fuz.discovery.ruby_file(file) && !recognized_file(top, file) && !configured_include(top, file) { continue }
@@ -261,15 +233,29 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
             files = files.filter { file => selection.paths.contains(file) }
         }
     }
+    let local = registry.clone()
+    local.indexes = Map.new()
     let report = McpReport { counts: Map.new() }
     for absolute in files {
         let config = mcp_config_path(opts, cwd, absolute)
         if mcp_load_project(mut projects, options, registry, cwd, config) is .Some(error) { return error }
         let .Some(project) = projects.get_view(config) else { continue }
+        if needs_project_index(project) && !local.indexes.contains(config) {
+            let inputs = IndexInputs { workspace: cwd.clone() }
+            let overlay = if inline { absolute.clone() } else { "" }
+            let buffer = args.source.clone() ?? ""
+            if prepare_project_index(project, mut local, overlay, buffer, mut inputs) is .Some(error) {
+                // Like CLI stdin, surface syntax offenses for an invalid overlay.
+                // The correction path below rejects them before returning text.
+                if !inline || source_syntax(buffer, project.options).issues.is_empty() {
+                    return mcp_content("Incomplete project index: $error", true)
+                }
+            }
+        }
         let file = std.path.relative(cwd, absolute)
         let policy = policy_for(project, absolute, registry, options)
         let result = if args.source is .Some(source) {
-            inspect_source(file, source.clone(), registry, policy, options.fixes)
+            inspect_source(file, source.clone(), local, policy, options.fixes)
         } else {
             if policy.selected.contains("Lint/ScriptPermission") {
                 let mode = script_file_mode(absolute) ?? return mcp_content("Cannot stat $file", true)
@@ -280,7 +266,7 @@ priv fn mcp_run(opts: CheckOptions, registry: Registry, args: McpArgs) -> str ne
             let text = try { fuz.mainspring.decode_source(raw, directive)? } catch {
                 fuz.mainspring.ParseIssue { message, .. } => return mcp_content("$file: $message", true),
             }
-            let checked = inspect_source(file, move text, registry, policy, options.fixes)
+            let checked = inspect_source(file, move text, local, policy, options.fixes)
             prepare_write(move checked, move raw, directive, false)
         }
         for d in result.diagnostics {

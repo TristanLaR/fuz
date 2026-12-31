@@ -1,0 +1,255 @@
+namespace fuz
+
+// Escape a decoded single-quoted string value for embedding inside the
+// double-quoted interpolated replacement.
+priv fn literals_concat_escape_single_value(value: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < value.len() {
+        let b = value.byte(at)
+        if b >= 128 {
+            let len = std.text.decode_char(value, at).len
+            if len == 0 { return value.clone() }
+            let stop = std.num.min(at + len, value.len())
+            out.push(value[at..stop].clone())
+            at = stop
+            continue
+        }
+        if b == '\\' {
+            out.push("\\\\")
+            at += 1
+            continue
+        }
+        if b == '"' {
+            out.push("\\\"")
+            at += 1
+            continue
+        }
+        if b == '#' && at + 1 < value.len() {
+            let n = value.byte(at + 1)
+            if n == '{' || n == '@' || n == '$' {
+                out.push("\\#")
+                at += 1
+                continue
+            }
+        }
+        out.push(value[at..at + 1])
+        at += 1
+    }
+    out
+}
+
+priv fn literals_concat_adjust_str_literal(source: str, lit: LiteralsLit) -> str {
+    if lit.form == '\'' {
+        let value = literals_decode_literal(source, lit)
+        return literals_concat_escape_single_value(value)
+    }
+    if lit.form == '"' {
+        if lit.end > lit.start + 1 {
+            return source[lit.start + 1..lit.end - 1].clone()
+        }
+        return ""
+    }
+    let value = literals_decode_literal(source, lit)
+    literals_inspect_interior(value)
+}
+
+priv fn literals_concat_trim_source(source: str, start: u64, end: u64) -> u64 {
+    // Returns trimmed start in low 32? Keep two helpers for start/end.
+    let s = start
+    while s < end {
+        let b = source.byte(s)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { s += 1 } else { break }
+    }
+    s
+}
+
+priv fn literals_concat_trim_end(source: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start {
+        let b = source.byte(e - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { e -= 1 } else { break }
+    }
+    e
+}
+
+// Find a nested literal whose full span exactly equals [start, end) and was
+// lexed directly inside interpolation `interp_idx`.
+priv fn literals_concat_nested_literal(source: str, scan: LiteralsScan,
+                                       interp_idx: u64, outer_lit: u64,
+                                       start: u64, end: u64) -> Option<u64> {
+    let it = scan.interps[interp_idx]
+    for idx in it.lits_start..it.lits_end {
+        let lit = scan.literals[idx]
+        if lit.parent_interp != interp_idx || lit.parent_lit != outer_lit { continue }
+        if lit.start == start && lit.end == end {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn literals_concat_adjust_dstr(source: str, scan: LiteralsScan,
+                                    lit_idx: u64, depth: u64) -> str {
+    if depth > 32 { return source[scan.literals[lit_idx].body_start..scan.literals[lit_idx].body_end].clone() }
+    let lit = scan.literals[lit_idx]
+    let out = ""
+    let cursor = lit.body_start
+    let next_interp = lit.first_interp
+    while next_interp != LITERALS_NONE {
+        let ii = next_interp
+        let it = scan.interps[ii]
+        next_interp = it.next
+        if it.start < cursor || it.start > lit.body_end { continue }
+        if it.start > cursor {
+            let seg = source[cursor..it.start]
+            if !seg.is_empty() {
+                let decoded = literals_decode_double_content(source, cursor, it.start)
+                out.push(literals_inspect_interior(decoded))
+            }
+        }
+        if it.is_var {
+            out.push("#{")
+            out.push(source[it.code_start..it.code_end].clone())
+            out.push("}")
+        } else {
+            let inner_start = literals_concat_trim_source(source, it.code_start, it.code_end)
+            let inner_end = literals_concat_trim_end(source, inner_start, it.code_end)
+            let nested_opt = literals_concat_nested_literal(source, scan, ii, lit_idx,
+                inner_start, inner_end)
+            if inner_start >= inner_end {
+                // Empty interpolation: RuboCop's begin node has no children.
+            } else if nested_opt is .Some {
+                let nested_idx = nested_opt ?? LITERALS_NONE
+                let nested = scan.literals[nested_idx]
+                if nested.kind == .String {
+                    if nested.flags & LITERALS_F_INTERP != 0 {
+                        out.push(literals_concat_adjust_dstr(source, scan, nested_idx, depth + 1))
+                    } else {
+                        out.push(literals_concat_adjust_str_literal(source, nested))
+                    }
+                } else {
+                    out.push("#{")
+                    out.push(source[inner_start..inner_end].clone())
+                    out.push("}")
+                }
+            } else {
+                out.push("#{")
+                out.push(source[inner_start..inner_end].clone())
+                out.push("}")
+            }
+        }
+        cursor = if it.end > cursor { it.end } else { cursor }
+    }
+    if cursor < lit.body_end {
+        let decoded = literals_decode_double_content(source, cursor, lit.body_end)
+        out.push(literals_inspect_interior(decoded))
+    }
+    out
+}
+
+priv fn literals_concat_adjust_inner(source: str, scan: LiteralsScan,
+                                     toks: [LiteralsTok], first_tok: u64,
+                                     last_tok: u64, depth: u64) -> str {
+    if depth > 32 { return source[toks[first_tok].start..toks[last_tok].end].clone() }
+    let t0 = toks[first_tok]
+    let t1 = toks[last_tok]
+    let txt0 = source[t0.start..t0.end]
+    if t0.kind == .Punct && txt0 == "(" {
+        let close = literals_matching_close(source, toks, first_tok)
+        if close == last_tok && last_tok > first_tok {
+            let inner_start_opt = literals_concat_next_sig_all(toks, first_tok)
+            if inner_start_opt is .Some {
+                let inner_start = inner_start_opt ?? first_tok
+                if inner_start <= last_tok {
+                    let inner_end_opt = literals_concat_prev_sig_all(toks, last_tok)
+                    if inner_end_opt is .Some {
+                        let inner_end = inner_end_opt ?? last_tok
+                        if inner_end >= inner_start {
+                            let inner_part = literals_concat_classify_part(source, scan, toks,
+                                inner_start, inner_end)
+                            if literals_concat_part_is_plain_str(inner_part)
+                                    || inner_part.kind == LITERALS_CONCAT_DSTR {
+                                return literals_concat_adjust_part(source, scan, toks,
+                                    inner_part, depth + 1)
+                            }
+                            let inner_txt = source[toks[inner_start].start..toks[inner_end].end]
+                            let out = "#{"
+                            out.push(inner_txt)
+                            out.push("}")
+                            return out
+                        }
+                    }
+                }
+            }
+            return ""
+        }
+    }
+    let out = "#{"
+    out.push(source[t0.start..t1.end].clone())
+    out.push("}")
+    out
+}
+
+priv fn literals_concat_adjust_part(source: str, scan: LiteralsScan,
+                                    toks: [LiteralsTok], part: LiteralsConcatPart,
+                                    depth: u64) -> str {
+    if part.kind == LITERALS_CONCAT_STRING {
+        if part.lit < scan.literals.len() {
+            return literals_concat_adjust_str_literal(source, scan.literals[part.lit])
+        }
+        return ""
+    }
+    if part.kind == LITERALS_CONCAT_DSTR {
+        if part.first_tok < part.last_tok {
+            let pieces: Vec<str> = []
+            for j in part.first_tok..=part.last_tok {
+                if toks[j].kind != .String { continue }
+                let idx = toks[j].lit
+                if literals_lit_has_interp(scan.literals[idx]) {
+                    pieces.push(literals_concat_adjust_dstr(source, scan, idx, depth + 1))
+                } else { pieces.push(literals_concat_adjust_str_literal(source, scan.literals[idx])) }
+            }
+            return literals_concat_join_parts(pieces)
+        }
+        if part.lit < scan.literals.len() {
+            return literals_concat_adjust_dstr(source, scan, part.lit, depth + 1)
+        }
+        return ""
+    }
+    if part.kind == LITERALS_CONCAT_FILE {
+        return "#{__FILE__}"
+    }
+    literals_concat_adjust_inner(source, scan, toks, part.first_tok, part.last_tok, depth)
+}
+
+// Join adjusted parts using RuboCop's interpolation_formed? escaping rule.
+priv fn literals_concat_join_parts(parts: Vec<str>) -> str {
+    let joined = ""
+    for part in parts {
+        let needs = false
+        if !part.is_empty() && !joined.is_empty() {
+            let b0 = part.byte(0)
+            if b0 == '{' || b0 == '@' || b0 == '$' {
+                if joined.byte(joined.len() - 1) == '#' {
+                    let slashes: u64 = 0
+                    let k = joined.len() - 1
+                    while k > 0 && joined.byte(k - 1) == '\\' {
+                        slashes += 1
+                        k -= 1
+                    }
+                    if slashes % 2 == 0 { needs = true }
+                }
+            }
+        }
+        if needs {
+            let prefix = joined[0..joined.len() - 1].clone()
+            joined = prefix
+            joined.push("\\#")
+            joined.push(part)
+        } else {
+            joined.push(part)
+        }
+    }
+    joined
+}
