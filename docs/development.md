@@ -41,23 +41,17 @@ are easy to trace.
 
 ## Run the tests
 
-For the full suite on Apple Silicon, use the same native LLVM backend as
-CI. It compiles tests in batches and keeps the release build unchanged.
+Use Ruby 3.4 and the pinned Blood compiler. Run `script/check` locally before
+opening a pull request. It runs Blood type checks, lint (including dead
+definitions), the rule registration check and Blood tests. On Apple Silicon
+it selects LLVM for tests.
 
-```sh
-blood check
-if [ "$(uname -sm)" = "Darwin arm64" ]; then
-  BLOOD_DEV_BACKEND=llvm BLOOD_TEST_CC=clang blood test
-else
-  blood test
-fi
-blood lint --dead
-```
+For CLI, packaging or native changes, run `script/check --full`. It includes
+the default checks, rebuilds `./fuz` and runs the Ruby integration suites.
+Neither command needs the reference gems.
 
-The black-box test driver uses Ruby with Minitest. It copies the executable
-into a temporary directory and runs it with an empty `PATH`. It does not
-need the reference gems. Use Ruby 3.4, as CI does. The behavior checks run
-samples with syntax that older versions reject.
+To rerun individual suites against a current release build, use these commands.
+The standalone test runs a copy of the executable with an empty `PATH`.
 
 ```sh
 ruby tests/cli.rb
@@ -83,20 +77,16 @@ ruby benchmarks/compatibility/verify_examples_test.rb
 ruby benchmarks/compatibility/encoding_matrix_test.rb
 ```
 
-### Continuous integration
+### Release checks
 
-On pull requests and pushes to `main`, a small Linux job checks the changed
-paths. Documentation-only edits skip both builds. Files bundled in the gem,
-including the release notes, still trigger Linux tests.
+Pull requests and pushes do not start GitHub Actions. For a release, run
+[Release checks](releasing.md#build-the-release-bundle) on the exact commit
+you plan to ship. Linux and macOS both run `script/check --full`, package
+the executable and test offline installation. Linux also checks glibc
+compatibility, runs the benchmark tool tests and compares Fuz with RuboCop.
+The workflow keeps reports and packages for seven days and does not publish.
 
-- **Linux** runs the full suite and compares edits and configuration changes
-  with the pinned RuboCop release.
-- **macOS 15** runs for native I/O, cache, Git, server, packaging and CI changes.
-  It builds Fuz once, tests the executable, verifies its signature and checks
-  offline installation. A Blood toolchain change runs the full Mac suite too.
-
-Both platforms run these checks before packaging, in targeted and full suites.
-A failure stops the job before it builds or uploads a package.
+These tests run before packaging.
 
 | Test | What it protects |
 | --- | --- |
@@ -105,27 +95,12 @@ A failure stops the job before it builds or uploads a package.
 | [file_writes.rb](../tests/file_writes.rb) | Failed or interrupted batches, including file size limits, restore the originals |
 | [concurrent_save.rb](../tests/concurrent_save.rb) | Rollback keeps an editor's newer version and a copy of the original |
 
-Most rule changes run only on Linux in a pull request. The release checks
-below cover them on macOS.
-
-Linux CI fails on lint findings and dead definitions. Check the group
-dispatcher locally with `ruby benchmarks/compatibility/register.rb --check`.
+To check the rule dispatcher separately, run
+`ruby benchmarks/compatibility/register.rb --check`.
 With the [reference bundle](../benchmarks/README.md) active, run
 `bundle exec ruby benchmarks/compatibility/catalog.rb --check` for the
 core catalog and defaults. Neither command writes files. To regenerate
-stale tables, omit `--check` and review the diff. Compatibility reports
-are available as workflow artifacts for seven days.
-
-Every release needs both full suites to pass on the exact commit you plan to
-ship. Select **Actions → CI → Run workflow**, then **Run both full suites
-and save packages and checksums for review**. This overrides the Mac
-selection and checks that both platforms built the same revision. Verify
-that **Required CI** passed, then use the [verified release bundle](releasing.md#build-the-release-bundle)
-within seven days. CI does not publish releases.
-
-To check macOS without preparing a release, leave that option off and choose
-**targeted** or **full**. This runs only the Mac checks and does not replace
-the release run.
+stale tables, omit `--check` and review the diff.
 
 ## Source layout
 
