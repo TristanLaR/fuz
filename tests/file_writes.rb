@@ -290,6 +290,21 @@ class FuzFileWritesTest < Minitest::Test
     assert_equal 0o755, File.stat(path("one.rb")).mode & 0o7777
   end
 
+  def test_symlink_policy_must_agree_with_mode_only_correction
+    script = "#!/usr/bin/env ruby\nputs 1\n"
+    write("run.rb", script)
+    File.symlink("run.rb", path("alias.rb"))
+    args = %w[check --fix --only Lint/ScriptPermission run.rb alias.rb]
+    write(".rubocop.yml", CONFIG + "Lint/ScriptPermission:\n  Exclude: ['alias.rb']\n")
+    assert_includes fuz(*args, status: 2), "conflicting"
+    assert_equal 0o644, File.stat(path("run.rb")).mode & 0o7777
+    write(".rubocop.yml", CONFIG)
+    fuz(*args)
+    assert_equal 0o755, File.stat(path("run.rb")).mode & 0o7777
+    assert_equal "run.rb", File.readlink(path("alias.rb"))
+    assert_source script, "run.rb"
+  end
+
   def test_refused_targets_do_not_change
     write("target.txt")
     File.symlink("target.txt", path("link.rb"))
