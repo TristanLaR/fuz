@@ -516,7 +516,7 @@ curl -fL https://codeload.github.com/rubocop/rubocop/tar.gz/refs/tags/v1.93.0 -o
 
 ### Upstream extension tests
 
-Set `archives` to the absolute directory containing the nine release
+Set `archives` to the absolute directory containing the eleven release
 tarballs listed in [archives.sha256](compatibility/plugins/probes/archives.sha256).
 The driver checks these digests before extracting examples.
 
