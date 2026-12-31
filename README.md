@@ -15,19 +15,21 @@ Run it on the files you’ve touched, then check the whole project in CI.
 ## Benchmarks
 
 On a Mac with an Apple M2 and little background activity, Fuz ran
-**over 30× as fast as RuboCop**<sup>*</sup> on both Mastodon’s `app/` directory
-and 1,000 files from the RuboCop and Rack gems. Both tools started with empty
-result caches and agreed on all 10,404 findings.
+**over 30× as fast as RuboCop**<sup>*</sup> on all three samples.
+We linted the `app/` directories of GitLab and Mastodon and 1,000 files from
+the RuboCop and Rack gems. Both tools started with empty result caches and
+agreed on all 52,503 findings.
 
-![Median lint time for Fuz versus RuboCop. Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
+![Median lint time for Fuz versus RuboCop. GitLab 1.57 s vs 69.64 s (44.2×). Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
 
-![Median peak memory for Fuz versus RuboCop. Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
+![Median peak memory for Fuz versus RuboCop. GitLab 166 MiB vs 1,148 MiB (86% less). Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
 
 <details>
 <summary>* Benchmark results and methodology</summary>
 
 | Sample | Files | Fuz median | RuboCop median | Speedup | Pairs ≥30× |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| GitLab | 6,882 | 1.57 s | 69.64 s | **44.2×** | 5 of 6 |
 | Mastodon | 1,301 | 218 ms | 7.33 s | **33.6×** | 5 of 6 |
 | Ruby libraries | 1,000 | 283 ms | 9.97 s | **35.3×** | 5 of 6 |
 
@@ -38,29 +40,27 @@ We timed six runs per tool per sample, alternating which tool ran first.
 Timing covered startup through JSON output and exit. Each run used an empty
 result cache and a warm filesystem cache. We paused Spotlight indexing
 (`corespotlightd`) and crash reporting (`ReportCrash`) and waited for at least
-85% idle CPU over one second before each command. During the runs, estimated
-background CPU usage had a median of 5.9% of total capacity.
+85% idle CPU over one second before each command. Median estimated background CPU
+usage was 5.8% of total capacity for GitLab and 5.9% across the other two
+samples.
 
-We ran a release build of Fuz 0.5.5 (`26dd466`) and RuboCop 1.93.0 on Ruby
-3.4.3 with the same default core rules. Both tools used their usual parallelism
-and wrote JSON. RuboCop ran without its server.
+We used release builds of Fuz 0.5.5 (`e42c28f` for GitLab and `26dd466` for
+the other samples) and RuboCop 1.93.0 with Ruby 3.4.3. Both tools used the
+same default core rules, their usual parallelism and JSON output. RuboCop
+ran without its server.
 
 We compared each finding’s file, rule, source range, message, severity and
 correctability before timing and on every run. We normalized paths and rule
-prefixes in messages. Both tools agreed on 6,086 findings in Mastodon and
-4,318 in the libraries.
+prefixes in messages. Both tools agreed on 42,099 findings in GitLab, 6,086
+in Mastodon and 4,318 in the libraries.
 
-We also checked 6,882 files in GitLab’s `app/` directory. Both tools reported
-42,099 findings. They [differed on one](docs/engineering/performance.md#empty-result-caches)
-`Style/ExplicitBlockArgument` finding that only RuboCop marked as correctable.
-We excluded GitLab from the timing and memory comparisons.
+For memory, we sampled each tool and its workers together every 5 ms and
+took the median peak across four separate runs. GitLab used the same build
+as its timing runs. The other two memory measurements came from an earlier
+Fuz 0.5.5 build with other workloads active.
 
-The memory chart comes from four earlier runs on the same Mac with a
-different Fuz 0.5.5 build and other workloads active. We sampled the combined
-physical memory of each tool and its workers every 5 ms and took the median
-peak.
-
-[Raw timings](benchmarks/results/2026-12-31-mac-m2.json) ·
+[GitLab timings and memory](benchmarks/results/2026-12-31-mac-m2-gitlab.json) ·
+[Mastodon and library timings](benchmarks/results/2026-12-31-mac-m2.json) ·
 [Earlier timings and memory results](benchmarks/results/2026-12-31-large-projects.json) ·
 [Run the benchmarks](benchmarks/README.md#repository-benchmarks)
 

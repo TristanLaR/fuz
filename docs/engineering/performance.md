@@ -118,7 +118,10 @@ message, correctability and exit status before timing and again on each run.
 Fuz stdout matched byte for byte across all three projects. Both builds
 differed from RuboCop on the correctability of one GitLab finding at
 `app/components/rapid_diffs/viewers/no_preview_component.rb:147:11`
-(`Style/ExplicitBlockArgument`), so GitLab was excluded from timing.
+(`Style/ExplicitBlockArgument`), so those runs omitted GitLab timings.
+The [GitLab rerun](../../benchmarks/results/2026-12-31-mac-m2-gitlab.json)
+at `e42c28f` matched all 42,099 findings after Fuz added parentheses when
+forwarding anonymous blocks in command calls.
 
 | Project and rotation | Rounds | Before ms | After ms | RuboCop ms | Before / after peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
