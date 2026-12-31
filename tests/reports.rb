@@ -5,6 +5,63 @@ class FuzCliTest
     File.binread(File.join(@dir, path)).force_encoding("UTF-8")
   end
 
+  TIMING = /\AFinished in \d+\.\d{4} seconds\n\z/
+
+  def test_display_time_preserves_corrected_stdin_bytes
+    args = %w[check --stdin edit.rb --fix --only Layout/TrailingWhitespace]
+    ["puts 1  \n", "puts 1\n", "puts 1", "", "# coding: ISO-8859-1\nputs 'caf\xE9'  \n".b].each do |source|
+      plain, diagnostics = invoke(0, *args, input: source)
+      assert_equal source.b.sub(/  \n\z/, "\n"), plain.b
+      [[], ["--stderr"]].each do |flags|
+        out, err = invoke(0, *args, *flags, "--display-time", input: source)
+        assert_equal plain.b, out.b
+        assert_match TIMING, err.delete_prefix(diagnostics)
+      end
+    end
+  end
+
+  def test_display_time_preserves_structured_reports_and_diffs
+    write("edit.rb", "puts 1  \n")
+    args = %w[check --only Layout/TrailingWhitespace edit.rb]
+    [%w[-f json], %w[-f json-lines], %w[-f junit], %w[-f sarif], %w[--diff]].each do |flags|
+      plain, = invoke(1, *args, *flags)
+      [[], ["--stderr"]].each do |redirect|
+        streams = invoke(1, *args, *flags, *redirect, "--display-time")
+        payload, timing = redirect.empty? ? streams : streams.reverse
+        assert_match TIMING, timing
+        assert_equal plain, payload
+        case flags.last
+        when "junit" then assert_equal "testsuites", REXML::Document.new(payload).root.name
+        when "json-lines"
+          refute_empty payload
+          payload.each_line { |line| JSON.parse(line) }
+        when "--diff" then assert_includes payload, "diff --git"
+        else JSON.parse(payload)
+        end
+      end
+    end
+  end
+
+  def test_display_time_respects_report_destinations
+    args = ["check", "--only", COP, "edit.rb", "--display-time"]
+    out, err = invoke(1, *args, "-f", "json", "-o", "report.json")
+    assert_match TIMING, out
+    assert_empty err
+    JSON.parse(read_output("report.json"))
+    out, err = invoke(1, *args, "-f", "json", "-o", "-", "-f", "simple", "-o", "report.txt")
+    JSON.parse(out)
+    assert_match TIMING, err
+    out, err = invoke(1, *args)
+    assert_includes out, COP
+    assert_match TIMING, out.lines.last
+    assert_empty err
+
+    out, err = invoke(2, "check", "--only", COP, "--stdin", "edit.rb", "--fix", "--stderr",
+                      "-f", "json", "-f", "human", "--display-time", input: SAMPLE)
+    assert_empty out
+    assert_includes err, "--out FILE"
+  end
+
   def test_simultaneous_report_formats_and_aliases
     project_config
     formats = %w[a c e fi fu g h j ju m o pa p q sa s t w]
