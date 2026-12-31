@@ -98,7 +98,8 @@ that cache empty.
 rule names, `.rubocop.yml` and inline directives.
 
 ```sh
-fuz --only Lint,Layout --format json lib
+rubocop --only Lint,Layout --format json lib  # Before
+fuz --only Lint,Layout --format json lib      # After
 ```
 
 Fuz targets RuboCop 1.93.0. It currently includes **613 core rules** and
@@ -128,7 +129,7 @@ and `blood lint`. The parser lives in `src/mainspring/` and the rules in
 - The [RuboCop](https://github.com/rubocop/rubocop) community and
   [extension maintainers](RUBOCOP-PLUGIN-LICENSES.txt) for the rules, configuration
   conventions and test cases that guide Fuz’s compatibility work.
-- The Blood project for the compiler and runtime behind Fuz’s native binary.
+- The [Blood project](https://github.com/anomalyco/blood) for the compiler and runtime behind Fuz’s native binary.
 
 ## License
 
