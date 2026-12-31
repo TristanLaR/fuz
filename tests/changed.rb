@@ -72,6 +72,32 @@ class FuzCliTest
     assert_equal expected, invoke(0, "--changed", "-L").first.lines(chomp: true)
   end
 
+  def test_changed_reuses_ignored_directories_only_within_one_selection
+    git_project
+    FileUtils.mkdir_p(File.join(@dir, "generated"))
+    write("generated/tracked.rb", "puts :before\n")
+    fixture_git("add", "generated/tracked.rb")
+    git_save
+    write("generated/tracked.rb", SAMPLE)
+    write("lib/hello.rb", SAMPLE)
+    write("visible.rb", SAMPLE)
+    literals = 100.times.map { |i| format("ignored%03d\n", i) }.join
+    write(".gitignore", literals + "generated/\nlib/*.rb\n")
+    write("lib/.gitignore", "!keep.rb\n")
+    write("lib/drop.rb", SAMPLE)
+    write("lib/keep.rb", SAMPLE)
+    5000.times { |i| write("generated/#{i}.rb", SAMPLE) }
+
+    expected = git_paths_since
+    assert_equal %w[generated/tracked.rb lib/hello.rb lib/keep.rb visible.rb], expected
+    assert_equal expected, invoke(0, "check", "--changed", "-L").first.lines(chomp: true)
+
+    write("lib/.gitignore", "!drop.rb\n")
+    expected = git_paths_since
+    assert_equal %w[generated/tracked.rb lib/drop.rb lib/hello.rb visible.rb], expected
+    assert_equal expected, invoke(0, "check", "--changed", "-L").first.lines(chomp: true)
+  end
+
   def test_changed_loose_packed_and_annotated_revisions
     git_project
     git_save
