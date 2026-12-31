@@ -430,4 +430,40 @@ class FuzCacheTest < Minitest::Test
     assert_equal "keep", File.read(sentinel)
     trace(expected, "miss")
   end
+
+  def test_clean_dry_run_only_counts_recognized_entries
+    clean = ["clean", "--cache-root", @root]
+    assert_equal [0, "Would remove 0 cached results.\n", ""], invoke(*clean, "--dry-run")
+    refute File.exist?(@root), "a preview must not create the cache"
+
+    # Cover shared packs and the individual slots used by small limits.
+    [20_000, 64].each do |limit|
+      File.write(@config, CONFIG.sub("AllCops:\n", "AllCops:\n  MaxFilesInCache: #{limit}\n"))
+      # Concurrent writers may skip a contested slot, so populate serially.
+      assert_equal 1, scan("--no-parallel").first
+      root = File.dirname(entries.first)
+      foreign = %w[unrelated results-999.json].map { |name| File.join(root, name) }
+      foreign.each { |path| File.write(path, "keep") }
+      # Backdate everything so a rewrite cannot reuse the same timestamp.
+      entries.each { |path| File.utime(Time.at(1), Time.at(1), path) }
+      File.utime(Time.at(1), Time.at(1), root)
+      snapshot = lambda do
+        (entries + [root]).to_h do |path|
+          stat = File.stat(path)
+          [path, [stat.ino, stat.mode, stat.mtime, stat.ctime, stat.file? && File.binread(path)]]
+        end
+      end
+
+      before = snapshot.call
+      2.times do
+        assert_equal [0, "Would remove #{@files.size} cached results.\n", ""], invoke(*clean, "--dry-run")
+        assert_equal before, snapshot.call
+      end
+      assert_equal [0, "Removed #{@files.size} cached results.\n", ""], invoke(*clean)
+      assert_equal foreign.sort, entries.sort
+      assert_equal before.slice(*foreign), snapshot.call.slice(*foreign)
+      assert_equal "Would remove 0 cached results.\n", invoke(*clean, "--dry-run")[1]
+      File.unlink(*foreign)
+    end
+  end
 end
