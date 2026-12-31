@@ -228,6 +228,34 @@ class FuzCliTest
     assert_equal partial, File.read(File.join(@dir, "edit.rb"))
   end
 
+  def test_rails_schema_lookup_starts_in_the_app_for_inherited_and_external_configs
+    FileUtils.mkdir_p(File.join(@dir, "web/app/models"))
+    FileUtils.mkdir_p(File.join(@dir, "web/db"))
+    FileUtils.mkdir_p(File.join(@dir, "shared"))
+    write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n")
+    write("shared/config.yml", "AllCops:\n  TargetRubyVersion: 3.4\n")
+    write("web/app/models/user.rb", <<~RUBY)
+      class User < ApplicationRecord
+        self.ignored_columns = [:legacy]
+        validates :email, uniqueness: true
+      end
+    RUBY
+    write("web/db/schema.rb", "create_table :users do |t|\n  t.string 'email'\nend\n")
+    codes = %w[Rails/UnusedIgnoredColumns Rails/UniqueValidationWithoutIndex]
+    inspect_app = lambda do |*flags|
+      out, err, status = Open3.capture3({ "PATH" => "" }, @exe, "check", "--no-cache",
+                                       "--only", codes.join(","), "-f", "json", *flags,
+                                       "app/models/user.rb", chdir: File.join(@dir, "web"), unsetenv_others: true)
+      assert_equal 1, status.exitstatus, "#{out}\n#{err}"
+      assert_equal codes, JSON.parse(out).fetch("diagnostics").map { |row| row.fetch("code") }
+    end
+    inspect_app.call
+    inspect_app.call("--config", "../shared/config.yml")
+    FileUtils.mkdir_p(File.join(@dir, "db"))
+    write("db/schema.rb", "create_table :users do |t|\n  t.string 'legacy'\nend\n")
+    inspect_app.call
+  end
+
   def test_parallel_models_use_their_own_project_schema
     ignored = "Rails/UnusedIgnoredColumns"
     unique = "Rails/UniqueValidationWithoutIndex"
@@ -261,6 +289,9 @@ class FuzCliTest
     end
     assert_equal paths, findings.keys
     assert_equal [[unique], [unique], [ignored], [ignored], [], []], findings.values
+
+    write("second/db/schema.rb", "create_table :users do |t|\n")
+    assert_includes invoke(2, "check", "--parallel", *args).first, "second/db/schema.rb"
   end
 
   def test_rails_schema_invalidates_the_model_cache_without_executing_ruby

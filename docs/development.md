@@ -164,6 +164,12 @@ The [Ruby statement parser](../src/mainspring/grammar.blood) delegates
 For configuration issues, start with [the YAML parser](../src/config/yaml.blood)
 and [the configuration loader](../src/config/loader.blood).
 
+Each loaded Rails project owns one read-only index of its `db/schema.rb`.
+Schema lookup starts in the working directory or at a nested, automatically
+discovered configuration. Apps that share a single configuration also share
+one schema per invocation. Run Fuz from each app directory separately when
+those apps have different schemas.
+
 Blood tests live next to the code they exercise in files ending in
 `_tests.blood`. Run a focused test from the repository root.
 
