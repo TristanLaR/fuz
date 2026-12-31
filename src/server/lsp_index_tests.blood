@@ -1,0 +1,142 @@
+namespace fuz
+
+priv const LSP_INDEX_CONFIG: str = "AllCops:\n  UseProjectIndex: true\n  DisabledByDefault: true\n  TargetRubyVersion: 3.4\nLint/ArgumentMismatch:\n  Enabled: true\nLayout/TrailingWhitespace:\n  Enabled: true\n"
+priv const LSP_ONE_ARG: str = "class API; def self.read(x); end; end\n"
+priv const LSP_TWO_ARGS: str = "class API; def self.read(x, y); end; end\n"
+
+priv fn lsp_index_fixture(root: str, api: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$root/.rubocop.yml", LSP_INDEX_CONFIG)?
+    std.sys.write_text("$root/api.rb", api)?
+    std.sys.write_text("$root/edit.rb", "API.read(1)\n")?
+}
+
+priv fn lsp_index_send(registry: Registry, mut state: LspState, method: str, params: str, id: u64)
+    needs { std.sys.Stdio, std.sys.Fs } {
+    let request = if id == 0 { "" } else { "\"id\":$id," }
+    let payload = "{\"jsonrpc\":\"2.0\",$request\"method\":\"textDocument/$method\",\"params\":$params}"
+    let _ = lsp_handle_message(CheckOptions {}, registry, mut state, payload)
+}
+
+priv fn lsp_index_edit(registry: Registry, mut state: LspState, file: str, version: u64, source: str)
+    needs { std.sys.Stdio, std.sys.Fs } {
+    let doc = "{\"uri\":\"file:///app/$file.rb\",\"version\":$version"
+    let text = lsp_json_quote(source)
+    if version == 1 {
+        lsp_index_send(registry, mut state, "didOpen",
+            "{\"textDocument\":$doc,\"languageId\":\"ruby\",\"text\":$text}}", 0)
+    } else {
+        lsp_index_send(registry, mut state, "didChange",
+            "{\"textDocument\":$doc},\"contentChanges\":[{\"text\":$text}]}", 0)
+    }
+}
+
+priv fn lsp_index_pull(registry: Registry, mut state: LspState, root: str, id: u64)
+    needs { std.sys.Stdio, std.sys.Fs } {
+    lsp_index_send(registry, mut state, "diagnostic", "{\"textDocument\":{\"uri\":\"file://$root/edit.rb\"}}", id)
+}
+
+test "LSP index overlays unsaved declarations until close and matches a fresh project" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let registry = build_registry()
+        let state = LspState { documents: Map.new(), initialized: true, shutdown: false }
+        lsp_index_fixture("/app", LSP_ONE_ARG)?
+        lsp_index_fixture("/other", LSP_ONE_ARG)?
+        lsp_index_edit(registry, mut state, "api", 1, LSP_ONE_ARG)
+        lsp_index_edit(registry, mut state, "edit", 1, "API.read(1)\n")
+        lsp_index_edit(registry, mut state, "api", 2, LSP_TWO_ARGS)
+        lsp_index_pull(registry, mut state, "/app", 1)
+        lsp_index_pull(registry, mut state, "/other", 2)
+        lsp_index_pull(registry, mut state, "/app", 3)
+        lsp_index_send(registry, mut state, "didClose", "{\"textDocument\":{\"uri\":\"file:///app/api.rb\"}}", 0)
+        lsp_index_pull(registry, mut state, "/app", 4)
+        assert read_ruby_document("/app/api.rb")? == LSP_ONE_ARG
+
+        // Materialize the unsaved version separately for the CLI inspection.
+        lsp_index_fixture("/fresh", LSP_TWO_ARGS)?
+        let opts = CheckOptions {}
+        let project = load_project("/fresh/.rubocop.yml", "/fresh", registry, opts)
+        let path = "/fresh/edit.rb"
+        let policy = policy_for(project, path, registry, opts)
+        let fresh = inspect_overlay(path, path, "API.read(1)\n", registry, project, policy, .None)
+        let items = lsp_diagnostics_json(fresh.diagnostics, fresh.source)
+        assert items.contains("Lint/ArgumentMismatch")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains(lsp_result_frame("1", "{\"kind\":\"full\",\"items\":$items}"))
+        assert out.contains(lsp_result_frame("2", "{\"kind\":\"full\",\"items\":[]}"))
+        assert out.contains(lsp_result_frame("3", "{\"kind\":\"full\",\"items\":$items}"))
+        assert out.contains(lsp_result_frame("4", "{\"kind\":\"full\",\"items\":[]}"))
+    }
+}
+
+test "LSP index observes external changes, failures, deletion and configuration" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let registry = build_registry()
+        let state = LspState { documents: Map.new(), initialized: true, shutdown: false }
+        lsp_index_fixture("/app", LSP_ONE_ARG)?
+        lsp_index_edit(registry, mut state, "edit", 1, "API.read(1)\n")
+        std.sys.write_text("/app/api.rb", LSP_TWO_ARGS)?
+        lsp_index_pull(registry, mut state, "/app", 1)
+
+        std.sys.write_text("/app/api.rb", "puts(]\n")?
+        lsp_index_pull(registry, mut state, "/app", 2)
+
+        std.sys.Fs.remove("/app/api.rb")?
+        lsp_index_pull(registry, mut state, "/app", 3)
+        std.sys.write_text("/app/api.rb", LSP_TWO_ARGS)?
+        lsp_index_pull(registry, mut state, "/app", 4)
+        std.sys.write_text("/app/.rubocop.yml", "AllCops:\n  UseProjectIndex: true\n  DisabledByDefault: true\n  Exclude:\n    - api.rb\nLint/ArgumentMismatch:\n  Enabled: true\n")?
+        lsp_index_pull(registry, mut state, "/app", 5)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert std.text.count(out, "Lint/ArgumentMismatch") == 2
+        assert out.contains("ProjectIndexError")
+        assert out.contains(lsp_result_frame("3", "{\"kind\":\"full\",\"items\":[]}"))
+        assert out.contains("\"id\":4,\"result\":{\"kind\":\"full\",\"items\":[{")
+        assert out.contains(lsp_result_frame("5", "{\"kind\":\"full\",\"items\":[]}"))
+    }
+}
+
+test "LSP index parses only changed declarations across edits and fix-all" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let registry = build_registry()
+        let state = LspState { documents: Map.new(), initialized: true, shutdown: false }
+        lsp_index_fixture("/app", LSP_ONE_ARG)?
+        lsp_index_edit(registry, mut state, "edit", 1, "API.read(1)\n")
+        assert state.index.parses == 2
+        for version in 2..6 {
+            lsp_index_edit(registry, mut state, "edit", version, "API.read($version)  \n")
+            assert state.index.parses == version + 1
+        }
+        std.sys.write_text("/app/api.rb", LSP_TWO_ARGS)?
+        lsp_index_send(registry, mut state, "codeAction",
+            r#"{"textDocument":{"uri":"file:///app/edit.rb"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":13}},"context":{"diagnostics":[],"only":["source.fixAll.fuz"]}}"#, 1)
+        assert state.index.parses == 7
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"kind\":\"source.fixAll.fuz\"")
+        assert !out.contains("\"kind\":\"quickfix\"")
+        assert out.contains("\"newText\":\"API.read(5)\\n\"")
+        assert read_ruby_document("/app/edit.rb")? == "API.read(1)\n"
+    }
+}
+
+test "LSP index retains siblings through unfinished edits and includes new unsaved files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let registry = build_registry()
+        let state = LspState { documents: Map.new(), initialized: true, shutdown: false }
+        lsp_index_fixture("/app", "class Other; end\n")?
+        lsp_index_edit(registry, mut state, "new", 1, LSP_TWO_ARGS)
+        assert state.index.parses == 3
+        lsp_index_edit(registry, mut state, "edit", 1, "API.read(\n")
+        assert state.index.parses == 4
+        lsp_index_edit(registry, mut state, "edit", 2, "API.read(1,\n")
+        assert state.index.parses == 5
+        lsp_index_edit(registry, mut state, "edit", 3, "API.read(2)\n")
+        assert state.index.parses == 6
+        lsp_index_pull(registry, mut state, "/app", 8)
+        assert state.index.parses == 6
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"id\":8,\"result\":{\"kind\":\"full\",\"items\":[{")
+        assert out.contains("Lint/ArgumentMismatch")
+        assert !std.sys.Fs.exists("/app/new.rb")?
+    }
+}

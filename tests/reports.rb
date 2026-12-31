@@ -264,6 +264,38 @@ class FuzCliTest
     assert_nil row["justification"]
   end
 
+  def test_native_junit_reports_syntax_errors_with_failed_only_display
+    write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
+    write("edit.rb", "x = /[[:bogus:]]/  \n")
+    args = ["check", "-f", "junit", "--only", "Lint/Syntax,Layout/TrailingWhitespace"]
+    [[], ["--display-only-failed"]].each do |flags|
+      xml = REXML::Document.new(invoke(2, *args, *flags, "edit.rb").first)
+      assert_equal "1", xml.root.elements["testsuite"].attributes["failures"]
+      assert_equal 1, REXML::XPath.match(xml, "//failure").size
+      failure = REXML::XPath.first(xml, "//testcase[@classname='edit'][@name='SyntaxError']/failure")
+      refute_nil failure
+      assert_equal "SyntaxError", failure.attributes["type"]
+      assert_equal "SyntaxError: invalid POSIX bracket type: /[[:bogus:]]/", failure.attributes["message"]
+      assert_equal "#{File.realpath(@dir)}/edit.rb:1:7", failure.text.strip
+      assert_equal 1, REXML::XPath.match(xml, "//testcase").size unless flags.empty?
+    end
+  end
+
+  def test_native_junit_keeps_encoding_errors_local_to_the_failed_file
+    project_config
+    write("clean.rb", "x = 1\n")
+    write("bad.rb", "\xff".b)
+    out, = invoke(2, "check", "-f", "junit", "--only", COP, "clean.rb", "bad.rb", "edit.rb")
+    xml = REXML::Document.new(out)
+    assert_equal "2", xml.root.elements["testsuite"].attributes["failures"]
+    assert_equal [COP, "EncodingError"].sort, REXML::XPath.match(xml, "//failure").map { |f| f.attributes["type"] }.sort
+    assert REXML::XPath.first(xml, "//testcase[@classname='clean'][@name='#{COP}']")
+    assert REXML::XPath.first(xml, "//testcase[@classname='edit'][@name='#{COP}']/failure")
+    cases = REXML::XPath.match(xml, "//testcase[@name='EncodingError']")
+    assert_equal ["bad"], cases.map { |c| c.attributes["classname"] }
+    assert_equal "#{File.realpath(@dir)}/bad.rb:1:1", cases.first.elements["failure"].text.strip
+  end
+
   def test_display_filters_and_run_wide_limits
     project_config
     write("clean.rb", "x = 1\n")
