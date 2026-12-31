@@ -18,7 +18,9 @@ module PluginProbes
       "Capybara" => "rubocop-capybara",
       "FactoryBot" => "rubocop-factory_bot",
       "ThreadSafety" => "rubocop-thread_safety",
-      "Rake" => "rubocop-rake"
+      "Rake" => "rubocop-rake",
+      "Packaging" => "rubocop-packaging",
+      "I18n" => "rubocop-i18n"
     }.freeze
 
     EXPECTED_COP_COUNTS = {
@@ -30,7 +32,9 @@ module PluginProbes
       "Capybara" => 25,
       "FactoryBot" => 11,
       "ThreadSafety" => 10,
-      "Rake" => 5
+      "Rake" => 5,
+      "Packaging" => 4,
+      "I18n" => 6
     }.freeze
 
     # Directories inside each gem's lib/rubocop/cop tree. Top-level department
@@ -45,7 +49,9 @@ module PluginProbes
       "Capybara" => "capybara",
       "FactoryBot" => "factory_bot",
       "ThreadSafety" => "thread_safety",
-      "Rake" => "rake"
+      "Rake" => "rake",
+      "Packaging" => "packaging",
+      "I18n" => "i18n"
     }.freeze
 
     # Department Include patterns need a matching fixture basename/path:
@@ -60,7 +66,9 @@ module PluginProbes
       "Capybara" => "spec/sample_spec.rb",
       "FactoryBot" => "spec/factories/sample.rb",
       "ThreadSafety" => "sample.rb",
-      "Rake" => "sample.rake"
+      "Rake" => "sample.rake",
+      "Packaging" => "test/sample.rb",
+      "I18n" => "sample.rb"
     }.freeze
 
     module_function
@@ -174,7 +182,7 @@ module PluginProbes
     def cop_names_for(department, config = plugin_config(department))
       prefix = "#{department}/"
       config.select do |key, value|
-        key.start_with?(prefix) && value.is_a?(Hash) && value.key?("Description")
+        key.start_with?(prefix) && value.is_a?(Hash) && (value.key?("Description") || (department == "I18n" && key.count("/") == 2))
       end.keys.sort
     end
 
@@ -185,7 +193,7 @@ module PluginProbes
       raise ManifestError, "cop name lacks cop part: #{cop_name}" if rest.empty?
 
       dir = File.join(plugin_gem_root(gem_name), "lib", "rubocop", "cop",
-                      SOURCE_DIRS.fetch(department), *rest[0...-1].map(&:downcase))
+                      SOURCE_DIRS.fetch(department), *rest[0...-1].map { |part| part == "RailsI18n" ? "rails_i18n" : part.downcase })
       File.join(dir, "#{snake_case(rest.last)}.rb")
     end
 

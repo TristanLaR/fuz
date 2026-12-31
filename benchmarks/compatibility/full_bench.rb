@@ -129,7 +129,7 @@ class FullBench
     enabled = inventory.fetch("enabled")
     eligible = inventory.fetch("eligible")
     raise "Expected all core rules" if @mode == "all" && enabled != @core
-    raise "Expected all core and plugin rules" if @extensions && enabled.size != 1037
+    raise "Expected all core and plugin rules" if @extensions && enabled.size != 1047
     raise "Rule selection changed" if @three_way && enabled != @selected
     outside = @gold.map(&:first).uniq - enabled
     raise "Findings outside enabled rules: #{outside}" unless outside.empty?

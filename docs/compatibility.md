@@ -1,6 +1,6 @@
 # RuboCop compatibility
 
-Fuz 0.5.5 targets **RuboCop 1.93.0** and covers 613 core cops and 424 cops from [nine pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
+The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 434 cops from [eleven pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
 ## Rule behavior
 
@@ -15,7 +15,7 @@ The comparison uses the actual pinned gems as the reference. For each input it c
 | Core examples and hand-written fixtures | 3,185 / 3,185 | 1,043 / 1,046 |
 | Extension examples | 1,503 / 1,503 | 364 / 364 |
 
-The examples cover all 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
+The recorded comparison covered the previous 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
 
 **Fuz 0.5.3 fixed the five scope names that differed in 0.5.2.** A targeted comparison matched all 80 upstream `Lint/DuplicateMethods` cases, including classes assigned to constants such as `self::A` and blocks with implicit parameters. The full comparison above is from 0.5.2.
 
@@ -63,14 +63,20 @@ The other five configurations stopped with exit 2. Rails required
 YAML tags. Keep RuboCop for these configurations. None of these five
 projects counted as a clean scan.
 
-### What the missing plugins would need
+### Follow-up plugin comparisons
 
 - **Rack** loads `rubocop-packaging`. Version 0.6.0 checks Bundler setup
   in tests, git commands in gemspecs and two forms of hard-coded library
   paths. Rack disables cops by default and enables none of these four.
   As a control, removing the require from a copy gave identical reports
-  on 49 library files with 19 findings. The unmodified configuration still
-  fails explicitly.
+  on 49 library files with 19 findings. The native registry now includes
+  the four rules. The pinned examples in
+  `benchmarks/compatibility/plugins/native_examples.rb` check messages,
+  ranges and safe edits. The development binary and RuboCop 1.93.0 also matched
+  on Rack’s original configuration at `52941a0`. Both selected 49 library
+  files, reported 19 findings and exited with status 1. Run
+  `benchmarks/compatibility/plugins/native_replay.rb` with the pinned
+  plugin bundle, `FUZ_BIN` and `RACK_ROOT` to repeat the comparison.
 - **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
   code and prose before inspection, filters reports and restores Markdown
   during correction. Rails enables invalid-snippet warnings and disables
@@ -79,8 +85,10 @@ projects counted as a clean scan.
   Active Support files still differed on four files, including indentation
   after `module_function` and syntax diagnostics.
 - **Mastodon** uses the RailsI18n group of `rubocop-i18n` and disables
-  GetText. Implementing the six cops in version 3.3.0 would still leave
-  a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
+  GetText. The six native checks target version 3.3.0. Although its YAML
+  declares both groups disabled, the pinned RuboCop 1.93.0 fixture reports
+  both groups when omitted. Explicitly disabling GetText leaves just the
+  RailsI18n diagnostics. The unmodified project still has a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
   Fuz does not load that Ruby code.
 
 ### Earlier project checks
