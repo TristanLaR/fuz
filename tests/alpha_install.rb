@@ -70,15 +70,18 @@ Dir.mktmpdir("fuz-install-") do |tmp|
     installed = run(env, *gem, "contents", "fuz", "--version", spec.version.to_s, "--show-install-dir").strip
     native = check_install(installed, gems, original)
     link = File.join(gems, "bin", "fuz")
-    if Gem::Version.new(Gem::VERSION) >= Gem::Version.new("3.5.19")
-      abort "Expected a symlink" unless File.symlink?(link)
-      target = File.expand_path(File.readlink(link), File.dirname(link))
-      abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
-      version = run(env.merge("PATH" => File.dirname(link)), "fuz", "--version")
-    else
-      abort "Expected the RubyGems launcher" if File.symlink?(link)
-      version = run(env, link, "--version")
+    check_launcher = lambda do
+      if Gem::Version.new(Gem::VERSION) >= Gem::Version.new("3.5.19")
+        abort "Expected a symlink" unless File.symlink?(link)
+        target = File.expand_path(File.readlink(link), File.dirname(link))
+        abort "Expected a direct native symlink" unless !File.symlink?(target) && File.realpath(target) == native
+        run(env.merge("PATH" => File.dirname(link)), "fuz", "--version")
+      else
+        abort "Expected the RubyGems launcher" if File.symlink?(link)
+        run(env, link, "--version")
+      end
     end
+    version = check_launcher.call
     abort "Unexpected native version" unless version.strip == "fuz #{spec.version}"
     abort "Launcher version mismatch" unless run(env, RbConfig.ruby, File.join(installed, "exe", "fuz"), "--version") == version
     direct_env = env
@@ -91,9 +94,10 @@ Dir.mktmpdir("fuz-install-") do |tmp|
       run(env, *gem, "install", "--local", "--no-document", "--norc", previous)
       abort "Wrong previous version" unless run(env, link, "--version").strip == "fuz #{old.version}"
       run(env, *gem, "install", "--local", "--no-document", "--norc", package)
+      abort "Expected a wrapper with both versions installed" if File.symlink?(link)
       abort "Upgrade failed" unless run(env, link, "--version") == version
       remove.call(old.version)
-      abort "Removing previous version broke launcher" unless run(env, link, "--version") == version
+      abort "Removing previous version broke launcher" unless check_launcher.call == version
     end
     puts "Local RubyGems installation passed (#{spec.full_name})"
 

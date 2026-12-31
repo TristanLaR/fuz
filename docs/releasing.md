@@ -169,8 +169,9 @@ Before claiming support, download the exact candidate archive via Safari
 on a clean Apple Silicon Mac running macOS 15 with Gatekeeper enabled
 and network access for ticket lookup. Verify the checksum, extract with
 Archive Utility and confirm quarantine with `xattr -p com.apple.quarantine "$pkg/fuz"`.
-Check `spctl --status` reports assessments enabled, run
-`spctl --assess --type execute -vv "$pkg/fuz"` and launch
-`"$pkg/fuz" --version` normally. Record OS, digest, assessment and output.
+Confirm `spctl --status` reports assessments enabled. Verify the bare
+executable with `codesign --verify --strict --test-requirement='=notarized' -vv "$pkg/fuz"`.
+Then launch the quarantined copy normally with `"$pkg/fuz" --version`
+to test Gatekeeper. Record OS, digest, verification and launch output.
 Stop if blocked or quarantine is missing. Check the signing identity,
 submission and downloaded bytes, then retry on a fresh Mac without bypasses.
