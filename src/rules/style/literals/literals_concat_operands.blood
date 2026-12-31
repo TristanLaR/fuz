@@ -1,0 +1,516 @@
+namespace fuz
+
+// Style/LineEndConcatenation and Style/StringConcatenation share the literal
+// scanner's token stream. Both operate on Ruby expression structure, not raw
+// text matching; helpers below walk the token stream to identify operands,
+// precedence boundaries, calls, blocks and string parts.
+
+@derive(Copy)
+priv struct LiteralsConcatPart {
+    start: u64
+    end: u64
+    first_tok: u64
+    last_tok: u64
+    kind: u8
+    lit: u64 = LITERALS_NONE
+}
+
+priv const LITERALS_CONCAT_OTHER: u8 = 0
+priv const LITERALS_CONCAT_STRING: u8 = 1
+priv const LITERALS_CONCAT_DSTR: u8 = 2
+priv const LITERALS_CONCAT_FILE: u8 = 3
+priv const LITERALS_CONCAT_HEREDOC: u8 = 4
+
+priv fn literals_concat_is_trivia(t: LiteralsTok) -> bool {
+    t.kind is .Whitespace | .Newline | .Comment
+}
+
+priv fn literals_concat_prev_sig_all(toks: [LiteralsTok], from_excl: u64) -> Option<u64> {
+    let j = std.num.min(from_excl, toks.len())
+    while j > 0 {
+        j -= 1
+        if literals_concat_is_trivia(toks[j]) { continue }
+        return .Some(j)
+    }
+    .None
+}
+
+// Previous significant token on the same logical line (stop at a newline).
+priv fn literals_concat_prev_sig_same_line(toks: [LiteralsTok], from_excl: u64) -> Option<u64> {
+    let j = std.num.min(from_excl, toks.len())
+    while j > 0 {
+        j -= 1
+        let t = toks[j]
+        if t.kind is .Whitespace | .Comment { continue }
+        if t.kind == .Newline { return .None }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn literals_concat_next_sig_all(toks: [LiteralsTok], after: u64) -> Option<u64> {
+    let j = after + 1
+    while j < toks.len() {
+        if literals_concat_is_trivia(toks[j]) { j += 1; continue }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn literals_concat_matching_open(source: str, toks: [LiteralsTok], close_i: u64) -> u64 {
+    if close_i >= toks.len() { return LITERALS_NONE }
+    let depth: u64 = 1
+    let j = close_i
+    while j > 0 {
+        j -= 1
+        let t = toks[j]
+        if t.kind != .Punct { continue }
+        let txt = source[t.start..t.end]
+        if txt == "(" || txt == "[" || txt == "{" {
+            if depth == 0 { return j }
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { return j }
+        } else if txt == ")" || txt == "]" || txt == "}" {
+            depth += 1
+        }
+    }
+    LITERALS_NONE
+}
+
+priv fn literals_concat_can_end_expr(source: str, t: LiteralsTok) -> bool {
+    if t.kind == .Keyword {
+        let w = source[t.start..t.end]
+        if w == "super" || w == "yield" { return true }
+    }
+    literals_tok_expr_end(source, t)
+}
+
+priv fn literals_concat_is_atom_token(source: str, t: LiteralsTok) -> bool {
+    match t.kind {
+        .Ident | .Var | .Number | .String | .Symbol | .Regexp | .Command
+        | .PercentArray | .Heredoc | .Char => true,
+        .Keyword => {
+            let w = source[t.start..t.end]
+            w == "true" || w == "false" || w == "nil" || w == "self"
+                || w == "super" || w == "yield" || w == "__FILE__" || w == "__LINE__"
+                || w == "__ENCODING__" || w == "end" || w == "redo" || w == "retry"
+                || w == "break" || w == "next" || w == "return"
+        },
+        _ => false,
+    }
+}
+
+priv fn literals_concat_can_start_expr(source: str, t: LiteralsTok) -> bool {
+    match t.kind {
+        .Ident | .Var | .Number | .String | .Symbol | .Regexp | .Command
+        | .PercentArray | .Heredoc | .Char => true,
+        .Keyword => {
+            let w = source[t.start..t.end]
+            w == "true" || w == "false" || w == "nil" || w == "self"
+                || w == "super" || w == "yield" || w == "defined?" || w == "not"
+                || w == "__FILE__" || w == "__LINE__" || w == "__ENCODING__"
+                || w == "begin" || w == "if" || w == "unless" || w == "case"
+                || w == "while" || w == "until" || w == "for" || w == "lambda"
+        },
+        .Punct => {
+            let w = source[t.start..t.end]
+            w == "(" || w == "[" || w == "{" || w == "::" || w == "!" || w == "~"
+                || w == "+" || w == "-" || w == "*" || w == "&"
+        },
+        _ => false,
+    }
+}
+
+// Adjacent strings form one Ruby operand, including escaped line breaks.
+priv fn literals_adjacent(source: str, toks: [LiteralsTok], at: u64) -> u64 {
+    let j = at + 1
+    while j < toks.len() {
+        let t = toks[j]
+        if t.kind == .String {
+            let raw = source[toks[at].end..t.start].clone()
+            let gap = raw.replace("\\\r\n", "").replace("\\\n", "")
+            if gap.contains("\n") || !gap.trim().is_empty() { break }
+            return j
+        }
+        if !(t.kind is .Whitespace | .Newline) && !literals_tok_is(source, t, "\\") { break }
+        j += 1
+    }
+    at
+}
+
+priv fn literals_concat_atom_start(ctx: RuleContext, toks: [LiteralsTok], end_idx: u64) -> u64 {
+    let source = ctx.source
+    let k = end_idx
+    loop {
+        if k >= toks.len() { return k }
+        let t = toks[k]
+        if t.kind == .String {
+            let j = k
+            while j > 0 {
+                j -= 1
+                if toks[j].kind == .String && literals_adjacent(source, toks, j) == k { k = j; continue }
+                if !(toks[j].kind is .Whitespace | .Newline) && !literals_tok_is(source, toks[j], "\\") { break }
+            }
+            return k
+        }
+        let txt = source[t.start..t.end]
+        if t.kind == .Punct && (txt == ")" || txt == "]" || txt == "}") {
+            let open_i = literals_concat_matching_open(source, toks, k)
+            if open_i == LITERALS_NONE { return k }
+            let open_txt = source[toks[open_i].start..toks[open_i].end]
+            let prev_opt = literals_concat_prev_sig_same_line(toks, open_i)
+            if prev_opt is .Some {
+                let p = prev_opt ?? 0
+                let pt = toks[p]
+                let p_kind = pt.kind
+                let is_call = open_txt == "(" && pt.end == toks[open_i].start && (p_kind == .Ident || p_kind == .Keyword)
+                    && !(source[pt.start..pt.end] == "if" || source[pt.start..pt.end] == "unless"
+                         || source[pt.start..pt.end] == "while" || source[pt.start..pt.end] == "until"
+                         || source[pt.start..pt.end] == "case" || source[pt.start..pt.end] == "when")
+                let is_index = open_txt == "[" && literals_concat_can_end_expr(source, pt)
+                let is_block = open_txt == "{" && literals_concat_can_end_expr(source, pt)
+                if is_call || is_index || is_block {
+                    k = p
+                    continue
+                }
+            }
+            return open_i
+        }
+        if t.kind == .Keyword && txt == "end" {
+            for body in ctx.syntax.bodies {
+                if ctx.syntax.body_end(body.primary).start != t.start { continue }
+                let open = k
+                while open > 0 && toks[open].start > body.opener.start { open -= 1 }
+                if source[toks[open].start..toks[open].end] == "do" {
+                    if literals_concat_prev_sig_same_line(toks, open) is .Some(call) {
+                        return literals_concat_atom_start(ctx, toks, call)
+                    }
+                }
+                return open
+            }
+        }
+        if literals_concat_is_atom_token(source, t) {
+            if t.kind == .Ident || t.kind == .Keyword {
+                let prev_opt = literals_concat_prev_sig_all(toks, k)
+                if prev_opt is .Some {
+                    let p = prev_opt ?? 0
+                    let pt = toks[p]
+                    let ptext = source[pt.start..pt.end]
+                    if pt.kind == .Punct && (ptext == "." || ptext == "&." || ptext == "::") {
+                        let recv_opt = literals_concat_prev_sig_all(toks, p)
+                        if recv_opt is .Some {
+                            let r = recv_opt ?? 0
+                            let rt = toks[r]
+                            if literals_concat_can_end_expr(source, rt) {
+                                k = r
+                                continue
+                            }
+                        }
+                        if ptext == "::" { return p }
+                    }
+                }
+            }
+            return k
+        }
+        return k
+    }
+    k
+}
+
+priv fn literals_concat_is_binary_op_token(source: str, t: LiteralsTok) -> bool {
+    if t.kind != .Punct { return false }
+    let txt = source[t.start..t.end]
+    txt == "*" || txt == "/" || txt == "%" || txt == "**" || txt == "+" || txt == "-"
+}
+
+// Start token of the left operand (or left chain) ending at end_idx, honoring
+// precedence: same/higher arithmetic operators stay in the operand.
+priv fn literals_concat_expr_start(ctx: RuleContext, toks: [LiteralsTok], end_idx: u64) -> u64 {
+    let source = ctx.source
+    let start = literals_concat_atom_start(ctx, toks, end_idx)
+    loop {
+        let prev_opt = literals_concat_prev_sig_all(toks, start)
+        if prev_opt is .None { break }
+        let p = prev_opt ?? 0
+        let pt = toks[p]
+        let ptext = source[pt.start..pt.end]
+        if pt.kind == .Punct && (ptext == "!" || ptext == "~") {
+            return p
+        }
+        if pt.kind == .Keyword && (ptext == "not" || ptext == "defined?") {
+            return p
+        }
+        if literals_concat_is_binary_op_token(source, pt) {
+            let left_opt = literals_concat_prev_sig_all(toks, p)
+            if left_opt is .Some {
+                let l = left_opt ?? 0
+                let lt = toks[l]
+                if literals_concat_can_end_expr(source, lt) {
+                    let gap = source[lt.end..pt.start]
+                    if gap.contains("\n") || gap.contains("\r") {
+                        return p
+                    }
+                    let new_start = literals_concat_atom_start(ctx, toks, l)
+                    if new_start == start { break }
+                    // Continue expanding the left operand in the outer loop.
+                    return literals_concat_expr_start(ctx, toks, l)
+                }
+            }
+            return p
+        }
+        break
+    }
+    start
+}
+
+// A conditional can have multiple branches, and a block can contain other
+// end-delimited expressions. Use the parser's final branch for both.
+priv fn literals_concat_matching_end(ctx: RuleContext, toks: [LiteralsTok], opener: u64) -> u64 {
+    for body in ctx.syntax.bodies {
+        if body.opener.start != toks[opener].start { continue }
+        let closing = ctx.syntax.body_end(body.primary)
+        let j = opener
+        while j < toks.len() && toks[j].start < closing.start { j += 1 }
+        if j < toks.len() && ctx.source[toks[j].start..toks[j].end] == "end" { return j }
+    }
+    LITERALS_NONE
+}
+
+// Walk forward from a token that starts a primary expression to its end,
+// consuming postfix calls/indexing/blocks and higher-precedence arithmetic.
+priv fn literals_concat_atom_end(ctx: RuleContext, toks: [LiteralsTok], start_idx: u64) -> u64 {
+    let source = ctx.source
+    let cur = start_idx
+    if cur >= toks.len() { return cur }
+    // Keep the prefix in the caller's range and parse its operand once.
+    loop {
+        let t = toks[cur]
+        let txt = source[t.start..t.end]
+        let prefix = (t.kind == .Punct && (txt == "!" || txt == "~" || txt == "+" || txt == "-")) ||
+                     (t.kind == .Keyword && (txt == "not" || txt == "defined?"))
+        if !prefix { break }
+        cur = literals_concat_next_sig_all(toks, cur) ?? return cur
+    }
+    let t = toks[cur]
+    if t.kind == .Keyword {
+        let close = literals_concat_matching_end(ctx, toks, cur)
+        if close != LITERALS_NONE { cur = close }
+    }
+    if t.kind == .Punct {
+        let txt = source[t.start..t.end]
+        if txt == "(" || txt == "[" || txt == "{" {
+            let close = literals_matching_close(source, toks, cur)
+            if close < toks.len() { cur = close } else { return cur }
+        } else {
+            return cur
+        }
+    }
+    loop {
+        if toks[cur].kind == .String {
+            let next = literals_adjacent(source, toks, cur)
+            if next > cur { cur = next; continue }
+        }
+        let n_opt = literals_concat_next_sig_all(toks, cur)
+        if n_opt is .None { break }
+        let n = n_opt ?? cur
+        let gap = source[toks[cur].end..toks[n].start]
+        let has_nl = gap.contains("\n") || gap.contains("\r")
+        let nt = toks[n]
+        let ntext = source[nt.start..nt.end]
+        if nt.kind == .Punct && (ntext == "." || ntext == "&." || ntext == "::") {
+            let m_opt = literals_concat_next_sig_all(toks, n)
+            if m_opt is .None { break }
+            let m = m_opt ?? n
+            let mt = toks[m]
+            if mt.kind == .Ident || mt.kind == .Keyword {
+                cur = m
+                continue
+            }
+            break
+        }
+        if nt.kind == .Punct && (ntext == "(" || ntext == "[") && !has_nl {
+            let close = literals_matching_close(source, toks, n)
+            if close >= toks.len() { break }
+            cur = close
+            continue
+        }
+        if nt.kind == .Punct && ntext == "{" && !has_nl {
+            let close = literals_matching_close(source, toks, n)
+            if close >= toks.len() { break }
+            cur = close
+            continue
+        }
+        if nt.kind == .Keyword && ntext == "do" && !has_nl {
+            let close = literals_concat_matching_end(ctx, toks, n)
+            if close == LITERALS_NONE { break }
+            cur = close
+            continue
+        }
+        if nt.kind == .Punct && (ntext == "*" || ntext == "/" || ntext == "%" || ntext == "**")
+                && !has_nl {
+            let m_opt = literals_concat_next_sig_all(toks, n)
+            if m_opt is .None { break }
+            let m = m_opt ?? n
+            if !literals_concat_can_start_expr(source, toks[m]) { break }
+            cur = literals_concat_atom_end(ctx, toks, m)
+            continue
+        }
+        break
+    }
+    cur
+}
+
+// Classify one token range as a string/dstr/__FILE__/other expression part.
+priv fn literals_concat_classify_part(source: str, scan: LiteralsScan,
+                                      toks: [LiteralsTok], first_tok: u64,
+                                      last_tok: u64) -> LiteralsConcatPart {
+    let start = toks[first_tok].start
+    let end = toks[last_tok].end
+    let kind: u8 = LITERALS_CONCAT_OTHER
+    let lit_idx: u64 = LITERALS_NONE
+    let has_heredoc = for i in first_tok..=last_tok {
+        let t = toks[i]
+        if t.kind == .Heredoc {
+            break true
+        }
+        if t.kind == .String && t.lit < scan.literals.len() {
+            let lit = scan.literals[t.lit]
+            if lit.flags & LITERALS_F_HEREDOC != 0 {
+                break true
+            }
+        }
+    } else { false }
+    if has_heredoc {
+        return LiteralsConcatPart { start, end, first_tok, last_tok,
+            kind: LITERALS_CONCAT_HEREDOC, lit: LITERALS_NONE }
+    }
+    if first_tok < last_tok && toks[first_tok].kind == .String {
+        let j = first_tok
+        while j < last_tok {
+            let next = literals_adjacent(source, toks, j)
+            if next == j { break }
+            j = next
+        }
+        if j == last_tok { kind = LITERALS_CONCAT_DSTR }
+    }
+    if first_tok == last_tok {
+        let t = toks[first_tok]
+        if (t.kind is .String | .Char) && t.lit < scan.literals.len() {
+            let lit = scan.literals[t.lit]
+            if lit.kind is .String | .Char {
+                lit_idx = t.lit
+                if lit.flags & LITERALS_F_INTERP != 0 {
+                    kind = LITERALS_CONCAT_DSTR
+                } else {
+                    kind = LITERALS_CONCAT_STRING
+                }
+            }
+        } else if t.kind == .Keyword {
+            let w = source[t.start..t.end]
+            if w == "__FILE__" { kind = LITERALS_CONCAT_FILE }
+        }
+    }
+    LiteralsConcatPart { start, end, first_tok, last_tok, kind, lit: lit_idx }
+}
+
+priv fn literals_concat_part_is_plain_str(part: LiteralsConcatPart) -> bool {
+    part.kind == LITERALS_CONCAT_STRING || part.kind == LITERALS_CONCAT_FILE
+}
+
+priv fn literals_concat_part_multiline(source: str, part: LiteralsConcatPart) -> bool {
+    source[part.start..part.end].contains("\n")
+}
+
+priv fn literals_concat_part_has_block(ctx: RuleContext, toks: [LiteralsTok],
+                                       part: LiteralsConcatPart) -> bool {
+    let source = ctx.source
+    let i = part.first_tok
+    while i <= part.last_tok && i < toks.len() {
+        let t = toks[i]
+        if t.kind == .Punct {
+            let txt = source[t.start..t.end]
+            if txt == "{" {
+                let prev_opt = literals_concat_prev_sig_all(toks, i)
+                if prev_opt is .Some {
+                    let p = prev_opt ?? 0
+                    let pt = toks[p]
+                    if literals_concat_can_end_expr(source, pt) {
+                        // A block node can be the whole part (`foo { ... }`), in
+                        // which case RuboCop's each_descendant(:any_block) does
+                        // not count it. Only nested/embedded blocks make the
+                        // part uncorrectable.
+                        let close = literals_matching_close(source, toks, i)
+                        let block_start = literals_concat_atom_start(ctx, toks, p)
+                        if block_start != part.first_tok || close != part.last_tok {
+                            return true
+                        }
+                        // Skip the block tokens so its inner literals are not
+                        // examined as if they were outside the block.
+                        if close < toks.len() { i = close + 1; continue }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Split a top-level plus chain into operand parts.
+priv fn literals_concat_parts_for_chain(ctx: RuleContext, scan: LiteralsScan,
+                                        toks: [LiteralsTok], start_tok: u64,
+                                        end_tok: u64) -> Vec<LiteralsConcatPart> {
+    let source = ctx.source
+    let parts: Vec<LiteralsConcatPart> = []
+    let cursor = start_tok
+    let depth: u64 = 0
+    let idx = start_tok
+    while idx <= end_tok {
+        let t = toks[idx]
+        if depth == 0 && t.kind == .Keyword {
+            let close = literals_concat_matching_end(ctx, toks, idx)
+            if close <= end_tok && close > idx { idx = close + 1; continue }
+        }
+        if t.kind == .Punct {
+            let txt = source[t.start..t.end]
+            if txt == "(" || txt == "[" || txt == "{" {
+                depth += 1
+            } else if txt == ")" || txt == "]" || txt == "}" {
+                if depth > 0 { depth -= 1 }
+            } else if txt == "+" && depth == 0 && idx > cursor {
+                let prev_opt = literals_concat_prev_sig_all(toks, idx)
+                let next_opt = literals_concat_next_sig_all(toks, idx)
+                if prev_opt is .Some && next_opt is .Some {
+                    let pidx = prev_opt ?? 0
+                    let nidx = next_opt ?? 0
+                    if pidx >= cursor && pidx < idx && nidx <= end_tok
+                            && literals_concat_can_end_expr(source, toks[pidx])
+                            && literals_concat_can_start_expr(source, toks[nidx]) {
+                        // Flush cursor..pidx as a part.
+                        let last_i = pidx
+                        if last_i >= cursor {
+                            parts.push(literals_concat_classify_part(source, scan, toks,
+                                cursor, last_i))
+                        }
+                        let new_cursor = idx + 1
+                        while new_cursor <= end_tok && literals_concat_is_trivia(toks[new_cursor]) {
+                            new_cursor += 1
+                        }
+                        cursor = new_cursor
+                        idx += 1
+                        continue
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    if cursor <= end_tok {
+        let last_i = end_tok
+        while last_i > cursor && literals_concat_is_trivia(toks[last_i]) { last_i -= 1 }
+        if last_i >= cursor {
+            parts.push(literals_concat_classify_part(source, scan, toks, cursor, last_i))
+        }
+    }
+    parts
+}
