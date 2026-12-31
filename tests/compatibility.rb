@@ -256,6 +256,23 @@ class FuzCliTest
     inspect_app.call
   end
 
+  def test_rails_schema_lookup_only_falls_back_when_missing
+    FileUtils.mkdir_p(File.join(@dir, "db"))
+    FileUtils.mkdir_p(File.join(@dir, "web/app/models"))
+    write("db/schema.rb", "create_table :users do |t|\n  t.string 'email'\nend\n")
+    write("web/.rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n")
+    write("web/app/models/user.rb", "class User < ApplicationRecord\n  validates :email, uniqueness: true\nend\n")
+    code = "Rails/UniqueValidationWithoutIndex"
+    args = ["check", "--only", code, "-f", "json", "web/app/models/user.rb"]
+    assert_equal code, JSON.parse(invoke(1, *args).first).dig("diagnostics", 0, "code")
+
+    # An inaccessible local schema must not silently reuse the parent's cached result.
+    File.symlink("db", File.join(@dir, "web/db"))
+    error = invoke(2, *args).first
+    assert_includes error, "web/db/schema.rb"
+    assert_includes error, "cannot inspect Rails database schema"
+  end
+
   def test_parallel_models_use_their_own_project_schema
     ignored = "Rails/UnusedIgnoredColumns"
     unique = "Rails/UniqueValidationWithoutIndex"
