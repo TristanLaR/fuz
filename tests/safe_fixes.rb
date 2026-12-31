@@ -150,6 +150,36 @@ class FuzSafeFixesTest < Minitest::Test
     RUBY
   end
 
+  def test_each_with_object_preserves_replacement_accumulators
+    %w[reduce inject].each do |method|
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[1, 2]\n")
+        result = [1, 2].#{method}([]) do |acc, item|
+          next acc + [item] if item == 1
+          acc << item
+          acc
+        end
+        p result
+      RUBY
+      assert_untouched("Style/EachWithObject", <<~RUBY, output: "[[2], false]\n")
+        seed = []
+        result = [1, 2].#{method}(seed) do |acc, item|
+          next acc.dup if item == 1
+          acc << item
+          acc
+        end
+        p [result, result.equal?(seed)]
+      RUBY
+    end
+  end
+
+  def test_each_with_object_keeps_in_place_mutations
+    ["", "  next acc if item == 1\n", "  [item].each { |x| next x + 1 }\n"].each do |guard|
+      source = "result = [1, 2].reduce([]) do |acc, item|\n#{guard}  acc << item\n  acc\nend\np result\n"
+      fixed = "result = [1, 2].each_with_object([]) do |item, acc|\n#{guard}  acc << item\nend\np result\n"
+      assert_correction("Style/EachWithObject", source, fixed)
+    end
+  end
+
   def test_multiline_or_keeps_the_first_assignment
     assert_live("(v = a) ||\n  (v = b)\nv\n", output: "1\n1\n2\nnil\n")
   end
