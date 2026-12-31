@@ -190,3 +190,17 @@ class FuzCliTest
     assert_includes patch, "\xE9".b
   end
 end
+
+class FuzCliTest
+  def test_diff_distant_corrections
+    lines = (1..100).map { |i| "# line #{i}" }
+    lines.first << "  "
+    lines.last << "  "
+    patch = assert_diff_applies("comments.rb" => lines.join("\n"))
+    assert_equal ["@@ -1,4 +1,4 @@", "@@ -97,4 +97,4 @@"], patch.lines(chomp: true).grep(/^@@/)
+    assert_equal ["-# line 1  ", "-# line 100  "], patch.lines(chomp: true).grep(/^-#/)
+    assert_equal ["+# line 1", "+# line 100"], patch.lines(chomp: true).grep(/^\+#/)
+    assert_equal 6, patch.lines.grep(/^ /).size
+    assert_equal 2, patch.scan(/No newline at end of file/).size
+  end
+end
