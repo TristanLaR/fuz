@@ -236,6 +236,22 @@ class FuzCliTest < Minitest::Test
     end
   end
 
+  def test_invalid_static_regexps_block_batch_corrections_and_report_syntax
+    write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
+    good = "p [1,2]\n"
+    write("good.rb", good)
+    ['/(a)\k<2>/', '%r{(a)\k<-2>}', '/*abc/', '%r{a|+b}'].each do |literal|
+      source = "pattern = #{literal}\np [1,2]\n"
+      write("edit.rb", source)
+      assert_equal "SyntaxError", check_json(2, "edit.rb").dig("diagnostics", 0, "code")
+      invoke(2, "check", "-a", "--only", "Layout/SpaceAfterComma", "good.rb", "edit.rb")
+      assert_equal good, File.binread(File.join(@dir, "good.rb"))
+      assert_equal source, File.binread(File.join(@dir, "edit.rb"))
+      report = JSON.parse(invoke(1, "rubocop", "--only", "Lint/Syntax", "-fj", "edit.rb").first)
+      assert_equal "Lint/Syntax", report.dig("files", 0, "offenses", 0, "cop_name")
+    end
+  end
+
   def test_unicode_global_option_does_not_split_a_codepoint
     write("edit.rb", "p $-あ\n")
     assert_empty check_json(0, "--only", "Lint/Syntax", "edit.rb").fetch("diagnostics")

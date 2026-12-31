@@ -1,0 +1,162 @@
+namespace fuz
+
+priv fn minitest_check_unreachable_assertion(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/UnreachableAssertion"
+    if !ctx.enabled(code) { return }
+    let ci: u64 = 0
+    while ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[ci]
+        if ctx.text(call.selector) == "assert_raises" && minitest_call_has_block(ctx, ci) {
+            let bi = minitest_call_attached_block_body(ctx, ci)
+            if bi is .Some(body_id) && ctx.syntax.bodies[body_id].next_branch is .None {
+                let stmts = ctx.syntax.bodies[body_id].statements
+                if stmts.len() >= 2 {
+                    let st = stmts[stmts.len() - 1]
+                    if st.span.start == st.expression.start && st.span.end == st.expression.end {
+                        if ctx.syntax.site_for_expression(st.expression) is .Some(last_ci) {
+                            let last = ctx.syntax.calls[last_ci]
+                            if last.block.is_none() && minitest_assertion_call(ctx, last_ci) {
+                                let assertion_name = ctx.text(last.selector).clone()
+                                let msg = "Unreachable `$assertion_name` detected."
+                                out.push(Diagnostic.new(code, msg, last.span.start, last.span.end))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+}
+
+priv fn minitest_single_assertion_method(name: str) -> bool {
+    match name {
+        "assert" | "refute" | "assert_nil" | "refute_nil" | "assert_not" | "assert_empty"
+        | "refute_empty" => true,
+        _ => false,
+    }
+}
+
+priv fn minitest_two_assertion_method(name: str) -> bool {
+    match name {
+        "assert_equal" | "refute_equal" | "assert_in_delta" | "refute_in_delta"
+        | "assert_in_epsilon" | "refute_in_epsilon" | "assert_same" | "refute_same" => true,
+        _ => false,
+    }
+}
+
+priv fn minitest_span_is_xstr(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.is_empty() { return false }
+    let text = ctx.syntax.tokens[toks[0]].text
+    text.starts_with("`") || text.starts_with("%x")
+}
+
+priv fn minitest_span_is_literal(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, span)
+    if toks.is_empty() { return false }
+    let first = ctx.syntax.tokens[toks[0]]
+    let text = first.text
+    let last = ctx.syntax.tokens[toks[toks.len() - 1]].text
+    // Array and hash literals.
+    if text == "[" && last == "]" { return true }
+    if text == "{" && last == "}" { return true }
+    // Strings, symbols, regexps, percent arrays/strings.
+    if first.kind is .String { return true }
+    if first.kind is .Symbol || first.kind is .Number { return true }
+    if text == "true" || text == "false" || text == "nil"
+        || text == "__FILE__" || text == "__LINE__" || text == "__ENCODING__" { return true }
+    // Ranges over literals.
+    if toks.len() >= 3 {
+        let i: u64 = 0
+        while i < toks.len() {
+            let t = ctx.syntax.tokens[toks[i]].text
+            if (t == ".." || t == "...") && i > 0 && i + 1 < toks.len() {
+                let left_lit = minitest_span_is_literal(ctx, fuz.mainspring.Span {
+                    start: ctx.syntax.tokens[toks[0]].span.start,
+                    end: ctx.syntax.tokens[toks[i - 1]].span.end,
+                })
+                let right_lit = minitest_span_is_literal(ctx, fuz.mainspring.Span {
+                    start: ctx.syntax.tokens[toks[i + 1]].span.start,
+                    end: ctx.syntax.tokens[toks[toks.len() - 1]].span.end,
+                })
+                return left_lit && right_lit
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn minitest_check_useless_assertion(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/UselessAssertion"
+    if !ctx.enabled(code) { return }
+    let ci: u64 = 0
+    while ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[ci]
+        if call.receiver.is_none() && !(call.kind is .SafeSend) {
+            let name = ctx.text(call.selector).clone()
+            let single = minitest_single_assertion_method(name)
+            let two = minitest_two_assertion_method(name)
+            let inc = name == "assert_includes" || name == "refute_includes"
+            let silent = name == "assert_silent"
+            if single || two || inc || silent {
+                let useless = false
+                if single {
+                    if call.arguments.len() < 2 && !call.arguments.is_empty() {
+                        let expected = call.arguments[0]
+                        if minitest_span_is_literal(ctx, expected) && !minitest_span_is_xstr(ctx, expected) {
+                            useless = true
+                        }
+                    }
+                } else if two {
+                    if call.arguments.len() >= 2 {
+                        let expected = call.arguments[0]
+                        let actual = call.arguments[1]
+                        if ctx.text(expected) == ctx.text(actual) {
+                            let both_vars = minitest_is_variable_span(ctx, expected)
+                                && minitest_is_variable_span(ctx, actual)
+                            let both_empty = minitest_empty_composite(ctx, expected)
+                                && minitest_empty_composite(ctx, actual)
+                            if both_vars || both_empty { useless = true }
+                        }
+                    }
+                } else if inc {
+                    if !call.arguments.is_empty() {
+                        let expected = call.arguments[0]
+                        if minitest_empty_composite(ctx, expected) { useless = true }
+                    }
+                } else if silent {
+                    if call.block is .Some(_) {
+                        let bi = minitest_block_body(ctx, ci)
+                        if bi is .Some(b) {
+                            if ctx.syntax.bodies[b].statements.is_empty() { useless = true }
+                        } else { useless = true }
+                    } else {
+                        // A receiverless assert_silent at the file root has a
+                        // nil parent in RuboCop's AST; other bare calls do not
+                        // have a block body to inspect.
+                        let found: Option<u64> = .None
+                        let bi: u64 = 0
+                        while bi < ctx.syntax.bodies.len() {
+                            if ctx.syntax.bodies[bi].parent is .None { found = .Some(bi); break }
+                            bi += 1
+                        }
+                        if found is .Some(root) && root < ctx.syntax.bodies.len()
+                            && ctx.syntax.bodies[root].statements.len() == 1 {
+                            let stp = ctx.syntax.bodies[root].statements[0].span
+                            if stp.start == call.span.start && stp.end == call.span.end {
+                                useless = true
+                            }
+                        }
+                    }
+                }
+                if useless {
+                    out.push(Diagnostic.new(code, "Useless assertion detected.",
+                                            call.span.start, call.span.end))
+                }
+            }
+        }
+        ci += 1
+    }
+}

@@ -10,13 +10,33 @@ priv fn rubocop_action(target: LspEditTarget, title: str, range: LspRange, repla
     text
 }
 
+@derive(Copy)
+priv struct RubocopLine {
+    end: LspPosition
+    directive: bool
+}
+
+priv struct RubocopResponse {
+    positions: LspPositions = LspPositions {}
+    lines: Map<u64, RubocopLine> = Map.new()
+}
+
+priv fn rubocop_line(source: str, starts: Vec<u64>, line: u64, mut response: RubocopResponse) -> RubocopLine {
+    if response.lines.get_cloned(line) is .Some(saved) { return saved }
+    let eol = lsp_line_end(source, starts, line)
+    let end = lsp_position_cached(source, starts, eol, mut response.positions)
+    let info = RubocopLine { end, directive: source[starts[line]..eol].contains(" # rubocop:disable ") }
+    response.lines.insert(line, info)
+    info
+}
+
 priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument, edit_version: Option<i64>,
-                         mode: FixMode = .Safe) -> str {
+                         mut response: RubocopResponse, mode: FixMode = .Safe) -> str {
     // RuboCop always sends documentChanges, with a null version when unversioned.
     let target = LspEditTarget { uri: doc.uri.clone(), version: edit_version, versioned: true }
     let code = d.code.clone()
     let message = d.message.clone()
-    let range = lsp_range_for_offsets(doc.source, starts, d.start, d.end)
+    let range = lsp_cached_range(doc.source, starts, d.start, d.end, mut response.positions)
     let severity = match effective_level(d) {
         "info" | "refactor" => 4,
         _ => lsp_severity(d),
@@ -24,7 +44,7 @@ priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument, 
     if code == "SyntaxError" {
         code = "Lint/Syntax"
         if message.starts_with("Missing ") {
-            let eof = lsp_position_at(doc.source, starts, eof_start(doc.source))
+            let eof = lsp_position_cached(doc.source, starts, eof_start(doc.source), mut response.positions)
             range = LspRange { start: eof, end: eof }
             message = "unexpected token $$end"
         }
@@ -32,21 +52,20 @@ priv fn rubocop_lsp_item(d: Diagnostic, starts: Vec<u64>, mut doc: LspDocument, 
     let actions: Vec<str> = []
     if d.edit is .Some(edit) {
         if (edit.safe || mode is .Unsafe) && valid_offsets(doc.source, edit.start, edit.end) {
-            let span = lsp_range_for_offsets(doc.source, starts, edit.start, edit.end)
+            let span = lsp_cached_range(doc.source, starts, edit.start, edit.end, mut response.positions)
             actions.push(rubocop_action(target, "Autocorrect $code", span, edit.replacement, true))
         }
     }
     let correctable = !actions.is_empty()
     if !correctable { message.push("\n\nThis offense is not autocorrectable.\n") }
-    let eol = lsp_line_end(doc.source, starts, range.start.line)
-    let end = lsp_position_at(doc.source, starts, eol)
+    let info = rubocop_line(doc.source, starts, range.start.line, mut response)
+    let end = info.end
     // RuboCop highlights only the first source line. The correction above
     // still applies to the entire edit, which may include later lines.
     if range.start.character > end.character { range.start = end }
     if range.end.line != range.start.line || range.end.character > end.character { range.end = end }
-    let line = doc.source[starts[range.start.line]..eol]
-    let comment = if line.contains(" # rubocop:disable ") { ",$code" } else { " # rubocop:disable $code" }
-    if !d.literal_whitespace {
+    let comment = if info.directive { ",$code" } else { " # rubocop:disable $code" }
+    if !d.literal_whitespace && !d.unsafe_disable {
         actions.push(rubocop_action(target, "Disable $code for this line", LspRange { start: end, end: end },
                                     comment, false))
     }
@@ -147,6 +166,17 @@ priv fn rubocop_command(opts: CheckOptions, registry: Registry, mut state: LspSt
     if lsp_write_text(lsp_frame_encode(body)) { .Continue } else { .Stop { code: 1 } }
 }
 
+priv fn rubocop_items(diagnostics: Vec<Diagnostic>, mut doc: LspDocument, edit_version: Option<i64>,
+                      mode: FixMode, layout_only: bool, mut response: RubocopResponse) -> Vec<str> {
+    let starts = lsp_line_starts(doc.source)
+    let items: Vec<str> = []
+    for d in diagnostics {
+        if layout_only && (d.code == "Lint/Syntax" || d.code == "SyntaxError") { continue }
+        items.push(rubocop_lsp_item(d, starts, mut doc, edit_version, mut response, mode))
+    }
+    items
+}
+
 priv fn rubocop_sync(opts: CheckOptions, registry: Registry, mut state: LspState, uri: str, source: str,
                      version: Option<i64>)
     -> LspAction needs { std.sys.Fs, std.sys.Stdio } {
@@ -154,12 +184,9 @@ priv fn rubocop_sync(opts: CheckOptions, registry: Registry, mut state: LspState
     let doc = LspDocument { uri: uri.clone(), path: path.clone(), source: source.clone(), version: version }
     let edit_version: Option<i64> = if state.versioned_edits { version } else { .None }
     let result = lsp_inspect_buffer(opts, registry, path, source, .None, .QuickFix)
-    let starts = lsp_line_starts(source)
-    let items: Vec<str> = []
-    for d in result.diagnostics {
-        if opts.rules == ["Layout"] && (d.code == "Lint/Syntax" || d.code == "SyntaxError") { continue }
-        items.push(rubocop_lsp_item(d, starts, mut doc, edit_version, state.format_mode))
-    }
+    let response = RubocopResponse {}
+    let items = rubocop_items(result.diagnostics, mut doc, edit_version, state.format_mode,
+                              opts.rules == ["Layout"], mut response)
     state.documents.insert(uri.clone(), move doc)
     let published: Option<i64> = if state.versioned_diagnostics { version } else { .None }
     if lsp_publish(uri, published, "[${std.text.join(items, ",")}]") { .Continue } else { .Stop { code: 1 } }

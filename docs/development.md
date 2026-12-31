@@ -148,6 +148,17 @@ share [a syntax scan](../src/rules/style/literals/literals_syntax.blood).
 [string quoting](../src/rules/style/literals/literals_strings.blood) each
 have their own checks. Keep syntax shared across rule groups in Mainspring.
 
+The [Minitest dispatcher](../src/rules/extensions/minitest/minitest.blood)
+groups checks by subject, including [test methods](../src/rules/extensions/minitest/minitest_test_methods.blood),
+[assertion counts](../src/rules/extensions/minitest/minitest_assertion_counts.blood)
+and [skips](../src/rules/extensions/minitest/minitest_skip.blood).
+[Concatenation checks](../src/rules/style/literals/literals_concat.blood)
+share [operand analysis](../src/rules/style/literals/literals_concat_operands.blood)
+and [correction helpers](../src/rules/style/literals/literals_concat_corrections.blood).
+The [class rules](../src/rules/style/classes/) and [I/O rules](../src/rules/style/io/)
+keep checks such as [aliases](../src/rules/style/classes/styleclasses_alias.blood)
+and [environment reads](../src/rules/style/io/styleio_fetch_env_var.blood) with their helpers.
+
 The [Ruby statement parser](../src/mainspring/grammar.blood) delegates
 [definitions](../src/mainspring/grammar_definitions.blood),
 [parameters](../src/mainspring/grammar_parameters.blood) and

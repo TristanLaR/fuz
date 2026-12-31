@@ -531,3 +531,19 @@ export FUZ_BIN="$PWD/fuz"
 
 For all four comparisons in one report, see
 [reproducing the comparisons](../docs/compatibility.md#reproducing-the-comparisons).
+
+## Rails schema comparison
+
+Use two release binaries and a representative Rails checkout with multiple
+models, a Ruby schema and at least one finding from either schema rule.
+
+```sh
+RUNS=5 ruby benchmarks/rails_schema.rb /path/to/baseline /path/to/candidate /path/to/rails-app
+```
+
+The script copies the models and schema into a temporary project with a
+fixed Ruby target. It compares serial and parallel reports and corrected
+model bytes across both binaries before timing uncached parallel checks.
+A temporary model with trailing whitespace verifies that each fix pass
+actually writes a correction. The probe is removed before timing.
+The JSON samples are in seconds, in baseline then candidate order.

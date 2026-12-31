@@ -86,6 +86,10 @@ Run `ruby tests/gem_launcher.rb` to exercise upgrades and version selection
 with tiny offline fixtures. Run `ruby tests/release_bundle.rb` to check that
 incomplete, stale and mismatched bundles are rejected. It needs no build.
 
+Before publishing, complete the [Linux floor check](#required-linux-floor-check)
+and [Ruby compatibility checks](#packaged-ruby-compatibility) on the verified
+packages. For signed candidates also follow the [macOS checks](#optional-macos-notarization-rehearsal).
+
 ## Publication is a separate decision
 
 Wait for the maintainer's approval before doing any of the following.
@@ -105,3 +109,69 @@ Wait for the maintainer's approval before doing any of the following.
   as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.
+
+## Required Linux floor check
+
+Before publication, verify SHA256SUMS above and run the final archive in
+a trusted, locally available linux/amd64 Python 3 slim Bookworm image.
+Set IMAGE to its immutable digest reference (python@sha256 followed by
+a colon and the digest). Record the digest and runtime output with the
+release. Stop on failure. Keep the workflow's objdump report for diagnosis.
+
+```sh
+(
+  set -eu
+  printf '%s\n' "$IMAGE" | grep -Eq '^python@sha256:[0-9a-f]{64}$'
+  docker run --rm -i --pull=never --network none --platform linux/amd64 \
+    -v "$PWD/dist/fuz-0.5.5:/release:ro" "$IMAGE" python3 - \
+    /release/fuz-0.5.5-x86_64-linux-gnu.tar.gz 0.5.5 < script/linux_floor.py
+)
+```
+
+## Packaged Ruby compatibility
+
+Run this before release on Ruby 2.6 with RubyGems 3.4.22 and Bundler
+2.4.22, then on current supported Ruby with RubyGems >= 3.5.19 and a
+compatible Bundler. Use clean environments with network disabled and
+ruby, gem and bundle from the same installation. Record all three versions.
+Use the matching extracted archive executable and an earlier stable
+same-platform gem with its checksum, both from verified packages.
+
+```sh
+bundle --version
+FUZ_BIN="$pkg/fuz" ruby tests/alpha_install.rb "$pkg.gem" "$previous"
+```
+
+Set pkg to the absolute package stem without extension or
+a path relative to the checkout.
+Set previous to the older gem path including its extension. The second
+argument enables the upgrade and uninstall checks.
+
+## Optional macOS notarization rehearsal
+
+On a trusted maintainer Mac only, use a tested executable, a Developer ID
+Application certificate and an existing notarytool keychain profile.
+Never pass passwords or keys, or configure these in PR jobs. This command
+signs a temporary copy and **uploads it to Apple** inside a disposable ZIP.
+
+```sh
+ruby script/package_alpha.rb --notarize "$identity" "$profile" dist/signed-candidate
+```
+
+Save the submission ID. Only Accepted proceeds to packaging, byte comparison,
+smoke testing and final checksums. On failure inspect
+`xcrun notarytool log "$id" --keychain-profile "$profile"`, fix the cause
+and repeat in a fresh output directory. Never modify a finished bundle.
+This local candidate cannot enter the current single-run release bundle.
+A trusted release signing stage before packaging is still required to ship it.
+
+Before claiming support, download the exact candidate archive via Safari
+on a clean Apple Silicon Mac running macOS 15 with Gatekeeper enabled
+and network access for ticket lookup. Verify the checksum, extract with
+Archive Utility and confirm quarantine with `xattr -p com.apple.quarantine "$pkg/fuz"`.
+Confirm `spctl --status` reports assessments enabled. Verify the bare
+executable with `codesign --verify --strict --test-requirement='=notarized' -vv "$pkg/fuz"`.
+Then launch the quarantined copy normally with `"$pkg/fuz" --version`
+to test Gatekeeper. Record OS, digest, verification and launch output.
+Stop if blocked or quarantine is missing. Check the signing identity,
+submission and downloaded bytes, then retry on a fresh Mac without bypasses.

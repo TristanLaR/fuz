@@ -1,0 +1,191 @@
+namespace fuz
+
+priv fn minitest_dsl_method(name: str) -> bool {
+    name == "_" || name == "expect" || name == "value"
+}
+
+priv fn minitest_receiver_lambda_or_proc(ctx: RuleContext, receiver: fuz.mainspring.Span) -> bool {
+    let toks = minitest_sig_tokens_in(ctx, receiver)
+    if !toks.is_empty() && ctx.syntax.tokens[toks[0]].text == "->" { return true }
+    match ctx.syntax.site_for_expression(receiver) {
+        .Some(ci) => {
+            let call = ctx.syntax.calls[ci]
+            if call.block.is_some() && call.receiver.is_none() {
+                let name = ctx.text(call.selector)
+                if name == "lambda" || name == "proc" { return true }
+            }
+            if call.block.is_some() && call.receiver.is_some() && ctx.text(call.selector) == "new" {
+                let recv = ctx.text(call.receiver.unwrap_or(call.selector)).trim()
+                if recv == "Proc" || recv == "::Proc" { return true }
+            }
+        },
+        .None => (),
+    }
+    false
+}
+
+priv fn minitest_receiver_block_opener(ctx: RuleContext, receiver: fuz.mainspring.Span) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.primary == i && b.opener.start >= receiver.start && b.opener.end <= receiver.end
+            && (b.block_call is .Some(_) || b.lambda) {
+            let text = ctx.text(b.opener)
+            if text == "{" || text == "do" {
+                if best.is_none() || b.opener.start < (best ?? b.opener.start) {
+                    best = .Some(b.opener.start)
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn minitest_receiver_block_body_source(ctx: RuleContext, receiver: fuz.mainspring.Span) -> str {
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let b = ctx.syntax.bodies[i]
+        if b.primary == i && b.opener.start >= receiver.start && b.opener.end <= receiver.end
+            && (b.block_call is .Some(_) || b.lambda) {
+            let end = minitest_group_end(ctx, i)
+            if end <= receiver.end && end > b.opener.end {
+                let stmts = b.statements
+                if stmts.is_empty() { return "" }
+                let first = stmts[0].span.start
+                let last = stmts[stmts.len() - 1].span.end
+                if last > first { return ctx.source[first..last].clone() }
+                return ""
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn minitest_receiver_dsl_method(ctx: RuleContext, receiver: fuz.mainspring.Span) -> Option<str> {
+    let rci = ctx.syntax.site_for_expression(receiver) ?? return .None
+    let inner = ctx.syntax.calls[rci]
+    if inner.receiver.is_none() {
+        let name = ctx.text(inner.selector)
+        if minitest_dsl_method(name) {
+            if inner.block.is_some() {
+                return .Some(name.to_owned())
+            }
+            if inner.arguments.len() == 1 {
+                return .Some(name.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn minitest_check_global_expectations(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/GlobalExpectations"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "any")
+    let preferred = if style == "any" { "_" } else { style.clone() }
+    let ci: u64 = 0
+    while ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[ci]
+        let name = ctx.text(call.selector)
+        if !minitest_is_matcher(name) { ci += 1; continue }
+        let receiver = match call.receiver {
+            .Some(r) => r,
+            .None => { ci += 1; continue },
+        }
+        let method = minitest_receiver_dsl_method(ctx, receiver)
+        if method is .Some(m) {
+            if m == preferred || style == "any" { ci += 1; continue }
+        }
+        let receiver_src = ctx.text(receiver).to_owned()
+        if method is .Some(_) {
+            let msg = "Use `$preferred` instead."
+            let rci = ctx.syntax.site_for_expression(receiver) ?? { ci += 1; continue }
+            let sel = ctx.syntax.calls[rci].selector
+            out.push(Diagnostic.edit(code, msg, receiver.start, receiver.end,
+                                     sel.start, sel.end, preferred))
+        } else if minitest_is_block_matcher(name) {
+            let is_lambda = minitest_receiver_lambda_or_proc(ctx, receiver)
+            let body = if is_lambda {
+                minitest_receiver_block_body_source(ctx, receiver)
+            } else { receiver_src.clone() }
+            let msg = if body.is_empty() {
+                "Use `$preferred {}` instead."
+            } else {
+                "Use `$preferred { $body }` instead."
+            }
+            if is_lambda {
+                let opener = minitest_receiver_block_opener(ctx, receiver) ?? receiver.start
+                out.push(Diagnostic.edit(code, msg, receiver.start, receiver.end,
+                                         receiver.start, opener, "${preferred} "))
+            } else {
+                let replacement = "${preferred} { ${receiver_src} }"
+                out.push(Diagnostic.edit(code, msg, receiver.start, receiver.end,
+                                         receiver.start, receiver.end, replacement))
+            }
+        } else {
+            let msg = "Use `$preferred($receiver_src)` instead."
+            let replacement = "${preferred}($receiver_src)"
+            out.push(Diagnostic.edit(code, msg, receiver.start, receiver.end,
+                                     receiver.start, receiver.end, replacement))
+        }
+        ci += 1
+    }
+}
+
+priv fn minitest_implicit_hash_span(ctx: RuleContext, call: fuz.mainspring.CallSite) -> Option<fuz.mainspring.Span> {
+    if call.arguments.is_empty() { return .None }
+    let i: u64 = 0
+    while i < call.arguments.len() {
+        if !minitest_arg_is_implicit_hash_pair(ctx, call.arguments[i]) { return .None }
+        i += 1
+    }
+    .Some(fuz.mainspring.Span {
+        start: call.arguments[0].start,
+        end: call.arguments[call.arguments.len() - 1].end,
+    })
+}
+
+priv fn minitest_check_implicit_expectation_hash(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Minitest/ImplicitExpectationHash"
+    if !ctx.enabled(code) { return }
+    let ci: u64 = 0
+    while ci < ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[ci]
+        let name = ctx.text(call.selector)
+        let restricted = name == "must_equal" || name == "wont_equal"
+            || name == "must_be_same_as" || name == "wont_be_same_as"
+        if !restricted || call.receiver.is_none() { ci += 1; continue }
+        let hash = minitest_implicit_hash_span(ctx, call) ?? { ci += 1; continue }
+        let hash_src = ctx.text(hash).to_owned()
+        let toks = minitest_sig_tokens_in(ctx, hash)
+        if toks.is_empty() { ci += 1; continue }
+        let first_text = ctx.syntax.tokens[toks[0]].text
+        // Double splat only when the hash has exactly one pair.
+        if call.arguments.len() == 1 && first_text == "**" && toks.len() >= 2 {
+            let start_tok = toks[1]
+            let end_tok = toks[toks.len() - 1]
+            let es = ctx.syntax.tokens[start_tok].span.start
+            let ee = ctx.syntax.tokens[end_tok].span.end
+            let expected_src = ctx.source[es..ee].clone()
+            out.push(minitest_unsafe_edit(code,
+                "Pass the expected hash without `**`; with it, it is passed as keyword arguments.",
+                hash.start, hash.end, hash.start, hash.end, expected_src))
+            ci += 1
+            continue
+        }
+        let msg = "Wrap the expected hash in braces; without them, it is passed as keyword arguments."
+        if call.parenthesized {
+            let replacement = "{${hash_src}}"
+            out.push(minitest_unsafe_edit(code, msg, hash.start, hash.end,
+                                          hash.start, hash.end, replacement))
+        } else {
+            let replacement = "({${hash_src}})"
+            out.push(minitest_unsafe_edit(code, msg, hash.start, hash.end,
+                                          call.selector.end, hash.end, replacement))
+        }
+        ci += 1
+    }
+}
