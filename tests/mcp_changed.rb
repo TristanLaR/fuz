@@ -3,14 +3,18 @@
 require_relative "cli"
 
 class FuzCliTest
-  def changed_call(tool, error: false, **args)
+  def tool_text(tool, error: false, **args)
     request = { jsonrpc: "2.0", id: 1, method: "tools/call",
                 params: { name: "rubocop_#{tool}", arguments: args } }
     out, err = invoke(0, "--mcp", input: request.to_json + "\n")
     assert_empty err
     result = JSON.parse(out).fetch("result")
     assert_equal error, result.fetch("isError"), out
-    text = result.fetch("content").first.fetch("text")
+    result.fetch("content").first.fetch("text")
+  end
+
+  def changed_call(tool, error: false, **args)
+    text = tool_text(tool, error: error, **args)
     error ? text : JSON.parse(text)
   end
 
@@ -62,6 +66,36 @@ class FuzCliTest
       assert_equal source, read_output("lib/z.rb")
       File.chmod(0o644, File.join(@dir, "lib/z.rb"))
     end
+  end
+
+  def test_mcp_inline_correction_reports_invalid_source_without_writing
+    invalid = "def incomplete(\n"
+    disk = "p :disk  \n"
+    write("a.rb", disk)
+    args = { path: "a.rb", safety: true, only: ["Layout/TrailingWhitespace"] }
+    [{}, { dry_run: true }, { apply: true }, { apply: true, dry_run: true }].each do |mode|
+      correct = ->(source, **opts) { tool_text("autocorrection", source_code: source, **args, **mode, **opts) }
+      error = correct.call(invalid, error: true)
+      assert_match(/\Aa\.rb: \S/, error)
+      refute_includes error, invalid
+      assert_equal "p :ok\n", correct.call("p :ok\n")
+      assert_equal "p :ok\n", correct.call("p :ok  \n")
+      assert_equal disk, read_output("a.rb")
+    end
+  end
+
+  def test_mcp_preview_and_apply_report_invalid_files_without_writing
+    invalid = "def incomplete(\n"
+    write("a.rb", invalid)
+    args = { path: "a.rb", safety: true, only: ["Layout/TrailingWhitespace"] }
+    [{}, { dry_run: true }, { apply: true, dry_run: true }].each do |mode|
+      file = changed_call("autocorrection", **args, **mode).fetch("files").first
+      refute file.fetch("corrected")
+      assert_includes file.fetch("offenses").map { |offense| offense.fetch("cop_name") }, "Lint/Syntax"
+      assert_equal invalid, read_output("a.rb")
+    end
+    assert_match(/\Aa\.rb: \S/, changed_call("autocorrection", **args, apply: true, error: true))
+    assert_equal invalid, read_output("a.rb")
   end
 
   def test_mcp_changed_autocorrection
