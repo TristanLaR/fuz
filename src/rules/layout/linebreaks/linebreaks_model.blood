@@ -10,8 +10,18 @@ priv struct LBLine {
 }
 
 priv struct LBPairs {
-    open_to_close: Map<u64, u64>
-    close_to_open: Map<u64, u64>
+    // Raw positions are dense. Both ends of a pair can share one table.
+    partner: Vec<u64>
+}
+
+priv fn linebreaks_pair_close(pairs: LBPairs, i: u64) -> Option<u64> {
+    if i >= pairs.partner.len() { return .None }
+    let other = pairs.partner[i]
+    if other != std.u64.MAX && other > i { .Some(other) } else { .None }
+}
+
+priv fn linebreaks_pair_open(pairs: LBPairs, i: u64) -> Option<u64> {
+    if i < pairs.partner.len() && pairs.partner[i] < i { .Some(pairs.partner[i]) } else { .None }
 }
 
 @derive(Copy, Eq)
@@ -46,34 +56,31 @@ priv struct LBStackEntry {
 
 priv struct LBModel {
     lines: Vec<LBLine>
-    // Line of each token's first byte.
-    token_lines: Vec<u64>
+    // Mainspring lines are one-based. Layout uses zero-based line indices.
+    token_lines: [u64]
     pairs: LBPairs
     // In source order of their openers.
     blocks: Vec<LBBlock>
-    kw_open_to_end: Map<u64, u64>
-    kw_end_to_open: Map<u64, u64>
-    brace_block: Map<u64, u64>
+    block_ends: Vec<u64>
 }
 
-priv fn linebreaks_lines(source: str) -> Vec<LBLine> {
-    let out: Vec<LBLine> = []
-    if source.len() == 0 { return out }
-    let start: u64 = 0
-    let at: u64 = 0
-    while at < source.len() {
-        if source.byte(at) == '\n' {
-            let finish = at
-            let clean_end = if finish > start && source.byte(finish - 1) == '\r' { finish - 1 } else { finish }
-            out.push(LBLine { start, end: clean_end })
-            start = at + 1
+priv fn linebreaks_block_end(model: LBModel, open: u64) -> Option<u64> {
+    if open < model.block_ends.len() && model.block_ends[open] != std.u64.MAX {
+        .Some(model.block_ends[open])
+    } else { .None }
+}
+
+priv fn linebreaks_lines(source: str, starts: [u64]) -> Vec<LBLine> {
+    let out = Vec.with_capacity<LBLine>(starts.len())
+    if source.is_empty() { return out }
+    for i in 0..starts.len() {
+        let start = starts[i]
+        let end = source.len()
+        if i + 1 < starts.len() {
+            end = starts[i + 1] - 1
+            if end > start && source.byte(end - 1) == '\r' { end -= 1 }
         }
-        at += 1
-    }
-    if start < source.len() {
-        out.push(LBLine { start, end: source.len() })
-    } else {
-        out.push(LBLine { start, end: start })
+        out.push(LBLine { start, end })
     }
     out
 }
@@ -87,18 +94,6 @@ priv fn linebreaks_line_of_offset(lines: [LBLine], offset: u64) -> u64 {
         if lines[mid].start <= offset { lo = mid } else { hi = mid }
     }
     lo
-}
-
-// Tokens are in source order, so one cursor finds all of their lines.
-priv fn linebreaks_token_lines(lines: [LBLine], tokens: [fuz.mainspring.Token]) -> Vec<u64> {
-    let out = Vec.with_capacity<u64>(tokens.len())
-    let line: u64 = 0
-    for i in 0..tokens.len() {
-        let start = tokens[i].span.start
-        while line + 1 < lines.len() && lines[line + 1].start <= start { line += 1 }
-        out.push(line)
-    }
-    out
 }
 
 priv fn linebreaks_line_text(source: str, lines: [LBLine], idx: u64) -> str {
@@ -192,7 +187,7 @@ priv fn linebreaks_prev_code(tokens: [fuz.mainspring.Token], from: u64) -> Optio
 }
 
 priv fn linebreaks_token_line(model: LBModel, idx: u64) -> u64 {
-    if idx < model.token_lines.len() { model.token_lines[idx] } else { 0 }
+    if idx < model.token_lines.len() { model.token_lines[idx] - 1 } else { 0 }
 }
 
 // Last non-trivia token strictly before `limit`, or None.
@@ -210,12 +205,12 @@ priv fn linebreaks_matching_close(open: str, close: str) -> bool {
 }
 
 priv fn linebreaks_build_pairs(tokens: [fuz.mainspring.Token]) -> LBPairs {
-    let open_to_close: Map<u64, u64> = Map.new()
-    let close_to_open: Map<u64, u64> = Map.new()
+    let partner = Vec.with_capacity<u64>(tokens.len())
     let stack: Vec<u64> = []
     let sp: u64 = 0
     let i: u64 = 0
     while i < tokens.len() {
+        partner.push(std.u64.MAX)
         let text = tokens[i].text
         if text == "(" || text == "[" || text == "{" {
             if sp < stack.len() { stack[sp] = i } else { stack.push(i) }
@@ -225,14 +220,14 @@ priv fn linebreaks_build_pairs(tokens: [fuz.mainspring.Token]) -> LBPairs {
                 let top = stack[sp - 1]
                 if linebreaks_matching_close(tokens[top].text, text) {
                     sp -= 1
-                    open_to_close.insert(top, i)
-                    close_to_open.insert(i, top)
+                    partner[top] = i
+                    partner[i] = top
                 }
             }
         }
         i += 1
     }
-    LBPairs { open_to_close, close_to_open }
+    LBPairs { partner }
 }
 
 priv fn linebreaks_can_end_expr(token: fuz.mainspring.Token) -> bool {
@@ -274,12 +269,10 @@ priv fn linebreaks_is_loop_kind(kind: LBBlockKind) -> bool {
     kind is .While | .Until | .For
 }
 
-priv fn linebreaks_push_block(mut blocks: Vec<LBBlock>, mut open_to_end: Map<u64, u64>,
-                              mut end_to_open: Map<u64, u64>, kind: LBBlockKind,
-                              open_idx: u64, end_idx: u64, is_brace: bool) {
+priv fn linebreaks_push_block(mut blocks: Vec<LBBlock>, mut block_ends: Vec<u64>,
+                              kind: LBBlockKind, open_idx: u64, end_idx: u64, is_brace: bool) {
     blocks.push(LBBlock { kind, open_idx, end_idx, is_brace })
-    open_to_end.insert(open_idx, end_idx)
-    end_to_open.insert(end_idx, open_idx)
+    block_ends[open_idx] = end_idx
 }
 
 priv fn linebreaks_block_order(a: LBBlock, b: LBBlock) -> Ordering {
@@ -293,16 +286,15 @@ priv fn linebreaks_build_model(source: str, syntax: fuz.mainspring.RubySyntax) -
     for defn in syntax.definitions {
         if defn.endless { let _ = endless.insert(defn.span.start) }
     }
-    let lines = linebreaks_lines(source)
+    let lines = linebreaks_lines(source, syntax.index.line_starts)
     let pairs = linebreaks_build_pairs(tokens)
     let blocks: Vec<LBBlock> = []
-    let open_to_end: Map<u64, u64> = Map.new()
-    let end_to_open: Map<u64, u64> = Map.new()
-    let brace_block: Map<u64, u64> = Map.new()
+    let block_ends = Vec.with_capacity<u64>(tokens.len())
     let stack: Vec<LBStackEntry> = []
     let sp: u64 = 0
     let i: u64 = 0
     while i < tokens.len() {
+        block_ends.push(std.u64.MAX)
         let token = tokens[i]
         if token.kind is .Keyword {
             let word = token.text
@@ -316,7 +308,7 @@ priv fn linebreaks_build_model(source: str, syntax: fuz.mainspring.RubySyntax) -
                 if sp > 0 {
                     let top = stack[sp - 1]
                     sp -= 1
-                    linebreaks_push_block(mut blocks, mut open_to_end, mut end_to_open,
+                    linebreaks_push_block(mut blocks, mut block_ends,
                                           top.kind, top.open_idx, i, false)
                 }
             } else if word == "def" {
@@ -392,25 +384,14 @@ priv fn linebreaks_build_model(source: str, syntax: fuz.mainspring.RubySyntax) -
         i += 1
     }
     // Classify curly-brace blocks and attach them to the block list.
-    let j: u64 = 0
-    while j < tokens.len() {
-        if tokens[j].text == "{" && pairs.open_to_close.lookup(j) is .Some(close) {
-            if linebreaks_brace_is_block(tokens, j) {
-                brace_block.insert(j, close)
-                linebreaks_push_block(mut blocks, mut open_to_end, mut end_to_open,
-                                      .DoBlock, j, close, true)
-            }
+    for pos in syntax.index.block_candidates {
+        let j = syntax.index.significant[pos]
+        if tokens[j].text == "{" && linebreaks_pair_close(pairs, j) is .Some(close) && linebreaks_brace_is_block(tokens, j) {
+            linebreaks_push_block(mut blocks, mut block_ends, .DoBlock, j, close, true)
         }
-        j += 1
     }
     blocks.sort_by(linebreaks_block_order)
-    let token_lines = linebreaks_token_lines(lines, tokens)
-    LBModel {
-        lines, token_lines, pairs, blocks,
-        kw_open_to_end: open_to_end,
-        kw_end_to_open: end_to_open,
-        brace_block,
-    }
+    LBModel { lines, token_lines: syntax.index.token_lines, pairs, blocks, block_ends }
 }
 
 // Number of blocks opened before a token.
@@ -429,9 +410,9 @@ priv fn linebreaks_skip_nested(tokens: [fuz.mainspring.Token], model: LBModel, a
     if at >= tokens.len() { return at }
     let text = tokens[at].text
     if text == "(" || text == "[" || text == "{" {
-        if model.pairs.open_to_close.lookup(at) is .Some(close) { return close + 1 }
+        if linebreaks_pair_close(model.pairs, at) is .Some(close) { return close + 1 }
     }
-    if model.kw_open_to_end.lookup(at) is .Some(close) { return close + 1 }
+    if linebreaks_block_end(model, at) is .Some(close) { return close + 1 }
     at + 1
 }
 
@@ -607,18 +588,6 @@ priv fn linebreaks_count_empty_lines_after(lines: [LBLine], source: str, last_li
         count += 1
     }
     count
-}
-
-priv fn linebreaks_edit_newline_pair(source: str, line_idx: u64) -> Option<Edit> {
-    // Replace the line break that ends line_idx with two line breaks.
-    if line_idx >= linebreaks_lines(source).len() { return .None }
-    let lines = linebreaks_lines(source)
-    let line = lines[line_idx]
-    let newline_pos = line.end
-    if newline_pos >= source.len() { return .None }
-    let end = newline_pos + 1
-    if source.byte(newline_pos) == '\r' && end < source.len() && source.byte(end) == '\n' { end += 1 }
-    .Some(Edit { start: newline_pos, end, replacement: "\n\n" })
 }
 
 priv fn linebreaks_is_heredoc_opener(token: fuz.mainspring.Token) -> bool {
