@@ -9,7 +9,8 @@ require_relative "measurement"
 require_relative "macos_memory"
 
 class Workload
-  ARGS = %w[check --cache true --format json .].freeze
+  # Debug cache traces include rule names. Request them on timed runs too.
+  ARGS = %w[check --cache true --display-cop-names --format json .].freeze
   MEMORY_RUNS = 4
 
   def initialize(root, archives, name, binaries)
