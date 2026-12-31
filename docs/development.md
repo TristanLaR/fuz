@@ -77,6 +77,22 @@ ruby benchmarks/compatibility/verify_examples_test.rb
 ruby benchmarks/compatibility/encoding_matrix_test.rb
 ```
 
+### Reproducing a behavior change
+
+Add a small, deterministic Ruby program to `tests/safe_fixes.rb`. Use
+`assert_correction` with the rule, original source, expected source and
+`output:` trace. Print calls in order, exercise both sides of a guard and
+rescue expected exceptions by class so the trace includes the failure and
+any cleanup. The helper checks the rewrite before running it and repeats
+the fix to catch unstable edits. Use `assert_unsafe_only` when the finding
+should remain but safe correction must leave the program alone.
+
+Run `ruby tests/safe_fixes.rb -n /test_name/` against a fresh build. For
+case matching, also run the [pinned comparison](compatibility.md) with
+`FUZ_BIN="$PWD/fuz" BUNDLE_GEMFILE="$PWD/benchmarks/Gemfile" bundle exec ruby benchmarks/compatibility/match_safety.rb`.
+Keep programs and allowed rewrites in the test source. Never execute
+project inputs, downloaded examples or arbitrary comparison output.
+
 ### Release checks
 
 Pull requests and pushes do not start GitHub Actions. For a release, run
