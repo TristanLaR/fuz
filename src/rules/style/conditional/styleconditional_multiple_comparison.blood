@@ -1,0 +1,167 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/MultipleComparison
+// ---------------------------------------------------------------------------
+
+priv fn sic_or_chain_end(ctx: RuleContext, model: SicModel, op_pos: u64) -> u64 {
+    let re = sic_expr_end_after(ctx, model, op_pos + 1)
+    if re == SIC_NONE { return SIC_NONE }
+    // The shared expression scanner stops at keyword operators.
+    while re + 1 < model.sig.len() && sic_mtext(ctx, model, re + 1) == "or" {
+        re = sic_expr_end_after(ctx, model, re + 2)
+        if re == SIC_NONE { return SIC_NONE }
+    }
+    let depth: u64 = 0
+    for k in op_pos + 1..=re {
+        let t = sic_mtext(ctx, model, k)
+        if depth == 0 && t == "?" && sic_mtext(ctx, model, k - 1) != "==" { return k - 1 }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
+    }
+    re
+}
+
+priv fn styleconditional_check_multiple_comparison(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/MultipleComparison"
+    if !ctx.enabled(code) { return }
+    let allow_method = ctx.flag(code, "AllowMethodComparison", true)
+    let threshold = ctx.number(code, "ComparisonsThreshold", 2)
+    let last_end: u64 = SIC_NONE
+    let i: u64 = 0
+    while i < model.sig.len() {
+        let tok = ctx.syntax.tokens[model.sig[i]]
+        if (tok.text == "||" || tok.text == "or") && !sic_is_member_or_label(ctx, model, i) {
+            if last_end != SIC_NONE && i <= last_end { i += 1; continue }
+            // Walk back to the root of the OR chain.
+            let ls = sic_expr_start_before(ctx, model, i)
+            loop {
+                if ls == 0 { break }
+                let prev = sic_mtext(ctx, model, ls - 1)
+                if prev == "||" || prev == "or" {
+                    let op = ls - 1
+                    ls = sic_expr_start_before(ctx, model, op)
+                } else { break }
+            }
+            if ls >= i || (tok.text == "or" && ls > 0 && sic_mtext(ctx, model, ls - 1) == "=") {
+                i += 1
+                continue
+            }
+            let re = sic_or_chain_end(ctx, model, i)
+            if re == SIC_NONE { i += 1; continue }
+            last_end = re
+            // Split the chain into top-level OR segments.
+            let seg_starts: Vec<u64> = []
+            let seg_ends: Vec<u64> = []
+            let s = ls
+            let depth: u64 = 0
+            let k = ls
+            while k <= re {
+                let t = sic_mtext(ctx, model, k)
+                if depth == 0 && (t == "||" || t == "or") {
+                    seg_starts.push(s)
+                    seg_ends.push(k - 1)
+                    s = k + 1
+                }
+                if t == "(" || t == "[" || t == "{" { depth += 1 }
+                else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                k += 1
+            }
+            seg_starts.push(s)
+            seg_ends.push(re)
+            let valid = true
+            let var_text = ""
+            let values: Vec<str> = []
+            let first_kept: u64 = 0
+            let last_kept: u64 = 0
+            let n = seg_starts.len()
+            let si: u64 = 0
+            while si < n {
+                let a = seg_starts[si]
+                let b = seg_ends[si]
+                let eq = sic_top_token(ctx, model, a, b + 1, ["=="], false) ?? SIC_NONE
+                if eq == SIC_NONE || eq == a || eq == b || sic_expr_has_top_token(ctx, model, a, b + 1, "&&") {
+                    valid = false
+                    break
+                }
+                let lhs_text = sic_slice(ctx, model, a, eq)
+                let rhs_text = sic_slice(ctx, model, eq + 1, b + 1)
+                // simple_double_comparison? skips two lvar-like names.
+                let lhs_single = eq == a + 1
+                let rhs_single = b == eq + 1
+                let lhs_ident = lhs_single && ctx.syntax.tokens[model.sig[a]].kind is .Identifier
+                    && !lhs_text.is_empty() && !std.text.is_ascii_upper(lhs_text.byte(0))
+                let rhs_ident = rhs_single && ctx.syntax.tokens[model.sig[eq + 1]].kind is .Identifier
+                    && !rhs_text.is_empty() && !std.text.is_ascii_upper(rhs_text.byte(0))
+                let lhs_call = !lhs_single && ctx.syntax.tokens[model.sig[a]].kind is .Identifier && (sic_expr_has_top_token(ctx, model, a, eq, ".") || lhs_text.contains("&.") || lhs_text.contains("["))
+                let rhs_call = !rhs_single && ctx.syntax.tokens[model.sig[eq + 1]].kind is .Identifier && (sic_expr_has_top_token(ctx, model, eq + 1, b + 1, ".") || rhs_text.contains("&.") || rhs_text.contains("["))
+                let reversed = lhs_single && !lhs_ident && (rhs_ident || rhs_call)
+                if reversed {
+                    let original = lhs_text.clone()
+                    lhs_text = rhs_text.clone()
+                    rhs_text = original
+                    lhs_ident = rhs_ident
+                    lhs_call = rhs_call
+                }
+                let lhs_ok = (lhs_ident || (allow_method && lhs_call)) && !lhs_text.starts_with("@") && !lhs_text.starts_with("$$")
+                if lhs_ok && !allow_method {
+                    // When method comparisons are disallowed, a bare name that
+                    // looks like a method call (no assignment before it) is not
+                    // accepted as the compared variable.
+                    let assigned = false
+                    let q = 0
+                    while q < a {
+                        let qt = ctx.syntax.tokens[model.sig[q]]
+                        if qt.kind is .Identifier && qt.text == lhs_text && q + 1 < model.sig.len() {
+                            let nt = sic_mtext(ctx, model, q + 1)
+                            if nt != "%=" && nt != "**=" && fuz.mainspring.assignment_op(nt) {
+                                assigned = true
+                                break
+                            }
+                        }
+                        q += 1
+                    }
+                    if !assigned { lhs_ok = false }
+                }
+                if !lhs_ok {
+                    valid = false
+                    break
+                }
+                // Unary plus and minus on strings are method calls.
+                let unary_string = b == eq + 2 && (sic_mtext(ctx, model, eq + 1) == "-"
+                    || sic_mtext(ctx, model, eq + 1) == "+") && ctx.syntax.tokens[model.sig[b]].kind is .String
+                let rhs_is_call = sic_top_token(ctx, model, eq + 1, b + 1, [".", "&."], false).is_some()
+                    || (b > eq + 1 && sic_mtext(ctx, model, eq + 2) == "(")
+                // A call used as the value is skipped even when the repeated
+                // expression is also a call. Reversed comparisons use the
+                // original left operand as the value.
+                if allow_method && !reversed && ((lhs_ident && rhs_ident) || unary_string || rhs_is_call || rhs_call) {
+                    si += 1
+                    continue
+                }
+                // Only replace a contiguous range, preserving skipped calls
+                // at either end and never dropping one in the middle.
+                if values.is_empty() { first_kept = si }
+                else if si != last_kept + 1 { valid = false; break }
+                last_kept = si
+                if var_text.is_empty() { var_text = lhs_text.clone() }
+                else if var_text != lhs_text { valid = false; break }
+                values.push(rhs_text)
+                si += 1
+            }
+            if valid && !values.is_empty() && values.len() >= threshold {
+                let off_start = sic_start_byte(ctx, model, seg_starts[first_kept])
+                let off_end = sic_end_byte(ctx, model, seg_ends[last_kept])
+                let elements = std.text.join(values, ", ")
+                let replacement = "[$elements].include?($var_text)"
+                let edits: Vec<SicEdit> = [sic_edit(off_start, off_end, replacement)]
+                out.push(sic_diag(code,
+                    "Avoid comparing a variable with multiple items in a conditional, use `Array#include?` instead.",
+                    off_start, off_end, ctx.source, edits))
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+}

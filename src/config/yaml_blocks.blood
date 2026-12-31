@@ -1,0 +1,505 @@
+namespace fuz.config
+
+priv fn line_content(line: SourceLine) -> str {
+    if line.raw.trim().is_empty() { return "" }
+    if line.indent >= line.raw.len() { return "" }
+    line.raw[line.indent..].trim_end()
+}
+
+priv fn skip_trivia(mut st: ParseState) {
+    while st.i < st.lines.len() {
+        let line = st.lines[st.i].clone()
+        let content = line_content(line)
+        if content.is_empty() || content.starts_with("#") {
+            st.i += 1
+            continue
+        }
+        break
+    }
+}
+
+priv fn next_structural_index(st: ParseState) -> u64 {
+    let j = st.i
+    while j < st.lines.len() {
+        let line = st.lines[j].clone()
+        let content = line_content(line)
+        if content.is_empty() || content.starts_with("#") {
+            j += 1
+            continue
+        }
+        break
+    }
+    j
+}
+
+priv fn is_doc_marker_prefix(content: str) -> bool {
+    content.starts_with("---") || content.starts_with("...")
+}
+
+priv fn skip_deeper(mut st: ParseState, indent: u64) {
+    while st.i < st.lines.len() {
+        let line = st.lines[st.i].clone()
+        let content = line_content(line)
+        if content.is_empty() || content.starts_with("#") {
+            st.i += 1
+            continue
+        }
+        if line.indent > indent {
+            st.i += 1
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_block_continuation(
+    mut st: ParseState, line_no: u64, parent_indent: u64, depth: u64,
+    allow_same_indent_seq: bool,
+) -> YamlNode {
+    let j = next_structural_index(st)
+    if j >= st.lines.len() { return null_node(line_no) }
+    let nxt = st.lines[j].clone()
+    let content = line_content(nxt)
+    if content.is_empty() { return null_node(line_no) }
+    if content.byte(0) == '\t' { return null_node(line_no) }
+    if nxt.indent > parent_indent {
+        st.i = j
+        return parse_block_node_at(mut st, nxt.indent, depth + 1)
+    }
+    if allow_same_indent_seq && nxt.indent == parent_indent && is_dash_line(content) {
+        st.i = j
+        return parse_block_sequence(mut st, parent_indent, depth + 1)
+    }
+    null_node(line_no)
+}
+
+priv fn parse_block_node_at(
+    mut st: ParseState, indent: u64, depth: u64
+) -> YamlNode {
+    if depth > max_yaml_depth() {
+        let over_line = if st.i < st.lines.len() { st.lines[st.i].number } else { 1 }
+        report_depth(mut st, over_line)
+        return null_node(over_line)
+    }
+    if st.i >= st.lines.len() { return null_node(1) }
+    let line = st.lines[st.i].clone()
+    let content = line_content(line)
+    if content.is_empty() { return null_node(line.number) }
+    if content.byte(0) == '\t' {
+        st.issues.push(yaml_issue(line.number, "Tabs are not allowed for indentation in YAML."))
+        st.i += 1
+        return null_node(line.number)
+    }
+    if line.indent == 0 && is_doc_marker_prefix(content) { return null_node(line.number) }
+    if line.indent == 0 && content.starts_with("%") {
+        st.issues.push(yaml_issue(line.number, "YAML directives are unsupported."))
+        st.i += 1
+        return null_node(line.number)
+    }
+    if is_dash_line(content) {
+        return parse_block_sequence(mut st, indent, depth + 1)
+    }
+    let clean = strip_comment(content)
+    if clean.is_empty() {
+        st.i += 1
+        return null_node(line.number)
+    }
+    let first = clean.byte(0)
+    if first == '{' || first == '[' || first == '|' || first == '>'
+        || first == '&' || first == '!' || first == '*' || first == '%'
+        || first == '@' || first == '`' {
+        st.i += 1
+        return parse_node_text(mut st, clean, line.number, indent, depth + 1, false)
+    }
+    if first == '?' && (clean.len() == 1 || is_hspace(clean.byte(1))) {
+        st.i += 1
+        return parse_node_text(mut st, clean, line.number, indent, depth + 1, false)
+    }
+    if find_key_colon(clean) is .Some(_) {
+        return parse_block_mapping(mut st, indent, depth + 1)
+    }
+    st.i += 1
+    parse_node_text(mut st, clean, line.number, indent, depth + 1, false)
+}
+
+priv fn parse_node_text(
+    mut st: ParseState, raw_text: str, line_no: u64,
+    parent_indent: u64, depth: u64, allow_same_indent_seq: bool,
+) -> YamlNode {
+    if depth > max_yaml_depth() {
+        report_depth(mut st, line_no)
+        return null_node(line_no)
+    }
+    let text = raw_text.trim().clone()
+    if text.is_empty() {
+        return parse_block_continuation(
+            mut st, line_no, parent_indent, depth, allow_same_indent_seq,
+        )
+    }
+    let first = text.byte(0)
+    if first == '&' {
+        let name = scan_flow_name(FlowCursor { text: text.clone(), pos: 1, line: line_no })
+        if name.is_empty() {
+            st.issues.push(yaml_issue(line_no, "Missing YAML anchor name."))
+            return null_node(line_no)
+        }
+        let name_len = name.len()
+        let after = text[1 + name_len..].trim().clone()
+        if after.starts_with("&") {
+            st.issues.push(yaml_issue(
+                line_no, "Multiple YAML anchors on one YAML node are unsupported.",
+            ))
+            return null_node(line_no)
+        }
+        st.active.push(name.clone())
+        let node = parse_node_text(
+            mut st, after, line_no, parent_indent, depth + 1, allow_same_indent_seq,
+        )
+        let active_len = st.active.len()
+        if active_len > 0 { st.active.truncate(active_len - 1) }
+        set_anchor(mut st, name, node)
+        return node
+    }
+    if first == '!' {
+        if text.starts_with("!ruby") || text.starts_with("!!ruby") {
+            st.issues.push(yaml_issue(line_no, "Ruby YAML tags are unsupported."))
+        } else {
+            st.issues.push(yaml_issue(line_no, "YAML tags are unsupported."))
+        }
+        return null_node(line_no)
+    }
+    if first == '\'' || first == '"' {
+        match parse_quoted_value(text, line_no, mut st.issues) {
+            .Some(value) => return YamlNode { line: line_no, kind: YamlKind.Scalar(value) },
+            .None => return null_node(line_no),
+        }
+    }
+    if first == '[' || first == '{' {
+        return parse_flow_top(mut st, text, line_no, depth + 1)
+    }
+    if first == '|' || first == '>' {
+        match parse_block_header(text, line_no, mut st.issues) {
+            .Some(header) => {
+                return parse_block_scalar(
+                    mut st, header, line_no, parent_indent, depth + 1,
+                )
+            },
+            .None => return null_node(line_no),
+        }
+    }
+    if first == '*' {
+        let name = scan_flow_name(FlowCursor { text: text.clone(), pos: 1, line: line_no })
+        if name.is_empty() {
+            st.issues.push(yaml_issue(line_no, "Missing YAML alias name."))
+            return null_node(line_no)
+        }
+        let trailing = text[1 + name.len()..].trim()
+        if !trailing.is_empty() {
+            st.issues.push(yaml_issue(line_no, "Unexpected text after YAML alias."))
+            return null_node(line_no)
+        }
+        return resolve_alias(mut st, name, line_no)
+    }
+    if first == '%' {
+        st.issues.push(yaml_issue(line_no, "YAML directives are unsupported."))
+        return null_node(line_no)
+    }
+    if first == '@' || first == '`' {
+        st.issues.push(yaml_issue(line_no, "Unsupported YAML scalar indicator."))
+        return null_node(line_no)
+    }
+    if first == '?' && (text.len() == 1 || is_hspace(text.byte(1))) {
+        st.issues.push(yaml_issue(line_no, "YAML explicit keys are unsupported."))
+        return null_node(line_no)
+    }
+    if first == '-' && (text.len() == 1 || is_hspace(text.byte(1))) {
+        st.issues.push(yaml_issue(line_no, "Nested YAML sequences are unsupported."))
+        return null_node(line_no)
+    }
+    parse_plain_value(text, line_no, mut st.issues)
+}
+
+priv fn parse_sequence_item(
+    mut st: ParseState, item_text: str, line_no: u64, item_col: u64,
+    seq_indent: u64, depth: u64,
+) -> YamlNode {
+    if depth > max_yaml_depth() {
+        report_depth(mut st, line_no)
+        return null_node(line_no)
+    }
+    let text = item_text.trim().clone()
+    if text.is_empty() {
+        let j = next_structural_index(st)
+        if j < st.lines.len() {
+            let nxt = st.lines[j].clone()
+            let content = line_content(nxt)
+            if !content.is_empty() && content.byte(0) != '\t'
+                && nxt.indent > seq_indent {
+                st.i = j
+                return parse_block_node_at(mut st, nxt.indent, depth + 1)
+            }
+        }
+        return null_node(line_no)
+    }
+    let first = text.byte(0)
+    if first == '-' && (text.len() == 1 || is_hspace(text.byte(1))
+            || text.byte(1) == '#') {
+        let inner_off: u64 = 1
+        while inner_off < text.len() && is_hspace(text.byte(inner_off)) {
+            inner_off += 1
+        }
+        let inner_text = if inner_off < text.len() {
+            text[inner_off..].trim().clone()
+        } else {
+            ""
+        }
+        let inner_col = item_col + inner_off
+        return parse_sequence_core(
+            mut st, item_col, inner_text, line_no, inner_col, true, depth + 1,
+        )
+    }
+    if first == '[' || first == '{' || first == '|' || first == '>'
+        || first == '&' || first == '!' || first == '*' || first == '%'
+        || first == '@' || first == '`' {
+        return parse_node_text(mut st, text, line_no, seq_indent, depth + 1, false)
+    }
+    if find_key_colon(text) is .Some(_) {
+        return parse_mapping_core(
+            mut st, item_col, text, line_no, true, depth + 1,
+        )
+    }
+    parse_node_text(mut st, text, line_no, seq_indent, depth + 1, false)
+}
+
+priv fn parse_sequence_core(
+    mut st: ParseState, indent: u64, first_item_text: str,
+    first_line: u64, first_item_col: u64, has_first: bool, depth: u64,
+) -> YamlNode {
+    if depth > max_yaml_depth() {
+        let over_line = if has_first {
+            first_line
+        } else if st.i < st.lines.len() { st.lines[st.i].number } else { 1 }
+        report_depth(mut st, over_line)
+        return null_node(over_line)
+    }
+    let seq_line = if has_first {
+        first_line
+    } else if st.i < st.lines.len() { st.lines[st.i].number } else { 1 }
+    let items: Vec<YamlNode> = []
+    let has_pending = has_first
+    let pending_text = first_item_text.clone()
+    let pending_line = first_line
+    let pending_col = first_item_col
+    loop {
+        let item_text = ""
+        let item_line: u64 = 0
+        let item_col: u64 = 0
+        let got = false
+        if has_pending {
+            item_text = pending_text.clone()
+            item_line = pending_line
+            item_col = pending_col
+            has_pending = false
+            got = true
+        } else {
+            skip_trivia(mut st)
+            if st.i >= st.lines.len() { break }
+            let line = st.lines[st.i].clone()
+            let content = line_content(line)
+            if content.is_empty() {
+                st.i += 1
+                continue
+            }
+            if content.byte(0) == '\t' {
+                st.issues.push(yaml_issue(
+                    line.number, "Tabs are not allowed for indentation in YAML.",
+                ))
+                st.i += 1
+                continue
+            }
+            if line.indent == 0 && is_doc_marker_prefix(content) { break }
+            if line.indent == 0 && content.starts_with("%") {
+                st.issues.push(yaml_issue(line.number, "YAML directives are unsupported."))
+                st.i += 1
+                continue
+            }
+            if line.indent < indent { break }
+            if line.indent > indent {
+                st.issues.push(yaml_issue(
+                    line.number, "unsupported YAML indentation in sequence.",
+                ))
+                skip_deeper(mut st, indent)
+                continue
+            }
+            if !is_dash_line(content) { break }
+            let clean = strip_comment(content)
+            let off: u64 = 1
+            while off < clean.len() && is_hspace(clean.byte(off)) { off += 1 }
+            let rest = if off < clean.len() {
+                clean[off..].trim().clone()
+            } else {
+                ""
+            }
+            item_text = rest
+            item_line = line.number
+            item_col = line.indent + off
+            st.i += 1
+            got = true
+        }
+        if !got { break }
+        let node = parse_sequence_item(
+            mut st, item_text, item_line, item_col, indent, depth + 1,
+        )
+        items.push(node)
+    }
+    YamlNode { line: seq_line, kind: YamlKind.Seq(items) }
+}
+
+priv fn parse_block_sequence(
+    mut st: ParseState, indent: u64, depth: u64
+) -> YamlNode {
+    parse_sequence_core(mut st, indent, "", 0, 0, false, depth)
+}
+
+priv fn parse_mapping_core(
+    mut st: ParseState, indent: u64, first_text: str,
+    first_line: u64, has_first: bool, depth: u64,
+) -> YamlNode {
+    if depth > max_yaml_depth() {
+        let over_line = if has_first {
+            first_line
+        } else if st.i < st.lines.len() { st.lines[st.i].number } else { 1 }
+        report_depth(mut st, over_line)
+        return null_node(over_line)
+    }
+    let map_line = if has_first {
+        first_line
+    } else if st.i < st.lines.len() { st.lines[st.i].number } else { 1 }
+    let entries: Vec<MapEntry> = []
+    let merge_line: u64 = 0
+    let has_pending = has_first
+    let pending_text = first_text.clone()
+    let pending_line = first_line
+    loop {
+        let entry_text = ""
+        let entry_line: u64 = 0
+        let got = false
+        if has_pending {
+            entry_text = pending_text.clone()
+            entry_line = pending_line
+            has_pending = false
+            got = true
+        } else {
+            skip_trivia(mut st)
+            if st.i >= st.lines.len() { break }
+            let line = st.lines[st.i].clone()
+            let content = line_content(line)
+            if content.is_empty() {
+                st.i += 1
+                continue
+            }
+            if content.byte(0) == '\t' {
+                st.issues.push(yaml_issue(
+                    line.number, "Tabs are not allowed for indentation in YAML.",
+                ))
+                st.i += 1
+                continue
+            }
+            if line.indent == 0 && is_doc_marker_prefix(content) { break }
+            if line.indent == 0 && content.starts_with("%") {
+                st.issues.push(yaml_issue(line.number, "YAML directives are unsupported."))
+                st.i += 1
+                continue
+            }
+            if line.indent < indent { break }
+            if line.indent > indent {
+                st.issues.push(yaml_issue(
+                    line.number, "unsupported YAML indentation in mapping.",
+                ))
+                skip_deeper(mut st, indent)
+                continue
+            }
+            if is_dash_line(content) { break }
+            let clean = strip_comment(content)
+            if clean.is_empty() {
+                st.i += 1
+                continue
+            }
+            entry_text = clean
+            entry_line = line.number
+            st.i += 1
+            got = true
+        }
+        if !got { break }
+        let trimmed_entry = entry_text.trim().clone()
+        if trimmed_entry.is_empty() {
+            st.issues.push(yaml_issue(entry_line, "Expected 'key: value' in YAML mapping."))
+            continue
+        }
+        let first_byte = trimmed_entry.byte(0)
+        if first_byte == '{' || first_byte == '[' {
+            st.issues.push(yaml_issue(entry_line, "Expected 'key: value' in YAML mapping."))
+            skip_deeper(mut st, indent)
+            continue
+        }
+        let colon_opt = find_key_colon(trimmed_entry)
+        if colon_opt is .None {
+            st.issues.push(yaml_issue(entry_line, "Expected 'key: value' in YAML mapping."))
+            continue
+        }
+        let colon_at = colon_opt ?? 0
+        let key_raw = trimmed_entry[..colon_at].trim()
+        let value_raw = trimmed_entry[colon_at + 1..].trim().clone()
+        let is_merge = key_raw == "<<"
+        let before_key = st.issues.len()
+        let key_opt = parse_mapping_key(key_raw, entry_line, mut st.issues)
+        if st.issues.len() > before_key || key_opt is .None {
+            skip_deeper(mut st, indent)
+            continue
+        }
+        let key_text = key_opt ?? ""
+        if key_text.is_empty() {
+            st.issues.push(yaml_issue(entry_line, "Empty YAML mapping key."))
+            skip_deeper(mut st, indent)
+            continue
+        }
+        if is_merge {
+            if merge_line > 0 {
+                st.issues.push(yaml_issue(
+                    entry_line,
+                    "Duplicate YAML key '<<' (previously defined on line $merge_line).",
+                ))
+            }
+            merge_line = entry_line
+        } else {
+            let duplicate_line: u64 = 0
+            for e in entries {
+                if !e.merge && e.key == key_text { duplicate_line = e.line }
+            }
+            if duplicate_line > 0 {
+                st.issues.push(yaml_issue(
+                    entry_line,
+                    "Duplicate YAML key '$key_text' (previously defined on line $duplicate_line).",
+                ))
+            }
+        }
+        let before_value = st.issues.len()
+        let value = parse_node_text(
+            mut st, value_raw, entry_line, indent, depth + 1, true,
+        )
+        if st.issues.len() > before_value {
+            skip_deeper(mut st, indent)
+        }
+        entries.push(MapEntry {
+            key: key_text, line: entry_line, value, merge: is_merge,
+        })
+    }
+    let pairs = finish_mapping(entries, mut st)
+    YamlNode { line: map_line, kind: YamlKind.Map(pairs) }
+}
+
+priv fn parse_block_mapping(
+    mut st: ParseState, indent: u64, depth: u64
+) -> YamlNode {
+    parse_mapping_core(mut st, indent, "", 0, false, depth)
+}

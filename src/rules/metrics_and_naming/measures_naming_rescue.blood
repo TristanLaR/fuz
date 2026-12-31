@@ -1,0 +1,344 @@
+namespace fuz
+
+// ---- Naming/RescuedExceptionsVariableName ----
+
+@derive(Copy)
+priv struct MeasuresRescueClause {
+    rescue_pos: u64
+    clause_end: u64
+    block_idx: u64
+}
+
+priv fn measures_rescue_modifier(ctx: RuleContext, scan: MeasuresScan, pos: u64) -> bool {
+    if pos == 0 || scan.lines[pos - 1] != scan.lines[pos] { return false }
+    let prev = ctx.syntax.tokens[scan.sig[pos - 1]].text
+    prev != ";" && prev != "begin" && prev != "do"
+}
+
+priv fn measures_rescue_clauses(ctx: RuleContext, scan: MeasuresScan) -> Vec<MeasuresRescueClause> {
+    let clauses: Vec<MeasuresRescueClause> = []
+    for i in scan.rescues {
+        if measures_rescue_modifier(ctx, scan, i) { continue }
+        let b = measures_enclosing(scan, i, true)
+        if b == std.u64.MAX || scan.blocks[b].close == std.u64.MAX { continue }
+        let clause_end = measures_find_clause_end(ctx, scan, i + 1, scan.blocks[b].close, b)
+        clauses.push(MeasuresRescueClause { rescue_pos: i, clause_end, block_idx: b })
+    }
+    clauses
+}
+
+priv fn measures_find_clause_end(ctx: RuleContext, scan: MeasuresScan, from: u64, limit: u64, block_idx: u64) -> u64 {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let j = from
+    while j < limit {
+        let t = tokens[sig[j]]
+        if t.kind is .Keyword && (t.text == "rescue" || t.text == "else" || t.text == "ensure")
+            && !(t.text == "rescue" && measures_rescue_modifier(ctx, scan, j))
+            && measures_enclosing(scan, j, true) == block_idx {
+            return j
+        }
+        j += 1
+    }
+    limit
+}
+
+priv fn measures_rescue_var_pos(ctx: RuleContext, scan: MeasuresScan, clause: MeasuresRescueClause) -> (bool, u64) {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let i = clause.rescue_pos + 1
+    while i < clause.clause_end {
+        if scan.lines[i] != scan.lines[i - 1] && tokens[sig[i - 1]].text != "," { break }
+        if tokens[sig[i]].text == ";" || tokens[sig[i]].text == "then" { break }
+        if tokens[sig[i]].text == "=>" && i + 1 < sig.len() {
+            let v = tokens[sig[i + 1]]
+            if v.kind is .Identifier {
+                return (true, i + 1)
+            }
+            return (false, 0)
+        }
+        i += 1
+    }
+    (false, 0)
+}
+
+priv fn measures_rescue_local_use(
+    tokens: [fuz.mainspring.Token], sig: [u64], pos: u64, name: str
+) -> bool {
+    // RuboCop renames only local reads after replacing the rescue target.
+    if name.starts_with("@") || name.starts_with("$") { return false }
+    let tok = tokens[sig[pos]]
+    if !(tok.kind is .Identifier) || tok.text != name { return false }
+    if measures_member_before(tokens, sig, pos) || measures_label_before_colon(tokens, sig, pos) { return false }
+    let prev_amp = pos > 0 && tokens[sig[pos - 1]].text == "&" && tokens[sig[pos - 1]].span.end == tok.span.start
+    if prev_amp { return true }
+    let next_text = if pos + 1 < sig.len() { tokens[sig[pos + 1]].text } else { "" }
+    let next_adjacent = pos + 1 < sig.len() && tokens[sig[pos + 1]].span.start == tok.span.end
+    if next_text == "(" && next_adjacent { return false }
+    true
+}
+
+// The method, class or file body whose locals a block can share.
+priv fn local_frame(syntax: fuz.mainspring.RubySyntax, scope: u64) -> u64 {
+    let id = scope
+    while syntax.scopes[id].kind is .Block | .Lambda { id = syntax.scopes[id].parent ?? break }
+    id
+}
+
+priv fn measures_in_ranges(ranges: [(u64, u64)], at: u64) -> bool {
+    for range in ranges {
+        if at >= range.0 && at < range.1 { return true }
+    }
+    false
+}
+
+// The bodies of the other clauses that bind name themselves. A read there
+// sees that clause's exception, whatever happened to the name before.
+priv fn measures_rescue_bodies(ctx: RuleContext, scan: MeasuresScan, clauses: [MeasuresRescueClause],
+                               except: u64, name: str, local: u64) -> Vec<(u64, u64)> {
+    let tokens = ctx.syntax.tokens
+    let out: Vec<(u64, u64)> = []
+    for clause in clauses {
+        if clause.rescue_pos == except { continue }
+        let (found, pos) = measures_rescue_var_pos(ctx, scan, clause)
+        if !found { continue }
+        let target = tokens[scan.sig[pos]]
+        if target.text != name { continue }
+        let .Some(id) = ctx.syntax.visible_local(name, target.span.start) else { continue }
+        if id == local { out.push((target.span.end, tokens[scan.sig[clause.clause_end]].span.start)) }
+    }
+    out
+}
+
+// True when every read of a local stays in the scope that declared it and
+// directly inside one of the given clause bodies.
+priv fn measures_reads_within(syntax: fuz.mainspring.RubySyntax, local: fuz.mainspring.LocalBinding,
+                              bodies: [(u64, u64)]) -> bool {
+    for read in local.reads {
+        let at = syntax.expression_offset(read.start)
+        if !measures_in_ranges(bodies, at) || syntax.scope_at(at) != local.scope { return false }
+    }
+    local.heredoc_reads.is_empty()
+}
+
+// A rename keeps the program's meaning only when it covers every read that
+// can observe this exception, and when the new name is not already in use.
+priv fn measures_rescue_rename_safe(
+    ctx: RuleContext, scan: MeasuresScan, clauses: [MeasuresRescueClause], clause: MeasuresRescueClause,
+    target: fuz.mainspring.Span, binding: Option<u64>, preferred: str, renamed: Set<u64>
+) -> bool {
+    let syntax = ctx.syntax
+    // An instance or global variable outlives the clause.
+    let .Some(id) = binding else { return false }
+    let local = syntax.locals[id]
+    if !local.heredoc_reads.is_empty() { return false }
+    let body_end = syntax.tokens[scan.sig[clause.clause_end]].span.start
+    let sole_write = local.declaration.start == target.start && local.writes.len() == 1
+    if !sole_write {
+        for write in local.writes {
+            let at = syntax.expression_offset(write.start)
+            if at > target.start && at < body_end { return false }
+        }
+    }
+    let others = measures_rescue_bodies(ctx, scan, clauses, clause.rescue_pos, local.name, id)
+    for read in local.reads {
+        let at = syntax.expression_offset(read.start)
+        let own = at >= target.end && at < body_end
+        if renamed.contains(read.start) {
+            if !own && !sole_write { return false }
+        } else if sole_write || own || !measures_in_ranges(others, at) { return false }
+        // A block can run after a later clause has replaced the exception.
+        if !sole_write && syntax.scope_at(at) != local.scope { return false }
+    }
+    let scope = syntax.scope_at(target.start)
+    let frame = local_frame(syntax, scope)
+    for i in 0..syntax.locals.len() {
+        let other = syntax.locals[i]
+        if other.name != preferred || local_frame(syntax, other.scope) != frame { continue }
+        let span = syntax.scopes[other.scope].span
+        if other.scope == 0 || (span.start <= target.start && target.start < span.end) {
+            // Bare super forwards the current value of a parameter.
+            if other.kind is .Parameter { return false }
+            let bodies = measures_rescue_bodies(ctx, scan, clauses, clause.rescue_pos, preferred, i)
+            if !measures_reads_within(syntax, other, bodies) { return false }
+            continue
+        }
+        // A renamed read inside this block would resolve to its own local.
+        for read in local.reads {
+            let at = syntax.expression_offset(read.start)
+            if renamed.contains(read.start) && span.start <= at && at < span.end { return false }
+        }
+    }
+    // Without a local, the same name is a call until this clause binds it.
+    for call in syntax.calls {
+        if !(call.kind is .Bare) || call.local.is_some() || call.parenthesized || !call.arguments.is_empty() ||
+            call.selector.start < target.start || ctx.text(call.selector) != preferred { continue }
+        if local_frame(syntax, call.scope) == frame { return false }
+    }
+    for usage in syntax.embedded_names {
+        if usage.name != preferred || !(usage.kind is .Bare) { continue }
+        let at = syntax.expression_offset(usage.at)
+        if at > target.start && local_frame(syntax, syntax.scope_at(at)) == frame { return false }
+    }
+    true
+}
+
+priv fn measures_check_rescued(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/RescuedExceptionsVariableName"
+    if !ctx.enabled(code) { return }
+    let preferred_raw = ctx.option(code, "PreferredName", "e")
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let clauses = scan.rescue_clauses
+    let ci: u64 = 0
+    while ci < clauses.len() {
+        let clause = clauses[ci]
+        let (has_var, var_pos) = measures_rescue_var_pos(ctx, scan, clause)
+        if has_var && !(var_pos + 1 < sig.len() && (tokens[sig[var_pos + 1]].text == "."
+            || tokens[sig[var_pos + 1]].text == "[")) {
+            // Skip nested rescue clauses.
+            let nested = false
+            let oi: u64 = 0
+            while oi < clauses.len() {
+                let other = clauses[oi]
+                if other.rescue_pos < clause.rescue_pos && clause.rescue_pos < other.clause_end {
+                    nested = true
+                }
+                oi += 1
+            }
+            if !nested {
+                let vtok = tokens[sig[var_pos]]
+                let offending = vtok.text.clone()
+                let preferred = if offending.starts_with("_") { "_${preferred_raw}" } else { preferred_raw }
+                if preferred != offending {
+                    // Shadowing check: reads of raw PreferredName in the resbody.
+                    let body_start = var_pos + 1
+                    let binding = ctx.syntax.visible_local(offending, vtok.span.start)
+                    let shadowed = false
+                    for fragment in ctx.fragments {
+                        let at = ctx.syntax.expression_offset(fragment.span.start)
+                        if at < vtok.span.end || at >= tokens[sig[clause.clause_end]].span.start { continue }
+                        for call in fragment.syntax.calls {
+                            if call.kind is .Bare && ctx.source[fragment.span.start + call.selector.start..fragment.span.start + call.selector.end] == preferred {
+                                shadowed = true
+                            }
+                        }
+                    }
+                    let k = body_start
+                    while k < clause.clause_end {
+                        if measures_rescue_local_use(tokens, sig, k, preferred_raw) {
+                            let next_assignment = k + 1 < sig.len() && measures_assignment_operator(tokens[sig[k + 1]].text)
+                            if !next_assignment {
+                                shadowed = true
+                                break
+                            }
+                        }
+                        k += 1
+                    }
+                    if !shadowed {
+                        let msg = "Use `${preferred}` instead of `${offending}`."
+                        // Build safe correction: variable, body references before reassignment,
+                        // and following sibling statements of an explicit begin.
+                        let edits: Vec<(u64, u64)> = [(vtok.span.start, vtok.span.end)]
+                        // The assignment takes effect after its RHS, including
+                        // references on the right of a parallel assignment.
+                        let until = std.u64.MAX
+                        let target_start = std.u64.MAX
+                        for assignment in ctx.syntax.assignments {
+                            if assignment.target.start < vtok.span.end || assignment.target.start >= until
+                                || assignment.target.start >= tokens[sig[clause.clause_end]].span.start { continue }
+                            let k = measures_find_sig_at_byte(ctx, scan, assignment.target.start)
+                            while k < sig.len() && tokens[sig[k]].span.end <= assignment.target.end {
+                                if tokens[sig[k]].text == offending && ctx.syntax.visible_local(offending, tokens[sig[k]].span.start) == binding && !measures_member_before(tokens, sig, k)
+                                    && (tokens[sig[k]].span.end == assignment.target.end
+                                        || (assignment.multiple && k + 1 < sig.len() && tokens[sig[k + 1]].text == ",")) {
+                                    until = assignment.value.end
+                                    target_start = tokens[sig[k]].span.start
+                                    break
+                                }
+                                k += 1
+                            }
+                        }
+                        let block_idx = clause.block_idx
+                        let block = scan.blocks[block_idx]
+                        let body_end = tokens[sig[clause.clause_end]].span.start
+                        let after = tokens[sig[block.close]].span.end
+                        let following_end = after
+                        if until == std.u64.MAX && block.kind is .Begin {
+                            let limit = sig.len()
+                            if block.parent < scan.blocks.len() {
+                                limit = std.num.min(limit, scan.blocks[block.parent].close)
+                            }
+                            let j = block.close + 1
+                            while j < limit {
+                                let t = tokens[sig[j]]
+                                if t.kind is .Keyword && measures_enclosing(scan, j, true) == block.parent
+                                    && (t.text == "else" || t.text == "elsif" || t.text == "when"
+                                        || t.text == "rescue" || t.text == "ensure" || t.text == "end") { break }
+                                if t.text == offending && j + 1 < sig.len()
+                                    && measures_assignment_operator(tokens[sig[j + 1]].text)
+                                    && ctx.syntax.visible_local(offending, t.span.start) == binding { break }
+                                j += 1
+                            }
+                            following_end = if j < sig.len() { tokens[sig[j]].span.start } else { ctx.source.len() }
+                        }
+                        // A nested rescue can write the same lexical local. Its
+                        // clause belongs to that rescue, even inside interpolation.
+                        let rebound: Vec<(u64, u64)> = []
+                        for other in clauses {
+                            if other.rescue_pos <= var_pos || other.rescue_pos >= clause.clause_end { continue }
+                            let (found, pos) = measures_rescue_var_pos(ctx, scan, other)
+                            if found && tokens[sig[pos]].text == offending {
+                                rebound.push((tokens[sig[pos]].span.end, tokens[sig[other.clause_end]].span.start))
+                            }
+                        }
+                        // bound_fragments appends captured reads after ordinary reads.
+                        // Use the execution site for scope and the physical span for edits.
+                        let renamed: Set<u64> = Set.new()
+                        if binding is .Some(id) {
+                            for read in ctx.syntax.locals[id].reads {
+                                let at = ctx.syntax.expression_offset(read.start)
+                                if at < vtok.span.end || at >= until || at == target_start { continue }
+                                if at >= body_end && !(at >= after && at < following_end) { continue }
+                                let hidden = false
+                                for range in rebound {
+                                    if at >= range.0 && at < range.1 { hidden = true }
+                                }
+                                if hidden { continue }
+                                let _ = renamed.insert(read.start)
+                                if read.end < ctx.source.len() && ctx.source.byte(read.end) == ':'
+                                    && !ctx.source[read.end..ctx.source.len()].starts_with("::") {
+                                    edits.push((read.end + 1, read.end + 1))
+                                } else {
+                                    edits.push((read.start, read.end))
+                                }
+                            }
+                            edits.sort_by { a, b =>
+                                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+                            }
+                        }
+                        // skip correction if explicit begin is a call argument
+                        let call_parent = false
+                        if block_idx != std.u64.MAX && block_idx < scan.blocks.len()
+                            && scan.blocks[block_idx].kind is .Begin && scan.blocks[block_idx].open > 0 {
+                            let prev = tokens[sig[scan.blocks[block_idx].open - 1]].text
+                            if prev == "(" || prev == "," || prev == "[" { call_parent = true }
+                        }
+                        if call_parent {
+                            out.push(Diagnostic.new(code, msg, vtok.span.start, vtok.span.end))
+                        } else {
+                            let finding = measures_rename(ctx.source, code, msg, vtok.span.start,
+                                                          vtok.span.end, edits, preferred)
+                            if !measures_rescue_rename_safe(ctx, scan, clauses[..], clause, vtok.span,
+                                                            binding, preferred, renamed) {
+                                require_unsafe_fix(mut finding)
+                            }
+                            out.push(move finding)
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+}

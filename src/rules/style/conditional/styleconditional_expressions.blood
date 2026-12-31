@@ -1,0 +1,135 @@
+namespace fuz
+
+// Search a half-open significant-token range once, skipping nested operands.
+priv fn sic_top_token(ctx: RuleContext, model: SicModel, from: u64, to: u64,
+                      wanted: [str], assignments: bool) -> Option<u64> {
+    let i = from
+    while i < to {
+        let t = sic_mtext(ctx, model, i)
+        if assignments && fuz.mainspring.assignment_op(t) { return .Some(i) }
+        for item in wanted { if item == t { return .Some(i) } }
+        if t == "(" || t == "[" || t == "{" {
+            let close = ctx.syntax.index.matching_close(i) ?? return .None
+            if close >= to { return .None }
+            i = close
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sic_expr_has_top_token(ctx: RuleContext, model: SicModel, from: u64, to: u64, wanted: str) -> bool {
+    sic_top_token(ctx, model, from, to, [wanted.clone()], false).is_some()
+}
+
+priv fn sic_expr_has_assignment_top(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    sic_top_token(ctx, model, from, to, [], true).is_some()
+}
+
+priv fn sic_is_expr_break(text: str) -> bool {
+    if fuz.mainspring.assignment_op(text) { return true }
+    match text {
+        ";" | "," | "=>" | ":" | "?" | "then" | "do" | "else" | "elsif"
+        | "when" | "in" | "and" | "or" | "not" | "return" | "next" | "break" | "yield"
+        | "rescue" | "ensure" | "begin" | "if" | "unless" | "while" | "until" | "for"
+        | "case" | "defined?" | "super" | "(" | "[" | "{" | "|" => true,
+        _ => false,
+    }
+}
+
+// Start significant position of the expression ending at `pos - 1`.
+priv fn sic_expr_start_before(ctx: RuleContext, model: SicModel, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let sig = model.sig
+    let i = pos - 1
+    let start = i
+    loop {
+        let t = ctx.syntax.tokens[sig[i]].text
+        if t == ")" || t == "]" || t == "}" {
+            let open = ctx.syntax.index.matching_open(i) ?? 0
+            start = open
+            if open == 0 { return 0 }
+            if model.lines[open] > model.lines[open - 1] {
+                let prev = ctx.syntax.tokens[sig[open - 1]].text
+                if !sic_continues_after(prev) { return open }
+            }
+            i = open - 1
+            // Continue before the opening delimiter.
+        } else {
+            if sic_is_expr_break(t) && !sic_member_before(ctx, sig, i) { return i + 1 }
+            start = i
+            if i == 0 { return 0 }
+            if model.lines[i] > model.lines[i - 1] {
+                let prev = ctx.syntax.tokens[sig[i - 1]].text
+                if !sic_continues_after(prev) && t != "." && t != "&." {
+                    return i
+                }
+            }
+            i -= 1
+        }
+    }
+    start
+}
+
+priv fn sic_comparison_lhs(ctx: RuleContext, model: SicModel, pos: u64) -> u64 {
+    let start = sic_expr_start_before(ctx, model, pos)
+    let depth: u64 = 0
+    for i in start..pos {
+        let t = sic_mtext(ctx, model, i)
+        if depth == 0 && (t == "&&" || t == "||") { start = i + 1 }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
+    }
+    start
+}
+
+priv fn sic_expr_end_after(ctx: RuleContext, model: SicModel, start: u64) -> u64 {
+    let sig = model.sig
+    if start >= sig.len() { return SIC_NONE }
+    let i = start
+    let depth: u64 = 0
+    while i < sig.len() {
+        let t = ctx.syntax.tokens[sig[i]].text
+        if depth == 0 && i > start {
+            if model.lines[i] > model.lines[i - 1] {
+                let prev = ctx.syntax.tokens[sig[i - 1]].text
+                if !sic_continues_after(prev) && t != "." && t != "&." {
+                    return i - 1
+                }
+            }
+        }
+        if depth == 0 {
+            match t {
+                ";" | "," | ")" | "]" | "}" | "=>" | "end" | "else" | "elsif" | "when" | "in"
+                | "then" | "do" | "rescue" | "ensure" | "if" | "unless" | "while" | "until"
+                | "and" | "or" => return if i > start { i - 1 } else { SIC_NONE },
+                _ => (),
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    i - 1
+}
+
+priv fn sic_find_ternaries(ctx: RuleContext, model: SicModel) -> Vec<SicTernary> {
+    let out: Vec<SicTernary> = []
+    for site in ctx.syntax.ternaries {
+        let first = sic_sig_index_at(ctx, model, site.predicate.start)
+        let q = sic_sig_index_at(ctx, model, site.question.start)
+        let colon = sic_sig_index_at(ctx, model, site.colon.start)
+        let last = sic_sig_ending_at(ctx, model, site.negative.end)
+        if q >= model.sig.len() || first >= q || colon >= model.sig.len() || colon <= q + 1
+            || last >= model.sig.len() || last <= colon { continue }
+        out.push(SicTernary {
+            q, colon, cond_start: first, true_start: q + 1, true_end: colon - 1,
+            false_start: colon + 1, false_end: last,
+            start_byte: site.span.start, end_byte: site.span.end,
+            multiline: sic_line_of(model, site.span.start) != sic_line_of(model, site.span.end),
+        })
+    }
+    // The parser finishes inner ternaries first. Rules visit question marks in source order.
+    out.sort_by { a, b => a.q.cmp(b.q) }
+    out
+}

@@ -55,10 +55,13 @@ class FuzCliTest
     env = { "PATH" => "" }
     args = %W[#{command} --isolated --only #{COP},Layout/TrailingWhitespace]
     Open3.popen3(env, @exe, *args, chdir: @dir, unsetenv_others: true) do |stdin, stdout, stderr, wait|
-      send_message = lambda do |method, params, id = nil|
-        body = JSON.generate({ jsonrpc: "2.0", method:, params:, id: }.compact)
+      send_frame = lambda do |fields|
+        body = JSON.generate({ jsonrpc: "2.0" }.merge(fields))
         stdin.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
         stdin.flush
+      end
+      send_message = lambda do |method, params, id = nil|
+        send_frame.call({ method:, params:, id: }.compact)
       end
       read_message = lambda do
         Timeout.timeout(15) do
@@ -70,7 +73,7 @@ class FuzCliTest
         end
       end
       begin
-        yield send_message, read_message
+        yield send_message, read_message, send_frame
         send_message.call("shutdown", nil, 99)
         assert_equal({ "jsonrpc" => "2.0", "id" => 99, "result" => nil }, read_message.call)
         send_message.call("exit", nil)
@@ -122,7 +125,7 @@ class FuzCliTest
     uri = "file://#{path}"
     doc = { uri: }
     format = { textDocument: doc, options: {} }
-    with_language_server("--lsp") do |send_message, receive|
+    with_language_server("--lsp") do |send_message, receive, send_frame|
       send_message.call("initialize", { capabilities: {} }, 1)
       capabilities = receive.call.dig("result", "capabilities")
       assert_equal 2, capabilities.dig("textDocumentSync", "change")
@@ -156,6 +159,12 @@ class FuzCliTest
         edit = reply.dig("params", "edit", "changes", uri, 0)
         assert_equal "puts '🎉'\n", edit.fetch("newText")
         assert_equal 2, edit.dig("range", "end", "line")
+        # A response to applyEdit must not trigger another server response.
+        if i.zero?
+          send_frame.call(id: reply.fetch("id"), result: { applied: true })
+        else
+          send_frame.call(id: reply.fetch("id"), error: { code: -32603, message: "Edit failed" })
+        end
       end
       send_message.call("workspace/executeCommand", { command: "unknown" }, 6)
       assert_equal(-32601, receive.call.dig("error", "code"))

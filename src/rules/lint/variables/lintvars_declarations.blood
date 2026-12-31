@@ -1,0 +1,323 @@
+namespace fuz
+
+// --- declaration collection ------------------------------------------------
+
+priv fn lintvars_push_decl(
+    mut decls: Vec<LintvarsDecl>, p: LintvarsParam, scope: u64, decl: LintvarsVarDecl
+) {
+    if !p.named || p.name.is_empty() { return }
+    decls.push(LintvarsDecl {
+        name: p.name.clone(), scope, decl,
+        keyword: p.kind is .KwArg || p.kind is .KwOptArg,
+        blockarg: p.kind is .BlockArg, optarg: p.kind is .OptArg || p.kind is .KwOptArg,
+        destructured: p.destructured, name_start: p.name_start, name_end: p.name_end,
+        node_start: p.span_start, node_end: p.span_end,
+    })
+}
+
+// Returns the declarations and, for each token, the one that it names.
+priv fn lintvars_build_decls(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef]
+) -> (Vec<LintvarsDecl>, Vec<u64>) {
+    let tokens = ctx.syntax.tokens
+    let decls: Vec<LintvarsDecl> = []
+    // Parameter parsing above retains punctuation and default spans for
+    // corrections. Only the binding table can authorize a method rename.
+    let declared: Set<u64> = Set.new()
+    for local in ctx.syntax.locals {
+        if local.kind is .Parameter && ctx.syntax.scopes[local.scope].kind is .Method {
+            let _ = declared.insert(local.declaration.start)
+        }
+    }
+    let i: u64 = 0
+    while i < defs.len() {
+        let scope = lintvars_scope_for_def(scan, defs, i)
+        for p in defs[i].params {
+            if declared.contains(p.name_start) { lintvars_push_decl(mut decls, p, scope, .MethodArg) }
+        }
+        i += 1
+    }
+    let bi: u64 = 1
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let params = lintvars_block_params(ctx.source, tokens, scan, bi)
+            for p in params {
+                let dk: LintvarsVarDecl = if p.block_local { .BlockLocal } else { .BlockArg }
+                lintvars_push_decl(mut decls, p, bi, dk)
+            }
+        }
+        bi += 1
+    }
+    for local in ctx.syntax.locals {
+        if !(local.kind is .Pattern) { continue }
+        let pos = lintvars_sig_at(ctx, scan, local.declaration.start)
+        if pos >= scan.sig.len() { continue }
+        decls.push(LintvarsDecl { name: local.name.clone(), scope: lintvars_scope_at(scan, defs, pos),
+            decl: .Assignment, keyword: false, blockarg: false, optarg: false, destructured: false,
+            name_start: local.declaration.start, name_end: local.declaration.end,
+            node_start: local.declaration.start, node_end: local.declaration.end })
+    }
+    let by_sig = lintvars_no_indices(scan.sig.len())
+    for k in 0..decls.len() {
+        let pos = lintvars_sig_at(ctx, scan, decls[k].name_start)
+        if pos < scan.sig.len() && tokens[scan.sig[pos]].span.start == decls[k].name_start { by_sig[pos] = k }
+    }
+    (decls, by_sig)
+}
+
+// --- assignment metadata collection ----------------------------------------
+
+priv fn lintvars_skip_newlines(tokens: [fuz.mainspring.Token], scan: LintvarsScan, from: u64) -> u64 {
+    let i = from
+    while i < scan.sig.len() {
+        let t = tokens[scan.sig[i]]
+        if t.kind is .Newline || t.text == ";" { i += 1; continue }
+        break
+    }
+    i
+}
+
+priv fn lintvars_is_def_name_eq(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, defs: [LintvarsDef], pos: u64
+) -> bool {
+    if pos >= scan.sig.len() { return false }
+    let tok = tokens[scan.sig[pos]]
+    let i: u64 = 0
+    while i < defs.len() {
+        if tok.span.start >= defs[i].name_start && tok.span.end <= defs[i].name_end { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_lhs_has_comma(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, a: u64, b: u64
+) -> bool {
+    let i = a
+    while i < b {
+        let t = tokens[scan.sig[i]].text
+        if t == "," { return true }
+        if (t == "(" || t == "[" || t == "{") && scan.brackets[i] != std.u64.MAX
+            && scan.brackets[i] < b {
+            i = scan.brackets[i] + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lintvars_push_draft(
+    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Vec<u64>, move draft: LintvarsAsgnDraft
+) {
+    if by_sig[draft.sig] != std.u64.MAX { return }
+    by_sig[draft.sig] = drafts.len()
+    drafts.push(move draft)
+}
+
+priv fn lintvars_sig_at(ctx: RuleContext, scan: LintvarsScan, offset: u64) -> u64 {
+    lintvars_token_at(ctx.syntax.tokens, scan.sig, offset)
+}
+
+priv fn lintvars_add_assignment_drafts(
+    ctx: RuleContext, scan: LintvarsScan,
+    mut drafts: Vec<LintvarsAsgnDraft>, mut by_sig: Vec<u64>
+) {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let n = sig.len()
+    let writes: Set<u64> = Set.new()
+    for binding in ctx.syntax.locals {
+        for span in binding.writes { let _ = writes.insert(span.start) }
+    }
+    for site in ctx.syntax.assignments {
+        let floor = lintvars_sig_at(ctx, scan, site.target.start)
+        let op = lintvars_sig_at(ctx, scan, site.operator.start)
+        let rhs_start = lintvars_sig_at(ctx, scan, site.value.start)
+        let rhs_end = lintvars_sig_at(ctx, scan, site.value.end)
+        let operator = ctx.text(site.operator)
+        let array = rhs_start < rhs_end && tokens[sig[rhs_start]].text == "[" &&
+                    scan.brackets[rhs_start] == rhs_end - 1
+        let sequential = site.nested_write && !site.multiple && (site.value_list || array)
+        for q in floor..op {
+            let cur = tokens[sig[q]]
+            if !writes.contains(cur.span.start) { continue }
+            if !site.multiple && cur.span != site.target { continue }
+            let draft = LintvarsAsgnDraft {
+                sig: q, op, op_start: site.operator.start, op_end: site.operator.end,
+                rhs_start_sig: rhs_start, rhs_end_sig: rhs_end,
+                expr_start: site.value.start, expr_end: site.value.end, stmt_start_sig: floor,
+                compound: operator != "=", shorthand: operator == "||=" || operator == "&&=",
+                masgn: site.multiple, for_assign: false, exception_assign: false,
+                value_list: site.value_list, sequential,
+                aux_start: 0, aux_end: 0,
+            }
+            lintvars_push_draft(mut drafts, mut by_sig, move draft)
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[sig[i]]
+        let text = tok.text
+        if tok.kind is .Keyword && text == "for" && lintvars_keyword_at(tokens, sig, i) {
+            let in_pos = i + 1
+            let found = false
+            while in_pos < n {
+                let t = tokens[sig[in_pos]]
+                if t.kind is .Newline || t.text == ";" || t.text == "do" { break }
+                if t.kind is .Keyword && t.text == "in" { found = true; break }
+                in_pos += 1
+            }
+            if found {
+                let rhs_start = lintvars_skip_newlines(tokens, scan, in_pos + 1)
+                let rhs_end = if rhs_start < n {
+                    lintvars_value_end(tokens, scan, rhs_start, false)
+                } else {
+                    rhs_start
+                }
+                let expr_start = if rhs_start < n {
+                    tokens[sig[rhs_start]].span.start
+                } else {
+                    tokens[sig[in_pos]].span.end
+                }
+                let expr_end = if rhs_end > rhs_start {
+                    tokens[sig[rhs_end - 1]].span.end
+                } else {
+                    tokens[sig[in_pos]].span.end
+                }
+                let masgn_slice = lintvars_lhs_has_comma(tokens, scan, i + 1, in_pos)
+                let q = i + 1
+                while q < in_pos {
+                    if (tokens[sig[q]].text == "[" || tokens[sig[q]].text == "{")
+                        && scan.brackets[q] != std.u64.MAX && scan.brackets[q] < in_pos {
+                        q = scan.brackets[q] + 1
+                        continue
+                    }
+                    let cur = tokens[sig[q]]
+                    if cur.kind is .Identifier && lintvars_is_local_ident(cur)
+                        && !lint_member_before(tokens, sig, q)
+                        && !lint_label_at(tokens, sig, q) {
+                        let draft = LintvarsAsgnDraft {
+                            sig: q, op: std.u64.MAX, op_start: 0, op_end: 0,
+                            rhs_start_sig: rhs_start, rhs_end_sig: rhs_end,
+                            expr_start, expr_end, stmt_start_sig: i,
+                            compound: false, shorthand: false, masgn: masgn_slice,
+                            for_assign: true, exception_assign: false,
+                            aux_start: 0, aux_end: 0,
+                        }
+                        lintvars_push_draft(mut drafts, mut by_sig, move draft)
+                    }
+                    q += 1
+                }
+            }
+        } else if tok.kind is .Keyword && text == "rescue"
+            && lintvars_keyword_at(tokens, sig, i)
+            && !lintvars_is_rescue_modifier(tokens, sig, scan.sig_lines, i) {
+            let q = i + 1
+            while q < n {
+                let t = tokens[sig[q]]
+                if t.kind is .Newline || t.text == ";" || t.text == "then" || t.text == "do" { break }
+                if t.text == "=>" && q + 1 < n {
+                    let target = tokens[sig[q + 1]]
+                    if target.kind is .Identifier && lintvars_is_local_ident(target) {
+                        let prev_end = if q > 0 { tokens[sig[q - 1]].span.end } else { tok.span.end }
+                        let draft = LintvarsAsgnDraft {
+                            sig: q + 1, op: q, op_start: prev_end, op_end: target.span.end,
+                            rhs_start_sig: q + 2, rhs_end_sig: q + 2,
+                            expr_start: target.span.start, expr_end: target.span.end,
+                            stmt_start_sig: i, compound: false, shorthand: false,
+                            masgn: false, for_assign: false, exception_assign: true,
+                            aux_start: prev_end, aux_end: target.span.end,
+                        }
+                        lintvars_push_draft(mut drafts, mut by_sig, move draft)
+                    }
+                    break
+                }
+                q += 1
+            }
+        }
+        i += 1
+    }
+}
+
+// --- conditional context ---------------------------------------------------
+
+priv fn lintvars_block_clause_rescue(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, block_idx: u64, pos: u64
+) -> bool {
+    if block_idx >= scan.blocks.len() { return false }
+    // The last clause of this block before pos decides. Clauses between them
+    // belong to nested blocks.
+    let i = lintvars_first_from(scan.clauses, pos)
+    while i > 0 {
+        i -= 1
+        let q = scan.clauses[i]
+        if q < scan.blocks[block_idx].body_start { return false }
+        if lintvars_enclosing(scan, q) == block_idx && lintvars_keyword_at(tokens, scan.sig, q) {
+            return tokens[scan.sig[q]].text == "rescue"
+        }
+    }
+    false
+}
+
+priv fn lintvars_assignment_conditional(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+    sig: u64, scope: u64, rhs_end_sig: u64
+) -> bool {
+    // A trailing modifier condition makes the assignment conditional.
+    let q = rhs_end_sig
+    if q < scan.sig.len() {
+        let t = tokens[scan.sig[q]]
+        if t.kind is .Keyword && (t.text == "if" || t.text == "unless"
+            || t.text == "while" || t.text == "until" || t.text == "rescue") {
+            return true
+        }
+    }
+    let bi = lintvars_enclosing(scan, sig)
+    let cur = bi
+    while cur != 0 {
+        let k = scan.blocks[cur].kind
+        if cur != scope && (k is .If || k is .Unless || k is .While || k is .Until
+            || k is .Case || k is .DoBlock || k is .BraceBlock) {
+            return true
+        }
+        if k is .Begin || k is .Def || k is .Defs || k is .Class || k is .Module
+            || k is .DoBlock || k is .BraceBlock {
+            if lintvars_block_clause_rescue(tokens, scan, cur, sig) { return true }
+        }
+        if cur == scope { break }
+        cur = scan.blocks[cur].parent
+        if cur == std.u64.MAX { break }
+    }
+    false
+}
+
+// --- zsuper / binding classification ---------------------------------------
+
+priv fn lintvars_is_binding_call(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> bool {
+    let tok = tokens[scan.sig[pos]]
+    if lint_member_before(tokens, scan.sig, pos) { return false }
+    let n = scan.sig.len()
+    if pos + 1 >= n { return true }
+    let nx = tokens[scan.sig[pos + 1]]
+    if nx.text == "(" && nx.span.start == tok.span.end {
+        let close = scan.brackets[pos + 1]
+        if close != std.u64.MAX && close > pos + 2 { return false }
+        return true
+    }
+    if nx.kind is .Newline || nx.text == ";" || nx.text == ")" || nx.text == "]"
+        || nx.text == "}" || nx.text == "," || nx.text == "." || nx.text == "&."
+        || nx.text == "::" { return true }
+    if scan.sig_lines[pos + 1] == scan.sig_lines[pos] {
+        if nx.kind is .String || nx.kind is .Symbol || nx.kind is .Number
+            || nx.kind is .Identifier { return false }
+    }
+    true
+}
+
+priv fn lintvars_forwards_arguments(call: fuz.mainspring.CallSite) -> bool {
+    call.receiver.is_none() && !call.parenthesized && call.arguments.is_empty()
+}

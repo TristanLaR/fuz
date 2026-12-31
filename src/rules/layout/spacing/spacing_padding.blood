@@ -1,0 +1,526 @@
+namespace fuz
+
+// Alignment helpers shared by ExtraSpacing, SpaceAroundOperators and
+// SpaceBeforeFirstArg.
+
+priv fn spacing_tok_assignment_or_comparison(text: str) -> bool {
+    match text {
+        "=" | "==" | "===" | "!=" | "<=" | ">=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&="
+        | "^=" | ">>=" | "<<=" | "**=" | "||=" | "&&=" | "<<" => true,
+        _ => false,
+    }
+}
+
+priv fn spacing_comment_starts_line(ctx: RuleContext, lines: SpacingLines, span: SpacingSpan) -> bool {
+    if lines.starts.is_empty() { return false }
+    let idx = spacing_line_index(lines, span.start)
+    let i = lines.starts[idx]
+    while i < span.start {
+        if !spacing_is_ascii_space(ctx.source.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn spacing_aligned_comment_lines(ctx: RuleContext, lines: SpacingLines) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < ctx.syntax.comments.len() {
+        let span = spacing_comment_span(ctx, i)
+        if spacing_comment_starts_line(ctx, lines, span) {
+            let _ = out.insert(spacing_line_index(lines, span.start))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn spacing_line_indent_col(ctx: RuleContext, lines: SpacingLines, line_idx: u64) -> Option<u64> {
+    if line_idx >= lines.starts.len() { return .None }
+    let start = lines.starts[line_idx]
+    let end = lines.ends[line_idx]
+    let i = start
+    while i < end {
+        if !spacing_is_ascii_space(ctx.source.byte(i)) {
+            return .Some(spacing_char_count(ctx.source, start, i))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn spacing_line_aligned_words(ctx: RuleContext, lines: SpacingLines, cand: u64, col: u64, text: str) -> bool {
+    let start = lines.starts[cand]
+    let end = lines.ends[cand]
+    let char_len = spacing_char_count(ctx.source, start, end)
+    if col > 0 && col < char_len {
+        let b_prev = spacing_byte_at_char(ctx.source, start, end, col - 1)
+        let b_cur = spacing_byte_at_char(ctx.source, start, end, col)
+        if b_prev < end && b_cur < end && spacing_is_ascii_space(ctx.source.byte(b_prev))
+            && !spacing_is_ascii_space(ctx.source.byte(b_cur)) {
+            return true
+        }
+    }
+    if col <= char_len {
+        let b = spacing_byte_at_char(ctx.source, start, end, col)
+        let need = text.len()
+        if b <= end && end - b >= need && spacing_word_at(ctx.source, b, text) { return true }
+    }
+    false
+}
+
+priv fn spacing_first_assign_token_end_col(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>, line_idx: u64) -> Option<u64> {
+    let i: u64 = 0
+    let hi = toks.len()
+    while i < hi {
+        let mid = i + (hi - i) / 2
+        if spacing_tok_start(ctx, toks[mid]) < lines.starts[line_idx] { i = mid + 1 } else { hi = mid }
+    }
+    while i < toks.len() {
+        let idx = toks[i]
+        if spacing_tok_line(lines, ctx, idx) == line_idx {
+            let text = spacing_tok_text(ctx, idx)
+            if spacing_tok_assignment_or_comparison(text) {
+                let en = spacing_tok_end(ctx, idx)
+                let ls = lines.starts[line_idx]
+                return .Some(spacing_char_count(ctx.source, ls, en))
+            }
+        }
+        if spacing_tok_line(lines, ctx, idx) > line_idx { break }
+        i += 1
+    }
+    .None
+}
+
+priv fn spacing_line_aligned_equals(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>, cand: u64, col: u64, text: str) -> bool {
+    let .Some(op_end) = spacing_first_assign_token_end_col(ctx, lines, toks, cand) else { return false }
+    // spacing_char_count over the token text itself
+    let own_last = spacing_char_count(text, 0, text.len())
+    own_last = col + own_last
+    if text.ends_with("=") && own_last == op_end { return true }
+    if text == "<<" && own_last == op_end { return true }
+    if text.ends_with("=") && own_last == op_end { return true }
+    false
+}
+
+priv fn spacing_line_aligned_predicate(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
+                                       cand: u64, col: u64, text: str, operator_mode: bool) -> bool {
+    if operator_mode {
+        let start = lines.starts[cand]
+        let end = lines.ends[cand]
+        let char_len = spacing_char_count(ctx.source, start, end)
+        if col <= char_len {
+            let b = spacing_byte_at_char(ctx.source, start, end, col)
+            let need = text.len()
+            if b <= end && end - b >= need && spacing_word_at(ctx.source, b, text) { return true }
+        }
+        return spacing_line_aligned_equals(ctx, lines, toks, cand, col, text)
+    }
+    spacing_line_aligned_words(ctx, lines, cand, col, text)
+        || spacing_line_aligned_equals(ctx, lines, toks, cand, col, text)
+}
+
+priv fn spacing_aligned_direction(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
+                                  comments: Set<u64>, orig: u64, col: u64, text: str,
+                                  operator_mode: bool, filtered: bool, orig_indent: u64,
+                                  backwards: bool) -> bool {
+    // Walk candidate lines nearest-first in the requested direction.
+    let count = lines.starts.len()
+    let step: u64 = 0
+    while step < count {
+        let cand: i64 = orig.to_i64()
+        if backwards {
+            step += 1
+            if step > orig { break }
+            cand = orig.to_i64() - step.to_i64()
+        } else {
+            if step == 0 { step = 1 }
+            cand = orig.to_i64() + step.to_i64()
+            step += 1
+            if cand.to_u64() >= count { break }
+        }
+        let ci = cand.to_u64()
+        if comments.contains(ci) { continue }
+        let ind_opt = spacing_line_indent_col(ctx, lines, ci)
+        if ind_opt is .None { continue }
+        let .Some(indent) = ind_opt else { continue }
+        if filtered {
+            if indent < orig_indent { break }
+            if indent > orig_indent { continue }
+        }
+        return spacing_line_aligned_predicate(ctx, lines, toks, ci, col, text, operator_mode)
+    }
+    false
+}
+
+priv fn spacing_aligned_with_something(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
+                                       offset: u64, text: str, operator_mode: bool) -> bool {
+    if lines.starts.is_empty() { return false }
+    let orig = spacing_line_index(lines, offset)
+    let col = spacing_char_col(ctx.source, lines, offset)
+    let comments = lines.comments
+    if spacing_aligned_direction(ctx, lines, toks, comments, orig, col, text, operator_mode, false, 0, true) { return true }
+    if spacing_aligned_direction(ctx, lines, toks, comments, orig, col, text, operator_mode, false, 0, false) { return true }
+    if spacing_line_indent_col(ctx, lines, orig) is .Some(indent) {
+        if spacing_aligned_direction(ctx, lines, toks, comments, orig, col, text, operator_mode, true, indent, true) { return true }
+        return spacing_aligned_direction(ctx, lines, toks, comments, orig, col, text, operator_mode, true, indent, false)
+    }
+    false
+}
+
+priv fn spacing_aligned_with_operator(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>,
+                                      offset: u64, text: str) -> bool {
+    spacing_aligned_with_something(ctx, lines, toks, offset, text, true)
+}
+
+// A column can be uniformly padded because a different column on the
+// same rows varies. Keep the rows for each token type separate.
+@derive(Copy)
+priv struct SpacingColumn {
+    first: u64
+    count: u64 = 0
+    mixed: bool = false
+    positive: u64 = 0
+    mixed_positive: bool = false
+}
+
+priv struct SpacingTypedColumn {
+    column: u64
+    gap: u64
+    mixed: bool = false
+    rows: Vec<u64> = []
+    positions: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct SpacingCell {
+    column: u64
+    gap: u64
+}
+
+priv fn spacing_profile_kind(ctx: RuleContext, idx: u64) -> str {
+    let t = ctx.syntax.tokens[idx]
+    match t.kind {
+        .Number => if t.floating { "float" } else { "integer" },
+        .Identifier => "identifier",
+        .String => "string",
+        .Symbol => "symbol",
+        .Comment => "comment",
+        _ => t.text.clone(),
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SpacingColumnKey {
+    group: u64
+    column: u64
+}
+
+@derive(Eq, Hash)
+priv struct SpacingTypeKey {
+    column: u64
+    kind: str
+}
+
+priv fn spacing_profile(ctx: RuleContext, lines: SpacingLines, toks: Vec<u64>, candidates: Set<u64>,
+                         mut varied: Set<u64>, mut repeated: Set<u64>, mut nearest: Set<u64>) {
+    let rows = Vec.with_capacity<u64>(lines.starts.len() + 1)
+    let cells = Vec.with_capacity<SpacingCell>(toks.len())
+    let columns: Vec<SpacingColumn> = []
+    let typed: Vec<SpacingTypedColumn> = []
+    let by_column: Map<SpacingColumnKey, u64> = Map.new()
+    let by_type: Map<SpacingTypeKey, u64> = Map.new()
+    let stack: Vec<u64> = []
+    let neighbors: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    for line in 0..lines.starts.len() {
+        rows.push(cells.len())
+        let boundary = lines.boundaries.contains(line)
+        if boundary { stack = [] }
+        let .Some(indent) = spacing_line_indent_col(ctx, lines, line) else {
+            if !stack.is_empty() { let _ = stack.pop() ?? 0 }
+            continue
+        }
+        while !stack.is_empty() {
+            let level = stack[stack.len() - 1]
+            if (spacing_line_indent_col(ctx, lines, level) ?? 0) <= indent { break }
+            let _ = stack.pop() ?? 0
+        }
+        if stack.is_empty() || (spacing_line_indent_col(ctx, lines, stack[stack.len() - 1]) ?? 0) != indent {
+            stack.push(line)
+        }
+        let group = stack[stack.len() - 1]
+        let cursor = lines.starts[line]
+        let col: u64 = 0
+        while i < toks.len() && spacing_tok_start(ctx, toks[i]) < lines.ends[line] {
+            let idx = toks[i]
+            i += 1
+            let start = spacing_tok_start(ctx, idx)
+            if start < cursor || lines.comments.contains(line) || i < 2 { continue }
+            col += spacing_char_count(ctx.source, cursor, start)
+            cursor = start
+            let prev = spacing_tok_end(ctx, toks[i - 2])
+            if prev < lines.starts[line] || prev > start { continue }
+            let gap = start - prev
+            // Every cell can establish variation in a row. Only columns
+            // with an actual spacing candidate need a profile of their own.
+            cells.push(SpacingCell { column: col, gap })
+            if !candidates.contains(col) { continue }
+            if neighbors.get_cloned(col) is .Some(other) && spacing_spaces_left_bound(ctx, other) + gap != other {
+                let _ = nearest.insert(start)
+                if !boundary { let _ = nearest.insert(other) }
+            }
+            neighbors.insert(col, start)
+            let key = SpacingColumnKey { group, column: col }
+            let c = by_column.get_cloned(key) ?? columns.len()
+            if c == columns.len() {
+                by_column.insert(key, c)
+                columns.push(SpacingColumn { first: gap })
+            }
+            columns[c].count += 1
+            if columns[c].first != gap { columns[c].mixed = true }
+            if gap > 0 {
+                if columns[c].positive != 0 && columns[c].positive != gap { columns[c].mixed_positive = true }
+                columns[c].positive = gap
+            }
+            let slot = SpacingTypeKey { column: c, kind: spacing_profile_kind(ctx, idx) }
+            let t = by_type.get_cloned(slot) ?? typed.len()
+            if t == typed.len() {
+                by_type.insert(slot, t)
+                typed.push(SpacingTypedColumn { column: c, gap })
+            }
+            if typed[t].gap != gap { typed[t].mixed = true }
+            typed[t].rows.push(line)
+            if gap > 1 { typed[t].positions.push(start) }
+        }
+        if boundary { stack = []; neighbors = Map.new() }
+    }
+    rows.push(cells.len())
+    for profile in typed {
+        if profile.positions.is_empty() { continue }
+        let column = columns[profile.column]
+        if column.count < 2 { continue }
+        let mixed = if profile.rows.len() == 1 { column.mixed } else { profile.mixed || column.mixed_positive }
+        if !mixed && profile.rows.len() > 1 {
+            let seen: Map<u64, u64> = Map.new()
+            for line in profile.rows {
+                // Bound work on unusually wide generated lines.
+                let end = std.num.min(rows[line + 1], rows[line] + 256)
+                for j in rows[line]..end {
+                    let cell = cells[j]
+                    if seen.get_cloned(cell.column) is .Some(other) && other != cell.gap {
+                        mixed = true
+                        break
+                    }
+                    seen.insert(cell.column, cell.gap)
+                }
+                if mixed { break }
+            }
+        }
+        for pos in profile.positions {
+            let _ = repeated.insert(pos)
+            if mixed { let _ = varied.insert(pos) }
+        }
+    }
+}
+
+priv fn spacing_hash_gaps(ctx: RuleContext, lines: SpacingLines, code: Vec<u64>, kinds: Vec<u8>) -> Set<u64> {
+    let stack: Vec<u64> = []
+    let pairs: Vec<SpacingSpan> = []
+    let multiline: Set<u64> = Set.new()
+    let ignored: Set<u64> = Set.new()
+    // Keyword arguments can form an implicit multiline hash without braces.
+    let first_line: Map<u64, u64> = Map.new()
+    let implicit: Set<u64> = Set.new()
+    for key in ctx.syntax.keys {
+        let line = spacing_line_index(lines, key.span.start)
+        let first = first_line.get_cloned(key.hash_id) ?? line
+        first_line.insert(key.hash_id, first)
+        if first != line { let _ = implicit.insert(key.hash_id) }
+    }
+    for key in ctx.syntax.keys {
+        if !implicit.contains(key.hash_id) { continue }
+        let _ = ignored.insert(key.span.end)
+        if key.expression is .Some(value) {
+            let _ = ignored.insert(spacing_spaces_left_bound(ctx, value.start))
+        }
+    }
+    let i: u64 = 0
+    while i < code.len() {
+        let text = spacing_tok_text(ctx, code[i])
+        if text == "{" && kinds[i] == 1 {
+            stack.push(i)
+        } else if text == "}" && kinds[i] == 1 {
+            if !stack.is_empty() {
+                let open = stack.pop() ?? 0
+                if spacing_tok_line(lines, ctx, code[open]) != spacing_tok_line(lines, ctx, code[i]) {
+                    let _ = multiline.insert(open)
+                }
+            }
+        } else if !stack.is_empty() && (text == ":" || text == "=>") {
+            let open = stack[stack.len() - 1]
+            pairs.push(SpacingSpan { start: open, end: spacing_tok_end(ctx, code[i]) })
+            if text == "=>" && i > 0 {
+                pairs.push(SpacingSpan { start: open, end: spacing_tok_end(ctx, code[i - 1]) })
+            }
+        }
+        i += 1
+    }
+    for pair in pairs {
+        if multiline.contains(pair.start) { let _ = ignored.insert(pair.end) }
+    }
+    ignored
+}
+
+priv fn spacing_check_extra_spacing(ctx: RuleContext, lines: SpacingLines, index: SpacingTokenIndex,
+                                    braces: Vec<u8>, mut out: Vec<Diagnostic>) {
+    let code = "Layout/ExtraSpacing"
+    if !ctx.enabled(code) { return }
+    if ctx.source.is_empty() { return }
+    let force = ctx.flag(code, "ForceEqualSignAlignment", false)
+    if index.gaps.is_empty() && !force && ctx.fragments.is_empty() { return }
+    let toks = index.lex
+    // Comment alignment can span several interpolations. The outer pass
+    // handles it along with gaps next to the interpolation delimiters.
+    let embedded = ctx.options.contains("Fuz.Interpolation")
+    let allow_alignment = ctx.flag(code, "AllowForAlignment", true)
+    let allow_before_comments = ctx.flag(code, "AllowBeforeTrailingComments", false)
+
+    let ignored = if index.gaps.is_empty() { Set.new() } else { spacing_hash_gaps(ctx, lines, index.code, braces) }
+    if force {
+        let groups = spacing_assignment_groups(ctx, lines, index.code)
+        for group in groups {
+            for op in group.ops { let _ = ignored.insert(spacing_spaces_left_bound(ctx, op.start)) }
+            if group.ops.len() > 1 { spacing_align_assignments(ctx, lines, group.ops, mut out) }
+        }
+    }
+    let varied: Set<u64> = Set.new()
+    let repeated: Set<u64> = Set.new()
+    let nearest: Set<u64> = Set.new()
+    let candidates: Set<u64> = Set.new()
+    if allow_alignment {
+        // Advance within a line once, even if many gaps need a column.
+        let cursor: u64 = 0
+        let col: u64 = 0
+        for j in index.gaps {
+            let prev = spacing_tok_end(ctx, toks[j - 1])
+            let start = spacing_tok_start(ctx, toks[j])
+            if ignored.contains(prev) || spacing_tok_is_comment(ctx, toks[j]) { continue }
+            let line = spacing_tok_line(lines, ctx, toks[j])
+            if spacing_tok_assignment_or_comparison(spacing_tok_text(ctx, toks[j])) { continue }
+            if cursor < lines.starts[line] { cursor = lines.starts[line]; col = 0 }
+            col += spacing_char_count(ctx.source, cursor, start)
+            cursor = start
+            let _ = candidates.insert(col)
+        }
+    }
+    if !candidates.is_empty() {
+        spacing_profile(ctx, lines, toks, candidates, mut varied, mut repeated, mut nearest)
+    }
+    // An interpolation opener is a token with no preceding gap, even
+    // though the outer lexer represents its entire string as one token.
+    let interpolation_columns: Set<str> = Set.new()
+    if !candidates.is_empty() {
+        for span in ctx.syntax.interpolations {
+            if span.start < 2 || ctx.source.byte(span.start - 2) != '#' { continue }
+            let line = spacing_line_index(lines, span.start - 2)
+            let col = spacing_char_col(ctx.source, lines, span.start - 2)
+            let _ = interpolation_columns.insert("$line:$col")
+        }
+    }
+    // Lines of consecutive comments that share a column are allowed to align.
+    let aligned_comments: Set<u64> = Set.new()
+    let comments: Vec<SpacingSpan> = []
+    let c: u64 = 0
+    while c < ctx.syntax.comments.len() {
+        comments.push(spacing_comment_span(ctx, c))
+        c += 1
+    }
+    for child in ctx.fragments {
+        for span in child.syntax.comments {
+            comments.push(SpacingSpan { start: child.span.start + span.start, end: child.span.start + span.end })
+        }
+    }
+    if !ctx.fragments.is_empty() { comments.sort_by { a, b => a.start.cmp(b.start) } }
+    c = 1
+    while c < comments.len() {
+        let prev = comments[c - 1]
+        let cur = comments[c]
+        if spacing_char_col(ctx.source, lines, prev.start) == spacing_char_col(ctx.source, lines, cur.start) {
+            let _ = aligned_comments.insert(spacing_line_index(lines, prev.start) + 1)
+            let _ = aligned_comments.insert(spacing_line_index(lines, cur.start) + 1)
+        }
+        c += 1
+    }
+
+    for i in index.gaps {
+        let t1 = toks[i - 1]
+        let t2 = toks[i]
+        let t1e = spacing_tok_end(ctx, t1)
+        let t2s = spacing_tok_start(ctx, t2)
+        if spacing_tok_line(lines, ctx, t1) == spacing_tok_line(lines, ctx, t2) {
+            let range_start = t1e
+            let range_end = t2s - 1
+            let skip = false
+            // A heredoc body intervenes between the opener and the rest of
+            // its line in Ruby's lexical token stream.
+            if ctx.syntax.tokens[t1].kind is .String && spacing_tok_text(ctx, t1).starts_with("<<") { skip = true }
+            if spacing_tok_is_comment(ctx, t2) && (embedded || allow_before_comments) { skip = true }
+            if !skip && allow_alignment {
+                let aligned = if spacing_tok_is_comment(ctx, t2) {
+                    aligned_comments.contains(spacing_tok_line(lines, ctx, t2) + 1)
+                } else {
+                    let long_txt = spacing_tok_text(ctx, t2)
+                    let line = spacing_tok_line(lines, ctx, t2)
+                    let col = spacing_char_col(ctx.source, lines, t2s)
+                    let adjacent = !interpolation_columns.is_empty() &&
+                        ((line > 0 && interpolation_columns.contains("${line - 1}:$col")) ||
+                            interpolation_columns.contains("${line + 1}:$col"))
+                    spacing_aligned_with_something(ctx, lines, toks, t2s, long_txt, false)
+                        && (spacing_tok_assignment_or_comparison(long_txt)
+                            || adjacent || varied.contains(t2s) || (!repeated.contains(t2s) && nearest.contains(t2s)))
+                }
+                if aligned { skip = true }
+            }
+            if ignored.contains(range_start) || !spacing_is_ascii_whitespace_slice(ctx.source[t1e..t2s]) { skip = true }
+            if !skip {
+                out.push(Diagnostic.fix(code, "Unnecessary spacing detected.", range_start, range_end, ""))
+            }
+        }
+    }
+    spacing_extra_spacing_interpolations(ctx, lines, allow_before_comments, aligned_comments, mut out)
+}
+
+priv fn spacing_extra_spacing_interpolations(ctx: RuleContext, lines: SpacingLines,
+                                             allow_before_comments: bool, aligned_comments: Set<u64>, mut out: Vec<Diagnostic>) {
+    let code = "Layout/ExtraSpacing"
+    let source = ctx.source
+    for child in ctx.fragments {
+        let a = child.span.start
+        let b = child.span.end
+        if a < 2 || b >= source.len() || !child.syntax.issues.is_empty() { continue }
+        if source.byte(a - 2) != '#' || source.byte(a - 1) != '{' || source.byte(b) != '}' { continue }
+        // Only the outer pass can see `#{` and `}`. All other code gaps
+        // use the usual expression rules, including aligned keyword pairs.
+        let previous = a
+        for t in child.syntax.tokens {
+            if t.kind is .Whitespace | .Newline | .Data | .Other | .Eof { continue }
+            let start = a + t.span.start
+            let comment = t.kind is .Comment
+            if (previous == a || comment) && start > previous + 1 &&
+                spacing_line_index(lines, previous) == spacing_line_index(lines, start) &&
+                spacing_is_ascii_whitespace_slice(source[previous..start]) {
+                let exempt = comment && (allow_before_comments ||
+                    (ctx.flag(code, "AllowForAlignment", true) && aligned_comments.contains(spacing_line_index(lines, start) + 1)))
+                if !exempt {
+                    out.push(Diagnostic.fix(code, "Unnecessary spacing detected.", previous, start - 1, ""))
+                }
+            }
+            previous = a + t.span.end
+        }
+        if b > previous + 1 && spacing_line_index(lines, previous) == spacing_line_index(lines, b) &&
+            spacing_is_ascii_whitespace_slice(source[previous..b]) {
+            out.push(Diagnostic.fix(code, "Unnecessary spacing detected.", previous, b - 1, ""))
+        }
+    }
+}

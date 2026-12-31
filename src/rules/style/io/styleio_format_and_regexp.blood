@@ -1,0 +1,497 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/ExactRegexpMatch
+// ---------------------------------------------------------------------------
+
+priv fn sio_regexp_body_raw(tok: fuz.mainspring.Token) -> Option<str> {
+    let text = tok.text
+    if text.is_empty() { return .None }
+    if text.byte(0) == '/' {
+        let i: u64 = 1
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '\\' { i += 2; continue }
+            if b == '/' {
+                if i + 1 != text.len() { return .None }
+                return .Some(text[1..i].clone())
+            }
+            i += 1
+        }
+        return .None
+    }
+    if text.len() >= 4 && text.byte(0) == '%' && text.byte(1) == 'r' {
+        let open = text.byte(2)
+        let close = if open == '(' { ')' } else if open == '[' { ']' } else if open == '{' { '}' }
+            else if open == '<' { '>' } else { open }
+        let paired = open != close
+        let i: u64 = 3
+        let nesting: u64 = 1
+        while i < text.len() {
+            let b = text.byte(i)
+            if b == '\\' { i += 2; continue }
+            if paired && b == open { nesting += 1; i += 1; continue }
+            if b == close {
+                nesting -= 1
+                if nesting == 0 {
+                    if i + 1 != text.len() { return .None }
+                    return .Some(text[3..i].clone())
+                }
+            }
+            i += 1
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn sio_exact_regexp_literal(body: str) -> Option<str> {
+    if body.len() < 5 { return .None }
+    if !body.starts_with("\\A") || !body.ends_with("\\z") { return .None }
+    let middle = body[2..body.len() - 2]
+    let i: u64 = 0
+    while i < middle.len() {
+        let b = middle.byte(i)
+        if b == '\\' || b == '.' || b == '^' || b == '$' || b == '*' || b == '+' || b == '?' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '|' {
+            return .None
+        }
+        i += 1
+    }
+    .Some(middle.clone())
+}
+
+priv fn sio_escape_single_quotes(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\'' || b == '\\' {
+            out.push(text[start..i])
+            out.push("\\")
+            start = i
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+priv fn sio_is_operator_method_text(t: str) -> bool {
+    match t {
+        "+" | "-" | "*" | "/" | "%" | "**" | "==" | "===" | "!=" | "=~" | "!~" | "<" | ">"
+        | "<=" | ">=" | "<=>" | "<<" | ">>" | "&" | "|" | "^" | "~" | "!" => true,
+        _ => false,
+    }
+}
+
+priv fn sio_match_needs_parens(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span) -> bool {
+    let after = ctx.syntax.significant_at_or_after(span.end)
+    if after < m.sig.len() {
+        let t = sio_text(ctx, m, after)
+        if t == "." || t == "&." { return true }
+        if t == "[" && sio_start_byte(ctx, m, after) == span.end { return true }
+        if sio_is_operator_method_text(t.clone()) && t != "!" && t != "~" { return true }
+    }
+    let before = ctx.syntax.significant_at_or_after(span.start)
+    if before > 0 {
+        let p = sio_text(ctx, m, before - 1)
+        if p == "!" || p == "~" { return true }
+    }
+    false
+}
+
+priv fn sio_truthiness_only(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span) -> bool {
+    let before = ctx.syntax.significant_at_or_after(span.start)
+    if before > 0 && sio_text(ctx, m, before - 1) == "!" { return true }
+    let .Some(stmt) = ctx.syntax.statement_containing(span) else { return false }
+    let (from, to) = ctx.syntax.significant_range(stmt.start, stmt.end)
+    if from >= to { return false }
+    let node_pos = ctx.syntax.significant_at_or_after(span.start)
+    let first = sio_text(ctx, m, from)
+    if first == "if" || first == "unless" || first == "while" || first == "until" {
+        let header_end = sio_condition_header_end(ctx, m, from + 1)
+        if node_pos >= from + 1 && node_pos < header_end { return true }
+        return false
+    }
+    if first == "return" || first == "break" || first == "next" { return false }
+    // Assignment before the expression means the value is used.
+    let depth: u64 = 0
+    let k = from
+    while k < node_pos && k < to {
+        let t = sio_text(ctx, m, k)
+        if depth == 0 && (t == "=" || fuz.mainspring.assignment_op(t.clone()) && t != "==" && t != "===" && t != "!=" && t != "=~" && t != "!~" && t != "<=" && t != ">=" && t != "<=>") {
+            return false
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        k += 1
+    }
+    // Enclosing bracket means this is an argument or a nested expression.
+    let bdepth: u64 = 0
+    let j = node_pos
+    while j > 0 {
+        j -= 1
+        let t = sio_text(ctx, m, j)
+        if t == ")" || t == "]" || t == "}" { bdepth += 1; continue }
+        if t == "(" || t == "[" || t == "{" {
+            if bdepth == 0 { return false }
+            bdepth -= 1
+        }
+    }
+    true
+}
+
+priv fn sio_emit_exact_match(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>,
+                             span: fuz.mainspring.Span, prefer: str, boolean_always: bool) {
+    let code = "Style/ExactRegexpMatch"
+    let msg = "Use `$prefer`."
+    let can_correct = boolean_always || sio_truthiness_only(ctx, m, span)
+    if can_correct {
+        let replacement = if sio_match_needs_parens(ctx, m, span) { "($prefer)" } else { prefer }
+        out.push(sio_diag_fix(code, msg, span.start, span.end,
+                              span.start, span.end, replacement, true))
+    } else {
+        out.push(sio_diag(code, msg, span.start, span.end))
+    }
+}
+
+priv fn sio_check_exact_regexp_match(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/ExactRegexpMatch"
+    if !ctx.enabled(code) { return }
+    // Method calls: receiver.match(/exact/) and receiver.match?(/exact/).
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send | .SafeSend) { continue }
+        let method = sio_call_method(ctx, call)
+        if method != "match" && method != "match?" { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let (lf, lt) = ctx.syntax.significant_range(arg.start, arg.end)
+        if lt != lf + 1 { continue }
+        let tok = ctx.syntax.tokens[m.sig[lf]]
+        if !sio_token_is_regexp_literal(tok) { continue }
+        if tok.span.start != arg.start || tok.span.end != arg.end { continue }
+        let .Some(body) = sio_regexp_body_raw(tok) else { continue }
+        let .Some(literal) = sio_exact_regexp_literal(body) else { continue }
+        let subject = ctx.source[recv.start..recv.end].clone()
+        let escaped = sio_escape_single_quotes(literal)
+        let prefer = "$subject == '$escaped'"
+        let bool_always = method == "match?" && call.kind is .Send
+        sio_emit_exact_match(ctx, m, mut out, call.span, prefer, bool_always)
+    }
+    // Operators: =~, !~ and regexp === subject.
+    let i: u64 = 0
+    while i < m.sig.len() {
+        let tok = ctx.syntax.tokens[m.sig[i]]
+        if tok.kind is .Punct && (tok.text == "===" || tok.text == "=~" || tok.text == "!~") && !sio_member_before(ctx, m, i) && !sio_label_before_colon(ctx, m, i) {
+            if tok.text == "===" {
+                if i > 0 {
+                    let lhs = ctx.syntax.tokens[m.sig[i - 1]]
+                    if sio_token_is_regexp_literal(lhs) {
+                        if sio_regexp_body_raw(lhs) is .Some(body) {
+                            if sio_exact_regexp_literal(body) is .Some(literal) {
+                                if i + 1 < m.sig.len() {
+                                    let re = sio_expr_end_after(ctx, m, i + 1)
+                                    if re != SIO_NONE && re >= i + 1 {
+                                        let subject = sio_slice_sig(ctx, m, i + 1, re + 1)
+                                        let escaped = sio_escape_single_quotes(literal)
+                                        let prefer = "$subject == '$escaped'"
+                                        let span = fuz.mainspring.Span {
+                                            start: lhs.span.start, end: sio_end_byte(ctx, m, re) }
+                                        sio_emit_exact_match(ctx, m, mut out, span, prefer, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if i + 1 < m.sig.len() {
+                    let rhs = ctx.syntax.tokens[m.sig[i + 1]]
+                    if sio_token_is_regexp_literal(rhs) {
+                        if sio_regexp_body_raw(rhs) is .Some(body) {
+                            if sio_exact_regexp_literal(body) is .Some(literal) {
+                                let ls = sio_expr_start_before(ctx, m, i)
+                                if ls < i {
+                                    let subject = sio_slice_sig(ctx, m, ls, i)
+                                    let escaped = sio_escape_single_quotes(literal)
+                                    let op = if tok.text == "!~" { "!=" } else { "==" }
+                                    let prefer = "$subject $op '$escaped'"
+                                    let span = fuz.mainspring.Span {
+                                        start: sio_start_byte(ctx, m, ls), end: rhs.span.end }
+                                    sio_emit_exact_match(ctx, m, mut out, span, prefer, tok.text == "!~")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/FormatString
+// ---------------------------------------------------------------------------
+
+// The lexer emits escaped newlines as whitespace. An ordinary newline
+// separates statements even when both significant tokens are strings.
+priv fn sio_format_adjacent_strings(ctx: RuleContext, m: SioModel, right: u64) -> bool {
+    if right == 0 || right >= m.sig.len() { return false }
+    if !sio_token_is_string_node(ctx.syntax.tokens[m.sig[right - 1]]) ||
+       !sio_token_is_string_node(ctx.syntax.tokens[m.sig[right]]) { return false }
+    for j in (m.sig[right - 1] + 1)..m.sig[right] {
+        if !(ctx.syntax.tokens[j].kind is .Whitespace) { return false }
+    }
+    true
+}
+
+priv fn sio_array_or_hash_rhs(ctx: RuleContext, m: SioModel, rhs: fuz.mainspring.Span) -> (str, u64, u64) {
+    // Returns (kind: "array"/"hash"/"", open_pos, close_pos)
+    let (lf, lt) = ctx.syntax.significant_range(rhs.start, rhs.end)
+    if lf >= lt { return ("", 0, 0) }
+    let first = sio_text(ctx, m, lf)
+    if first == "[" {
+        let close = ctx.syntax.index.matching_close(lf) ?? m.sig.len()
+        if close < lt && close == lt - 1 { return ("array", lf, close) }
+    }
+    if first == "{" {
+        let close = ctx.syntax.index.matching_close(lf) ?? m.sig.len()
+        if close < lt && close == lt - 1 { return ("hash", lf, close) }
+    }
+    let tok = ctx.syntax.tokens[m.sig[lf]]
+    if tok.kind is .String && tok.text.starts_with("%") {
+        let k = sio_percent_kind(tok.text)
+        if (k == 'w' || k == 'W' || k == 'i' || k == 'I') && lt == lf + 1 {
+            return ("array", lf, lf)
+        }
+    }
+    ("", 0, 0)
+}
+
+priv fn sio_split_top_commas(ctx: RuleContext, m: SioModel, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if from >= to { return out }
+    let depth: u64 = 0
+    let seg_start = from
+    let i = from
+    while i < to {
+        let t = sio_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if t == "," && depth == 0 {
+            if i > seg_start {
+                out.push(ctx.source[sio_start_byte(ctx, m, seg_start)..sio_end_byte(ctx, m, i - 1)].clone())
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < to {
+        out.push(ctx.source[sio_start_byte(ctx, m, seg_start)..sio_end_byte(ctx, m, to - 1)].clone())
+    }
+    out
+}
+
+priv fn sio_rhs_autocorrectable(ctx: RuleContext, m: SioModel, rhs: fuz.mainspring.Span) -> bool {
+    let (lf, lt) = ctx.syntax.significant_range(rhs.start, rhs.end)
+    if lf >= lt { return false }
+    if lt == lf + 1 {
+        let tok = ctx.syntax.tokens[m.sig[lf]]
+        if tok.kind is .String || tok.kind is .Symbol || tok.kind is .Number { return true }
+        if tok.kind is .Keyword && (tok.text == "nil" || tok.text == "true" || tok.text == "false") {
+            return true
+        }
+    }
+    let (kind, _, _) = sio_array_or_hash_rhs(ctx, m, rhs)
+    if !kind.is_empty() { return true }
+    // Literal string concatenation / adjacent strings.
+    let all_strings = for p in lf..lt {
+        let tok = ctx.syntax.tokens[m.sig[p]]
+        if !(tok.kind is .String) { break false }
+    } else { true }
+    if all_strings { return true }
+    // Known conversion method calls.
+    for call in ctx.syntax.calls {
+        if call.span.start == rhs.start && call.span.end == rhs.end {
+            let name = sio_call_method(ctx, call)
+            if name == "to_d" || name == "to_f" || name == "to_h" || name == "to_i" || name == "to_r" || name == "to_s" || name == "to_sym" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sio_percent_format_rhs_args(ctx: RuleContext, m: SioModel, rhs: fuz.mainspring.Span) -> str {
+    let (kind, open, close) = sio_array_or_hash_rhs(ctx, m, rhs)
+    if kind == "array" || kind == "hash" {
+        if open == close {
+            // %w/%i style literal; preserve its contents verbatim.
+            return ctx.source[rhs.start..rhs.end].clone()
+        }
+        let parts = sio_split_top_commas(ctx, m, open + 1, close)
+        let joined = ""
+        let i: u64 = 0
+        while i < parts.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(parts[i].clone())
+            i += 1
+        }
+        return joined
+    }
+    ctx.source[rhs.start..rhs.end].clone()
+}
+
+priv fn sio_format_single_parameter(ctx: RuleContext, m: SioModel, arg: fuz.mainspring.Span) -> str {
+    let (lf, lt) = ctx.syntax.significant_range(arg.start, arg.end)
+    if lf >= lt { return "" }
+    let source = ctx.source[arg.start..arg.end].clone()
+    if sio_text(ctx, m, lf) == "*" {
+        // Splat argument: unwrap.
+        if lt >= lf + 2 {
+            let inner_from = lf + 1
+            let inner = ctx.source[sio_start_byte(ctx, m, inner_from)..sio_end_byte(ctx, m, lt - 1)].clone()
+            if inner.starts_with("{") && inner.ends_with("}") {
+                return "$inner.to_a".clone()
+            }
+            return inner
+        }
+    }
+    // Implicit keyword hash without braces.
+    if !source.starts_with("{") {
+        let tok = ctx.syntax.tokens[m.sig[lf]]
+        if tok.kind is .Identifier && sio_label_before_colon(ctx, m, lf) {
+            return "{ $source }".clone()
+        }
+    }
+    // Parenthesize lower-precedence expressions.
+    let needs_parens = false
+    let depth: u64 = 0
+    let i = lf
+    while i < lt {
+        let t = sio_text(ctx, m, i)
+        if depth == 0 && i > lf {
+            if t == "=" || fuz.mainspring.assignment_op(t.clone()) && t != "==" && t != "===" && t != "!=" && t != "=~" && t != "!~" && t != "<=" && t != ">=" && t != "<=>" {
+                needs_parens = true
+            }
+            if t == "?" || t == ".." || t == "..." || t == "&&" || t == "||" || t == "and" || t == "or" { needs_parens = true }
+            if sio_is_operator_method_text(t.clone()) { needs_parens = true }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        i += 1
+    }
+    if source.starts_with("(") && source.ends_with(")") { needs_parens = false }
+    if needs_parens { return "($source)".clone() }
+    source
+}
+
+priv fn sio_format_to_percent(ctx: RuleContext, m: SioModel, call: fuz.mainspring.CallSite) -> Option<str> {
+    if call.arguments.is_empty() { return .None }
+    let fmt = ctx.source[call.arguments[0].start..call.arguments[0].end].clone()
+    let params: Vec<fuz.mainspring.Span> = []
+    for i in 1..call.arguments.len() { params.push(call.arguments[i]) }
+    let pos = ctx.syntax.significant_at_or_after(params[0].start)
+    let args = if sio_label_before_colon(ctx, m, pos) {
+        let labels = ctx.source[params[0].start..params[params.len() - 1].end]
+        "{ $labels }"
+    } else if params.len() == 1 {
+        sio_format_single_parameter(ctx, m, params[0])
+    } else {
+        let text = "["
+        let i: u64 = 0
+        while i < params.len() {
+            if i > 0 { text.push(", ") }
+            text.push(ctx.source[params[i].start..params[i].end])
+            i += 1
+        }
+        text.push("]")
+        text
+    }
+    .Some("$fmt % $args")
+}
+
+priv fn sio_format_method_display(style: str) -> str {
+    if style == "percent" { "String#%" } else { style.clone() }
+}
+
+// A percent operation can contain another format call. RuboCop reports both
+// selectors, but only the outermost eligible expression owns an edit in this
+// pass. Its edit can be just the selector even though it covers the call.
+priv struct SioFormatOffense {
+    span: fuz.mainspring.Span
+    diagnostic: Diagnostic
+}
+
+priv fn sio_percent_offense(ctx: RuleContext, m: SioModel, style: str,
+                           span: fuz.mainspring.Span, selector: fuz.mainspring.Span,
+                           receiver: fuz.mainspring.Span, rhs: fuz.mainspring.Span,
+                           mut found: Vec<SioFormatOffense>) {
+    if style == "percent" { return }
+    let (lf, lt) = ctx.syntax.significant_range(receiver.start, receiver.end)
+    let string = lf < lt
+    for i in lf..lt {
+        if !sio_token_is_string_node(ctx.syntax.tokens[m.sig[i]]) { string = false; break }
+    }
+    if !string {
+        let (kind, _, _) = sio_array_or_hash_rhs(ctx, m, rhs)
+        if kind.is_empty() { return }
+    }
+    let msg = "Favor `$style` over `String#%`."
+    let diagnostic = sio_diag("Style/FormatString", msg, selector.start, selector.end)
+    if !string || sio_rhs_autocorrectable(ctx, m, rhs) {
+        let args = sio_percent_format_rhs_args(ctx, m, rhs)
+        let replacement = "$style(${ctx.text(receiver)}, $args)"
+        diagnostic.edit = .Some(Edit { start: span.start, end: span.end, replacement })
+    }
+    found.push(SioFormatOffense { span, diagnostic })
+}
+
+priv fn sio_check_format_string(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/FormatString"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "format")
+    let found: Vec<SioFormatOffense> = []
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        let name = sio_call_method(ctx, call)
+        if call.receiver is .Some(receiver) {
+            if name == "%" && call.arguments.len() == 1 {
+                sio_percent_offense(ctx, m, style, call.span, call.selector, receiver, call.arguments[0], mut found)
+            }
+            continue
+        }
+        if (name != "format" && name != "sprintf") || name == style || call.arguments.len() < 2 { continue }
+        let prefer = sio_format_method_display(style)
+        let msg = "Favor `$prefer` over `$name`."
+        let sel = call.selector
+        let diagnostic = if style == "percent" {
+            let .Some(replacement) = sio_format_to_percent(ctx, m, call) else { continue }
+            sio_diag_fix(code, msg, sel.start, sel.end, call.span.start, call.span.end, replacement, true)
+        } else {
+            sio_diag_fix(code, msg, sel.start, sel.end, sel.start, sel.end, style, true)
+        }
+        found.push(SioFormatOffense { span: call.span, diagnostic })
+    }
+    for op in ctx.syntax.operators {
+        if ctx.text(op.operator) != "%" { continue }
+        let .Some(rhs) = op.argument else { continue }
+        sio_percent_offense(ctx, m, style, op.span, op.operator, op.receiver, rhs, mut found)
+    }
+    if found.len() > 1 {
+        found.sort_by { (a: SioFormatOffense, b: SioFormatOffense) -> Ordering =>
+            if a.span.start == b.span.start { b.span.end.cmp(a.span.end) }
+            else { a.span.start.cmp(b.span.start) }
+        }
+    }
+    let covered: u64 = 0
+    for entry in move found {
+        let d = entry.diagnostic
+        if entry.span.end <= covered { d.edit = .None }
+        else if d.edit.is_some() { covered = entry.span.end }
+        out.push(move d)
+    }
+}

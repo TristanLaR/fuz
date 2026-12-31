@@ -1,0 +1,158 @@
+namespace fuz
+
+// ---- Metrics/BlockNesting ----
+
+@derive(Copy)
+priv struct MeasuresNest {
+    start: u64
+    end: u64
+    increments: bool
+    considered: bool
+}
+
+priv fn measures_nest_modifier_span(
+    ctx: RuleContext, scan: MeasuresScan, pos: u64
+) -> (u64, u64) {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let lines = scan.lines
+    // expression before the modifier
+    let s = pos
+    while s > 0 {
+        if lines[s - 1] != lines[s] { break }
+        let close = tokens[sig[s - 1]].text
+        if close == ")" || close == "]" || close == "}" {
+            let open = measures_matching_open(tokens, sig, s - 1, close)
+            if open < s { s = open; continue }
+        }
+        let t = tokens[sig[s - 1]].text
+        if t == ";" || t == "(" || t == "," || t == "[" || t == "{" || t == "then" || t == "do"
+            || t == "else" || t == "elsif" || t == "when" || t == "rescue" || t == "ensure"
+            || t == "begin" || t == "&&" || t == "||" || t == "and" || t == "or" { break }
+        s -= 1
+    }
+    // condition after the modifier
+    let e = pos + 1
+    let depth: u64 = 0
+    while e < sig.len() {
+        let t = tokens[sig[e]].text
+        if depth == 0 && e > pos + 1 {
+            if tokens[sig[e]].kind is .Keyword && (t == "if" || t == "unless" || t == "while" || t == "until")
+                && !measures_statement_keyword(tokens, sig, lines, e) { break }
+            if t == ";" || t == "end" || t == "}" || t == "else" || t == "elsif" || t == "when"
+                || t == "rescue" || t == "ensure" { break }
+            if lines[e] != lines[e - 1] {
+                let prev = tokens[sig[e - 1]]
+                if !(prev.kind is .Punct && (prev.text == "&&" || prev.text == "||" || prev.text == "and"
+                    || prev.text == "or" || prev.text == "." || prev.text == "&." || prev.text == "::"
+                    || prev.text == "+" || prev.text == "-" || prev.text == "*" || prev.text == "/"))
+                    && tokens[sig[e]].text != "." && tokens[sig[e]].text != "&." {
+                    break
+                }
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        e += 1
+    }
+    (tokens[sig[s]].span.start, tokens[sig[e - 1]].span.end)
+}
+
+priv fn measures_check_block_nesting(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/BlockNesting"
+    if !ctx.enabled(code) { return }
+    let max = ctx.number(code, "Max", 3)
+    let count_blocks = ctx.flag(code, "CountBlocks", false)
+    let count_mod = ctx.flag(code, "CountModifierForms", false)
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let constructs: Vec<MeasuresNest> = []
+    // blocks
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = scan.blocks[bi]
+        let considered = if b.kind is .Case || b.kind is .If || b.kind is .Unless || b.kind is .While
+            || b.kind is .Until || b.kind is .For { true }
+            else if b.kind is .DoBlock || b.kind is .BraceBlock { count_blocks }
+            else { false }
+        if considered {
+            constructs.push(MeasuresNest { start: b.span_start, end: b.span_end,
+                                          increments: true, considered: true })
+        }
+        bi += 1
+    }
+    for site in ctx.syntax.ternaries {
+        constructs.push(MeasuresNest { start: site.span.start, end: site.span.end,
+            increments: true, considered: true })
+    }
+    for fragment in ctx.fragments {
+        for site in fragment.syntax.ternaries {
+            constructs.push(MeasuresNest { start: fragment.span.start + site.span.start,
+                end: fragment.span.start + site.span.end, increments: true, considered: true })
+        }
+    }
+    // rescue clauses
+    for clause in scan.rescue_clauses {
+        let st = tokens[sig[clause.rescue_pos]].span.start
+        let en = if clause.clause_end > clause.rescue_pos + 1 {
+            tokens[sig[clause.clause_end - 1]].span.end
+        } else { tokens[sig[clause.rescue_pos]].span.end }
+        if en >= st {
+            constructs.push(MeasuresNest { start: st, end: en, increments: true, considered: true })
+        }
+    }
+    // modifier conditionals/loops
+    for i in ctx.syntax.index.block_candidates {
+        let tok = tokens[sig[i]]
+        if tok.text == "rescue" && measures_keyword_at(tokens, sig, i) && measures_rescue_modifier(ctx, scan, i) {
+            let (_, end) = measures_nest_modifier_span(ctx, scan, i)
+            constructs.push(MeasuresNest { start: tok.span.start, end, increments: true, considered: true })
+        }
+        if tok.kind is .Keyword && (tok.text == "if" || tok.text == "unless" || tok.text == "while" || tok.text == "until")
+            && !measures_member_before(tokens, sig, i) && !measures_label_before_colon(tokens, sig, i)
+            && !measures_statement_keyword(tokens, sig, scan.lines, i) {
+            let (s, e) = measures_nest_modifier_span(ctx, scan, i)
+            let start = s
+            let loop_modifier = tok.text == "while" || tok.text == "until"
+            if (tok.text == "while" || tok.text == "until") && i > 0 && tokens[sig[i - 1]].text == "end" {
+                for block in scan.blocks {
+                    if block.close == i - 1 {
+                        start = block.span_start
+                        break
+                    }
+                }
+            }
+            constructs.push(MeasuresNest { start, end: e, increments: count_mod || loop_modifier, considered: true })
+        }
+    }
+    measures_report_nesting(mut constructs, max, mut out)
+}
+
+priv fn measures_report_nesting(mut constructs: Vec<MeasuresNest>, max: u64, mut out: Vec<Diagnostic>) {
+    constructs.sort_by { (a: MeasuresNest, b: MeasuresNest) -> Ordering =>
+        if a.start == b.start { b.end.cmp(a.end) } else { a.start.cmp(b.start) }
+    }
+    // Crossing spans can expire in any order. Retain all live increments,
+    // even inside a suppressed report, since they can extend past it.
+    let active: Vec<MeasuresNest> = []
+    let ignored_end: u64 = 0
+    for c in constructs {
+        let depth: u64 = if c.increments { 1 } else { 0 }
+        let kept: u64 = 0
+        for i in 0..active.len() {
+            let outer = active[i]
+            if outer.end < c.start { continue }
+            if outer.end >= c.end && (outer.start != c.start || outer.end != c.end) {
+                depth += 1
+            }
+            if kept != i { active.swap(kept, i) }
+            kept += 1
+        }
+        active.truncate(kept)
+        if c.increments { active.push(c) }
+        if c.start >= ignored_end && c.considered && depth > max {
+            out.push(Diagnostic.new("Metrics/BlockNesting", "Avoid more than ${max} levels of block nesting.", c.start, c.end))
+            ignored_end = c.end
+        }
+    }
+}

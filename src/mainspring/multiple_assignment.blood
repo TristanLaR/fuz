@@ -1,0 +1,349 @@
+namespace fuz.mainspring
+
+// Look ahead over a multiple-assignment left-hand side without binding any
+// names. A parenthesized receiver such as (expr)::Const is a single target.
+priv fn simple_target_token(token: Token) -> bool {
+    token.kind is .Identifier && !token.text.ends_with("?") && !token.text.ends_with("!")
+}
+
+priv fn lookahead_target(tokens: [Token], from: u64) -> Option<(u64, bool)> {
+    let at = next_significant(tokens, from)
+    let splat = tokens[at].text == "*"
+    if splat {
+        at = next_significant(tokens, at + 1)
+        if tokens[at].text == "," || tokens[at].text == "=" {
+            return .Some((at, true))
+        }
+    }
+    let destructured = tokens[at].text == "("
+    let last_end: u64 = 0
+    if destructured {
+        // Parentheses alone do not create a destructuring target. In
+        // (ary[x, y]) = value the comma belongs to the subscript.
+        let group = next_line_token(tokens, at + 1)
+        let multiple = tokens[group].text == "*"
+        let depth: u64 = 0
+        let block = false
+        loop {
+            let token = tokens[at]
+            // A nested block or keyword body has statements of its own.
+            if token.kind is .Keyword && token.text is "do" | "begin" | "case" | "if" | "unless" | "while" | "until"
+                | "for" | "def" | "class" | "module" { block = true }
+            if token.kind is .Eof || (token.text == ";" && depth == 1 && !block) { return .None }
+            if token.text == "(" || token.text == "[" || token.text == "{" { depth += 1 }
+            if depth == 1 && token.text == "," { multiple = true }
+            if token.text == ")" || token.text == "]" || token.text == "}" {
+                if depth == 0 { return .None }
+                depth -= 1
+                if depth == 0 {
+                    if token.text != ")" { return .None }
+                    last_end = token.span.end
+                    at = next_significant(tokens, at + 1)
+                    break
+                }
+            }
+            at += 1
+        }
+        if !multiple && tokens[at].text != "." && tokens[at].text != "&." &&
+            tokens[at].text != "::" && tokens[at].text != "[" { return .None }
+    } else if simple_target_token(tokens[at]) {
+        let token = tokens[at]
+        last_end = token.span.end
+        at = next_significant(tokens, at + 1)
+        if constant_name(token) {
+            while tokens[at].text == "::" {
+                let name = next_significant(tokens, at + 1)
+                if !constant_name(tokens[name]) { break }
+                last_end = tokens[name].span.end
+                at = next_significant(tokens, name + 1)
+            }
+        }
+    } else if tokens[at].text == "::" {
+        at = next_significant(tokens, at + 1)
+        if !constant_name(tokens[at]) { return .None }
+        last_end = tokens[at].span.end
+        at = next_significant(tokens, at + 1)
+        while tokens[at].text == "::" {
+            let name = next_significant(tokens, at + 1)
+            if !constant_name(tokens[name]) { break }
+            last_end = tokens[name].span.end
+            at = next_significant(tokens, name + 1)
+        }
+    } else if tokens[at].kind is .Keyword && tokens[at].text == "self" {
+        last_end = tokens[at].span.end
+        at = next_significant(tokens, at + 1)
+    } else {
+        return .None
+    }
+    loop {
+        if tokens[at].text == "." || tokens[at].text == "&." || tokens[at].text == "::" {
+            destructured = false
+            let sep = tokens[at].text
+            at = next_significant(tokens, at + 1)
+            let member = tokens[at]
+            let valid = if sep == "::" {
+                member.kind is .Identifier | .Keyword
+            } else {
+                (member.kind is .Identifier | .Keyword) || is_operator_method(member.text)
+            }
+            if !valid || member.text.ends_with("?") || member.text.ends_with("!") { return .None }
+            last_end = member.span.end
+            at = next_significant(tokens, at + 1)
+            continue
+        }
+        if tokens[at].text == "[" {
+            destructured = false
+            if tokens[at].span.start != last_end { return .None }
+            let depth: u64 = 0
+            loop {
+                let token = tokens[at]
+                if token.kind is .Eof { return .None }
+                if token.text == "[" || token.text == "(" || token.text == "{" { depth += 1 }
+                if token.text == "]" || token.text == ")" || token.text == "}" {
+                    if depth == 0 { return .None }
+                    depth -= 1
+                    if depth == 0 {
+                        last_end = token.span.end
+                        at = next_significant(tokens, at + 1)
+                        break
+                    }
+                }
+                at += 1
+            }
+            continue
+        }
+        break
+    }
+    .Some((at, splat || destructured))
+}
+
+priv fn next_line_token(tokens: [Token], from: u64) -> u64 {
+    let pos = from
+    while tokens[pos].kind is .Whitespace | .Comment | .Data | .Newline { pos += 1 }
+    pos
+}
+
+priv fn detect_multiple_assignment(tokens: [Token], st: ParseState) -> bool {
+    let at = next_significant(tokens, st.pos)
+    // A leading splat has no ordinary expression to start from. Any other
+    // evaluated receiver is left to finish_target_list.
+    if tokens[at].text == "*" {
+        let target = target_ahead(tokens, at) ?? return st.replay && target_cut_short(tokens, at)
+        return target.body || tokens[target.next].text == "=" || target_list_assigned(tokens, target.next, st)
+    }
+    let first = lookahead_target(tokens, at) ?? return false
+    if tokens[first.0].text == "=" { return first.1 }
+    target_list_assigned(tokens, first.0, st)
+}
+
+priv fn parse_massign_target(tokens: [Token], mut st: ParseState, multiple_target: bool) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    enter(mut st, open)?
+    defer { st.depth -= 1 }
+    if consume(tokens, mut st, "*") {
+        if tokens[st.pos].text == "," || tokens[st.pos].text == "=" || tokens[st.pos].text == ")" {
+            return
+        }
+    }
+    let evaluated = if evaluated_target(tokens, st.pos) is .Some(target) { !(target.body && st.suppress_do) }
+        else { st.replay && tokens[st.pos].text != "(" && target_cut_short(tokens, st.pos) }
+    if evaluated {
+        let first = st.pos
+        let before = st.calls.len()
+        let value = parse_operand(tokens, mut st, false)?
+        finish_receiver_target(tokens, mut st, first, before, value, multiple_target)?
+        return
+    }
+    let receiver = false
+    if tokens[st.pos].text == "(" {
+        if lookahead_target(tokens, st.pos) is .Some(info) { receiver = !info.1 }
+    }
+    if !receiver && tokens[st.pos].text == "(" {
+        advance(tokens, mut st)
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == "," {
+            fail missing_destructured_target(tokens, mut st, open)
+        }
+        if tokens[st.pos].text == ")" {
+            fail malformed(open, "Empty destructuring assignment target.")
+        }
+        let multiple = tokens[st.pos].text == "*"
+        let rest = false
+        loop {
+            parse_list_target(tokens, mut st, mut rest)?
+            skip_lines(tokens, mut st)
+            if consume(tokens, mut st, ")") {
+                if !multiple { fail malformed(Span { start: open.start, end: st.last_end }, "unexpected write target") }
+                return
+            }
+            multiple = true
+            if !consume(tokens, mut st, ",") {
+                fail malformed(tokens[st.pos].span, "Expected ',' or ')' in destructuring target.")
+            }
+            skip_lines(tokens, mut st)
+            if consume(tokens, mut st, ")") { return }
+        }
+    }
+    let token = tokens[st.pos]
+    let base: Expr = .Value
+    if receiver {
+        base = primary(tokens, mut st)?
+    } else if simple_target_token(token) {
+        if bare_name(token) {
+            if numbered(token.text) {
+                fail malformed(token.span, "Cannot assign to a numbered parameter.")
+            }
+            variable_read(token, mut st)?
+        }
+        let constant = constant_name(token)
+        base = if constant { .Constant } else if bare_name(token) { .Name } else { .Variable }
+        advance(tokens, mut st)
+        if constant {
+            loop {
+                if tokens[st.pos].text != "::" { break }
+                let next = next_significant(tokens, st.pos + 1)
+                if !constant_name(tokens[next]) { break }
+                advance(tokens, mut st)
+                advance(tokens, mut st)
+            }
+        }
+    } else if tokens[st.pos].text == "::" {
+        advance(tokens, mut st)
+        if !constant_name(tokens[st.pos]) {
+            fail malformed(tokens[st.pos].span, "Expected a constant name.")
+        }
+        base = .Constant
+        advance(tokens, mut st)
+        loop {
+            if tokens[st.pos].text != "::" { break }
+            let next = next_significant(tokens, st.pos + 1)
+            if !constant_name(tokens[next]) { break }
+            advance(tokens, mut st)
+            advance(tokens, mut st)
+        }
+    } else if token.kind is .Keyword && token.text == "self" {
+        base = .Value
+        advance(tokens, mut st)
+    } else {
+        fail malformed(token.span, "Invalid assignment target.")
+    }
+    let current = base
+    let safe: Option<Span> = .None
+    loop {
+        if tokens[st.pos].text == "." || tokens[st.pos].text == "&." || tokens[st.pos].text == "::" {
+            let sep = tokens[st.pos].text.clone()
+            let mark = tokens[st.pos].span
+            safe = if sep == "&." { .Some(mark) } else { .None }
+            advance(tokens, mut st)
+            skip_lines(tokens, mut st)
+            let member = tokens[st.pos]
+            if sep == "::" && constant_name(member) {
+                advance(tokens, mut st)
+                current = .Constant
+                continue
+            }
+            if (member.kind is .Identifier | .Keyword) || is_operator_method(member.text) {
+                if member.text.ends_with("?") || member.text.ends_with("!") {
+                    fail malformed(member.span, "Invalid assignment target.")
+                }
+                advance(tokens, mut st)
+                current = .Name
+                continue
+            }
+            fail malformed(mark, "Expected a method or constant name.")
+        }
+        if tokens[st.pos].text == "[" && tokens[st.pos].span.start == st.last_end {
+            safe = .None
+            let (args, implicit) = parse_arguments(tokens, mut st, "]", true)?
+            let next = tokens[st.pos].text
+            if st.version.at_least(3, 4) && next != "[" && next != "." && next != "&." && next != "::" {
+                validate_index_write(tokens, args, implicit, st.implicit_hashes, mut st.related_issues)
+            }
+            current = .Variable
+            continue
+        }
+        break
+    }
+    if safe is .Some(mark) && (multiple_target || tokens[st.pos].text == ",") {
+        let span = if st.version.at_least(3, 3) { Span { start: token.span.start, end: st.last_end } } else { mark }
+        let issue = malformed(span, "&. inside multiple assignment destination")
+        if !st.version.at_least(3, 3) { fail issue }
+        st.related_issues.push(issue)
+    }
+    // A constant can receive a setter or an index write inside a method.
+    // Only the final target determines whether the constant itself is assigned.
+    if current is .Constant && st.definition is .Method {
+        fail malformed(Span { start: token.span.start, end: st.last_end }, "dynamic constant assignment")
+    }
+    if st.last_end == token.span.end { validate_variable_target(token)? }
+    if base is .Name && st.last_end == token.span.end {
+        bind_local(mut st, token.text, token.span, .Assignment)
+    } else if base is .Name { read_local(mut st, token) }
+    if !assignable(current) {
+        fail malformed(open, "Invalid assignment target.")
+    }
+}
+
+// A target list has at most one rest position. Each nested target list
+// owns its own position. Keep parsing after duplicates so later errors
+// retain their own ranges.
+priv fn parse_list_target(tokens: [Token], mut st: ParseState, mut rest: bool) fails { ParseIssue } {
+    if tokens[st.pos].text == "*" {
+        if rest { st.related_issues.push(malformed(tokens[st.pos].span, "multiple splats in multiple assignment")) }
+        rest = true
+    }
+    parse_massign_target(tokens, mut st, true)?
+}
+
+priv fn parse_multiple_assignment(tokens: [Token], mut st: ParseState) fails { ParseIssue } {
+    let first = st.pos
+    let open = tokens[first].span
+    enter(mut st, open)?
+    defer { st.depth -= 1 }
+    parse_massign_target(tokens, mut st, true)?
+    parse_remaining_targets(tokens, mut st, first)?
+}
+
+priv fn parse_remaining_targets(tokens: [Token], mut st: ParseState, first: u64) fails { ParseIssue } {
+    let open = tokens[first].span
+    let rest = tokens[first].text == "*"
+    while consume(tokens, mut st, ",") {
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == "=" { break }
+        parse_list_target(tokens, mut st, mut rest)?
+    }
+    let target = Span { start: open.start, end: st.last_end }
+    let operator = tokens[st.pos].span
+    if !consume(tokens, mut st, "=") {
+        if tokens[st.pos].text == "[" && operator.start > target.end {
+            st.related_issues.push(malformed(operator, "unexpected '[', expecting end-of-input"))
+            recover_detached_index(tokens, mut st, st.pos)
+        }
+        fail malformed(target, "unexpected write target")
+    }
+    skip_lines(tokens, mut st)
+    if !can_start_operand(tokens[st.pos]) {
+        if tokens[st.pos].text is "." | "&." {
+            st.related_issues.push(malformed(tokens[st.pos].span, "${unexpected_token(tokens[st.pos])}, expecting end-of-input"))
+        }
+        fail missing_assignment(tokens, mut st, operator, "=")
+    }
+    let saved_predicate = st.allow_predicate
+    let saved_rightward = st.allow_rightward
+    st.allow_predicate = false
+    st.allow_rightward = false
+    let value_start = tokens[st.pos].span.start
+    let before_rhs = st.assignments.len()
+    let splat = tokens[st.pos].text == "*"
+    let first_value = assignment_item(tokens, mut st, true)?
+    if first_value is .Void { fail malformed(open, "Void value expression.") }
+    let first_span = Span { start: value_start, end: st.last_end }
+    let value_items = assignment_list_items(tokens, mut st, first_span, open, true)?
+    let value_list = splat || !value_items.is_empty()
+    let nested_write = st.assignments.len() > before_rhs
+    st.assignments.push(AssignmentSite { target, operator, scope: st.scope, body: st.body ?? 0,
+                                        value: Span { start: value_start, end: st.last_end },
+                                        multiple: true, value_list, value_items, nested_write })
+    st.allow_predicate = saved_predicate
+    st.allow_rightward = saved_rightward
+}

@@ -1,0 +1,403 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Performance/Count
+// ---------------------------------------------------------------------------
+
+priv fn pe_last_block_statement_span(ctx: RuleContext, block_span: fuz.mainspring.Span) -> Option<fuz.mainspring.Span> {
+    let .Some(site_idx) = ctx.syntax.body_opened_at(block_span.start) else { return .None }
+    let body = ctx.syntax.bodies[site_idx]
+    if body.statements.is_empty() { return .None }
+    .Some(body.statements[body.statements.len() - 1].span)
+}
+
+priv fn pe_negated_block_pass_text(ctx: RuleContext, m: PeModel, bp: fuz.mainspring.Span) -> (u64, str) {
+    let .Some(sym) = pe_block_pass_symbol(ctx, m, bp) else {
+        let (from, to) = ctx.syntax.significant_range(bp.start, bp.end)
+        let expr = if to > from + 1 {
+            pe_slice_sig(ctx, m, from + 1, to).trim().clone()
+        } else { "" }
+        return (bp.start, " { !$expr.call }".clone())
+    }
+    (bp.start, " { |element| !element.$sym }".clone())
+}
+
+priv fn pe_check_count(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/Count"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(outer) { continue }
+        let counter = ctx.selector(outer).to_owned()
+        if counter != "count" && counter != "length" && counter != "size" { continue }
+        if !outer.arguments.is_empty() || outer.block is .Some(_) { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let inner_opt = ctx.syntax.site_for_expression(recv)
+        let .Some(inner_idx) = inner_opt else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        let selector = ctx.selector(inner).to_owned()
+        if selector != "select" && selector != "filter" && selector != "find_all" && selector != "reject" {
+            continue
+        }
+        let block_form = false
+        let block_pass_form = false
+        if inner.block is .Some(bs) {
+            if !inner.arguments.is_empty() { continue }
+            if !pe_block_has_statements(ctx, bs) { continue }
+            block_form = true
+        } else {
+            if inner.arguments.len() != 1 || !pe_call_is_block_pass(ctx, inner.arguments[0]) { continue }
+            block_pass_form = true
+        }
+        if !block_form && !block_pass_form { continue }
+        let message = "Use `count` instead of `$selector...$counter`."
+        let start = inner.selector.start
+        let end = outer.span.end
+        let edits: Vec<PeEdit> = []
+        edits.push(pe_seed(inner.selector.start, inner.selector.end, "count", false))
+        let removal_start = if outer.operator is .Some(op) { pe_extend_left_whitespace(ctx, op.start) } else { outer.selector.start }
+        edits.push(pe_seed(removal_start, outer.span.end, "", false))
+        if selector == "reject" {
+            if block_form {
+                let .Some(bs) = inner.block else { continue }
+                let .Some(target) = pe_last_block_statement_span(ctx, bs) else { continue }
+                let target_text = ctx.source[target.start..target.end].clone()
+                edits.push(pe_seed(target.start, target.end, "!($target_text)", false))
+            } else {
+                let bp = inner.arguments[0]
+                // Replace the parenthesized block-pass argument portion of the
+                // inner call with an inline block.
+                let paren_pos = ctx.syntax.significant_at_or_after(inner.selector.end)
+                let open_start = inner.selector.end
+                if paren_pos < m.sig.len() && pe_tok_text(ctx, m, paren_pos) == "(" {
+                    open_start = pe_tok_start(ctx, m, paren_pos)
+                }
+                let (_, block_text) = pe_negated_block_pass_text(ctx, m, bp)
+                edits.push(pe_seed(open_start, inner.span.end, block_text, false))
+            }
+        }
+        let d = pe_combine(ctx, code, message, start, end, edits)
+        if d.edit is .Some(e) {
+            d.edit = .Some(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+        }
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/Detect
+// ---------------------------------------------------------------------------
+
+priv fn pe_detect_preferred(ctx: RuleContext) -> str {
+    if ctx.options.contains("Style/CollectionMethods.PreferredMethods.detect") {
+        let vals = ctx.values("Style/CollectionMethods", "PreferredMethods.detect")
+        if !vals.is_empty() { return vals[0].clone() }
+    }
+    if ctx.options.contains("Style/CollectionMethods.PreferredMethods") { return "detect" }
+    "find"
+}
+
+priv fn pe_detect_lazy(ctx: RuleContext, recv: Option<fuz.mainspring.Span>) -> bool {
+    let .Some(span) = recv else { return false }
+    let .Some(idx) = ctx.syntax.site_at_span(span) else { return false }
+    let call = ctx.syntax.calls[idx]
+    if ctx.selector(call) != "lazy" { return false }
+    call.receiver.is_some()
+}
+
+priv fn pe_check_detect(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/Detect"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let preferred = pe_detect_preferred(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        let second_method = ""
+        let index_val: i64 = 0
+        let is_index = false
+        if outer.kind is .Send && (ctx.selector(outer) == "first" || ctx.selector(outer) == "last") {
+            if !outer.arguments.is_empty() { continue }
+            second_method = ctx.selector(outer).to_owned()
+        } else if outer.kind is .Index {
+            if outer.arguments.len() != 1 { continue }
+            let .Some(v) = pe_int_literal(ctx, m, outer.arguments[0]) else { continue }
+            if v != 0 && v != -1 { continue }
+            second_method = "[]"
+            index_val = v
+            is_index = true
+        } else { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let .Some(inner_idx) = ctx.syntax.site_for_expression(recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        let first_method = ctx.selector(inner).to_owned()
+        if first_method != "select" && first_method != "find_all" && first_method != "filter" { continue }
+        let block_form = false
+        if inner.block is .Some(bs) {
+            if !inner.arguments.is_empty() { continue }
+            if !pe_block_has_statements(ctx, bs) { continue }
+            if pe_detect_lazy(ctx, inner.receiver) { continue }
+            block_form = true
+        } else {
+            if inner.arguments.is_empty() { continue }
+            if !pe_call_is_block_pass(ctx, inner.arguments[0]) { continue }
+            if pe_detect_lazy(ctx, inner.receiver) { continue }
+        }
+        if !block_form {
+            // Non-block form is handled above; receiver must match exactly the
+            // inner call span (no block).
+            if inner.span != recv { continue }
+        }
+        let reverse = second_method == "last" || (is_index && index_val == -1)
+        let replacement = if reverse { "reverse.$preferred" } else { "${preferred}" }
+        let message = ""
+        if is_index {
+            if index_val == -1 {
+                message = "Use `reverse.$preferred` instead of `$first_method[-1]`."
+            } else {
+                message = "Use `$preferred` instead of `$first_method[0]`."
+            }
+        } else if second_method == "last" {
+            message = "Use `reverse.$preferred` instead of `$first_method.last`."
+        } else {
+            message = "Use `$preferred` instead of `$first_method.first`."
+        }
+        let edits: Vec<PeEdit> = []
+        edits.push(pe_seed(inner.selector.start, inner.selector.end, replacement, false))
+        edits.push(pe_seed(recv.end, outer.selector.end, "", false))
+        let start = inner.selector.start
+        let end = outer.selector.end
+        let d = pe_combine(ctx, code, message, start, end, edits)
+        if d.edit is .Some(e) {
+            d.edit = .Some(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+        }
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/MapCompact
+// ---------------------------------------------------------------------------
+
+priv fn pe_check_map_compact(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/MapCompact"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(outer) { continue }
+        if !pe_call_is(ctx, outer, "compact") { continue }
+        if !outer.arguments.is_empty() { continue }
+        let .Some(recv) = outer.receiver else { continue }
+        let .Some(inner_idx) = ctx.syntax.site_for_expression(recv) else { continue }
+        let inner = ctx.syntax.calls[inner_idx]
+        if !pe_call_is_send_like(inner) { continue }
+        let mname = ctx.selector(inner).to_owned()
+        if mname != "map" && mname != "collect" { continue }
+        if inner.block.is_some() {
+            if !inner.arguments.is_empty() { continue }
+        } else {
+            if inner.arguments.len() != 1 { continue }
+            if !pe_call_is_block_pass(ctx, inner.arguments[0]) { continue }
+            let .Some(_) = pe_block_pass_symbol(ctx, m, inner.arguments[0]) else { continue }
+        }
+        let message = "Use `filter_map` instead."
+        let start = inner.selector.start
+        let end = outer.selector.end
+        let edits: Vec<PeEdit> = []
+        edits.push(pe_seed(inner.selector.start, inner.selector.end, "filter_map", false))
+        // Check the multiline compact-line rewrite condition.
+        let multiline = fuz.mainspring.line_number(m.line_starts, outer.span.start) != fuz.mainspring.line_number(m.line_starts, outer.selector.end)
+        let parent_idx: Option<u64> = .None
+        for j in 0..ctx.syntax.calls.len() {
+            let p = ctx.syntax.calls[j]
+            if p.kind is .Index { continue }
+            if !pe_call_is_send_like(p) { continue }
+            if p.receiver is .Some(pr) && pr.start == outer.span.start && pr.end == outer.span.end {
+                parent_idx = .Some(j)
+                break
+            }
+        }
+        let special = false
+        if multiline {
+            if parent_idx is .Some(pi) {
+                let parent = ctx.syntax.calls[pi]
+                let has_dot = parent.operator is .Some(op) &&
+                    (ctx.source[op.start..op.end] == "." || ctx.source[op.start..op.end] == "&.")
+                let map_line = fuz.mainspring.line_number(m.line_starts, inner.selector.start)
+                let compact_line = fuz.mainspring.line_number(m.line_starts, outer.selector.start)
+                let parent_last = if parent.span.end > parent.span.start {
+                    fuz.mainspring.line_number(m.line_starts, parent.span.end - 1)
+                } else { 0 }
+                if has_dot && map_line != compact_line && compact_line != parent_last {
+                    special = true
+                }
+            }
+        }
+        if special {
+            let ls = pe_line_start(m, outer.selector.start)
+            let le = pe_line_end_including_newline(ctx, m, outer.selector.start)
+            edits.push(pe_seed(ls, le, "", false))
+        } else {
+            if outer.operator is .Some(op) {
+                edits.push(pe_seed(op.start, outer.span.end, "", false))
+            } else {
+                edits.push(pe_seed(outer.selector.start, outer.span.end, "", false))
+            }
+        }
+        let d = pe_combine(ctx, code, message, start, end, edits)
+        if d.edit is .Some(e) {
+            d.edit = .Some(Edit { start: e.start, end: e.end, replacement: e.replacement.clone(), safe: false })
+        }
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/MapMethodChain
+// ---------------------------------------------------------------------------
+
+priv fn pe_map_chain_arg(ctx: RuleContext, m: PeModel, call: fuz.mainspring.CallSite) -> Option<str> {
+    if call.arguments.len() != 1 { return .None }
+    pe_block_pass_symbol(ctx, m, call.arguments[0])
+}
+
+priv fn pe_map_chain_begin(ctx: RuleContext, m: PeModel, call_idx: u64, args: Vec<str>) -> Option<(u64, Vec<str>)> {
+    let call = ctx.syntax.calls[call_idx]
+    let .Some(recv) = call.receiver else { return .None }
+    let .Some(chained_idx) = ctx.syntax.site_for_expression(recv) else { return .None }
+    let chained = ctx.syntax.calls[chained_idx]
+    let cname = ctx.selector(chained).to_owned()
+    if cname != "map" && cname != "collect" { return .None }
+    let .Some(arg) = pe_map_chain_arg(ctx, m, chained) else { return .None }
+    let next_args: Vec<str> = []
+    next_args.push(arg.clone())
+    for a in args { next_args.push(a.clone()) }
+    let receiver = chained.receiver
+    let recurse = false
+    if receiver is .Some(r) {
+        if ctx.syntax.site_at_span(r) is .Some(ridx) {
+            let inner_call = ctx.syntax.calls[ridx]
+            if pe_call_is_send_like(inner_call) || inner_call.kind is .Index {
+                if inner_call.arguments.len() >= 1 && pe_call_is_block_pass(ctx, inner_call.arguments[0]) {
+                    if pe_block_pass_symbol(ctx, m, inner_call.arguments[0]).is_some() {
+                        recurse = true
+                    }
+                }
+            }
+        }
+    }
+    if recurse {
+        return pe_map_chain_begin(ctx, m, chained_idx, next_args)
+    }
+    .Some((chained_idx, next_args))
+}
+
+priv fn pe_check_map_method_chain(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/MapMethodChain"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    let candidates: Vec<(u64, u64, str)> = []
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !(call.kind is .Send) { continue }
+        if call.kind is .Index { continue }
+        let name = ctx.selector(call).to_owned()
+        if name != "map" && name != "collect" { continue }
+        let .Some(arg) = pe_map_chain_arg(ctx, m, call) else { continue }
+        let ini: Vec<str> = [arg.clone()]
+        let .Some(found) = pe_map_chain_begin(ctx, m, i, ini) else { continue }
+        let begin_idx = found.0
+        let args = found.1
+        let begin_call = ctx.syntax.calls[begin_idx]
+        let start = begin_call.selector.start
+        let end = call.span.end
+        let method_name = ctx.selector(begin_call).to_owned()
+        let joined = std.text.join(args, ".")
+        let message = "Use `$method_name { |x| x.$joined }` instead of `$method_name` method chain."
+        candidates.push((start, end, message))
+    }
+    for a in 0..candidates.len() {
+        let ca = candidates[a]
+        let shadowed = false
+        for b in 0..candidates.len() {
+            if b == a { continue }
+            let cb = candidates[b]
+            if cb.0 <= ca.0 && cb.1 >= ca.1 && (cb.0 < ca.0 || cb.1 > ca.1) {
+                shadowed = true
+            }
+        }
+        if !shadowed {
+            out.push(pe_diag(code, ca.2, ca.0, ca.1))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/MethodObjectAsBlock
+// ---------------------------------------------------------------------------
+
+priv fn pe_check_method_object_as_block(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/MethodObjectAsBlock"
+    if !ctx.enabled(code) { return }
+    let m = pe_model(ctx)
+    for i in 0..ctx.syntax.calls.len() {
+        let outer = ctx.syntax.calls[i]
+        if !(outer.kind is .Send) { continue }
+        let args = outer.arguments
+        for j in 0..args.len() {
+            let arg = args[j]
+            if !pe_call_is_block_pass(ctx, arg) { continue }
+            let (from, to) = ctx.syntax.significant_range(arg.start, arg.end)
+            if to <= from + 1 { continue }
+            let inner_span = fuz.mainspring.Span { start: pe_tok_start(ctx, m, from + 1), end: arg.end }
+            let .Some(inner_idx) = ctx.syntax.site_at_span(inner_span) else { continue }
+            let inner = ctx.syntax.calls[inner_idx]
+            if !(inner.kind is .Send) { continue }
+            if ctx.selector(inner) != "method" { continue }
+            if inner.arguments.len() != 1 { continue }
+            let .Some(_) = pe_symbol_literal(ctx, m, inner.arguments[0]) else { continue }
+            out.push(pe_diag(code, "Use block explicitly instead of block-passing a method object.", arg.start, arg.end))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Performance/SelectMap
+// ---------------------------------------------------------------------------
+
+priv fn pe_check_select_map(ctx: RuleContext, mut out: Vec<Diagnostic>) {
+    let code = "Performance/SelectMap"
+    if !ctx.enabled(code) { return }
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !pe_call_is_send_like(call) { continue }
+        let name = ctx.selector(call).to_owned()
+        if name != "select" && name != "filter" { continue }
+        if !call.arguments.is_empty() && !pe_call_is_block_pass(ctx, call.arguments[0]) {
+            continue
+        }
+        let full_end = call.expression().end
+        // Find the parent .map call whose receiver is this select/filter call.
+        let map_idx: Option<u64> = .None
+        for j in 0..ctx.syntax.calls.len() {
+            let p = ctx.syntax.calls[j]
+            if p.selector == call.selector && p.span == call.span { continue }
+            if !pe_call_is_send_like(p) { continue }
+            if !(p.kind is .Send | .SafeSend) { continue }
+            let .Some(precv) = p.receiver else { continue }
+            if precv.start == call.span.start && precv.end == full_end && ctx.selector(p) == "map" {
+                map_idx = .Some(j)
+                break
+            }
+        }
+        let .Some(mi) = map_idx else { continue }
+        let map_call = ctx.syntax.calls[mi]
+        let map_end = if map_call.block is .Some(b) { b.end } else { map_call.span.end }
+        let message = "Use `filter_map` instead of `$name.map`."
+        let start = call.selector.start
+        out.push(pe_diag(code, message, start, map_end))
+    }
+}

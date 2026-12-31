@@ -1,0 +1,367 @@
+namespace fuz
+
+// ArgumentsForwarding
+
+priv fn stylemethods_forward_edit(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
+    msg: str, start: u64, end: u64, replacement: str
+) -> Diagnostic {
+    let code = "Style/ArgumentsForwarding"
+    let sig = scan.sig
+    let pos = stylemethods_sig_of_byte(scan, tokens, start)
+    let finish = stylemethods_sig_of_byte(scan, tokens, end - 1)
+    if pos == 0 || finish >= sig.len() { return Diagnostic.fix(code, msg, start, end, replacement) }
+    let first = pos
+    while first >= 3 && tokens[sig[first - 1]].text == "," &&
+        stylemethods_in_list(["*", "**", "&"], tokens[sig[first - 3]].text) { first -= 3 }
+    let prev = tokens[sig[first - 1]]
+    if prev.span.end < tokens[sig[first]].span.start && scan.lines[first - 1] == scan.lines[first] &&
+        (prev.kind is .Identifier || (first >= 2 && tokens[sig[first - 2]].text == ".")) {
+        let prefix = if pos == first { "(" } else { "" }
+        let suffix = if finish + 1 < sig.len() && tokens[sig[finish + 1]].text == "," { "" } else { ")" }
+        let begin = if pos == first { prev.span.end } else { start }
+        return Diagnostic.edit(code, msg, start, end, begin, end, "${prefix}${replacement}${suffix}")
+    }
+    Diagnostic.fix(code, msg, start, end, replacement)
+}
+
+// Forwarded arguments at the end of an unparenthesized list require parentheses
+// around the entire list, including any leading ordinary arguments.
+priv fn stylemethods_forward_wrap(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
+    msg: str, start: u64, end: u64, first_arg: u64, replacement: str
+) -> Option<Diagnostic> {
+    let first = stylemethods_sig_of_byte(scan, tokens, first_arg)
+    if first == 0 || first >= scan.sig.len() { return .None }
+    let prev = tokens[scan.sig[first - 1]]
+    if prev.span.end >= first_arg || prev.text == "(" || prev.text == "[" { return .None }
+    .Some(Diagnostic.edit("Style/ArgumentsForwarding", msg, start, end,
+        prev.span.end, end, "(${source[first_arg..start]}${replacement})"))
+}
+
+priv fn stylemethods_forward_block(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
+    msg: str, start: u64, end: u64, first_arg: u64
+) -> Diagnostic {
+    if first_arg < start {
+        if stylemethods_forward_wrap(source, tokens, scan, msg, start, end, first_arg, "&") is .Some(d) { return d }
+    }
+    stylemethods_forward_edit(source, tokens, scan, msg, start, end, "&")
+}
+
+priv fn stylemethods_forward_all(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, start: u64, end: u64, first_arg: u64
+) -> Diagnostic {
+    let msg = "Use shorthand syntax `...` for arguments forwarding."
+    stylemethods_forward_wrap(source, tokens, scan, msg, start, end, first_arg, "...")
+        ?? Diagnostic.fix("Style/ArgumentsForwarding", msg, start, end, "...")
+}
+
+// A call that forwards at least one parameter of its method.
+priv struct StyleMethodsForward {
+    span: fuz.mainspring.Span
+    rest: Option<fuz.mainspring.Span> = .None
+    kwrest: Option<fuz.mainspring.Span> = .None
+    block: Option<fuz.mainspring.Span> = .None
+    first_arg: u64
+    last_end: u64
+    parenthesized: bool = false
+    // Start of the last anonymous `*`.
+    star: Option<u64> = .None
+    // `...` can replace the forwarded arguments.
+    all: bool = false
+    // The call passes on an anonymous `*, **, &` as a whole.
+    anonymous: bool = false
+}
+
+// Blocks and lambdas around a call, including the block of the call itself
+// and blocks attached to a call further along the same chain.
+priv fn stylemethods_inside_block(syntax: fuz.mainspring.RubySyntax, span: fuz.mainspring.Span) -> bool {
+    for call in syntax.calls {
+        if call.block is .Some(block) {
+            if call.span.start <= span.start && span.end <= block.end { return true }
+        }
+    }
+    for scope in syntax.scopes {
+        if scope.kind is .Lambda && scope.span.start <= span.start && span.end <= scope.span.end { return true }
+    }
+    false
+}
+
+// `...` can replace a splat only when nothing but keywords or a block follows.
+priv fn stylemethods_no_post_splat(ctx: RuleContext, call: fuz.mainspring.CallSite, rest: Option<fuz.mainspring.Span>) -> bool {
+    let .Some(splat) = rest else { return true }
+    for a in call.arguments {
+        if a.start < splat.end { continue }
+        if ctx.source.byte(a.start) == '&' { return true }
+        if call.implicit_hash is .Some(id) {
+            if ctx.syntax.implicit_hashes[id].span.start <= a.start { return true }
+        }
+        for site in ctx.syntax.collections {
+            if site.hash && site.span == a { return true }
+        }
+        return false
+    }
+    true
+}
+
+priv fn stylemethods_push_once(
+    mut reported: Set<fuz.mainspring.Span>, mut out: Vec<Diagnostic>, move d: Diagnostic
+) {
+    if reported.insert(fuz.mainspring.Span { start: d.start, end: d.end }) { out.push(move d) }
+}
+
+priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/ArgumentsForwarding"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let rest_names_fallback: Vec<str> = ["args", "arguments"]
+    let kwrest_names_fallback: Vec<str> = ["kwargs", "options", "opts"]
+    let block_names_fallback: Vec<str> = ["blk", "block", "proc"]
+    let rest_names = stylemethods_list_option(ctx, code, "RedundantRestArgumentNames", rest_names_fallback)
+    let kwrest_names = stylemethods_list_option(ctx, code, "RedundantKeywordRestArgumentNames", kwrest_names_fallback)
+    let block_names = stylemethods_list_option(ctx, code, "RedundantBlockArgumentNames", block_names_fallback)
+    let use_anonymous = ctx.flag(code, "UseAnonymousForwarding", true)
+    let allow_only_rest = ctx.flag(code, "AllowOnlyRestArgument", true)
+    let version = ctx.syntax.version
+    let msg_args = "Use anonymous positional arguments forwarding (`*`)."
+    let msg_kwargs = "Use anonymous keyword arguments forwarding (`**`)."
+    let msg_block = "Use anonymous block arguments forwarding (`&`)."
+    // Sends in a nested method belong to every enclosing method as well.
+    let reported: Set<fuz.mainspring.Span> = Set.new()
+    for def_idx in stylemethods_regions_of(scan, .Def) {
+        let r = scan.regions[def_idx]
+        let params = stylemethods_params(ctx.syntax, scan, def_idx)
+        // Locate redundant forwardable parameters.
+        let rest_name = ""
+        let rest_start: u64 = 0
+        let rest_end: u64 = 0
+        let kwrest_name = ""
+        let kwrest_start: u64 = 0
+        let kwrest_end: u64 = 0
+        let block_name = ""
+        let block_start: u64 = 0
+        let block_end: u64 = 0
+        let has_rest = false
+        let has_kwrest = false
+        let has_block = false
+        let params_len = params.len()
+        let last_param_end: u64 = 0
+        if params_len > 0 { last_param_end = params[params_len - 1].end }
+        for p in params {
+            if p.kind == .RestArg && (!p.named || stylemethods_in_list(rest_names, p.name)) {
+                rest_name = p.name.clone()
+                rest_start = p.start
+                rest_end = p.end
+                has_rest = true
+            } else if p.kind == .KwRestArg && (!p.named || stylemethods_in_list(kwrest_names, p.name)) {
+                kwrest_name = p.name.clone()
+                kwrest_start = p.start
+                kwrest_end = p.end
+                has_kwrest = true
+            } else if p.kind == .BlockArg && (!p.named || stylemethods_in_list(block_names, p.name)) {
+                block_name = p.name.clone()
+                block_start = p.start
+                block_end = p.end
+                has_block = true
+            }
+        }
+        if !has_rest && !has_kwrest && !has_block { continue }
+        let .Some(site) = stylemethods_method_site(ctx.syntax, tokens[sig[r.open]].span.start) else { continue }
+        let method = ctx.syntax.definitions[site]
+        if method.span.end <= r.name_end { continue }
+        // One past the last body token: the closing `end`, if there is one.
+        let close = stylemethods_sig_of_byte(scan, tokens, method.span.end - 1)
+        if method.endless { close += 1 }
+        let body_start = r.body_start
+        while body_start < close && tokens[sig[body_start]].text == ";" { body_start += 1 }
+        if body_start >= close { continue }
+        // Referenced outside forwarding positions cannot be forwarded.
+        let rest_referenced = false
+        let kwrest_referenced = false
+        let block_referenced = false
+        let j = body_start
+        while j < close {
+            let tok = tokens[sig[j]]
+            if tok.kind is .Identifier && !stylemethods_is_member_or_label(tokens, sig, j) {
+                let is_forward_pos = j > body_start && {
+                    let pv = tokens[sig[j - 1]]
+                    (pv.text == "*" || pv.text == "**" || pv.text == "&") && pv.span.end == tok.span.start &&
+                        (j + 1 >= close || !stylemethods_in_list([".", "&.", "::", "["], tokens[sig[j + 1]].text))
+                }
+                if !is_forward_pos {
+                    if has_rest && tok.text == rest_name { rest_referenced = true }
+                    if has_kwrest && tok.text == kwrest_name { kwrest_referenced = true }
+                    if has_block && tok.text == block_name { block_referenced = true }
+                }
+            }
+            j += 1
+        }
+        let body_start_byte = tokens[sig[body_start]].span.start
+        let body_end_byte = method.span.end
+        // Interpolated expressions are separate from the outer string token.
+        for child in ctx.fragments {
+            // A heredoc body can lie past the end of an endless method.
+            let at = ctx.syntax.expression_offset(child.span.start)
+            if at < body_start_byte || at >= body_end_byte { continue }
+            let nested: [u64] = child.syntax.index.significant
+            let nested_tokens: [fuz.mainspring.Token] = child.syntax.tokens
+            for pos in 0..nested.len() {
+                let token = nested_tokens[nested[pos]]
+                if !(token.kind is .Identifier) || stylemethods_is_member_or_label(nested_tokens, nested, pos) { continue }
+                if token.text == rest_name { rest_referenced = true }
+                if token.text == kwrest_name { kwrest_referenced = true }
+                if token.text == block_name { block_referenced = true }
+            }
+        }
+        let params_have_default = false
+        let params_have_keyword = false
+        for p in params {
+            if p.kind == .OptArg { params_have_default = true }
+            if p.kind == .KwArg || p.kind == .KwOptArg { params_have_keyword = true }
+        }
+        let forwardable_count = (if has_rest { 1 } else { 0 })
+            + (if has_kwrest { 1 } else { 0 }) + (if has_block { 1 } else { 0 })
+        let params_anonymous = has_rest && has_kwrest && has_block && params_len >= 3 &&
+            rest_name.is_empty() && kwrest_name.is_empty() && block_name.is_empty() &&
+            params[params_len - 3].start == rest_start
+        let forwards: Vec<StyleMethodsForward> = []
+        // Another call passes on an anonymous `*` or `**` by itself.
+        let anonymous_elsewhere = false
+        for call in ctx.syntax.calls {
+            if call.arguments.is_empty() { continue }
+            if call.span.start < body_start_byte || call.span.end > body_end_byte { continue }
+            let argc = call.arguments.len()
+            let fwd = StyleMethodsForward { span: call.span, first_arg: call.arguments[0].start,
+                last_end: call.arguments[argc - 1].end, parenthesized: call.parenthesized }
+            let anonymous_kwrest = false
+            for a in call.arguments {
+                let text: view str = source[a.start..a.end]
+                if text.starts_with("**") {
+                    let name = text[2..].trim()
+                    if name.is_empty() {
+                        anonymous_kwrest = true
+                    } else if has_kwrest && !kwrest_referenced && name == kwrest_name && fwd.kwrest is .None {
+                        fwd.kwrest = .Some(a)
+                    }
+                } else if text.starts_with("*") {
+                    let name = text[1..].trim()
+                    if name.is_empty() {
+                        fwd.star = .Some(a.start)
+                    } else if has_rest && !rest_referenced && name == rest_name && fwd.rest is .None {
+                        fwd.rest = .Some(a)
+                    }
+                } else if text.starts_with("&") {
+                    let name = text[1..].trim()
+                    if name.is_empty() || (has_block && !block_referenced && name == block_name) {
+                        fwd.block = .Some(a)
+                    }
+                }
+            }
+            if fwd.rest is .None && fwd.kwrest is .None && fwd.block is .None {
+                if fwd.star is .Some(_) || anonymous_kwrest { anonymous_elsewhere = true }
+                continue
+            }
+            // An implicit hash is one argument, however many pairs it has.
+            let entries: u64 = 1
+            if call.implicit_hash is .Some(id) { entries = ctx.syntax.implicit_hashes[id].entries }
+            let selector = ctx.selector(call)
+            fwd.anonymous = params_anonymous && argc >= 3 && entries == 1 && selector != "super" && selector != "yield" &&
+                fwd.star == .Some(call.arguments[argc - 3].start) && ctx.argument(call, argc - 2) == "**" &&
+                ctx.argument(call, argc - 1) == "&" && !stylemethods_inside_block(ctx.syntax, call.span)
+            let missing = (has_rest && !rest_name.is_empty() && fwd.rest is .None) ||
+                (has_kwrest && !kwrest_name.is_empty() && fwd.kwrest is .None)
+            fwd.all = fwd.anonymous || (!rest_referenced && !kwrest_referenced && !block_referenced &&
+                // `def foo(a = 1, ...)` is a syntax error up to Ruby 3.0.
+                (version.at_least(3, 1) || !params_have_default) &&
+                // Ruby 3.2 can forward a lone `*args` or `**kwargs` anonymously.
+                (!version.at_least(3, 2) || (fwd.rest is .Some(_) && fwd.kwrest is .Some(_))) &&
+                call.block is .None && (if has_block { fwd.block is .Some(_) } else { !allow_only_rest }) &&
+                !params_have_keyword && (fwd.kwrest is .None || entries == 1) &&
+                ((!missing && params_len == forwardable_count && argc - (entries - 1) == forwardable_count) ||
+                 (version.at_least(3, 0) && stylemethods_no_post_splat(ctx, call, fwd.rest))))
+            forwards.push(fwd)
+        }
+        if has_kwrest && !kwrest_name.is_empty() && !kwrest_referenced && use_anonymous {
+            let pos = body_start
+            while pos + 1 < close {
+                if tokens[sig[pos]].text == "**" && tokens[sig[pos + 1]].text == kwrest_name &&
+                    pos > body_start && stylemethods_in_list(["{", ","], tokens[sig[pos - 1]].text) {
+                    let begin = pos - 1
+                    while begin > body_start && tokens[sig[begin]].text != "{" && tokens[sig[begin]].text != "}" && scan.lines[begin - 1] == scan.lines[pos] { begin -= 1 }
+                    if begin > body_start && tokens[sig[begin]].text == "{" && stylemethods_in_list(["=", "<<"], tokens[sig[begin - 1]].text) {
+                        let start = tokens[sig[pos]].span.start
+                        let end = tokens[sig[pos + 1]].span.end
+                        let span = fuz.mainspring.Span { start, end }
+                        forwards.push(StyleMethodsForward { span, kwrest: .Some(span), first_arg: start, last_end: end })
+                    }
+                }
+                pos += 1
+            }
+        }
+        if forwards.is_empty() { continue }
+        // Outer calls come first, as in the reference's tree order.
+        forwards.sort_by() { a, b =>
+            if a.span.start == b.span.start { b.span.end.cmp(a.span.end) } else { a.span.start.cmp(b.span.start) }
+        }
+        let forward_all = !anonymous_elsewhere
+        for fwd in forwards {
+            if !fwd.all { forward_all = false }
+        }
+        let block_first = if r.has_parens || has_rest || has_kwrest { block_start } else { params[0].start }
+        if forward_all {
+            let block_only = false
+            for fwd in forwards {
+                let start = fwd.star ?? fwd.last_end
+                if fwd.rest is .Some(rest) {
+                    start = rest.start
+                } else if fwd.kwrest is .Some(kwrest) {
+                    start = kwrest.start
+                } else if !fwd.anonymous {
+                    // A block alone never becomes `...`. Ruby 3.1 can forward it anonymously.
+                    block_only = true
+                    if fwd.block is .Some(block) {
+                        if version.at_least(3, 1) && !block_name.is_empty() && !stylemethods_inside_block(ctx.syntax, fwd.span) {
+                            let first = if fwd.parenthesized { block.start } else { fwd.first_arg }
+                            stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, block_first))
+                            stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block.start, block.end, first))
+                        }
+                    }
+                    break
+                }
+                stylemethods_push_once(mut reported, mut out, stylemethods_forward_all(source, tokens, scan, start, fwd.last_end, fwd.first_arg))
+            }
+            if !block_only {
+                let start = if has_rest { rest_start } else { kwrest_start }
+                stylemethods_push_once(mut reported, mut out, stylemethods_forward_all(source, tokens, scan, start, last_param_end, params[0].start))
+            }
+        } else if use_anonymous && version.at_least(3, 2) {
+            // Ruby 3.3.0 rejects anonymous arguments inside a block, so before
+            // 3.4 either every call can change or none does.
+            let correctable = true
+            if !version.at_least(3, 4) {
+                for fwd in forwards {
+                    if stylemethods_inside_block(ctx.syntax, fwd.span) { correctable = false; break }
+                }
+            }
+            if !correctable { continue }
+            for fwd in forwards {
+                if fwd.rest is .Some(rest) {
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rest_start, rest_end, "*"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_args, rest.start, rest.end, "*"))
+                }
+                if fwd.kwrest is .Some(kwrest) {
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest_start, kwrest_end, "**"))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_kwargs, kwrest.start, kwrest.end, "**"))
+                }
+                if fwd.block is .Some(block) && !block_name.is_empty() {
+                    let first = if fwd.parenthesized || fwd.rest is .Some(_) || fwd.kwrest is .Some(_) { block.start } else { fwd.first_arg }
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block_start, block_end, block_first))
+                    stylemethods_push_once(mut reported, mut out, stylemethods_forward_block(source, tokens, scan, msg_block, block.start, block.end, first))
+                }
+            }
+        }
+    }
+}

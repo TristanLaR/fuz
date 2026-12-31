@@ -3,8 +3,7 @@
 # Development only. Compare commands, jumps and assignments nested in operand positions.
 # Export FUZ_BIN and source benchmarks/duplicate_hash_key/_env.sh with HERE
 # set to its directory. Run bundle exec ruby benchmarks/compatibility/operand_matrix.rb > report.json
-# Fails on any false acceptance, false rejection, unsupported source or failed batch, retried or not.
-# Other diagnostic differences are reported in full but do not fail the run.
+# The shared harness checks exact diagnostics and command exit status.
 require_relative "parser_harness"
 
 module OperandMatrix
@@ -75,18 +74,6 @@ module OperandMatrix
       bodies.each_with_index.map { |body, index| [format("%s_%03d.rb", family, index), "#{body}\n"] }
     end.uniq(&:last).to_h
   end
-
-  # Fail on validity or driver errors. Retain the complete diagnostics so
-  # wording, locations and follow-up errors can also be compared.
-  def guard(failed)
-    failed.all? do |row|
-      row[:failures].empty? && row[:differences].values.all? do |reasons|
-        (reasons - ParserHarness::FIELDS - ["count"]).empty?
-      end
-    end
-  end
 end
 
-if $PROGRAM_NAME == __FILE__
-  ParserHarness.run_sources(OperandMatrix.sources, guard: OperandMatrix.method(:guard))
-end
+ParserHarness.run_sources(OperandMatrix.sources) if $PROGRAM_NAME == __FILE__

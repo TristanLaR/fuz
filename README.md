@@ -1,9 +1,11 @@
 # Fuz
 
-**A lightning-fast Ruby linter and formatter.**
+Fuz is a native Ruby linter and formatter. It reads your RuboCop
+configuration and runs without starting Ruby or loading your application.
 
-Fuz brings linting, autofixes and formatting together in one native binary.
-Run it on the files you’ve touched, then check the whole project in CI.
+**Fuz is in alpha.** Keep RuboCop as your required CI check while you
+[compare results](#coming-from-rubocop). See the [release notes](RELEASE_NOTES.md)
+for known differences and the [changelog](CHANGELOG.md) for recent changes.
 
 - 💎 **1,037 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
@@ -68,16 +70,18 @@ Fuz 0.5.5 build with other workloads active.
 
 ## Getting started
 
+Choose a [platform package](ALPHA.md) for Apple Silicon or x86-64 Linux,
+or [build from source](docs/development.md#build-from-source). For versions
+published on RubyGems, run `gem install fuz`.
+
+Start with a read-only check and preview fixes before applying them.
+
 ```sh
-gem install fuz
 fuz check .
+fuz check --diff
 ```
 
-> [!IMPORTANT]
-> Fuz is in alpha. Commit your changes or keep a backup before applying fixes or formatting files.
-
-Prebuilt gems support Apple Silicon Macs and x86-64 Linux.
-[Check system requirements](RELEASE_NOTES.md#get-started).
+Commit your changes or keep a backup before applying fixes or formatting files.
 
 > [!TIP]
 > For the fastest startup, use RubyGems **3.5.19+** with plugins enabled.
@@ -116,33 +120,31 @@ that cache empty.
 
 ## Coming from RuboCop
 
-**Replace `rubocop` with `fuz` in your CI command.** Keep the same flags,
-rule names, `.rubocop.yml` and inline directives.
+Run both tools on the same files with the same rule selection. Compare
+the findings, exit status and any configuration warnings.
 
 ```sh
-rubocop --only Lint,Layout --format json lib  # Before
-fuz --only Lint,Layout --format json lib      # After
+rubocop --only Lint,Layout --format json lib
+fuz --only Lint,Layout --format json lib
 ```
 
 Fuz targets RuboCop 1.93.0. It currently includes **613 core rules** and
 **424 rules from nine extensions** covering Rails, RSpec, RSpec Rails,
 Performance, Minitest, Capybara, Factory Bot, Rake and Thread Safety.
 
-Fuz can’t currently execute arbitrary Ruby plugins or configuration code (yet!).
-Some fixes are more conservative, so compare results on your project before
-switching CI.
+Fuz treats configuration as data. It cannot execute custom Ruby plugins or
+configuration code. Some fixes are more conservative. See the
+[compatibility guide](docs/compatibility.md) for details.
 
 ## Contributing
 
-Want support for a plugin or custom rule? [Open an issue](https://github.com/TristanLaR/fuz/issues/new)
-with a small example and the expected result. Native rule ports are welcome as pull requests.
+[Report a bug or request a feature](https://github.com/TristanLaR/fuz/issues/new/choose)
+with a small Ruby example. For suspected vulnerabilities, follow the
+[private reporting instructions](SECURITY.md).
 
-For bug reports, include a small Ruby example, the command you ran,
-`fuz --version`, relevant settings and what you expected.
-
-For pull requests, add a regression test and run `blood check`, `blood test`
-and `blood lint`. The parser lives in `src/mainspring/` and the rules in
-`src/rules/`.
+The [contributor guide](CONTRIBUTING.md) covers setup and review.
+[Follow a file through Fuz](docs/architecture.md) or
+[trace your first rule](docs/first-rule.md) from Ruby input to a regression test.
 
 ## Acknowledgements
 

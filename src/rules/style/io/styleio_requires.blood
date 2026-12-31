@@ -1,0 +1,201 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/RequireOrder
+// ---------------------------------------------------------------------------
+
+priv fn sio_static_first_arg_value(ctx: RuleContext, m: SioModel,
+                                   call: fuz.mainspring.CallSite) -> Option<str> {
+    if call.arguments.is_empty() { return .None }
+    let span = call.arguments[0]
+    let (lf, lt) = ctx.syntax.significant_range(span.start, span.end)
+    if lt != lf + 1 { return .None }
+    let tok = ctx.syntax.tokens[m.sig[lf]]
+    if !(tok.kind is .String) || tok.dynamic || tok.span != span { return .None }
+    .Some(tok.value.clone())
+}
+
+priv fn sio_require_call_at(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span) -> Option<fuz.mainspring.CallSite> {
+    let .Some(call) = sio_find_call_exact(ctx, span) else { return .None }
+    if !(call.kind is .Send) || call.receiver.is_some() { return .None }
+    let name = sio_call_method(ctx, call)
+    if name != "require" && name != "require_relative" { return .None }
+    if call.arguments.is_empty() { return .None }
+    .Some(call)
+}
+
+priv fn sio_stmt_modifier_kind(ctx: RuleContext, m: SioModel,
+                               stmt: fuz.mainspring.StatementSite) -> str {
+    if stmt.span.end == stmt.expression.end && stmt.span.start == stmt.expression.start { return "" }
+    let (_from, to) = ctx.syntax.significant_range(stmt.span.start, stmt.span.end)
+    let (ef, _et) = ctx.syntax.significant_range(stmt.expression.start, stmt.expression.end)
+    let i = ef + 1
+    while i < to {
+        let t = sio_text(ctx, m, i)
+        if t == "if" || t == "unless" || t == "while" || t == "until" || t == "rescue" {
+            return t.to_owned()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn sio_stmt_modifier_if(ctx: RuleContext, m: SioModel, stmt: fuz.mainspring.StatementSite) -> bool {
+    let kind = sio_stmt_modifier_kind(ctx, m, stmt)
+    kind == "if" || kind == "unless"
+}
+
+priv fn sio_own_lines(ctx: RuleContext, m: SioModel, span: fuz.mainspring.Span) -> bool {
+    if span.end <= span.start { return false }
+    let first_line = sio_line_of(m, span.start)
+    let last_line = sio_line_of(m, span.end - 1)
+    let line_start = sio_line_start(m, first_line)
+    let prefix = ctx.source[line_start..span.start]
+    let i: u64 = 0
+    while i < prefix.len() {
+        let b = prefix.byte(i)
+        if b != ' ' && b != '\t' { return false }
+        i += 1
+    }
+    let content_end = sio_line_content_end(ctx, m, last_line)
+    if span.end <= content_end {
+        let rest = ctx.source[span.end..content_end]
+        let trimmed = rest.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") { return false }
+    }
+    true
+}
+
+priv fn sio_require_oldest(ctx: RuleContext, m: SioModel, call: fuz.mainspring.CallSite,
+                           body_idx: u64, stmt_idx: u64) -> Option<(u64, fuz.mainspring.Span, fuz.mainspring.Span)> {
+    // Returns (sibling statement index, sibling AST node span, sibling full statement span)
+    let .Some(value) = sio_static_first_arg_value(ctx, m, call) else { return .None }
+    let body = ctx.syntax.bodies[body_idx]
+    let best: Option<(u64, fuz.mainspring.Span, fuz.mainspring.Span)> = .None
+    let idx = stmt_idx
+    while idx > 0 {
+        idx -= 1
+        let sibling = body.statements[idx]
+        // Determine the sibling's require node span, or break.
+        let req_span = sio_sibling_require_span(ctx, m, sibling)
+        let .Some(span) = req_span else { break }
+        let .Some(required) = sio_require_call_at(ctx, m, span) else { break }
+        if sio_call_method(ctx, required) != sio_call_method(ctx, call) { break }
+        let .Some(req_value) = sio_static_first_arg_value(ctx, m, required) else { break }
+        let between = ctx.source[required.span.start..call.span.end]
+        if between.contains("\n\n") { break }
+        if value < req_value {
+            best = .Some((idx, span, sibling.span))
+        }
+    }
+    best
+}
+
+priv fn sio_sibling_require_span(ctx: RuleContext, m: SioModel,
+                                 stmt: fuz.mainspring.StatementSite) -> Option<fuz.mainspring.Span> {
+    if stmt.span.start >= stmt.span.end { return .None }
+    // Non-modifier if statements terminate the search.
+    let first_pos = ctx.syntax.significant_at_or_after(stmt.span.start)
+    if first_pos < m.sig.len() {
+        let first = sio_text(ctx, m, first_pos)
+        if first == "if" || first == "unless" || first == "case" || first == "begin" || first == "while" || first == "until" || first == "for" {
+            return .None
+        }
+    }
+    let mkind = sio_stmt_modifier_kind(ctx, m, stmt)
+    if mkind == "while" || mkind == "until" || mkind == "rescue" { return .None }
+    .Some(stmt.expression)
+}
+
+priv fn sio_find_require_statement(ctx: RuleContext, m: SioModel,
+                                   call: fuz.mainspring.CallSite) -> Option<(u64, u64, bool)> {
+    // (body index, statement index, is modifier if wrapper)
+    let best_body: u64 = SIO_NONE
+    let best_stmt: u64 = SIO_NONE
+    let best_len: u64 = SIO_NONE
+    let i: u64 = 0
+    while i < ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[i]
+        let s: u64 = 0
+        while s < body.statements.len() {
+            let stmt = body.statements[s]
+            if call.span.start >= stmt.expression.start && call.span.end <= stmt.expression.end {
+                let len = stmt.expression.end - stmt.expression.start
+                if best_len == SIO_NONE || len < best_len {
+                    best_body = i
+                    best_stmt = s
+                    best_len = len
+                }
+            }
+            s += 1
+        }
+        i += 1
+    }
+    if best_body == SIO_NONE { return .None }
+    let body = ctx.syntax.bodies[best_body]
+    let stmt = body.statements[best_stmt]
+    let modifier_if = sio_stmt_modifier_if(ctx, m, stmt)
+    .Some((best_body, best_stmt, modifier_if))
+}
+
+priv fn sio_range_with_comments_and_lines(ctx: RuleContext, m: SioModel,
+                                          span: fuz.mainspring.Span) -> (u64, u64) {
+    if span.end <= span.start { return (span.start, span.end) }
+    let first_line = sio_line_of(m, span.start)
+    let last_line = sio_line_of(m, span.end - 1)
+    let start = sio_line_start(m, first_line)
+    let end = sio_line_raw_end(ctx, m, last_line)
+    (start, end)
+}
+
+priv fn sio_check_require_order(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/RequireOrder"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || call.receiver.is_some() { continue }
+        let method = sio_call_method(ctx, call).to_owned()
+        if method != "require" && method != "require_relative" { continue }
+        if call.arguments.is_empty() { continue }
+        let .Some(ctx_pos) = sio_find_require_statement(ctx, m, call) else { continue }
+        let (body_idx, stmt_idx, modifier_if) = ctx_pos
+        // A require that is the single statement of a non-modifier conditional is skipped.
+        let body = ctx.syntax.bodies[body_idx]
+        let stmt = body.statements[stmt_idx]
+        if !modifier_if && body.statements.len() == 1 {
+            let opener_pos = ctx.syntax.significant_at_or_after(body.opener.start)
+            if opener_pos < m.sig.len() {
+                let op = sio_text(ctx, m, opener_pos)
+                if op == "if" || op == "unless" || op == "case" || op == "while" || op == "until" {
+                    continue
+                }
+            }
+        }
+        let oldest = sio_require_oldest(ctx, m, call, body_idx, stmt_idx)
+        let .Some(prev) = oldest else { continue }
+        let (prev_stmt_idx, prev_node_span, prev_stmt_span) = prev
+        let msg = "Sort `$method` in alphabetical order."
+        let search_span = if modifier_if { stmt.span } else { call.span }
+        let own1 = sio_own_lines(ctx, m, prev_stmt_span)
+        let own2 = sio_own_lines(ctx, m, search_span)
+        if !(own1 && own2) {
+            out.push(sio_diag(code, msg, call.span.start, call.span.end))
+            continue
+        }
+        let r1 = sio_range_with_comments_and_lines(ctx, m, prev_stmt_span)
+        let r2 = sio_range_with_comments_and_lines(ctx, m, search_span)
+        let line = sio_line_of(m, r2.0)
+        while line > 1 && sio_line_start(m, line - 1) >= r1.1 && sio_line_text(ctx, m, line - 1).trim().starts_with("#") {
+            line -= 1
+            r2.0 = sio_line_start(m, line)
+        }
+        let source2 = ctx.source[r2.0..r2.1].clone()
+        if !source2.ends_with("\n") {
+            source2.push("\n")
+            if r2.0 > 0 { r2.0 -= 1 }
+        }
+        let between = ctx.source[r1.0..r2.0].clone()
+        let replacement = "$source2$between"
+        out.push(sio_diag_fix(code, msg, call.span.start, call.span.end,
+                              r1.0, r2.1, replacement, false))
+    }
+}

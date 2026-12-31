@@ -1,0 +1,188 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/RegexpLiteral
+// ---------------------------------------------------------------------------
+
+priv fn sio_regexp_literal_info(tok: fuz.mainspring.Token) -> Option<(bool, u64, u64, u64, u64, str)> {
+    // Returns (slash_literal, begin_start, begin_end, end_start, end_end, body)
+    let text = tok.text
+    if text.is_empty() { return .None }
+    // The lexer already matched the closing delimiter, including nested
+    // expressions. Only the option letters can follow it.
+    let slash = text.byte(0) == '/'
+    let prefix: u64 = if slash { 1 } else { 3 }
+    let end = text.len()
+    while end > prefix && std.text.is_ascii_alpha(text.byte(end - 1)) { end -= 1 }
+    if end <= prefix || !text.is_char_boundary(prefix) || !text.is_char_boundary(end - 1) { return .None }
+    let close = tok.span.start + end - 1
+    .Some((slash, tok.span.start, tok.span.start + prefix, close, close + 1, text[prefix..end - 1].clone()))
+}
+
+priv fn sio_regexp_delimiters_conflict(body: str, open: u8, close: u8) -> bool {
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == open { depth += 1 }
+        else if b == close {
+            depth -= 1
+            if depth < 0 { return true }
+        }
+        i += 1
+    }
+    depth != 0
+}
+
+priv fn sio_regexp_keep_escape(delim: u8) -> bool {
+    match delim {
+        '$' | '*' | '+' | '.' | '?' | '^' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' => true,
+        _ => false,
+    }
+}
+
+// Keep one editor replacement, but only reserve the individual edits in
+// a batch. Other rules may change the statement or regexp between them.
+priv fn sio_combined_fix(source: str, code: str, msg: str, start: u64, stop: u64,
+                         move edits: Vec<Edit>, safe: bool) -> Diagnostic {
+    edits.sort_by { (a: Edit, b: Edit) -> Ordering =>
+        if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) }
+    }
+    let first = edits[0].start
+    let cursor = first
+    let text = ""
+    for e in edits {
+        if e.start < cursor { return Diagnostic.new(code, msg, start, stop) }
+        text.push(source[cursor..e.start])
+        text.push(e.replacement)
+        cursor = e.end
+    }
+    let row = sio_diag_fix(code, msg, start, stop, first, cursor, text, safe)
+    row.parts = move edits
+    row
+}
+
+priv fn sio_regexp_allowed_omit(ctx: RuleContext, m: SioModel, tok_span: fuz.mainspring.Span,
+                                content: str) -> bool {
+    // Must be directly an argument of a call.
+    for call in ctx.syntax.calls {
+        if call.kind is .Bare { continue }
+        if !call.arguments.is_empty() && call.arguments[0].start == tok_span.start && call.arguments[0].end == tok_span.end {
+            if !call.parenthesized {
+                if content.starts_with(" ") || content.starts_with("=") { return true }
+                if content.starts_with("\t") || content.starts_with("\n") { return true }
+            }
+            if content.starts_with(" ") || content.starts_with("=") { return true }
+            return false
+        }
+    }
+    false
+}
+
+priv fn sio_check_regexp_literal(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/RegexpLiteral"
+    if !ctx.enabled(code) { return }
+    let style = ctx.option(code, "EnforcedStyle", "slashes")
+    let allow_inner = ctx.flag(code, "AllowInnerSlashes", false)
+    for tok in ctx.syntax.tokens {
+        if !sio_token_is_regexp_literal(tok) { continue }
+        let .Some(info) = sio_regexp_literal_info(tok) else { continue }
+        let (slash_literal, begin_start, begin_end, end_start, end_end, body) = info
+        // Mask Ruby expressions byte-for-byte for both checks and edits.
+        if tok.dynamic {
+            let masked = ""
+            let cursor = begin_end
+            for expr in ctx.syntax.interpolations {
+                if expr.start < cursor || expr.end > end_start { continue }
+                masked.push(ctx.source[cursor..expr.start])
+                masked.push(sio_spaces(expr.end - expr.start))
+                cursor = expr.end
+            }
+            masked.push(ctx.source[cursor..end_start])
+            body = masked
+        }
+        let open = if slash_literal { '/' } else { body_dummy_open(tok.text) }
+        let preferred_open = '{'
+        let preferred_close = '}'
+        if slash_literal && sio_regexp_delimiters_conflict(body, preferred_open, preferred_close) {
+            continue
+        }
+        let contains_slash = body.contains("/")
+        let disallowed_slash = !allow_inner && contains_slash
+        let single_line = !body.contains("\n")
+        let multiline = !single_line
+        let msg = ""
+        if slash_literal {
+            let allowed = (style == "slashes" && !disallowed_slash) || (style == "mixed" && single_line && !disallowed_slash)
+            if allowed { continue }
+            msg = "Use `%r` around regular expression."
+        } else {
+            let allowed = (style == "slashes" && disallowed_slash) || style == "percent_r" || ((style == "mixed" && multiline) || disallowed_slash) || sio_regexp_allowed_omit(ctx, m, tok.span, body)
+            if allowed { continue }
+            msg = "Use `//` around regular expression."
+        }
+        // Compute delimiter replacement.
+        let new_begin = if slash_literal { "%r{" } else { "/" }
+        let new_end = if slash_literal { "}" } else { "/" }
+        let replacement_open = if slash_literal { "%r{" } else { "/" }
+        let before_slash: str = if slash_literal { "\\/" } else if open == '/' { "\\/" } else { "/" }
+        let after_slash: str = if replacement_open == "/" { "\\/" } else { "/" }
+        let delimiter_source = if !slash_literal && tok.text.len() >= 3 { tok.text[2..3].clone() } else { "" }
+        let flags_text = if end_end < tok.span.end {
+            tok.text[(end_end - tok.span.start)..].clone()
+        } else { "" }
+        let extended = flags_text.contains("x")
+        let edits: Vec<Edit> = []
+        edits.push(Edit { start: begin_start, end: begin_end, replacement: new_begin.clone() })
+        edits.push(Edit { start: end_start, end: end_end, replacement: new_end.clone() })
+        // Inner slash conversions within the raw body.
+        if !before_slash.is_empty() && before_slash != after_slash {
+            let body_start = begin_end
+            let j: u64 = 0
+            while j + before_slash.len() <= body.len() {
+                if body.is_char_boundary(j) && body.is_char_boundary(j + before_slash.len()) && body[j..j + before_slash.len()] == before_slash {
+                    edits.push(Edit {
+                        start: body_start + j, end: body_start + j + before_slash.len(),
+                        replacement: after_slash.clone() })
+                    j += before_slash.len()
+                    continue
+                }
+                j += 1
+            }
+        }
+        // Unescape percent delimiters that are not syntax-significant.
+        if !slash_literal {
+            let delim = open
+            if delim != '/' && !sio_regexp_keep_escape(delim) && !delimiter_source.is_empty() {
+                let body_start = begin_end
+                let j: u64 = 0
+                while j + 1 < body.len() {
+                    if body.byte(j) == '\\' {
+                        if body.byte(j + 1) == delim {
+                            let repl = delimiter_source.clone()
+                            if delim == '#' && j + 2 < body.len() {
+                                let nc = body.byte(j + 2)
+                                if nc == '{' || nc == '@' || nc == '$' {
+                                    repl = if extended { "#\\" } else { "\\#" }
+                                }
+                            }
+                            edits.push(Edit {
+                                start: body_start + j, end: body_start + j + 2,
+                                replacement: repl.clone() })
+                        }
+                        j += 2
+                        continue
+                    }
+                    j += 1
+                }
+            }
+        }
+        out.push(sio_combined_fix(ctx.source, code, msg, tok.span.start, tok.span.end, move edits, true))
+    }
+}
+
+priv fn body_dummy_open(text: str) -> u8 {
+    if text.len() >= 3 { return text.byte(2) }
+    '/'
+}

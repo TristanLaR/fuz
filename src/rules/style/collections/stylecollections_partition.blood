@@ -1,0 +1,195 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/PartitionInsteadOfDoubleSelect
+// ---------------------------------------------------------------------------
+
+priv struct ScPartCand {
+    ci: u64
+    expr_start: u64
+    expr_end: u64
+    container_start: u64
+    container_end: u64
+    var_name: str
+    method: str
+    receiver_text: str
+    is_block: bool
+    params_text: str
+    body_raw: str
+    body_negated: bool
+    body_base: str
+    bp_name: str
+}
+
+priv fn sc_select_method(name: str) -> bool {
+    name == "select" || name == "filter" || name == "find_all"
+}
+
+priv fn sc_parse_part_candidate(ctx: RuleContext, m: ScModel, ci: u64) -> Option<ScPartCand> {
+    let call = ctx.syntax.calls[ci]
+    let method = sc_call_name(ctx, call)
+    if !sc_select_method(method) && method != "reject" { return .None }
+    let .Some(recv) = call.receiver else { return .None }
+    if !(call.arguments.is_empty() || (call.arguments.len() == 1 && sc_is_block_pass(ctx, call.arguments[0]))) { return .None }
+    let full_end = call.expression().end
+    let st = ctx.syntax.statement_containing(fuz.mainspring.Span { start: call.span.start, end: full_end }) ?? return .None
+    if st.end != full_end { return .None }
+    let var_name = ""
+    let expr_start = call.span.start
+    // Handle `var = call`.
+    let (sfrom, sto) = ctx.syntax.significant_range(st.start, st.end)
+    if sfrom + 1 < sto && sc_tok_text(ctx, m, sfrom + 1) == "=" && sc_tok_start(ctx, m, sfrom + 2) == call.span.start {
+        var_name = sc_tok_text(ctx, m, sfrom).to_owned()
+        expr_start = call.span.start
+    }
+    let is_block = false
+    let params_text = ""
+    let body_raw = ""
+    let negated = false
+    let body_base = ""
+    let bp_name = ""
+    if call.block is .Some(bs) {
+        is_block = true
+        let .Some(b) = collection_block(ctx, bs) else { return .None }
+        let parts = b.parts
+        if parts.len() > 1 { return .None }
+        if !parts.is_empty() { params_text = ctx.source[parts[0].start..parts[0].end].trim().clone() }
+        let (bf, bt) = (b.body_from, b.body_to)
+        if bf >= bt { return .None }
+        if sc_tok_text(ctx, m, bf) == "!" {
+            negated = true
+            if bf + 1 >= bt { return .None }
+            body_base = ctx.source[sc_tok_start(ctx, m, bf + 1)..sc_tok_end(ctx, m, bt - 1)].trim().clone()
+        } else {
+            body_base = ctx.source[sc_tok_start(ctx, m, bf)..sc_tok_end(ctx, m, bt - 1)].trim().clone()
+        }
+        body_raw = ctx.source[b.body.start..b.body.end].trim().clone()
+    } else if call.arguments.len() == 1 && sc_is_block_pass(ctx, call.arguments[0]) {
+        // Block pass handled only when no block; arguments was required empty above, so
+        // allow the single block-pass argument here.
+        bp_name = sc_block_pass_name(ctx, call.arguments[0])
+    } else { return .None }
+    // Re-allow one block-pass argument.
+    if !is_block {
+        if call.arguments.len() != 1 || !sc_is_block_pass(ctx, call.arguments[0]) { return .None }
+        bp_name = sc_block_pass_name(ctx, call.arguments[0])
+    }
+    if var_name.is_empty() && st.start != call.span.start { return .None }
+    .Some(ScPartCand { ci, expr_start, expr_end: full_end,
+        container_start: st.start, container_end: st.end, var_name, method,
+        receiver_text: ctx.source[recv.start..recv.end].trim().clone(), is_block,
+        params_text, body_raw, body_negated: negated, body_base, bp_name })
+}
+
+priv fn sc_cand_block_matches_blockpass(block: ScPartCand, bp: ScPartCand) -> bool {
+    if !block.is_block || bp.is_block { return false }
+    if block.body_negated { return false }
+    let btxt = block.body_base.trim()
+    // Must be <param>.<method>
+    let p = block.params_text.trim()
+    let dot = btxt.find(".") ?? return false
+    let lhs = btxt[..dot].trim()
+    let rhs = btxt[dot + 1..].trim()
+    lhs == p && rhs == bp.bp_name
+}
+
+priv fn sc_cand_equivalent(a: ScPartCand, b: ScPartCand) -> bool {
+    if a.is_block && b.is_block {
+        return a.params_text.trim() == b.params_text.trim() && a.body_raw.trim() == b.body_raw.trim()
+    }
+    if !a.is_block && !b.is_block {
+        return a.bp_name == b.bp_name
+    }
+    if a.is_block { return sc_cand_block_matches_blockpass(a, b) }
+    sc_cand_block_matches_blockpass(b, a)
+}
+
+priv fn sc_part_call_with_partition(ctx: RuleContext, cand: ScPartCand) -> str {
+    let call = ctx.syntax.calls[cand.ci]
+    let start = call.span.start
+    let end = call.expression().end
+    let full = ctx.source[start..end]
+    let sel_s = call.selector.start - start
+    let sel_e = call.selector.end - start
+    let out = "${full[0..sel_s]}partition${full[sel_e..]}"
+    out.trim().clone()
+}
+
+priv fn sc_check_partition_double_select(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/PartitionInsteadOfDoubleSelect"
+    if !ctx.enabled(code) { return }
+    let cands: Vec<ScPartCand> = []
+    for ci in 0..ctx.syntax.calls.len() {
+        let c = ctx.syntax.calls[ci]
+        let n = sc_call_name(ctx, c)
+        if (sc_select_method(n) || n == "reject") && c.receiver is .Some(_) {
+            if sc_parse_part_candidate(ctx, m, ci) is .Some(cand) { cands.push(cand) }
+        }
+    }
+    // Sort by container start (simple insertion sort).
+    let i: u64 = 1
+    while i < cands.len() {
+        let cur = cands[i].clone()
+        let j = i
+        while j > 0 && cands[j - 1].container_start > cur.container_start {
+            cands[j] = cands[j - 1].clone()
+            j -= 1
+        }
+        cands[j] = cur
+        i += 1
+    }
+    let idx: u64 = 1
+    while idx < cands.len() {
+        let prev = cands[idx - 1]
+        let cur = cands[idx]
+        // Containers must be consecutive statements separated only by whitespace/comments.
+        if prev.container_end > cur.container_start { idx += 1; continue }
+        let gap = ctx.source[prev.container_end..cur.container_start]
+        let clean = true
+        let gi: u64 = 0
+        while gi < gap.len() {
+            let b = gap.byte(gi)
+            if b != ';' && b != ' ' && b != '\t' && b != '\n' && b != '\r' { clean = false; break }
+            gi += 1
+        }
+        if !clean || prev.receiver_text != cur.receiver_text { idx += 1; continue }
+        let complementary = (sc_select_method(prev.method) && cur.method == "reject")
+            || (prev.method == "reject" && sc_select_method(cur.method))
+        let same_with_neg = prev.method == cur.method && prev.is_block && cur.is_block
+            && ((cur.body_negated && cur.body_base.trim() == prev.body_base.trim())
+                || (prev.body_negated && prev.body_base.trim() == cur.body_base.trim()))
+        if !complementary && !same_with_neg { idx += 1; continue }
+        if complementary {
+            if !sc_cand_equivalent(prev, cur) { idx += 1; continue }
+        }
+        let msg = "Use `partition` instead of consecutive `${prev.method}` and `${cur.method}` calls."
+        let start = cur.container_start
+        let end = cur.container_end
+        let v1 = ""
+        let v2 = ""
+        let partition_cand = cur
+        if complementary {
+            if sc_select_method(prev.method) {
+                v1 = prev.var_name.clone(); v2 = cur.var_name.clone(); partition_cand = prev
+            } else {
+                v1 = cur.var_name.clone(); v2 = prev.var_name.clone(); partition_cand = cur
+            }
+        } else {
+            let node_is_negated = cur.body_negated && cur.body_base.trim() == prev.body_base.trim()
+            let is_select = sc_select_method(cur.method)
+            let node_is_truthy = is_select != node_is_negated
+            partition_cand = if node_is_negated { prev } else { cur }
+            if node_is_truthy { v1 = cur.var_name.clone(); v2 = prev.var_name.clone() }
+            else { v1 = prev.var_name.clone(); v2 = cur.var_name.clone() }
+        }
+        let partition_call = sc_part_call_with_partition(ctx, partition_cand)
+        if v1.is_empty() || v2.is_empty() || v1.starts_with("@") || v2.starts_with("@") || v1 == v2 {
+            out.push(Diagnostic.new(code, msg, start, end))
+        } else {
+            let suffix = if gap.contains(";") { ";" } else { "" }
+            let rep = "$v1, $v2 = $partition_call$suffix"
+            out.push(sc_make_unsafe_diag(ctx, code, msg, start, end, [sc_edit(prev.container_start, cur.container_end, rep)]))
+        }
+        idx += 1
+    }
+}

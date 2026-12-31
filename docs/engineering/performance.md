@@ -61,7 +61,7 @@ use different denominators. Measure each change against the full run.
 
 | Experiment | Potential reduction | First change to try |
 | --- | --- | --- |
-| Share syntax across rules | 25–40% of rule work | Have [flow](../../src/rules/lint/flow/flow_parse.blood) and [alignment](../../src/rules/layout/alignment/alignment_model.blood) reuse Mainspring's token positions, line starts and block boundaries. |
+| Share syntax across rules | 25–40% of rule work | Profile the [flow rules](../../src/rules/lint/flow/flow.blood) and the cost of mapping Mainspring spans to [layout tokens](../../src/rules/layout/alignment/alignment_structure.blood). |
 | Reuse [interpolation](../../src/engine/interpolation.blood) data | 10–25% of rule work | Keep embedded expressions in the file's indexes and visit only relevant checks, preserving source offsets and directives. |
 | Resolve names and settings once | 8–20% of total instructions | Give known selectors and rules integer IDs. Preserve per-file overrides and run checks whenever the filter is uncertain. |
 | Reuse memory between files | 5–20% of total instructions | Give each worker reusable token and syntax buffers. Track peak memory after an unusually large file. |
@@ -78,7 +78,7 @@ caching disabled. Repeat that comparison on the candidate release.
    `Style/SafeNavigation` on `digest && digest.hexdigest.byteslice(0,32)`.
    Fuz 0.5.4 dropped it. Fuz 0.5.5 keeps [configured rules](../../src/project/selection.blood)
    distinct from the checks scheduled for execution.
-2. Prototype flow and alignment first. Compare diagnostics, ranges,
+2. Start with flow and alignment. Compare diagnostics, ranges,
    correctability, exit status and the resulting edits against the old
    engine. Compare filtered runs against RuboCop. Include inline
    directives, interpolations and partial input.
@@ -407,7 +407,7 @@ Imagine checking whether the braces in `items.map { |item| item.name }` belong t
 Other changes follow the same principle.
 
 - [Mainspring](../../src/mainspring/sites.blood) finds the first method selector in a source range by binary search. A receiver can begin long before its selector, so rules still compare the whole expression before accepting a match.
-- [Interpolation lookup](../../src/mainspring/fragments.blood) starts at the relevant byte offset. [Literal checks](../../src/rules/lint/strings/lintstrings_extra.blood) reuse the parsed expression instead of parsing it again. Empty interpolations can have zero length.
+- [Interpolation lookup](../../src/mainspring/fragments.blood) starts at the relevant byte offset. [Literal checks](../../src/rules/lint/strings/lintstrings_interpolation.blood) reuse the parsed expression instead of parsing it again. Empty interpolations can have zero length.
 - [Safe navigation](../../src/rules/style/meta/stylemeta_safe_index.blood) builds containment indexes on demand. Among spans that start before a position, only the furthest end can change the answer to “does one cover this expression?” Nested and overlapping spans still work.
 - [Parentheses](../../src/rules/style/redundant/styleredundant_paren_index.blood) distinguish method and block parameters, statements, arguments, rescue clauses and endless methods. When parentheses only delimit ordinary calls, the rule can skip building the extra grouping tables.
 - [Numeric operations](../../src/rules/lint/calls/lintcalls_simple.blood) test the operator and operands before resolving local names. [Number conversions](../../src/rules/lint/strings/lintstrings_calls.blood) look for a plausible conversion before scanning a rescue body. [Length comparisons](../../src/rules/style/meta/stylemeta_ops.blood) consider the opposite operand only when a literal can match.

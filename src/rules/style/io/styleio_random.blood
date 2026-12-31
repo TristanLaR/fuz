@@ -1,0 +1,122 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/RandomWithOffset
+// ---------------------------------------------------------------------------
+
+priv fn sio_random_receiver_ok(ctx: RuleContext, call: fuz.mainspring.CallSite) -> bool {
+    if call.receiver.is_none() { return true }
+    sio_receiver_is(ctx, call, "Random") || sio_receiver_is(ctx, call, "Kernel")
+}
+
+priv fn sio_random_prefix(ctx: RuleContext, call: fuz.mainspring.CallSite) -> str {
+    let .Some(recv) = call.receiver else { return "rand" }
+    let text = ctx.source[recv.start..recv.end].trim()
+    "$text.rand"
+}
+
+priv fn sio_signed_int_at(ctx: RuleContext, m: SioModel, pos: u64) -> Option<(i64, u64)> {
+    if pos >= m.sig.len() { return .None }
+    let tok = ctx.syntax.tokens[m.sig[pos]]
+    if tok.kind is .Number {
+        let .Some(v) = sio_int_of(tok) else { return .None }
+        return .Some((v, pos + 1))
+    }
+    if tok.kind is .Punct && tok.text == "-" && pos + 1 < m.sig.len() {
+        let next_tok = ctx.syntax.tokens[m.sig[pos + 1]]
+        if next_tok.kind is .Number && next_tok.span.start == tok.span.end {
+            let .Some(v) = sio_int_of(next_tok) else { return .None }
+            return .Some((0 - v, pos + 2))
+        }
+    }
+    .None
+}
+
+priv fn sio_random_boundaries(ctx: RuleContext, m: SioModel, arg: fuz.mainspring.Span) -> Option<(i64, i64)> {
+    let (lf, lt) = ctx.syntax.significant_range(arg.start, arg.end)
+    if lf >= lt { return .None }
+    if lt == lf + 1 {
+        let tok = ctx.syntax.tokens[m.sig[lf]]
+        let .Some(v) = sio_int_of(tok) else { return .None }
+        return .Some((0, v - 1))
+    }
+    let .Some(first) = sio_signed_int_at(ctx, m, lf) else { return .None }
+    let op_pos = first.1
+    if op_pos >= lt { return .None }
+    let op = sio_text(ctx, m, op_pos)
+    if op != ".." && op != "..." { return .None }
+    let .Some(second) = sio_signed_int_at(ctx, m, op_pos + 1) else { return .None }
+    if second.1 != lt { return .None }
+    if op == ".." { return .Some((first.0, second.0)) }
+    .Some((first.0, second.0 - 1))
+}
+
+priv fn sio_check_random_with_offset(ctx: RuleContext, m: SioModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/RandomWithOffset"
+    if !ctx.enabled(code) { return }
+    let msg = "Prefer ranges when generating random numbers instead of integers with offsets."
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if sio_call_method(ctx, call) != "rand" || call.arguments.len() != 1 { continue }
+        if !sio_random_receiver_ok(ctx, call) { continue }
+        let .Some(bounds) = sio_random_boundaries(ctx, m, call.arguments[0]) else { continue }
+        let (left, right) = bounds
+        let prefix = sio_random_prefix(ctx, call)
+        // rand(...).succ / .pred / .next
+        for outer in ctx.syntax.calls {
+            if !(outer.kind is .Send) { continue }
+            let name = sio_call_method(ctx, outer)
+            if name != "succ" && name != "pred" && name != "next" { continue }
+            if !outer.arguments.is_empty() { continue }
+            let .Some(recv) = outer.receiver else { continue }
+            if recv != call.span { continue }
+            let (a, b) = if name == "pred" { (left - 1, right - 1) } else { (left + 1, right + 1) }
+            let replacement = "$prefix(${a}..${b})"
+            out.push(sio_diag_fix(code, msg, outer.span.start, outer.span.end,
+                                  outer.span.start, outer.span.end, replacement, true))
+        }
+        // rand(...) op int
+        let after = ctx.syntax.significant_at_or_after(call.span.end)
+        if after < m.sig.len() {
+            let opt = ctx.syntax.tokens[m.sig[after]]
+            if opt.kind is .Punct && (opt.text == "+" || opt.text == "-") {
+                if sio_signed_int_at(ctx, m, after + 1) is .Some(pair) {
+                    let offset = pair.0
+                    let int_end = sio_end_byte(ctx, m, pair.1 - 1)
+                    let (a, b) = if opt.text == "+" { (left + offset, right + offset) }
+                        else { (left - offset, right - offset) }
+                    let replacement = "$prefix(${a}..${b})"
+                    out.push(sio_diag_fix(code, msg, call.span.start, int_end,
+                                          call.span.start, int_end, replacement, true))
+                }
+            }
+        }
+        // int op rand(...)
+        let before = ctx.syntax.significant_at_or_after(call.span.start)
+        if before >= 2 {
+            let opt = ctx.syntax.tokens[m.sig[before - 1]]
+            if opt.kind is .Punct && (opt.text == "+" || opt.text == "-") {
+                let int_start_pos = before - 2
+                // Ensure the integer is a standalone receiver.
+                let standalone = int_start_pos == 0 || m.lines[int_start_pos] > m.lines[int_start_pos - 1] || sio_is_expr_break(sio_text(ctx, m, int_start_pos - 1)) || sio_text(ctx, m, int_start_pos - 1) == "="
+                if standalone {
+                    let tok = ctx.syntax.tokens[m.sig[int_start_pos]]
+                    if tok.kind is .Number {
+                        if sio_int_of(tok) is .Some(offset) {
+                            let (a, b) = if opt.text == "+" {
+                                (offset + left, offset + right)
+                            } else {
+                                (offset - right, offset - left)
+                            }
+                            let replacement = "$prefix(${a}..${b})"
+                            let start = tok.span.start
+                            let end = call.span.end
+                            out.push(sio_diag_fix(code, msg, start, end,
+                                                  start, end, replacement, true))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

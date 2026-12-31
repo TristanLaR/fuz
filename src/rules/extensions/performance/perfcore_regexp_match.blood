@@ -1,0 +1,472 @@
+namespace fuz
+
+priv fn perf_is_match_operator_operand(ctx: RuleContext, scan: PerfScan, span: fuz.mainspring.Span) -> bool {
+    let (lo, hi) = ctx.syntax.significant_range(span.start, span.end)
+    if lo >= hi { return false }
+    let len = hi - lo
+    if len == 1 && perf_text(ctx, scan, lo) == "nil" { return false }
+    true
+}
+
+priv struct PerfMatchNode {
+    start: u64
+    end: u64
+    kind: u64 // 0 match method, 1 match with int arg, 2 =~/!~ operator, 3 static regexp =~, 4 regexp ===
+    neg: bool
+    sel_start: u64
+    sel_end: u64
+    sel_text_is_op: bool
+    recv_start: u64
+    recv_end: u64
+    arg_start: u64
+    arg_end: u64
+}
+
+priv fn perf_match_nodes(ctx: RuleContext, scan: PerfScan) -> Vec<PerfMatchNode> {
+    let out: Vec<PerfMatchNode> = []
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) { continue }
+        if ctx.selector(call) != "match" { continue }
+        if call.arguments.len() == 2 {
+            let sp = call.arguments[1]
+            let (lo, hi) = ctx.syntax.significant_range(sp.start, sp.end)
+            if perf_is_int_literal(ctx, scan, lo, hi) is .Some(_) {
+                out.push(PerfMatchNode {
+                    start: call.span.start, end: call.span.end, kind: 1, neg: false,
+                    sel_start: call.selector.start, sel_end: call.selector.end, sel_text_is_op: false,
+                    recv_start: 0, recv_end: 0, arg_start: 0, arg_end: 0,
+                })
+            }
+            continue
+        }
+        if call.arguments.len() != 1 { continue }
+        let arg = call.arguments[0]
+        let (arg_lit, _) = perf_is_literal_value_token(ctx, scan, arg)
+        let receiver_lit = match call.receiver {
+            .Some(r) => perf_is_literal_value_token(ctx, scan, r).0,
+            .None => false,
+        }
+        if !arg_lit && !receiver_lit { continue }
+        out.push(PerfMatchNode {
+            start: call.span.start, end: call.span.end, kind: 0, neg: false,
+            sel_start: call.selector.start, sel_end: call.selector.end, sel_text_is_op: false,
+            recv_start: 0, recv_end: 0, arg_start: arg.start, arg_end: arg.end,
+        })
+    }
+    let n = perf_n(scan)
+    for op_idx in 1..n {
+        let op = perf_text(ctx, scan, op_idx).to_owned()
+        if op != "=~" && op != "!~" && op != "===" { continue }
+        let .Some(left) = perf_lhs_operand(ctx, scan, op_idx) else { continue }
+        let .Some(right) = perf_rhs_operand(ctx, scan, op_idx + 1) else { continue }
+        if !perf_is_match_operator_operand(ctx, scan, left) ||
+           !perf_is_match_operator_operand(ctx, scan, right) { continue }
+        let lregex = perf_is_regex_token_span(ctx, scan, left)
+        let op_sp = perf_span(ctx, scan, op_idx)
+        if op == "===" {
+            if lregex is .Some(r) {
+                if !r.interpolated && perf_regex_options(ctx, r).len() <= 1 {
+                    out.push(PerfMatchNode {
+                        start: left.start, end: right.end, kind: 4, neg: false,
+                        sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                        recv_start: left.start, recv_end: left.end,
+                        arg_start: right.start, arg_end: right.end,
+                    })
+                }
+            }
+            continue
+        }
+        if lregex is .Some(r) {
+            if op == "=~" && !r.interpolated {
+                out.push(PerfMatchNode {
+                    start: left.start, end: right.end, kind: 3, neg: false,
+                    sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                    recv_start: left.start, recv_end: left.end,
+                    arg_start: right.start, arg_end: right.end,
+                })
+            } else {
+                out.push(PerfMatchNode {
+                    start: left.start, end: right.end, kind: 2, neg: op == "!~",
+                    sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                    recv_start: left.start, recv_end: left.end,
+                    arg_start: right.start, arg_end: right.end,
+                })
+            }
+        } else {
+            out.push(PerfMatchNode {
+                start: left.start, end: right.end, kind: 2, neg: op == "!~",
+                sel_start: op_sp.start, sel_end: op_sp.end, sel_text_is_op: true,
+                recv_start: left.start, recv_end: left.end,
+                arg_start: right.start, arg_end: right.end,
+            })
+        }
+    }
+    out
+}
+
+priv fn perf_is_type_const_or_lit(ctx: RuleContext, scan: PerfScan, start: u64, end: u64) -> bool {
+    let (lo, hi) = ctx.syntax.significant_range(start, end)
+    if lo >= hi { return false }
+    if perf_is_constant_path(ctx, scan, lo, hi) { return true }
+    if perf_regex_at(ctx, scan, lo, hi) is .Some(_) { return true }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return true }
+    if hi == lo + 1 && perf_kind(ctx, scan, lo) is .Symbol { return true }
+    false
+}
+
+priv fn perf_regexp_match_correction(ctx: RuleContext, scan: PerfScan, node: PerfMatchNode) -> str {
+    if node.kind == 0 || node.kind == 1 {
+        return "match?"
+    }
+    let recv_src = ctx.source[node.recv_start..node.recv_end].clone()
+    let arg_src = ctx.source[node.arg_start..node.arg_end].clone()
+    let recv_type = perf_is_type_const_or_lit(ctx, scan, node.recv_start, node.recv_end)
+    let arg_type = perf_is_type_const_or_lit(ctx, scan, node.arg_start, node.arg_end)
+    let ends_paren = node.arg_start > node.recv_end && ctx.source.byte(node.arg_start - 1) == '('
+    let sep = if ends_paren { "" } else { ")" }
+    let base = if recv_type {
+        "$recv_src.match?($arg_src$sep".clone()
+    } else if arg_type {
+        "$arg_src.match?($recv_src$sep".clone()
+    } else {
+        "$recv_src&.match?($arg_src$sep".clone()
+    }
+    if node.kind == 2 && node.neg { return "!$base".clone() }
+    base
+}
+
+priv fn perf_last_match_refs(ctx: RuleContext, scan: PerfScan, body_lo: u64, body_hi: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in body_lo..body_hi {
+        let tok = ctx.syntax.tokens[scan.sig[i]]
+        if !(tok.kind is .Identifier) { continue }
+        let text = tok.text
+        if text.len() < 2 || text.byte(0) != '$' { continue }
+        let special = text == "$~" || text == "$&" || text == "$`" || text == "$'" ||
+            text == "$+" || text == "$$MATCH" || text == "$$PREMATCH" || text == "$$POSTMATCH" ||
+            text == "$$LAST_PAREN_MATCH" || text == "$$LAST_MATCH_INFO"
+        let digits = text.len() == 2 && text.byte(1) >= '1' && text.byte(1) <= '9'
+        if text.len() > 2 && text.byte(1) >= '1' && text.byte(1) <= '9' {
+            digits = true
+            for k in 2..text.len() {
+                if !std.text.is_ascii_digit(text.byte(k)) { digits = false }
+            }
+        }
+        if special || digits { out.push(tok.span.start) }
+    }
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "last_match" { continue }
+        if call.arguments.len() > 1 { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let rtext = ctx.source[recv.start..recv.end]
+        if rtext != "Regexp" && rtext != "::Regexp" { continue }
+        out.push(call.span.start)
+    }
+    out
+}
+
+priv fn perf_last_match_used(ctx: RuleContext, scan: PerfScan, conds: Vec<PerfCond>,
+                             node_span: fuz.mainspring.Span, scope_id: u64) -> bool {
+    let body_lo: u64 = if scope_id == std.u64.MAX {
+        0
+    } else {
+        ctx.syntax.significant_range(ctx.syntax.definitions[scope_id].span.start,
+                   ctx.syntax.definitions[scope_id].span.end).0
+    }
+    let body_hi: u64 = if scope_id == std.u64.MAX {
+        perf_n(scan)
+    } else {
+        ctx.syntax.significant_range(ctx.syntax.definitions[scope_id].span.start,
+                   ctx.syntax.definitions[scope_id].span.end).1
+    }
+    let cur_begin = perf_match_begin(conds, node_span, node_span.start)
+    let next_pos: u64 = perf_next_match_pos(ctx, scan, conds, cur_begin, scope_id)
+    let refs = perf_last_match_refs(ctx, scan, body_lo, body_hi)
+    for rpos in refs {
+        if rpos < cur_begin { continue }
+        if next_pos != std.u64.MAX && rpos > next_pos { continue }
+        if perf_scope_root(ctx, rpos) == scope_id { return true }
+    }
+    false
+}
+
+priv fn perf_match_begin(conds: Vec<PerfCond>, node_span: fuz.mainspring.Span, fallback: u64) -> u64 {
+    for c in conds {
+        if (c.flags & 4) != 0 && c.start == node_span.start && c.end == node_span.end {
+            return c.branch_start
+        }
+    }
+    fallback
+}
+
+priv fn perf_next_match_pos(ctx: RuleContext, scan: PerfScan, conds: Vec<PerfCond>,
+                            cur_begin: u64, scope_id: u64) -> u64 {
+    let nodes = perf_match_nodes(ctx, scan)
+    let best: u64 = std.u64.MAX
+    for m in nodes {
+        let sp = fuz.mainspring.Span { start: m.start, end: m.end }
+        let bp = perf_match_begin(conds, sp, m.start)
+        if bp > cur_begin && bp < best && perf_scope_root(ctx, bp) == scope_id {
+            best = bp
+        }
+    }
+    best
+}
+
+priv fn perf_body_value_used(ctx: RuleContext, scan: PerfScan, bi: u64, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let bodies = ctx.syntax.bodies
+    if bi >= bodies.len() { return true }
+    let b = bodies[bi]
+    if b.parent is .None { return false }
+    let opener = b.opener
+    if opener.start >= opener.end || opener.start >= ctx.source.len() { return true }
+    let h_idx = ctx.syntax.significant_at_or_after(b.header.start)
+    let o_idx = ctx.syntax.significant_at_or_after(opener.start)
+    let htext = if h_idx < perf_n(scan) { perf_text(ctx, scan, h_idx).to_owned() } else { "" }
+    let otext = if o_idx < perf_n(scan) { perf_text(ctx, scan, o_idx).to_owned() } else { "" }
+    if htext == "while" || htext == "until" || otext == "while" || otext == "until" {
+        return false
+    }
+    if htext == "def" || otext == "def" || htext == "class" || otext == "class" ||
+       htext == "module" || otext == "module" || htext == "{" || otext == "{" ||
+       htext == "do" || otext == "do" || htext == "BEGIN" || otext == "BEGIN" {
+        return true
+    }
+    if htext == "if" || htext == "unless" || htext == "elsif" || htext == "else" ||
+       htext == "when" || htext == "in" {
+        let primary = b.primary
+        let pb = bodies[primary]
+        let last = bi
+        while bodies[last].next_branch is .Some(nb) { last = nb }
+        let cstart = pb.opener.start
+        let cend = bodies[last].closing.end
+        if cend <= cstart { return true }
+        return perf_value_used_span(ctx, scan, cstart, cend, depth + 1)
+    }
+    if htext == "begin" || otext == "begin" || htext == "rescue" || htext == "ensure" {
+        let last = bi
+        while bodies[last].next_branch is .Some(nb) { last = nb }
+        let cstart = opener.start
+        let cend = bodies[last].closing.end
+        if cend <= cstart { return true }
+        return perf_value_used_span(ctx, scan, cstart, cend, depth + 1)
+    }
+    true
+}
+
+priv fn perf_statement_value_used(ctx: RuleContext, scan: PerfScan, bi: u64, span: fuz.mainspring.Span,
+                                  depth: u64) -> Option<bool> {
+    let b = ctx.syntax.bodies[bi]
+    for si in 0..b.statements.len() {
+        let st = b.statements[si]
+        if st.expression.start == span.start && st.expression.end == span.end {
+            if si + 1 < b.statements.len() { return .Some(false) }
+            return .Some(perf_body_value_used(ctx, scan, bi, depth))
+        }
+    }
+    .None
+}
+
+priv fn perf_value_used_span(ctx: RuleContext, scan: PerfScan, start: u64, end: u64, depth: u64) -> bool {
+    if depth > 32 { return true }
+    let span = fuz.mainspring.Span { start, end }
+    // Statement expression?
+    for bi in 0..ctx.syntax.bodies.len() {
+        let maybe = perf_statement_value_used(ctx, scan, bi, span, depth)
+        if maybe is .Some(v) { return v }
+    }
+    let (lo, hi) = ctx.syntax.significant_range(start, end)
+    if lo >= hi { return true }
+    // Immediately used as a call argument or receiver.
+    for other in ctx.syntax.calls {
+        if other.span.start == start && other.span.end == end { continue }
+        if other.receiver is .Some(r) && r.start <= start && r.end >= end { return true }
+        for arg in other.arguments {
+            if arg.start <= start && arg.end >= end { return true }
+        }
+    }
+    // Token neighbour contexts.
+    if lo > 0 {
+        let before = perf_text(ctx, scan, lo - 1)
+        if before == "!" || before == "~" || before == "return" || before == "yield" ||
+           before == "=" || perf_is_binary_op_text(before) || fuz.mainspring.assignment_op(before) {
+            return true
+        }
+    }
+    if hi < perf_n(scan) {
+        let after = perf_text(ctx, scan, hi)
+        if after == "." || after == "&." || after == "::" || after == "[" ||
+           perf_is_binary_op_text(after) || after == "?" {
+            return true
+        }
+    }
+    // Enclosing grouping/array/hash container: recurse into the smallest bracket pair.
+    let best_open: u64 = std.u64.MAX
+    let best_size = std.u64.MAX
+    for op in 0..perf_n(scan) {
+        let t = perf_text(ctx, scan, op)
+        if t != "(" && t != "[" && t != "{" { continue }
+        let cl = scan.mate[op]
+        if cl == std.u64.MAX || cl >= perf_n(scan) { continue }
+        let a = perf_span(ctx, scan, op)
+        let b = perf_span(ctx, scan, cl)
+        if a.start < start && b.end > end {
+            let size = b.end - a.start
+            if size < best_size { best_size = size; best_open = op }
+        }
+    }
+    if best_open != std.u64.MAX {
+        let txt = perf_text(ctx, scan, best_open)
+        let cl = scan.mate[best_open]
+        if txt == "(" {
+            // Method-call parentheses are argument lists, not grouping.
+            let is_call_paren = best_open > 0 &&
+                (perf_kind(ctx, scan, best_open - 1) is .Identifier | .Keyword)
+            let prev = if best_open > 0 { perf_text(ctx, scan, best_open - 1).to_owned() } else { "" }
+            let adjacent = if best_open > 0 {
+                perf_span(ctx, scan, best_open).start == perf_span(ctx, scan, best_open - 1).end
+            } else { false }
+            if is_call_paren && (prev == "if" || prev == "unless" || prev == "while" ||
+                prev == "until" || prev == "case" || prev == "return" || prev == "then" ||
+                prev == "when" || prev == "=" || prev == "def") { }
+            if is_call_paren && adjacent && !(prev == "if" || prev == "unless" || prev == "while" ||
+                prev == "until" || prev == "case" || prev == "return" || prev == "then") {
+                return true
+            }
+        }
+        let a = perf_span(ctx, scan, best_open)
+        let b = perf_span(ctx, scan, cl)
+        return perf_value_used_span(ctx, scan, a.start, b.end, depth + 1)
+    }
+    true
+}
+
+priv fn perf_string_or_regexp_side(ctx: RuleContext, scan: PerfScan,
+                                     span: fuz.mainspring.Span) -> bool {
+    let (lo, hi) = ctx.syntax.significant_range(span.start, span.end)
+    if hi != lo + 1 { return false }
+    if perf_string_type(ctx, scan, lo, hi) == 1 { return true }
+    perf_regex_at(ctx, scan, lo, hi) is .Some(_)
+}
+
+priv fn perf_redundant_match_autocorrectable(ctx: RuleContext, scan: PerfScan,
+                                              call: fuz.mainspring.CallSite) -> bool {
+    let ropt = call.receiver
+    if ropt is .Some(recv) {
+        if perf_is_regex_token_span(ctx, scan, recv) is .Some(_) { return true }
+    }
+    if call.arguments.len() >= 1 {
+        if perf_is_regex_token_span(ctx, scan, call.arguments[0]) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn perf_match_arg_parentheses(ctx: RuleContext, scan: PerfScan,
+                                   arg: fuz.mainspring.Span) -> bool {
+    let (lo, hi) = ctx.syntax.significant_range(arg.start, arg.end)
+    if lo >= hi { return false }
+    // Equality and match operators share precedence with =~ and cannot chain.
+    let i = lo
+    while i < hi {
+        let t = perf_text(ctx, scan, i)
+        if i > lo && (t == "==" || t == "!=" || t == "===" || t == "<=>" || t == "=~" || t == "!~") {
+            let prev = perf_text(ctx, scan, i - 1)
+            if prev != "." && prev != "&." && prev != "::" { return true }
+        }
+        if t == ".." || t == "..." { return true }
+        if t == "?" { return true }
+        if t == "(" || t == "[" || t == "{" {
+            let m = scan.mate[i]
+            if m < hi { i = m + 1; continue }
+        }
+        i += 1
+    }
+    if perf_top_logic(ctx, scan, lo, hi) is .Some(_) { return true }
+    let copt = ctx.syntax.site_at_span(arg)
+    if copt is .Some(ci) {
+        let c = ctx.syntax.calls[ci]
+        let sel = ctx.selector(c)
+        if sel == "yield" || sel == "super" {
+            if !c.arguments.is_empty() && !c.parenthesized { return true }
+            if c.arguments.is_empty() { return false }
+        }
+        let high = sel == "|" || sel == "^" || sel == "&" || sel == "+" || sel == "-" ||
+            sel == "*" || sel == "/" || sel == "%" || sel == "**" || sel == ">" ||
+            sel == ">=" || sel == "<" || sel == "<=" || sel == "<<" || sel == ">>"
+        if !c.arguments.is_empty() && !c.parenthesized && !high { return true }
+    }
+    false
+}
+
+priv fn check_perfcore_redundant_match(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_REDUNDANT_MATCH
+    let msg = "Use `=~` in places where the `MatchData` returned by `#match` will not be used."
+    let conds = perf_conditions(ctx, scan)
+    for call in ctx.syntax.calls {
+        if !(call.kind is .Send) || ctx.selector(call) != "match" { continue }
+        if call.arguments.len() != 1 { continue }
+        let .Some(recv) = call.receiver else { continue }
+        if call.block is .Some(_) { continue }
+        let receiver_lit = match call.receiver {
+            .Some(r) => perf_string_or_regexp_side(ctx, scan, r),
+            .None => false,
+        }
+        let arg_lit = perf_string_or_regexp_side(ctx, scan, call.arguments[0])
+        if !receiver_lit && !arg_lit { continue }
+        // Receiver must not be the nil literal.
+        let rtext = ctx.source[recv.start..recv.end]
+        if rtext == "nil" { continue }
+        let truthy = perf_in_conditions(conds, call.span, 1)
+        if !truthy && perf_value_used_span(ctx, scan, call.span.start, call.span.end, 0) { continue }
+        if perf_redundant_match_autocorrectable(ctx, scan, call) {
+            let arg = call.arguments[0]
+            let recv_src = ctx.source[recv.start..recv.end]
+            let arg_src = ctx.source[arg.start..arg.end]
+            let parens = perf_match_arg_parentheses(ctx, scan, arg)
+            let repl = if parens { "($arg_src)".clone() } else { arg_src.clone() }
+            let new_source = "$recv_src =~ $repl"
+            out.push(perf_edit(code, msg, call.span.start, call.span.end,
+                               call.span.start, call.span.end, new_source))
+        } else {
+            out.push(Diagnostic.new(code, msg, call.span.start, call.span.end))
+        }
+    }
+}
+
+priv fn check_perfcore_regexp_match(ctx: RuleContext, scan: PerfScan, mut out: Vec<Diagnostic>) {
+    let code = PERF_REGEXP_MATCH
+    let conds = perf_conditions(ctx, scan)
+    let nodes = perf_match_nodes(ctx, scan)
+    for node in nodes {
+        let span = fuz.mainspring.Span { start: node.start, end: node.end }
+        if !perf_in_conditions(conds, span, 2) { continue }
+        // Named capture regexps compiled with lvasgn are skipped.
+        if node.kind == 3 {
+            let rsp = fuz.mainspring.Span { start: node.recv_start, end: node.recv_end }
+            let ropt = perf_is_regex_token_span(ctx, scan, rsp)
+            if ropt is .Some(r) {
+                if perf_regex_named_captures(ctx, r) { continue }
+            }
+        }
+        let scope_id = perf_scope_root(ctx, node.start)
+        if perf_last_match_used(ctx, scan, conds, span, scope_id) { continue }
+        let neg_s = if node.neg { "!" } else { "" }
+        let cur = if node.sel_text_is_op {
+            ctx.source[node.sel_start..node.sel_end].clone()
+        } else if node.kind == 0 || node.kind == 1 {
+            "match"
+        } else {
+            ctx.source[node.sel_start..node.sel_end].clone()
+        }
+        let message = "Use `${neg_s}match?` instead of `$cur` when `MatchData` is not used."
+        if node.kind == 0 || node.kind == 1 {
+            out.push(perf_edit(code, message, node.start, node.end,
+                               node.sel_start, node.sel_end, "match?"))
+        } else {
+            let replacement = perf_regexp_match_correction(ctx, scan, node)
+            out.push(perf_edit(code, message, node.start, node.end,
+                               node.start, node.end, replacement))
+        }
+    }
+}

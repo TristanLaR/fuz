@@ -1,0 +1,289 @@
+namespace fuz
+
+// ExplicitBlockArgument
+
+// The call that owns the block opening at this byte.
+priv fn stylemethods_block_call(syntax: fuz.mainspring.RubySyntax, open: u64) -> Option<u64> {
+    let body = syntax.body_opened_at(open) ?? return .None
+    syntax.bodies[body].block_call
+}
+
+// The def region and method range that directly enclose a source offset.
+priv fn stylemethods_method_around(
+    syntax: fuz.mainspring.RubySyntax, scan: StyleMethodsScan, offset: u64
+) -> Option<(u64, fuz.mainspring.Span)> {
+    let i = scan.regions.len()
+    while i > 0 {
+        i -= 1
+        let r = scan.regions[i]
+        if r.kind != .Def || r.name_start > offset { continue }
+        if stylemethods_method_site(syntax, syntax.tokens[scan.sig[r.open]].span.start) is .Some(id) {
+            let span = syntax.definitions[id].span
+            if offset < span.end { return .Some((i, span)) }
+        }
+    }
+    .None
+}
+
+// How passing the method's block compares with yielding from a literal one.
+@derive(Copy, Eq)
+priv enum StyleMethodsBlockPass { Same, Differs, Broken }
+
+priv fn stylemethods_block_pass(ctx: RuleContext, call: fuz.mainspring.CallSite, count: u64) -> StyleMethodsBlockPass {
+    let name = ctx.selector(call)
+    let receiver = ctx.receiver(call)
+    // These run a passed block with another self, or as a method or class body.
+    if stylemethods_in_list(["instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
+                             "module_exec", "define_method", "define_singleton_method"], name) { return .Broken }
+    // `lambda(&block)` does not create a lambda and raises from Ruby 3.3.
+    if name == "lambda" && call.receiver is .None { return .Broken }
+    if name == "new" && stylemethods_in_list(["Class", "Module", "Struct", "::Class", "::Module", "::Struct"], receiver) {
+        return .Broken
+    }
+    if name == "define" && (receiver == "Data" || receiver == "::Data") { return .Broken }
+    if name == "proc" && call.receiver is .None { return .Differs }
+    // A passed block receives everything the call yields. The literal block
+    // can drop values or, as in `hash.each { |k, v| }`, split a single one.
+    let pairs = stylemethods_in_list(["each_with_index", "with_index", "each_with_object", "with_object",
+                                      "inject", "reduce", "sort", "sort!", "max", "min"], name)
+    let same = match count {
+        0 => name == "synchronize" || (name == "loop" && call.receiver is .None),
+        1 => stylemethods_in_list(["each", "each_key", "each_value", "each_index", "times", "upto", "downto"], name),
+        2 => pairs,
+        _ => false,
+    }
+    // Passing &nil removes the block entirely. Enumerable calls can then
+    // return an Enumerator instead of raising LocalJumpError on yield.
+    if !same { return .Differs }
+    for condition in ctx.syntax.conditions {
+        if condition.modified is .Some(body) && body.start <= call.span.start && body.end >= call.span.end &&
+            ctx.text(condition.keyword) == "if" && ctx.text(condition.predicate) == "block_given?" {
+            return .Same
+        }
+    }
+    .Differs
+}
+
+// Whether a new block parameter would capture an existing use of its name.
+priv fn stylemethods_block_name_taken(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, name: str) -> bool {
+    // Nested parameters and assignments also make the name unavailable.
+    for local in syntax.locals {
+        if local.name == name && method.start <= local.declaration.start && local.declaration.start < method.end &&
+            !(local.kind is .Pattern | .Implicit | .Captured) { return true }
+    }
+    // A bare name without a local calls a method.
+    for call in syntax.calls {
+        if call.kind is .Bare && call.local is .None && call.receiver is .None && !call.parenthesized &&
+            call.arguments.is_empty() && method.start <= call.span.start && call.span.end <= method.end {
+            let token = syntax.token_at(call.selector.start)
+            if token < syntax.tokens.len() && syntax.tokens[token].text == name { return true }
+        }
+    }
+    for usage in syntax.embedded_names {
+        if usage.name == name && method.start <= usage.at && usage.at < method.end { return true }
+    }
+    false
+}
+
+// Whether a named block parameter still holds the method's block at each use.
+priv fn stylemethods_block_name_stable(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, name: str) -> bool {
+    let bindings: u64 = 0
+    for local in syntax.locals {
+        if local.name != name || local.declaration.start < method.start || local.declaration.start >= method.end { continue }
+        if !local.writes.is_empty() { return false }
+        bindings += 1
+    }
+    bindings <= 1
+}
+
+// Whether a call is in the body of a block or lambda, other than its own block.
+priv fn stylemethods_nested_in_block(syntax: fuz.mainspring.RubySyntax, method: fuz.mainspring.Span, span: fuz.mainspring.Span) -> bool {
+    for scope in syntax.scopes {
+        if (scope.kind is .Block | .Lambda) && method.start <= scope.span.start && scope.span.start < span.start &&
+            span.end <= scope.span.end { return true }
+    }
+    false
+}
+
+priv fn check_stylemethods_explicit_block_argument(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/ExplicitBlockArgument"
+    if !ctx.enabled(code) { return }
+    let source = ctx.source
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let msg = "Consider using explicit block argument in the surrounding method's signature over `yield`."
+    for idx in stylemethods_block_regions(scan) {
+        let r = scan.regions[idx]
+        if r.close == std.u64.MAX || r.lambda_literal { continue }
+        // Body must be a single yield expression.
+        let body: Vec<u64> = []
+        let j = r.body_start
+        while j < r.close {
+            if tokens[sig[j]].text != ";" { body.push(j) }
+            j += 1
+        }
+        if body.is_empty() { continue }
+        let first = tokens[sig[body[0]]]
+        if first.text != "yield" || !(first.kind is .Keyword) { continue }
+        // Split yield arguments.
+        let afrom = if body.len() > 1 && tokens[sig[body[1]]].text == "(" {
+            if tokens[sig[body[body.len() - 1]]].text != ")" { continue }
+            body[1] + 1
+        } else { body[0] + 1 }
+        let ato = if body.len() > 1 && tokens[sig[body[1]]].text == "(" {
+            body[body.len() - 1]
+        } else { r.close }
+        let segs = stylemethods_split_top_level(tokens, sig, afrom, ato)
+        let yield_names: Vec<str> = []
+        let args_ok = for seg in segs {
+            if seg.1 != seg.0 + 1 { break false }
+            let t = tokens[sig[seg.0]]
+            if !(t.kind is .Identifier) { break false }
+            yield_names.push(t.text.clone())
+        } else { true }
+        if !args_ok { continue }
+        let block_params = stylemethods_params(ctx.syntax, scan, idx)
+        if block_params.len() != yield_names.len() { continue }
+        let matching = true
+        let bi: u64 = 0
+        while bi < block_params.len() {
+            if block_params[bi].kind != .Arg || block_params[bi].name != yield_names[bi] {
+                matching = false
+                break
+            }
+            bi += 1
+        }
+        if !matching { continue }
+        // Enclosing method definition.
+        let open = tokens[sig[r.open]].span.start
+        let .Some((def_idx, method)) = stylemethods_method_around(ctx.syntax, scan, open) else { continue }
+        let .Some(call_idx) = stylemethods_block_call(ctx.syntax, open) else { continue }
+        let call = ctx.syntax.calls[call_idx]
+        let block_start = call.span.start
+        let block_end = stylemethods_region_end_pos(scan, tokens, idx)
+        let dr = scan.regions[def_idx]
+        let def_params = stylemethods_params(ctx.syntax, scan, def_idx)
+        let has_forward = false
+        let existing_block_name = ""
+        let has_blockarg = false
+        for p in def_params {
+            if p.kind == .ForwardArg { has_forward = true }
+            if p.kind == .BlockArg {
+                has_blockarg = true
+                existing_block_name = p.name.clone()
+            }
+        }
+        if has_forward { continue }
+        let command = !call.parenthesized && !call.arguments.is_empty() && !(call.kind is .Index)
+        // `def run(&)` can only pass its block on as `&`.
+        let block_name = if has_blockarg { existing_block_name } else { "block" }
+        let anonymous_allowed = ctx.syntax.version.at_least(3, 4) ||
+            !stylemethods_nested_in_block(ctx.syntax, method, call.span)
+        let correctable = if !has_blockarg {
+            !stylemethods_block_name_taken(ctx.syntax, method, block_name)
+        } else if block_name.is_empty() {
+            anonymous_allowed
+        } else { stylemethods_block_name_stable(ctx.syntax, method, block_name) }
+        let pass = stylemethods_block_pass(ctx, call, block_params.len())
+        if !correctable || pass == .Broken {
+            out.push(Diagnostic.new(code, msg, block_start, block_end))
+            continue
+        }
+        let edits: Vec<(u64, u64, str)> = []
+        if command {
+            // A bare trailing `&` can consume the next line. Close the
+            // argument list explicitly when forwarding an anonymous block.
+            if block_name.is_empty() {
+                let first_arg = call.arguments[0].start
+                if first_arg <= call.selector.end || !source[call.selector.end..first_arg].trim().is_empty() {
+                    out.push(Diagnostic.new(code, msg, block_start, block_end))
+                    continue
+                }
+                edits.push((call.selector.end, first_arg, "("))
+            }
+            let arg = call.arguments[call.arguments.len() - 1]
+            for inner in ctx.syntax.calls {
+                if inner.span.start == arg.start && inner.span.end == arg.end && !inner.parenthesized &&
+                    !inner.arguments.is_empty() && inner.selector.end < inner.arguments[0].start {
+                    edits.push((inner.selector.end, inner.arguments[0].start, "("))
+                    edits.push((inner.span.end, inner.span.end, ")"))
+                }
+            }
+        }
+        // Add block parameter to the method definition.
+        if has_blockarg {
+            // Reuse the existing parameter.
+        } else if def_params.is_empty() && !dr.has_parens {
+            edits.push((dr.name_end, dr.name_end, "(&${block_name})"))
+        } else if dr.has_parens && dr.param_open != std.u64.MAX && dr.param_close != std.u64.MAX {
+            if dr.param_close == dr.param_open + 1 {
+                let po = tokens[sig[dr.param_open]]
+                let pc = tokens[sig[dr.param_close]]
+                edits.push((po.span.start, pc.span.end, "(&${block_name})"))
+            } else if !def_params.is_empty() {
+                let last = def_params[def_params.len() - 1]
+                edits.push((last.end, last.end, ", &${block_name}"))
+            }
+        } else if !def_params.is_empty() {
+            let last = def_params[def_params.len() - 1]
+            edits.push((last.end, last.end, ", &${block_name}"))
+        } else {
+            edits.push((dr.name_end, dr.name_end, "(&${block_name})"))
+        }
+        // Add block argument to the call receiving the block.
+        let call_end_tok = tokens[sig[r.call_end]]
+        let mut_parenthesized = call_end_tok.text == ")" && r.call_end > r.selector
+        if command {
+            let suffix = if block_name.is_empty() { ", &)" } else { ", &${block_name}" }
+            edits.push((call_end_tok.span.end, call_end_tok.span.end, suffix))
+        } else if call_end_tok.text == "super" {
+            let forwarded = ""
+            let can_forward = for param in def_params {
+                if param.kind == .BlockArg || source[param.start..param.end] == "**nil" { continue }
+                if param.kind == .Destructure { break false }
+                if param.name.is_empty() && !(ctx.syntax.version.at_least(3, 2) && anonymous_allowed) {
+                    break false
+                }
+                if param.kind == .RestArg { forwarded.push("*") }
+                if param.kind == .KwRestArg { forwarded.push("**") }
+                if param.kind == .KwArg || param.kind == .KwOptArg { forwarded.push("${param.name}: ") }
+                forwarded.push(param.name)
+                forwarded.push(", ")
+            } else { true }
+            if !can_forward {
+                out.push(Diagnostic.new(code, msg, block_start, block_end))
+                continue
+            }
+            edits.push((call_end_tok.span.end, call_end_tok.span.end, "(${forwarded}&${block_name})"))
+        } else if call_end_tok.text == "]" && scan.pair[r.call_end] < r.call_end &&
+            (scan.pair[r.call_end] == 0 || tokens[sig[scan.pair[r.call_end] - 1]].text != ".") {
+            let prefix = if scan.pair[r.call_end] + 1 == r.call_end { "" } else { ", " }
+            edits.push((call_end_tok.span.start, call_end_tok.span.start, "${prefix}&${block_name}"))
+        } else if mut_parenthesized {
+            let open_sig = scan.pair[r.call_end]
+            if open_sig != std.u64.MAX && open_sig + 1 == r.call_end {
+                let o = tokens[sig[open_sig]]
+                edits.push((o.span.start, call_end_tok.span.end, "(&${block_name})"))
+            } else {
+                let last_arg_sig = r.call_end - 1
+                let last_end = tokens[sig[last_arg_sig]].span.end
+                let prefix = if tokens[sig[last_arg_sig]].text == "," { " " } else { ", " }
+                edits.push((last_end, last_end, "${prefix}&${block_name}"))
+            }
+        } else {
+            edits.push((call_end_tok.span.end, call_end_tok.span.end, "(&${block_name})"))
+        }
+        // Remove the block body.
+        let send_end = call_end_tok.span.end
+        if block_end > send_end {
+            edits.push((send_end, block_end, ""))
+        }
+        let change = stylemethods_replace_all_edits(source, edits, block_start, block_end, code, msg, pass == .Same)
+        // Each proposal must also work when earlier calls were suppressed.
+        // All yielding calls in this method need the same signature change.
+        if !has_blockarg && !change.parts.is_empty() && change.parts[0].end <= block_start {
+            change.parts[0].shared = true
+        }
+        out.push(move change)
+    }
+}

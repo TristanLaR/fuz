@@ -129,7 +129,14 @@ module RuleChanges
     warnings = {
       namespace: active.sub("Layout", "Style"),
       option: active + "  Bogus: true\n",
-      severity: active + "  Severity: banana\n"
+      combined: active.sub("Layout", "Style") + "  Bogus: true\n  Severity: error\n",
+      severity: active + "  Severity: banana\n",
+      lint: "Lint/DuplicateHashKey:\n  Enabled: true\n  Severity: banana\n",
+      empty: active + "  Severity: ''\n",
+      quoted_false: active + "  Severity: 'false'\n",
+      unset: active + "  Severity: false\n",
+      null: active + "  Severity: null\n",
+      override: active + "  Severity: error\n"
     }
     warnings.each do |label, yaml|
       File.write(".rubocop.yml", BASE + yaml)
@@ -137,7 +144,14 @@ module RuleChanges
         ref = warning_result(REFERENCE, path, false)
         dirty = path == "lib/hash.rb"
         raise "Unexpected reference status for #{label}" unless ref.first == (dirty ? 1 : 0)
-        raise "Unexpected warning for #{label}" unless ref[1].empty? == (!dirty && label == :severity)
+        warns = %i[namespace option combined].include?(label) ||
+                (dirty && %i[severity lint empty quoted_false].include?(label))
+        raise "Unexpected warning for #{label}" unless ref[1].empty? == !warns
+        if dirty
+          level = { lint: "warning", combined: "error", override: "error" }.fetch(label, "convention")
+          levels = ref[2].first.fetch("offenses").map { |o| o.fetch("severity") }.uniq
+          raise "Unexpected severity for #{label}" unless levels == [level]
+        end
         [true, true, false].each do |cache|
           actual = warning_result(FUZ, path, cache)
           abort JSON.pretty_generate(label:, path:, cache:, ref:, actual:) unless actual == ref

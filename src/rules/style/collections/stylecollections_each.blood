@@ -1,0 +1,220 @@
+namespace fuz
+
+// ---------------------------------------------------------------------------
+// Style/EachForSimpleLoop
+// ---------------------------------------------------------------------------
+
+priv fn sc_reads_implicit_parameter(ctx: RuleContext, block: fuz.mainspring.Span) -> bool {
+    for binding in ctx.syntax.locals {
+        let at = binding.declaration.start
+        if binding.kind is .Implicit && at >= block.start && at < block.end { return true }
+    }
+    // Interpolations are separate streams and only report the names they use.
+    for usage in ctx.syntax.embedded_names {
+        if usage.at >= block.start && usage.at < block.end && sc_implicit_element(ctx, usage.name) { return true }
+    }
+    false
+}
+
+// Follow the last statement of each enclosing branch outwards until its value
+// is dropped, or reaches a method, a block or a larger expression.
+priv fn sc_value_discarded(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let target = span
+    loop {
+        let owner = SC_NONE
+        for bi in 0..ctx.syntax.bodies.len() {
+            let body = ctx.syntax.bodies[bi]
+            for si in 0..body.statements.len() {
+                let item = body.statements[si]
+                if item.expression != target { continue }
+                if item.repeated || si + 1 < body.statements.len() { return true }
+                owner = bi
+            }
+        }
+        if owner == SC_NONE { return false }
+        let body = ctx.syntax.bodies[owner]
+        if body.parent.is_none() { return !ctx.options.contains("Fuz.Interpolation") }
+        if ctx.text(body.header) == "ensure" { return true }
+        let opener = ctx.text(body.opener)
+        if opener is "while" | "until" | "for" { return true }
+        if !(opener is "if" | "unless" | "case" | "begin" | "(") { return false }
+        target = fuz.mainspring.Span { start: ctx.syntax.bodies[body.primary].opener.start,
+                                       end: ctx.syntax.body_end(owner).end }
+    }
+}
+
+priv fn sc_check_each_for_simple_loop(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/EachForSimpleLoop"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        if !sc_call_is(ctx, call, "each") || call.receiver is .None || !call.arguments.is_empty() { continue }
+        let .Some(block_span) = call.block else { continue }
+        let .Some(b) = collection_block(ctx, block_span) else { continue }
+        if !b.parts.is_empty() { continue }
+        let .Some(recv) = call.receiver else { continue }
+        let text = ctx.source[recv.start..recv.end].trim()
+        if !(text.starts_with("(") && text.ends_with(")")) { continue }
+        let from = ctx.syntax.significant_at_or_after(recv.start)
+        let to_sig = ctx.syntax.significant_at_or_after(recv.end)
+        if from >= to_sig { continue }
+        if sc_tok_text(ctx, m, from) != "(" || ctx.syntax.closing_for(from, "(") != .Some(to_sig - 1) { continue }
+        if to_sig - from != 5 { continue }
+        let n1 = sc_tok_text(ctx, m, from + 1)
+        let range_op = sc_tok_text(ctx, m, from + 2)
+        let n2 = sc_tok_text(ctx, m, from + 3)
+        if range_op != ".." && range_op != "..." { continue }
+        let a = sc_int_value(n1) ?? continue
+        let z = sc_int_value(n2) ?? continue
+        let count = if range_op == ".." { z - a + 1 } else { z - a }
+        if count < 0 { continue }
+        let start = call.span.start
+        let end = call.span.end
+        let replacement = "$count.times"
+        // Integer#times counts from zero and returns the integer, not the range.
+        let whole = fuz.mainspring.Span { start, end: call.expression().end }
+        let safe = (a == 0 || !sc_reads_implicit_parameter(ctx, block_span)) && sc_value_discarded(ctx, whole)
+        let msg = "Use `Integer#times` for a simple loop which iterates a fixed number of times."
+        let d = Diagnostic.new(code, msg, start, end)
+        d.edit = .Some(Edit { start, end, replacement: replacement.clone(), safe })
+        out.push(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style/EachWithObject
+// ---------------------------------------------------------------------------
+
+priv fn sc_find_last_statement(ctx: RuleContext, m: ScModel, from: u64, to: u64) -> (u64, u64, u64, u64) {
+    // Returns (stmt_sig_from, stmt_sig_to, separator_start, separator_end).
+    let depth: u64 = 0
+    let stmt_start = from
+    let sep_start = SC_NONE
+    let sep_end = SC_NONE
+    let i = from
+    while i < to {
+        let t = sc_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        else if depth == 0 && t == ";" {
+            if i + 1 < to {
+                stmt_start = i + 1
+                sep_start = sc_tok_start(ctx, m, i)
+                sep_end = sc_tok_end(ctx, m, i)
+            }
+        } else if depth == 0 && i > from {
+            let raw_prev = m.sig[i - 1]
+            let raw_cur = m.sig[i]
+            let gap = ctx.source[ctx.syntax.tokens[raw_prev].span.end..ctx.syntax.tokens[raw_cur].span.start]
+            let has_newline = false
+            let k: u64 = 0
+            while k < gap.len() {
+                if gap.byte(k) == '\n' { has_newline = true }
+                k += 1
+            }
+            if has_newline {
+                stmt_start = i
+                sep_start = ctx.syntax.tokens[raw_prev].span.end
+                sep_end = ctx.syntax.tokens[raw_cur].span.start
+            }
+        }
+        i += 1
+    }
+    (stmt_start, to, sep_start, sep_end)
+}
+
+priv fn sc_has_direct_assignment(ctx: RuleContext, m: ScModel, from: u64, to: u64, name: str) -> bool {
+    let depth: u64 = 0
+    let i = from
+    while i < to {
+        let t = sc_tok_text(ctx, m, i)
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        if t == name && i + 1 < to {
+            let nxt = sc_tok_text(ctx, m, i + 1)
+            if fuz.mainspring.assignment_op(nxt) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sc_check_each_with_object(ctx: RuleContext, m: ScModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/EachWithObject"
+    if !ctx.enabled(code) { return }
+    for call in ctx.syntax.calls {
+        let method = sc_call_name(ctx, call)
+        if method != "inject" && method != "reduce" { continue }
+        if call.arguments.len() != 1 || call.block is .None { continue }
+        let arg_text = ctx.argument(call, 0).trim()
+        if sc_is_basic_literal_text(arg_text) { continue }
+        let .Some(block_span) = call.block else { continue }
+        let .Some(b) = collection_block(ctx, block_span) else { continue }
+        let parts = b.parts
+        let bad_next = false
+        let nested: Map<u64, u64> = Map.new()
+        for scope in ctx.syntax.scopes {
+            if scope.kind is .Block | .Lambda && scope.span.start > block_span.start && scope.span.end < block_span.end {
+                let _ = nested.insert(scope.span.start, scope.span.end)
+            }
+        }
+        let j = b.body_from
+        while j < b.body_to {
+            if nested.get_cloned(sc_tok_start(ctx, m, j)) is .Some(stop) && stop > sc_tok_start(ctx, m, j) {
+                j = ctx.syntax.significant_at_or_after(stop)
+                continue
+            }
+            if sc_tok_text(ctx, m, j) == "next" && (parts.len() != 2 || sc_tok_text(ctx, m, j + 1) != ctx.source[parts[0].start..parts[0].end]) { bad_next = true }
+            j += 1
+        }
+        if bad_next { continue }
+        if parts.is_empty() && b.body_to > b.body_from + 1 && sc_tok_text(ctx, m, b.body_to - 1) == "_1" {
+            let last = sc_find_last_statement(ctx, m, b.body_from, b.body_to)
+            if last.0 != b.body_to - 1 || !sc_body_uses_ident(ctx, m, b.body_from, last.0, "_2") { continue }
+            let edits: Vec<ScEdit> = [sc_edit(call.selector.start, call.selector.end, "each_with_object")]
+            for j in b.body_from..b.body_to {
+                let token = sc_tok_text(ctx, m, j)
+                if token == "_1" || token == "_2" {
+                    edits.push(sc_edit(sc_tok_start(ctx, m, j), sc_tok_end(ctx, m, j), if token == "_1" { "_2" } else { "_1" }))
+                }
+            }
+            out.push(sc_make_diag(ctx, code, "Use `each_with_object` instead of `$method`.", call.selector.start, call.selector.end, edits))
+            continue
+        }
+        if parts.len() != 2 { continue }
+        let p1_start = parts[0].start
+        let p1_end = parts[0].end
+        let p2_start = parts[1].start
+        let p2_end = parts[1].end
+        let p1 = ctx.source[p1_start..p1_end].trim()
+        let p2 = ctx.source[p2_start..p2_end].trim()
+        if p1.contains("(") { continue }
+        let (bf, bt) = (b.body_from, b.body_to)
+        if bf >= bt { continue }
+        let last = sc_find_last_statement(ctx, m, bf, bt)
+        let sf = last.0
+        let st = last.1
+        if st - sf != 1 { continue }
+        if sc_tok_text(ctx, m, sf) != p1 { continue }
+        // The accumulator may not be assigned directly in the body.
+        if sc_has_direct_assignment(ctx, m, bf, bt, p1) { continue }
+        let sep_start = last.2
+        let sep_end = last.3
+        let rv_start = sc_tok_start(ctx, m, sf)
+        let rv_end = sc_tok_end(ctx, m, sf)
+        let body_end_keep = rv_start
+        let line = sc_find_line_start(ctx, rv_start)
+        let .Some(pipes) = b.pipes else { continue }
+        if line >= pipes.end && ctx.source[line..rv_start].trim().is_empty() && rv_end < ctx.source.len() && ctx.source.byte(rv_end) == '\n' {
+            body_end_keep = line
+            rv_end += 1
+        }
+        let _ = (sep_start, sep_end)
+        // Swapping the two parameters leaves the rest of the block free for
+        // independent edits. Reserve just the selector, parameters and tail.
+        let edits: Vec<ScEdit> = [sc_edit(call.selector.start, call.selector.end, "each_with_object"),
+                     sc_edit(p1_start, p1_end, p2), sc_edit(p2_start, p2_end, p1),
+                     sc_edit(body_end_keep, rv_end, "")]
+        let msg = "Use `each_with_object` instead of `$method`."
+        out.push(sc_make_diag(ctx, code, msg, call.selector.start, call.selector.end, edits))
+    }
+}

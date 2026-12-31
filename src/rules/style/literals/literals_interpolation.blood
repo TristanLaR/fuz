@@ -1,13 +1,14 @@
 namespace fuz
 
-priv fn literals_call_expression(expr: str, syntax: fuz.mainspring.RubySyntax) -> Option<str> {
+priv fn literals_call_expression(expr: str, base: u64, syntax: fuz.mainspring.RubySyntax) -> Option<str> {
     for call in syntax.calls {
-        if call.span.start != 0 || call.span.end != expr.len() || call.block is .Some ||
+        if call.span.start != base || call.span.end != base + expr.len() || call.block is .Some ||
                 !(call.kind is .Bare | .Send) { continue }
         if call.parenthesized || call.arguments.is_empty() { return .Some(expr.clone()) }
-        let arg = call.arguments[0].start
-        if arg <= call.selector.end || !expr[call.selector.end..arg].trim().is_empty() { continue }
-        let name = expr[0..call.selector.end]
+        let arg = call.arguments[0].start - base
+        let selector_end = call.selector.end - base
+        if arg <= selector_end || !expr[selector_end..arg].trim().is_empty() { continue }
+        let name = expr[0..selector_end]
         let args = expr[arg..]
         return .Some("$name($args)")
     }
@@ -64,10 +65,10 @@ priv fn literals_void_interpolation(expr: str, syntax: fuz.mainspring.RubySyntax
     body_void && (alternative ?? rescue_void)
 }
 
-priv fn literals_condition(ctx: RuleContext, part: LiteralsInterp, mut out: Vec<Diagnostic>) {
+priv fn literals_condition(ctx: RuleContext, part: LiteralsInterp, syntax: fuz.mainspring.RubySyntax,
+                           mut out: Vec<Diagnostic>) {
     let code = LIT_EMPTY_STRING_INSIDE_INTERPOLATION
     let expr = ctx.source[part.code_start..part.code_end]
-    let syntax = fuz.mainspring.parse_ruby(expr)
     if !syntax.issues.is_empty() { return }
     let ternary = ctx.option(code, "EnforcedStyle", "trailing_conditional") == "ternary"
     let block = !ternary && !syntax.tokens.is_empty() && syntax.tokens[0].text == "if"
@@ -121,7 +122,8 @@ priv fn literals_condition(ctx: RuleContext, part: LiteralsInterp, mut out: Vec<
         let right = expr[end..expr.len()].trim()
         if right.is_empty() { return }
         let empty = if ctx.option(LIT_STRING_LITERALS, "EnforcedStyle", "single_quotes") == "double_quotes" { "\"\"" } else { "''" }
-        left = literals_call_expression(left, fuz.mainspring.parse_ruby(left)) ?? left
+        let base = expr.len() - expr.trim_start().len()
+        left = literals_call_expression(left, base, syntax) ?? left
         let fix = if op == "if" { "$right ? $left : $empty" } else { "$right ? $empty : $left" }
         out.push(Diagnostic.edit(code, "Do not use trailing conditionals in string interpolation.",
             part.start, part.end, part.code_start, part.code_end, fix))
@@ -162,35 +164,46 @@ priv fn literals_interpolations(ctx: RuleContext, scan: LiteralsScan, mut out: V
                 "Replace interpolated variable `$expr` with expression `#$replacement`.",
                 part.code_start, part.code_end, replacement))
         }
-        if !part.is_var && ctx.enabled(LIT_EMPTY_STRING_INSIDE_INTERPOLATION) {
-            literals_condition(ctx, part, mut out)
-        }
-        if lit.kind != .String || part.start != lit.body_start || part.end != lit.body_end ||
-            !ctx.enabled(LIT_REDUNDANT_INTERPOLATION) || joined[part.lit] { continue }
-        let inner = fuz.mainspring.parse_ruby(expr)
-        if (!inner.issues.is_empty() && !expr.contains("<<")) || inner.tokens.is_empty() { continue }
-        if literals_void_interpolation(expr, inner) { continue }
-        let has_comment = false
-        let simple = true
-        for tok in inner.tokens {
-            if tok.kind is .Comment { has_comment = true; break }
-            if tok.kind is .Whitespace | .Newline { simple = false; continue }
-            if tok.kind is .Identifier { continue }
-            if tok.kind is .Punct && tok.text == "." { continue }
-            simple = false
-        }
-        let call = literals_call_expression(expr, inner)
-        if has_comment && call is .None { continue }
-        let raw = ctx.source[part.code_start..part.code_end]
-        let fix = if raw.ends_with("\n") { "($raw).to_s" }
-            else if call is .Some(value) { "$value.to_s" }
-            else if simple || (expr.ends_with(")") && expr.contains("(<<") && !expr.contains(" ")) { "$expr.to_s" } else { "($expr).to_s" }
-        let message = "Prefer `to_s` over string interpolation."
-        if !inner.returns.is_empty() && !fuz.mainspring.parse_ruby(fix).issues.is_empty() {
-            out.push(Diagnostic.new(LIT_REDUNDANT_INTERPOLATION, message, lit.start, lit.end))
-        } else {
-            out.push(Diagnostic.unsafe_fix(LIT_REDUNDANT_INTERPOLATION, message, lit.start, lit.end, fix))
-        }
+        let condition = !part.is_var && ctx.enabled(LIT_EMPTY_STRING_INSIDE_INTERPOLATION)
+        let redundant = lit.kind == .String && part.start == lit.body_start && part.end == lit.body_end &&
+            ctx.enabled(LIT_REDUNDANT_INTERPOLATION) && !joined[part.lit]
+        if !condition && !redundant { continue }
+        let span = fuz.mainspring.Span { start: part.code_start, end: part.code_end }
+        let idx = fuz.mainspring.fragment_at(ctx.fragments, span) ?? continue
+        let inner = ctx.fragments[idx].syntax
+        if condition { literals_condition(ctx, part, inner, mut out) }
+        if redundant { literals_redundant_interpolation(ctx, part, lit, inner, mut out) }
+    }
+}
+
+priv fn literals_redundant_interpolation(ctx: RuleContext, part: LiteralsInterp, lit: LiteralsLit,
+                                        inner: fuz.mainspring.RubySyntax, mut out: Vec<Diagnostic>) {
+    // Syntax offsets include surrounding whitespace, but the replacement omits it.
+    let raw = ctx.source[part.code_start..part.code_end]
+    let expr = raw.trim()
+    if (!inner.issues.is_empty() && !expr.contains("<<")) || inner.tokens.is_empty() { return }
+    if literals_void_interpolation(raw, inner) { return }
+    let base = raw.len() - raw.trim_start().len()
+    let has_comment = false
+    let simple = true
+    for tok in inner.tokens {
+        if tok.span.end <= base || tok.span.start >= base + expr.len() { continue }
+        if tok.kind is .Comment { has_comment = true; break }
+        if tok.kind is .Whitespace | .Newline { simple = false; continue }
+        if tok.kind is .Identifier { continue }
+        if tok.kind is .Punct && tok.text == "." { continue }
+        simple = false
+    }
+    let call = literals_call_expression(expr, base, inner)
+    if has_comment && call is .None { return }
+    let fix = if raw.ends_with("\n") { "($raw).to_s" }
+        else if call is .Some(value) { "$value.to_s" }
+        else if simple || (expr.ends_with(")") && expr.contains("(<<") && !expr.contains(" ")) { "$expr.to_s" } else { "($expr).to_s" }
+    let message = "Prefer `to_s` over string interpolation."
+    if !inner.returns.is_empty() && !fuz.mainspring.parse_ruby(fix).issues.is_empty() {
+        out.push(Diagnostic.new(LIT_REDUNDANT_INTERPOLATION, message, lit.start, lit.end))
+    } else {
+        out.push(Diagnostic.unsafe_fix(LIT_REDUNDANT_INTERPOLATION, message, lit.start, lit.end, fix))
     }
 }
 

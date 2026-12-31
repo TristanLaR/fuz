@@ -1,0 +1,192 @@
+namespace fuz
+
+// Shared helpers for the structural conditionals
+
+priv fn sic_max_line_length_opt(ctx: RuleContext) -> Option<u64> {
+    let enabled = ctx.flag("Layout/LineLength", "Enabled", !ctx.flag("AllCops", "DisabledByDefault", false))
+        || ctx.options.contains("Layout/LineLength.Max")
+    if !enabled { return .None }
+    .Some(ctx.number("Layout/LineLength", "Max", 120))
+}
+
+priv fn sic_condition_multiline(ctx: RuleContext, model: SicModel, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    model.lines[from] != model.lines[to - 1]
+}
+
+priv fn sic_direct_statement_spans(ctx: RuleContext, model: SicModel, seg: SicSegment) -> Vec<fuz.mainspring.Span> {
+    if seg.body_start >= seg.body_end { return [] }
+    sic_direct_statements(ctx, sic_start_byte(ctx, model, seg.body_start),
+        sic_end_byte(ctx, model, seg.body_end - 1))
+}
+
+priv fn sic_node_is_direct_statement(ctx: RuleContext, block_idx: u64, model: SicModel) -> bool {
+    let span = sic_block_span(ctx, model, block_idx)
+    let i = sic_first_statement(ctx, span.0)
+    while i < ctx.syntax.statements.len() && ctx.syntax.statements[i].start == span.0 {
+        if ctx.syntax.statements[i].end == span.1 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn sic_line_span_including_newline(ctx: RuleContext, model: SicModel, offset: u64) -> (u64, u64) {
+    let line = sic_line_of(model, offset)
+    let s = sic_line_start(model, line)
+    let e = if line < model.line_starts.len() { model.line_starts[line] } else { ctx.source.len() }
+    (s, e)
+}
+
+// Style/IfInsideElse
+
+priv fn sic_find_nested_if_block(ctx: RuleContext, model: SicModel, outer: u64,
+                                 body_start: u64, body_end: u64) -> u64 {
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if i != outer && model.blocks[i].kind is .If && model.blocks[i].parent == outer {
+            let b = model.blocks[i]
+            if b.open >= body_start && b.open < body_end && b.close != SIC_NONE
+                && b.close < body_end {
+                return i
+            }
+        }
+        i += 1
+    }
+    SIC_NONE
+}
+
+priv fn sic_if_inside_else_allow_modifier(ctx: RuleContext, code: str) -> bool {
+    ctx.flag(code, "AllowIfModifier", false)
+}
+
+priv fn styleconditional_check_if_inside_else(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
+    let code = "Style/IfInsideElse"
+    if !ctx.enabled(code) { return }
+    let allow_modifier = sic_if_inside_else_allow_modifier(ctx, code)
+    let ignored_until: u64 = 0
+    let i: u64 = 0
+    while i < model.blocks.len() {
+        if model.blocks[i].kind is .If && model.blocks[i].close != SIC_NONE {
+            let segs = sic_segments(ctx, model, i)
+            let els = sic_segment_with_kind(ctx, model, segs, "else")
+            if els is .Some(else_seg) {
+                let stmts = sic_direct_statement_spans(ctx, model, else_seg)
+                if stmts.len() == 1 {
+                    let stmt = stmts[0]
+                    let else_tok = ctx.syntax.tokens[model.sig[else_seg.keyword]]
+                    let ignored = model.blocks[i].span_start < ignored_until
+                    let nested = sic_find_nested_if_block(ctx, model, i, else_seg.body_start, else_seg.body_end)
+                    if nested != SIC_NONE {
+                        let nb = model.blocks[nested]
+                        let nkw = ctx.syntax.tokens[model.sig[nb.open]]
+                        // The else expression itself must be the if, not an assignment or send wrapping it.
+                        if nb.open != else_seg.body_start || nb.close + 1 != else_seg.body_end { i += 1; continue }
+                        if sic_comments_in(ctx, else_tok.span.end, nkw.span.start) { i += 1; continue }
+                        let nsegs = sic_segments(ctx, model, nested)
+                        if nsegs.len() > 0 {
+                            if ignored {
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    nkw.span.start, nkw.span.end, ctx.source, []))
+                                i += 1
+                                continue
+                            }
+                            ignored_until = model.blocks[i].span_end
+                            let nfirst = nsegs[0].clone()
+                            let cond = sic_slice(ctx, model, nfirst.cond_start, nfirst.cond_end)
+                            let edits: Vec<SicEdit> = []
+                            if nfirst.cond_end < nb.close && sic_mtext(ctx, model, nfirst.cond_end) == "then" {
+                                let indent = sic_leading_indent(ctx, model, nkw.span.start)
+                                let replacement = ""
+                                for branch in nsegs {
+                                    if !replacement.is_empty() { replacement.push("\n$indent") }
+                                    replacement.push(branch.kind)
+                                    if branch.kind != "else" {
+                                        replacement.push(" ")
+                                        replacement.push(sic_slice(ctx, model, branch.cond_start, branch.cond_end))
+                                    }
+                                    if branch.body_start < branch.body_end {
+                                        replacement.push("\n$indent")
+                                        replacement.push(sic_segment_body_text(ctx, model, branch))
+                                    }
+                                }
+                                replacement.push("\n${indent}end")
+                                if !sic_comments_in(ctx, nb.span_start, nb.span_end) {
+                                    edits.push(sic_edit(nb.span_start, nb.span_end, replacement))
+                                }
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    nkw.span.start, nkw.span.end, ctx.source, edits))
+                                i += 1
+                                continue
+                            }
+                            edits.push(sic_edit(else_tok.span.start, else_tok.span.end, "elsif $cond"))
+                            let cond_end_byte = sic_end_byte(ctx, model, nfirst.cond_end - 1)
+                            if nfirst.body_start < nfirst.body_end {
+                                let br_start = sic_start_byte(ctx, model, nfirst.body_start)
+                                let br_end = sic_end_byte(ctx, model, nfirst.body_end - 1)
+                                let start = br_start
+                                let end = br_end
+                                // On a single expression, the node's attached
+                                // comments move with it. A statement sequence
+                                // owns only the bytes between its expressions.
+                                if sic_direct_statement_spans(ctx, model, nfirst).len() == 1 {
+                                    for comment in ctx.syntax.comments {
+                                        if comment.start > cond_end_byte && comment.start < start
+                                            && sic_line_of(model, comment.start) > sic_line_of(model, cond_end_byte) { start = comment.start }
+                                        if comment.start > br_end && sic_line_of(model, comment.start) == sic_line_of(model, br_end) { end = comment.end }
+                                    }
+                                }
+                                let branch_text = ctx.source[start..end].clone()
+                                edits.push(sic_edit(nkw.span.start, cond_end_byte, branch_text))
+                                let ls = sic_line_start(model, sic_line_of(model, start))
+                                let (_, le) = sic_line_span_including_newline(ctx, model, end - 1)
+                                edits.push(sic_edit(ls, le, ""))
+                            } else {
+                                let (ls, le) = sic_line_span_including_newline(ctx, model, nkw.span.start)
+                                edits.push(sic_edit(ls, le, ""))
+                            }
+                            let nend = ctx.syntax.tokens[model.sig[nb.close]]
+                            let (es, ee) = sic_line_span_including_newline(ctx, model, nend.span.start)
+                            edits.push(sic_edit(es, ee, ""))
+                            out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                nkw.span.start, nkw.span.end, ctx.source, edits))
+                        }
+                    } else {
+                        // A modifier if as the sole else expression.
+                        let mk: u64 = SIC_NONE
+                        for q in model.modifiers {
+                            if q < else_seg.body_start { continue }
+                            if q >= else_seg.body_end { break }
+                            if sic_mtext(ctx, model, q) == "if" {
+                                let bstart = sic_start_byte(ctx, model, sic_modifier_body_start(ctx, model, q))
+                                if bstart == stmt.start && sic_end_byte(ctx, model, sic_modifier_cond_end(ctx, model, q)) == stmt.end { mk = q; break }
+                            }
+                        }
+                        if mk != SIC_NONE {
+                            if allow_modifier { i += 1; continue }
+                            let kw_tok = ctx.syntax.tokens[model.sig[mk]]
+                            if ignored || model.lines[else_seg.keyword] == model.lines[mk] {
+                                out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                    kw_tok.span.start, kw_tok.span.end, ctx.source, []))
+                                i += 1
+                                continue
+                            }
+                            ignored_until = model.blocks[i].span_end
+                            let ce = sic_modifier_cond_end(ctx, model, mk)
+                            let cond = sic_slice(ctx, model, mk + 1, ce + 1)
+                            let body_end_byte = if mk > 0 { sic_end_byte(ctx, model, mk - 1) }
+                                else { kw_tok.span.start }
+                            let cond_end_byte = sic_end_byte(ctx, model, ce)
+                            let edits: Vec<SicEdit> = [
+                                sic_edit(else_tok.span.start, else_tok.span.end, "elsif $cond"),
+                                sic_edit(body_end_byte, cond_end_byte, ""),
+                            ]
+                            out.push(sic_diag(code, "Convert `if` nested inside `else` to `elsif`.",
+                                kw_tok.span.start, kw_tok.span.end, ctx.source, edits))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

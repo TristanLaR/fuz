@@ -9,14 +9,10 @@ pub struct SourceIndex {
     pub token_lines: Vec<u64> = []
     pub significant: Vec<u64> = []
     pub significant_lines: Vec<u64> = []
-    // Positions in significant, including keywords used as labels or selectors.
-    // Consumers decide which candidates actually open, divide or close a block.
+    // Candidate keywords and braces for checks that inspect block boundaries.
     pub block_candidates: Vec<u64> = []
-    // Parentheses, brackets and braces in significant-token coordinates.
-    // Store only matched pairs, in closing order. A caller using raw token
-    // positions can translate either endpoint through significant.
-    pub delimiter_pairs: Vec<(u64, u64)> = []
-    pub mismatched_closer: bool = false
+    // Partners are significant positions in either direction. Unpaired tokens use MAX.
+    pub delimiter_pairs: Vec<u64> = []
 }
 
 priv fn source_index(source: str, tokens: [Token]) -> SourceIndex {
@@ -24,42 +20,90 @@ priv fn source_index(source: str, tokens: [Token]) -> SourceIndex {
         token_lines: Vec.with_capacity<u64>(tokens.len()),
         significant: Vec.with_capacity<u64>(tokens.len()),
         significant_lines: Vec.with_capacity<u64>(tokens.len()),
+        delimiter_pairs: Vec.with_capacity<u64>(tokens.len()),
     }
     let at: u64 = 0
     while at < source.len() {
         if source.byte(at) == '\n' { result.line_starts.push(at + 1) }
         at += 1
     }
-    let stack: Vec<u64> = []
+    let open: Vec<u64> = []
     let line: u64 = 1
     for i in 0..tokens.len() {
         let token = tokens[i]
         while line < result.line_starts.len() && result.line_starts[line] <= token.span.start { line += 1 }
         result.token_lines.push(line)
         if token.kind is .Whitespace | .Newline | .Comment | .Data | .Eof { continue }
+        let pos = result.significant.len()
         if token.kind is .Keyword || token.text == "{" || token.text == "}" ||
             token.text == "do" || token.text == "end" {
-            result.block_candidates.push(result.significant.len())
-        }
-        if token.text.len() == 1 {
-            let c = token.text.byte(0)
-            if c == '(' || c == '[' || c == '{' {
-                stack.push(result.significant.len())
-            } else if c == ')' || c == ']' || c == '}' {
-                let want = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
-                if !stack.is_empty() && tokens[result.significant[stack[stack.len() - 1]]].text.byte(0) == want {
-                    let open = stack[stack.len() - 1]
-                    stack.truncate(stack.len() - 1)
-                    result.delimiter_pairs.push((open, result.significant.len()))
-                } else {
-                    result.mismatched_closer = true
-                }
-            }
+            result.block_candidates.push(pos)
         }
         result.significant.push(i)
         result.significant_lines.push(line)
+        result.delimiter_pairs.push(std.u64.MAX)
+        if token.kind is .Punct {
+            match token.text {
+                "(" | "[" | "{" => open.push(pos),
+                ")" | "]" | "}" => {
+                    if open.is_empty() { continue }
+                    let top = open[open.len() - 1]
+                    let first = tokens[result.significant[top]].text
+                    if (first == "(" && token.text == ")") || (first == "[" && token.text == "]")
+                        || (first == "{" && token.text == "}") {
+                        open.truncate(open.len() - 1)
+                        result.delimiter_pairs[top] = pos
+                        result.delimiter_pairs[pos] = top
+                    }
+                },
+                _ => (),
+            }
+        }
     }
     result
+}
+
+pub fn SourceIndex.matching_close(index: SourceIndex, pos: u64) -> Option<u64> {
+    if pos >= index.delimiter_pairs.len() { return .None }
+    let other = index.delimiter_pairs[pos]
+    if other > pos && other != std.u64.MAX { return .Some(other) }
+    .None
+}
+
+pub fn SourceIndex.matching_open(index: SourceIndex, pos: u64) -> Option<u64> {
+    if pos < index.delimiter_pairs.len() && index.delimiter_pairs[pos] < pos {
+        return .Some(index.delimiter_pairs[pos])
+    }
+    .None
+}
+
+pub fn RubySyntax.closing_for(syntax: RubySyntax, pos: u64, opener: str) -> Option<u64> {
+    let close = syntax.index.matching_close(pos) ?? return .None
+    if syntax.tokens[syntax.index.significant[pos]].text == opener { return .Some(close) }
+    .None
+}
+
+// First significant token starting at or after the byte offset, or the length.
+pub fn RubySyntax.significant_at_or_after(syntax: RubySyntax, offset: u64) -> u64 {
+    let sig: [u64] = syntax.index.significant
+    let lo: u64 = 0
+    let hi = sig.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if syntax.tokens[sig[mid]].span.start < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Half-open significant positions for tokens wholly inside [start, end).
+pub fn RubySyntax.significant_range(syntax: RubySyntax, start: u64, end: u64) -> (u64, u64) {
+    let first = syntax.significant_at_or_after(start)
+    if start >= end { return (first, first) }
+    let after = syntax.significant_at_or_after(end)
+    if after > first && syntax.tokens[syntax.index.significant[after - 1]].span.end > end {
+        after -= 1
+    }
+    (first, after)
 }
 
 // Only clients that need to map a raw token back to its position in the
@@ -76,4 +120,31 @@ pub fn SourceIndex.significant_positions(index: SourceIndex) -> Vec<u64> {
         }
     }
     positions
+}
+
+// Locate a byte offset, including EOF, in a table starting at byte zero.
+// The newline belongs to the preceding line.
+pub fn line_index(starts: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn line_number(starts: [u64], offset: u64) -> u64 {
+    line_index(starts, offset) + 1
+}
+
+// First span starting at or after the offset. Callers supply spans in source order.
+pub fn span_lower_bound(spans: [Span], start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].start < start { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }

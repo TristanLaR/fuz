@@ -1,0 +1,147 @@
+namespace fuz
+
+// Removing a dead assignment can turn reads of a local into method calls.
+priv fn flow_drops_local(ctx: RuleContext, whole: fuz.mainspring.Span, kept: Option<fuz.mainspring.Span>) -> bool {
+    for binding in ctx.syntax.locals {
+        if !(binding.kind is .Assignment | .Rescue | .Pattern) { continue }
+        if !flow_encloses(whole, binding.declaration) { continue }
+        if kept is .Some(branch) && flow_encloses(branch, binding.declaration) { continue }
+        if !binding.heredoc_reads.is_empty() { return true }
+        for read in binding.reads {
+            if !flow_encloses(whole, read) { return true }
+            if kept is .Some(branch) && flow_encloses(branch, read) { return true }
+        }
+    }
+    false
+}
+
+priv fn flow_statement_owner(ctx: RuleContext, span: fuz.mainspring.Span) -> Option<u64> {
+    for i in 0..ctx.syntax.bodies.len() {
+        for stmt in ctx.syntax.bodies[i].statements {
+            if stmt.span == span { return .Some(i) }
+        }
+    }
+    .None
+}
+
+// A tail statement contributes the value of the enclosing expression.
+// When a statement is also an operand we must leave a value in its place.
+priv fn flow_value_used(ctx: RuleContext, original: fuz.mainspring.Span) -> bool {
+    let span = original
+    let id = flow_statement_owner(ctx, span) ?? return true
+    loop {
+        let body = ctx.syntax.bodies[id]
+        let .Some(last) = body.tail() else { return true }
+        if last.span != span {
+            for stmt in body.statements {
+                if stmt.span == span { return false }
+            }
+            return true
+        }
+        let .Some(parent) = body.parent else { return false }
+        let keyword = ctx.text(body.opener)
+        if flow_loop_keyword(keyword) || ctx.text(body.header) == "ensure" { return false }
+        if !(keyword is "if" | "unless" | "begin" | "case" | "(") { return true }
+        span = fuz.mainspring.Span { start: body.opener.start, end: ctx.syntax.body_end(id).end }
+        id = parent
+    }
+}
+
+priv fn flow_branch_span(body: fuz.mainspring.BodySite) -> Option<fuz.mainspring.Span> {
+    let .Some(tail) = body.tail() else { return .None }
+    .Some(fuz.mainspring.Span { start: body.statements[0].span.start, end: tail.span.end })
+}
+
+priv fn flow_branch_text(ctx: RuleContext, whole: fuz.mainspring.Span, branch: fuz.mainspring.Span,
+                          multiple: bool) -> str {
+    let text = ctx.text(branch)
+    if flow_statement_owner(ctx, whole).is_some() { return text.to_owned() }
+    if multiple { return "begin\n  $text\nend" }
+    if ctx.syntax.single_token(branch).is_some() { return text.to_owned() }
+    for assignment in ctx.syntax.assignments {
+        if assignment.value != whole { continue }
+        if ctx.syntax.site_for_expression(branch).is_some() { return text.to_owned() }
+        for op in ctx.syntax.operators {
+            if op.span == branch && ctx.text(op.operator) != "not" { return text.to_owned() }
+        }
+    }
+    "($text)"
+}
+
+priv fn flow_literal_edit(ctx: RuleContext, predicate: fuz.mainspring.Span, whole: fuz.mainspring.Span,
+                          kept: Option<fuz.mainspring.Span>, replacement: str) -> Diagnostic {
+    let row = flow_literal_diagnostic(ctx, predicate)
+    let safe = flow_discardable(ctx, predicate) && !flow_drops_local(ctx, whole, kept)
+    row.edit = .Some(Edit { start: whole.start, end: whole.end, replacement: replacement.clone(), safe })
+    row
+}
+
+priv fn flow_remove_condition(ctx: RuleContext, predicate: fuz.mainspring.Span,
+                              whole: fuz.mainspring.Span) -> Diagnostic {
+    let replacement = if flow_value_used(ctx, whole) { "nil" } else { "" }
+    flow_literal_edit(ctx, predicate, whole, .None, replacement)
+}
+
+priv fn flow_post_loop(ctx: RuleContext, site: fuz.mainspring.ConditionSite) -> Option<u64> {
+    let .Some(left) = site.modified else { return .None }
+    if !(ctx.text(site.keyword) is "while" | "until") { return .None }
+    let .Some(id) = ctx.syntax.body_opened_at(left.start) else { return .None }
+    if ctx.text(ctx.syntax.bodies[id].opener) != "begin" || ctx.syntax.body_end(id).end != left.end { return .None }
+    .Some(id)
+}
+
+// A jump inside a nested loop or block still has a target after unwrapping.
+priv fn flow_post_loop_jump(ctx: RuleContext, loop_body: u64) -> bool {
+    for jump in ctx.syntax.jumps {
+        if ctx.text(jump.keyword) == "retry" { continue }
+        let id = jump.body
+        loop {
+            let body = ctx.syntax.bodies[id]
+            if body.primary == loop_body { return true }
+            if body.block_call.is_some() || body.lambda || flow_loop_keyword(ctx.text(body.opener)) { break }
+            id = body.parent ?? break
+        }
+    }
+    false
+}
+
+priv fn flow_literal_loop(ctx: RuleContext, site: fuz.mainspring.ConditionSite, repeats: bool,
+                          mut out: Vec<Diagnostic>) {
+    let predicate = site.predicate
+    if repeats {
+        let text = if ctx.text(site.keyword) == "until" { "false" } else { "true" }
+        if ctx.text(predicate) != text {
+            out.push(flow_literal_edit(ctx, predicate, predicate, .None, text))
+        }
+        return
+    }
+    if site.modified is .Some(left) {
+        let whole = fuz.mainspring.Span { start: left.start, end: predicate.end }
+        let .Some(id) = flow_post_loop(ctx, site) else {
+            out.push(flow_remove_condition(ctx, predicate, whole))
+            return
+        }
+        if flow_post_loop_jump(ctx, id) {
+            out.push(flow_literal_diagnostic(ctx, predicate))
+            return
+        }
+        let body = ctx.syntax.bodies[id]
+        let text = ""
+        if body.next_branch.is_some() || flow_statement_owner(ctx, whole).is_none() {
+            text = ctx.text(left).to_owned()
+        } else {
+            for stmt in body.statements {
+                if !text.is_empty() { text.push("\n") }
+                text.push(ctx.text(stmt.span))
+            }
+        }
+        // A post-test loop evaluates once but returns nil.
+        let row = flow_literal_diagnostic(ctx, predicate)
+        row.edit = .Some(Edit { start: whole.start, end: whole.end, replacement: text,
+            safe: flow_discardable(ctx, predicate) && !flow_value_used(ctx, whole) })
+        out.push(move row)
+    } else if ctx.syntax.body_opened_at(site.keyword.start) is .Some(id) {
+        let whole = fuz.mainspring.Span { start: site.keyword.start, end: ctx.syntax.body_end(id).end }
+        out.push(flow_remove_condition(ctx, predicate, whole))
+    }
+}

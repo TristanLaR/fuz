@@ -1,0 +1,629 @@
+namespace fuz
+
+// ---- Metrics/AbcSize ----
+
+priv fn measures_abc_clear_paths(paths: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        let under = p == prefix
+            || (p.len() > prefix.len() && p.starts_with(prefix)
+                && p.byte(prefix.len()) == '.')
+        if !under { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn measures_abc_join_path(receiver: str, member: str) -> str {
+    if receiver.is_empty() { member.clone() } else { "${receiver}.${member}" }
+}
+
+// Returns (is_zero_argument_send, has_empty_parens, close_index).
+priv fn measures_abc_send_arity(
+    ctx: RuleContext, scan: MeasuresScan, name_idx: u64, body_end: u64
+) -> (bool, bool, u64) {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let nxt = name_idx + 1
+    if nxt > body_end || nxt >= sig.len() { return (true, false, name_idx) }
+    let name_tok = tokens[sig[name_idx]]
+    let nt = tokens[sig[nxt]]
+    let t = nt.text
+    if t == "(" && nt.span.start == name_tok.span.end {
+        let close = measures_matching_close(tokens, sig, nxt, "(")
+        if close == nxt + 1 { return (true, true, close) }
+        return (false, false, close)
+    }
+    if t == "[" && nt.span.start == name_tok.span.end { return (true, false, name_idx) }
+    if measures_assignment_operator(t) { return (false, false, name_idx) }
+    if t == "do" || t == "hence" || t == "if" || t == "unless" || t == "while" || t == "until"
+        || t == "rescue" || t == "when" || t == "end" || t == "}" || t == ")" || t == "]"
+        || t == "," || t == ";" || t == "." || t == "&." || t == "::" || t == "?" || t == ":"
+        || t == "{" {
+        return (true, false, name_idx)
+    }
+    if scan.lines[nxt] == scan.lines[name_idx]
+        && (nt.kind is .Identifier || nt.kind is .Number || nt.kind is .String || nt.kind is .Symbol) {
+        return (false, false, name_idx)
+    }
+    (true, false, name_idx)
+}
+
+priv fn measures_abc_discount_scan(
+    ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64
+) -> Set<u64> {
+    let discounted: Set<u64> = Set.new()
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    if body_start > body_end || body_end >= sig.len() { return discounted }
+    let paths: Vec<str> = []
+    let token_path = Map.new<u64, str>()
+    let omitted: Set<u64> = Set.new()
+    for call in ctx.syntax.calls {
+        if call.kind is .Bare && call.local.is_none() { let _ = omitted.insert(call.selector.start) }
+    }
+    let i = body_start
+    while i <= body_end {
+        let tok = tokens[sig[i]]
+        let t = tok.text
+        let kind = tok.kind
+        let member = measures_member_before(tokens, sig, i)
+        let label = measures_label_before_colon(tokens, sig, i)
+        let in_header = measures_in_param_header(scan, i)
+        if label && omitted.contains(tok.span.start) {
+            if paths.contains(t) { let _ = discounted.insert(i) } else { paths.push(t.clone()) }
+        }
+        if member || label || in_header {
+            i += 1
+            continue
+        }
+        if kind is .Identifier && i + 1 <= body_end
+            && measures_assignment_operator(tokens[sig[i + 1]].text) {
+            let prefix = if t.starts_with("@") { "ivar:$t" }
+                else if t.starts_with("$") { "gvar:$t" }
+                else if !t.is_empty() && t.byte(0) >= 'A' && t.byte(0) <= 'Z' { "const:$t" }
+                else { t.clone() }
+            paths = measures_abc_clear_paths(paths, prefix)
+            i += 1
+            continue
+        }
+        if kind is .Keyword && t == "self" {
+            token_path.insert(i, "")
+            i += 1
+            continue
+        }
+        if kind is .Identifier && !t.is_empty() {
+            let first = t.byte(0)
+            if first >= 'A' && first <= 'Z' {
+                token_path.insert(i, "const:$t")
+            } else if first == '@' {
+                token_path.insert(i, "ivar:$t")
+            } else if first == '$' {
+                token_path.insert(i, "gvar:$t")
+            } else {
+                let arity = measures_abc_send_arity(ctx, scan, i, body_end)
+                if arity.0 {
+                    let path = t.clone()
+                    if paths.contains(path.clone()) { let _ = discounted.insert(i) }
+                    else { paths.push(path.clone()) }
+                    token_path.insert(i, path.clone())
+                    if arity.1 { token_path.insert(arity.2, path) }
+                }
+            }
+            i += 1
+            continue
+        }
+        if t == "." || t == "&." || t == "::" {
+            let j = i + 1
+            if j <= body_end {
+                let mtok = tokens[sig[j]]
+                if mtok.kind is .Identifier || mtok.kind is .Keyword {
+                    let is_const = t == "::" && !mtok.text.is_empty()
+                        && mtok.text.byte(0) >= 'A' && mtok.text.byte(0) <= 'Z'
+                    if !is_const {
+                        let has_recv = false
+                        let recv_path = ""
+                        if i > 0 {
+                            let looked = token_path.lookup(i - 1)
+                            if looked is .Some(v) {
+                                has_recv = true
+                                recv_path = v
+                            }
+                        }
+                        let joined = measures_abc_join_path(recv_path, mtok.text)
+                        let setter = j + 1 <= body_end
+                            && measures_assignment_operator(tokens[sig[j + 1]].text)
+                        if setter {
+                            if has_recv { paths = measures_abc_clear_paths(paths, joined) }
+                        } else {
+                            let arity = measures_abc_send_arity(ctx, scan, j, body_end)
+                            if has_recv && arity.0 {
+                                let path = joined
+                                if paths.contains(path.clone()) { let _ = discounted.insert(i) }
+                                else { paths.push(path.clone()) }
+                                token_path.insert(j, path.clone())
+                                if arity.1 { token_path.insert(arity.2, path) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    discounted
+}
+
+// A static regexp on the left of =~ binds its named captures as locals.
+priv fn measures_abc_capture_locals(pattern: str, mut scopes: Vec<Set<str>>) {
+    let i: u64 = 0
+    let in_class = false
+    while i + 3 < pattern.len() {
+        let ch = pattern.byte(i)
+        if ch == '\\' { i += 2; continue }
+        if ch == '[' { in_class = true }
+        if ch == ']' { in_class = false }
+        if !in_class && ch == '(' && pattern.byte(i + 1) == '?' {
+            let mark = pattern.byte(i + 2)
+            if mark == '<' || mark == 39 {
+                let start = i + 3
+                let end = start
+                while end < pattern.len() && (measures_is_ascii_alnum_byte(pattern.byte(end)) || pattern.byte(end) == '_') { end += 1 }
+                if end > start && end < pattern.len() && pattern.byte(end) == (if mark == '<' { 62 } else { 39 }) {
+                    measures_scope_add(mut scopes, pattern[start..end].clone())
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// Ends of the variables, attributes and index calls written by multiple
+// assignments. Commas inside an index or argument list separate values.
+priv fn measures_destinations(ctx: RuleContext, scan: MeasuresScan) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    for site in ctx.syntax.assignments {
+        if !site.multiple { continue }
+        let i = measures_find_sig_at_byte(ctx, scan, site.target.start)
+        while i < sig.len() && tokens[sig[i]].span.start < site.target.end {
+            let tok = tokens[sig[i]]
+            let call = i > 0 && tok.text == "(" && tokens[sig[i - 1]].span.end == tok.span.start
+                && measures_is_expr_end_token(tokens[sig[i - 1]])
+            if tok.text == "[" || call { i = measures_matching_close(tokens, sig, i, tok.text) }
+            let next = if i + 1 < sig.len() { tokens[sig[i + 1]].text } else { "" }
+            if next == "," || next == ")" || next == "=" { let _ = out.insert(tokens[sig[i]].span.end) }
+            i += 1
+        }
+    }
+    out
+}
+
+// Operators of shorthand assignments whose value is a plain method call.
+// A block, a literal or a logical expression is a different kind of node.
+priv fn measures_dispatched_shorthands(ctx: RuleContext) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let shorthands: Map<fuz.mainspring.Span, u64> = Map.new()
+    for site in ctx.syntax.assignments {
+        if ctx.text(site.operator) != "=" { let _ = shorthands.insert(site.value, site.operator.start) }
+    }
+    if shorthands.len() == 0 { return out }
+    for call in ctx.syntax.calls {
+        if call.local.is_some() || call.block.is_some() { continue }
+        if shorthands.get_cloned(call.span) is .Some(at) { let _ = out.insert(at) }
+    }
+    for span in ctx.syntax.defined_expressions {
+        if shorthands.get_cloned(span) is .Some(at) { let _ = out.insert(at) }
+    }
+    for op in ctx.syntax.operators {
+        let at = shorthands.get_cloned(op.span) ?? continue
+        // The sign of a numeric literal is not dispatched.
+        let sign = op.argument is .None && (ctx.text(op.operator) == "-" || ctx.text(op.operator) == "+")
+        if sign && ctx.source.byte(op.receiver.start) >= '0' && ctx.source.byte(op.receiver.start) <= '9' { continue }
+        let _ = out.insert(at)
+    }
+    out
+}
+
+// Source offsets that decide how a token counts, built once for all methods.
+priv struct MeasuresAbcIndex {
+    patterns: Set<u64> = Set.new()
+    // Block and lambda parameters, including destructured ones. Those of a
+    // nested method are among the embedded parameters.
+    params: Set<u64> = Set.new()
+    // Sorted offsets of the parameters that count as assignments.
+    assigned_params: Vec<u64> = []
+    operators: Set<u64> = Set.new()
+    selectors: Set<u64> = Set.new()
+    invoked: Set<u64> = Set.new()
+    // How many do and brace blocks close at each significant token.
+    closing: Vec<u64> = []
+}
+
+priv fn measures_abc_index(ctx: RuleContext, scan: MeasuresScan) -> MeasuresAbcIndex {
+    let index = MeasuresAbcIndex {}
+    for binding in ctx.syntax.pattern_bindings { let _ = index.patterns.insert(binding.start) }
+    for binding in ctx.syntax.locals {
+        if !(binding.kind is .Parameter | .BlockLocal) { continue }
+        let at = binding.declaration.start
+        let _ = index.params.insert(at)
+        if !binding.name.starts_with("_") && !(ctx.syntax.scopes[binding.scope].kind is .Method) {
+            index.assigned_params.push(at)
+        }
+    }
+    index.assigned_params.sort()
+    for op in ctx.syntax.operators { let _ = index.operators.insert(op.operator.start) }
+    for call in ctx.syntax.calls {
+        // Arguments make a call even when a local has the same name.
+        if call.parenthesized || !call.arguments.is_empty() { let _ = index.invoked.insert(call.selector.start) }
+        if call.local is .None { let _ = index.selectors.insert(call.selector.start) }
+    }
+    for _ in 0..scan.sig.len() { index.closing.push(0) }
+    for block in scan.blocks {
+        if (block.kind is .DoBlock | .BraceBlock) && block.close < scan.sig.len() { index.closing[block.close] += 1 }
+    }
+    index
+}
+
+priv fn measures_abc_scan(
+    ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64,
+    locals_initial: Vec<str>, count_repeated: bool, index: MeasuresAbcIndex
+) -> (u64, u64, u64) {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let implicit = scan.implicit
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    if body_start > body_end || body_end >= sig.len() { return (0, 0, 0) }
+    let scopes: Vec<Set<str>> = []
+    let base = Set.new()
+    for n in locals_initial { let _ = base.insert(n.clone()) }
+    scopes.push(base)
+    let start_byte = tokens[sig[body_start]].span.start
+    let end_byte = measures_body_end(tokens, sig[body_end])
+    let repeated = measures_repeated_safe_calls(ctx, scan, start_byte, end_byte, true)
+    c += measures_fragment_else_count(ctx, start_byte, end_byte)
+    let conditions = scan.embedded_conditions
+    for k in measures_first_from(conditions, start_byte)..conditions.len() {
+        let at = conditions[k]
+        if at >= end_byte { break }
+        if !repeated.contains(at) && !implicit.blocks.contains(at) { c += 1 }
+    }
+    c += measures_count_between(scan.embedded_comparisons, start_byte, end_byte)
+    a += measures_count_between(scan.embedded_params, start_byte, end_byte)
+    a += measures_count_between(index.assigned_params, start_byte, end_byte)
+    // Interpolations are parsed separately. Their top-level assignments
+    // introduce locals in the surrounding Ruby scope in source order.
+    let embedded_reads: Set<u64> = Set.new()
+    // Super is recorded as a call but is not a send node.
+    let supers: Set<u64> = Set.new()
+    let declarations: Vec<(u64, str)> = []
+    let embedded_locals: Vec<(u64, u64, str)> = []
+    let fragments = fuz.mainspring.fragments_starting_in(ctx.fragments, start_byte, end_byte)
+    for fragment in fragments {
+        for assignment in fragment.syntax.assignments {
+            let at = fragment.span.start + assignment.target.start
+            if at < ctx.source.len() && (ctx.source.byte(at) == '@' || ctx.source.byte(at) == '$') { a += 1 }
+        }
+        for binding in fragment.syntax.locals {
+            if binding.kind is .Parameter || !binding.writes.is_empty() {
+                let stop = if binding.scope == 0 { end_byte }
+                    else { fragment.span.start + fragment.syntax.scopes[binding.scope].span.end }
+                embedded_locals.push((fragment.span.start + binding.declaration.start, stop, binding.name.clone()))
+            }
+            if binding.writes.is_empty() { continue }
+            if !binding.name.starts_with("_") { a += binding.writes.len() }
+            if binding.scope == 0 { declarations.push((fragment.span.start, binding.name.clone())) }
+        }
+    }
+    for fragment in fragments {
+        for call in fragment.syntax.calls {
+            let at = fragment.span.start + call.selector.start
+            if ctx.source[at..fragment.span.start + call.selector.end] == "super" { let _ = supers.insert(at) }
+        }
+        // Each fragment is parsed independently, so a bare read can refer
+        // to a local introduced by a preceding interpolation.
+        for call in fragment.syntax.calls {
+            if !(call.kind is .Bare) || call.parenthesized || !call.arguments.is_empty()
+                || call.block is .Some(_) || call.local is .Some(_) { continue }
+            let at = fragment.span.start + call.selector.start
+            let end = fragment.span.start + call.selector.end
+            for (start, stop, name) in embedded_locals {
+                if start < fragment.span.start && end <= stop && end <= ctx.source.len()
+                    && ctx.source[at..end] == name {
+                    let _ = embedded_reads.insert(at)
+                }
+            }
+        }
+    }
+    let declaration: u64 = 0
+    let sends = scan.embedded_sends
+    for k in measures_first_from(sends, start_byte)..sends.len() {
+        let at = sends[k]
+        if at >= end_byte { break }
+        if !embedded_reads.contains(at) && !implicit.reads.contains(at) && !supers.contains(at) { b += 1 }
+    }
+    let discounted: Set<u64> = if count_repeated { Set.new() }
+        else { measures_abc_discount_scan(ctx, scan, body_start, body_end) }
+    c += measures_rescue_count(ctx, scan, body_start, body_end)
+    c += measures_count_between(scan.iterations, start_byte, end_byte)
+    let guard = std.u64.MAX
+    let i = body_start
+    while i <= body_end {
+        while declaration < declarations.len() && declarations[declaration].0 < tokens[sig[i]].span.start {
+            measures_scope_add(mut scopes, declarations[declaration].1.clone())
+            declaration += 1
+        }
+        // entering a block scope with params
+        if i < scan.open_block.len() && scan.open_block[i] != std.u64.MAX {
+            let bidx = scan.open_block[i]
+            let bb = scan.blocks[bidx]
+            if bb.kind is .DoBlock || bb.kind is .BraceBlock {
+                // Lookups search every open scope, so this holds only its own names.
+                scopes.push(Set.new())
+                let ps = measures_block_params(ctx.source, tokens, scan, bidx)
+                for p in ps { if p.named { let _ = scopes[scopes.len() - 1].insert(p.name.clone()) } }
+            }
+        }
+        let tok = tokens[sig[i]]
+        let t = tok.text
+        let kind = tok.kind
+        let member = measures_member_before(tokens, sig, i)
+        let label = measures_label_before_colon(tokens, sig, i)
+        let next_text = if i + 1 < sig.len() { tokens[sig[i + 1]].text } else { "" }
+        let next_adj = i + 1 < sig.len() && tokens[sig[i + 1]].span.start == tok.span.end
+        // RuboCop counts non-setter send children of shorthand assignments.
+        if scan.dispatched_shorthands.contains(tok.span.start) { a += 1 }
+        // keywords
+        if kind is .Keyword && !member && !label {
+            if t == "if" || t == "unless" || t == "elsif" || t == "while" || t == "until" || t == "for" {
+                if t == "for" { a += 1 }
+                if guard != i && !((t == "while" || t == "until") && measures_post_loop(scan, i)) { c += 1 }
+            } else if t == "else" {
+                let p = measures_enclosing(scan, i, true)
+                if p != std.u64.MAX && p < scan.blocks.len()
+                    && (scan.blocks[p].kind is .If || scan.blocks[p].kind is .Unless) {
+                    c += 1
+                }
+            } else if t == "when" {
+                c += 1
+            } else if t == "in" {
+                let p = measures_enclosing(scan, i, true)
+                if p != std.u64.MAX && p < scan.blocks.len() && scan.blocks[p].kind is .Case {
+                    c += 1
+                    guard = measures_pattern_guard(ctx, scan, i, body_end)
+                }
+            } else if t == "and" || t == "or" {
+                c += 1
+            } else if t == "not" {
+                b += 1
+            } else if t == "yield" {
+                b += 1
+            }
+        } else if t == "?" && !member && !label {
+            c += 1
+        } else if t == "&&=" || t == "||=" {
+            c += 1
+        } else if (t == "&&" || t == "||") && !member && !label && !measures_empty_params(scan, i) {
+            c += 1
+        } else if t == "&." {
+            if i < body_end && measures_pm_is_comparison(next_text) {
+                // A comparison is counted at its operator, even with safe navigation.
+            } else if !discounted.contains(i) {
+                b += 1
+                if !repeated.contains(tok.span.start) { c += 1 }
+            }
+            if i + 1 < sig.len() && measures_local_assignment_target(tokens, sig, i + 1) { a += 1 }
+        } else if t == "." || t == "&." || t == "::" {
+            // member send handled at the separator
+            if i + 1 < sig.len() {
+                let m = tokens[sig[i + 1]]
+                let is_const = t == "::" && m.kind is .Identifier && !m.text.is_empty()
+                    && m.text.byte(0) >= 'A' && m.text.byte(0) <= 'Z'
+                let invocation = i < body_end && index.selectors.contains(m.span.start)
+                if !(i >= 2 && tokens[sig[i - 2]].text == "def") && (!is_const || invocation) && (m.kind is .Identifier || m.kind is .Keyword || m.text == "(" || (invocation && m.text == "*")) {
+                    if !discounted.contains(i) { b += 1 }
+                    // setter assignment `obj.foo = x`
+                    if measures_local_assignment_target(tokens, sig, i + 1) || scan.multiple_destinations.contains(m.span.end) { a += 1 }
+                }
+            }
+        } else if t == "[" && i > 0 && measures_is_expr_end_token(tokens[sig[i - 1]])
+            && (tokens[sig[i - 1]].span.end == tok.span.start || index.selectors.contains(tok.span.start)) {
+            // Constant[pattern] deconstructs without an index send.
+            let prev = tokens[sig[i - 1]]
+            let constant = prev.kind is .Identifier && prev.text.byte(0) >= 'A' && prev.text.byte(0) <= 'Z'
+            if !constant || index.selectors.contains(tok.span.start) { b += 1 }
+            let close = measures_matching_close(tokens, sig, i, "[")
+            if measures_local_assignment_target(tokens, sig, close)
+                || scan.multiple_destinations.contains(tokens[sig[close]].span.end) { a += 1 }
+        } else if t == "=" || t == "+=" || t == "-=" || t == "*=" || t == "/=" || t == "%="
+            || t == "|=" || t == "&=" || t == "^=" || t == "**=" || t == ">>=" || t == "<<=" {
+            // assignment counted at lhs identifier
+        } else if t == "!" || t == "->" {
+            b += 1
+        } else if t == "~" {
+            b += 1
+        } else if t == "&" && !member && !label {
+            if scan.iterating_passes.contains(tok.span.start) { c += 1 }
+            else if index.operators.contains(tok.span.start) { b += 1 }
+        } else if measures_pm_is_comparison(t) {
+            c += 1
+        } else if t == "+" || t == "-" || t == "*" || t == "/" || t == "%" || t == "**" || t == "=~"
+            || t == "!~" || t == "<<" || t == ">>" || t == "|" || t == "^" || t == "<=>" {
+            // unary sign before a numeric literal is part of the literal
+            let skip_op = false
+            // A literal regexp on the left produces match_with_lvasgn.
+            if t == "=~" && i > 0 && tokens[sig[i - 1]].kind is .String {
+                let lhs = tokens[sig[i - 1]].text
+                if lhs.starts_with("/") || lhs.starts_with("%r") {
+                    let literal = tokens[sig[i - 1]].span
+                    let spans = ctx.syntax.interpolations
+                    let child = fuz.mainspring.span_lower_bound(spans, literal.start + 1)
+                    skip_op = child == spans.len() || spans[child].start >= literal.end
+                }
+            }
+            if skip_op && t == "=~" {
+                measures_abc_capture_locals(tokens[sig[i - 1]].text, mut scopes)
+            }
+            // Splat arguments, pattern alternatives and singleton class
+            // headers use the same punctuation as binary operators.
+            if (t == "|" || t == "*" || t == "**" || t == "<<") && !index.operators.contains(tok.span.start) {
+                skip_op = true
+            }
+            if (t == "*" || t == "**") && i > 0 && !measures_is_expr_end_token(tokens[sig[i - 1]]) {
+                skip_op = true
+            }
+            if (t == "+" || t == "-") && i + 1 < sig.len() && tokens[sig[i + 1]].kind is .Number {
+                let prev_expr = i > 0 && measures_is_expr_end_token(tokens[sig[i - 1]])
+                if !prev_expr || measures_has_newline_between(tokens, sig[i - 1], sig[i]) { skip_op = true }
+            }
+            if !skip_op && !member { b += 1 }
+        } else if kind is .Identifier && label && index.selectors.contains(tok.span.start) {
+            // An omitted hash value calls the method named by its key.
+            if !discounted.contains(i) { b += 1 }
+        } else if kind is .Identifier && !member && !label && !tok.text.is_empty() {
+            let name = tok.text.clone()
+            let b0 = name.byte(0)
+            let alias_name = (i > 0 && tokens[sig[i - 1]].text == "alias" && measures_keyword_event(tokens, sig, i - 1))
+                || (i >= 2 && tokens[sig[i - 2]].text == "alias" && measures_keyword_event(tokens, sig, i - 2))
+            let prev_def = i > 0 && measures_keyword_event(tokens, sig, i - 1) && (tokens[sig[i - 1]].text == "def" || tokens[sig[i - 1]].text == "class"
+                || tokens[sig[i - 1]].text == "module")
+            if !prev_def && !alias_name {
+                if index.patterns.contains(tok.span.start) {
+                    measures_scope_add(mut scopes, name)
+                } else if index.params.contains(tok.span.start) {
+                    // Counted with the parameters above.
+                } else if b0 == '@' || b0 == '$' {
+                    if measures_local_assignment_target(tokens, sig, i) || scan.multiple_destinations.contains(tok.span.end)
+                        || measures_clause_target(tokens, sig, i) { a += 1 }
+                } else if b0 >= 'A' && b0 <= 'Z' {
+                    if index.selectors.contains(tok.span.start) { b += 1 }
+                    if measures_local_assignment_target(tokens, sig, i) || scan.multiple_destinations.contains(tok.span.end) { a += 1 }
+                } else if scan.writes.contains(tok.span.start) || measures_local_assignment_target(tokens, sig, i) {
+                    if !name.starts_with("_") { a += 1 }
+                    measures_scope_add(mut scopes, name)
+                } else if (index.invoked.contains(tok.span.start)
+                    || (i < body_end && scan.lines[i] == scan.lines[i + 1] && !next_adj
+                        && tokens[sig[i + 1]].kind is .Identifier)) && !discounted.contains(i) {
+                    b += 1
+                } else if scan.reads.contains(tok.span.start) || (measures_scope_contains(scopes, name) && !(next_text == "(" && next_adj)) {
+                    // local read
+                } else if discounted.contains(i) {
+                    // repeated attribute send
+                } else if next_text == "(" && next_adj {
+                    // explicit call on a local/unknown name still a send
+                    b += 1
+                } else {
+                    b += 1
+                }
+            }
+        } else if kind is .Keyword && (t == "self" || t == "super" || t == "defined?") {
+            // none
+        }
+        // leaving scope
+        for _ in 0..index.closing[i] {
+            if scopes.len() > 1 { scopes.truncate(scopes.len() - 1) }
+        }
+        i += 1
+    }
+    (a, b, c)
+}
+
+priv fn measures_round2(x: f64) -> f64 {
+    let scaled = x * 100.0
+    let rounded = (scaled + 0.5).to_u64().to_f64() / 100.0
+    rounded
+}
+
+priv fn measures_format_f64_4g(x: f64) -> str {
+    let out = ""
+    // RuboCop formats the already rounded value with %.4g. Ties round
+    // to even, including the carry from 9999.5 to 1e+04.
+    let scaled = x
+    let power: u64 = 0
+    while scaled >= 10000.0 && scaled.is_finite() {
+        scaled /= 10.0
+        power += 1
+    }
+    let scale = if scaled >= 1000.0 { 1.0 } else if scaled >= 100.0 { 10.0 } else { 100.0 }
+    let units = scaled * scale
+    let rounded = scaled
+    if units.is_finite() && units >= 0.0 && scaled >= 100.0 {
+        let whole = units.to_u64()
+        let tail = units - whole.to_f64()
+        if tail > 0.5 || (tail == 0.5 && whole % 2 != 0) { whole += 1 }
+        rounded = whole.to_f64() / scale
+    }
+    if rounded >= 10000.0 && rounded.is_finite() {
+        rounded = 1000.0
+        power += 1
+    }
+    if power > 0 { rounded /= 1000.0 }
+    std.text.push_f64_shortest_compact(mut out, rounded)
+    if power > 0 {
+        let exponent = power + 3
+        if exponent < 10 { out.push("e+0") } else { out.push("e+") }
+        out.push("$exponent")
+    }
+    out
+}
+
+priv fn measures_abc_message(
+    method_name: str, a: u64, b: u64, c: u64, max: f64
+) -> str {
+    let sq = (a * a + b * b + c * c).to_f64()
+    let complexity = measures_round2(std.f64.sqrt(sq))
+    let comp_s = measures_format_f64_4g(complexity)
+    let max_s = measures_format_f64_4g(max)
+    "Assignment Branch Condition size for `${method_name}` is too high. [<${a}, ${b}, ${c}> ${comp_s}/${max_s}]"
+}
+
+priv fn measures_check_abc_size(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Metrics/AbcSize"
+    if !ctx.enabled(code) || !measures_defines_methods(ctx, scan) { return }
+    let max = std.num.parse_f64(ctx.option(code, "Max", "")) ?? 17.0
+    let count_repeated = ctx.flag(code, "CountRepeatedAttributes", true)
+    let tokens = ctx.syntax.tokens
+    let defs = scan.defs
+    let allowed = measures_allowed_method_config(ctx, code, [])
+    let sites = scan.sites
+    let index = measures_abc_index(ctx, scan)
+    for d in defs {
+        if allowed.contains(d.name)
+            || measures_allowed_patterns_ok(ctx, code, d.name) { continue }
+        let start = measures_metric_start(ctx, scan, d)
+        if start > d.body_end_sig || d.body_end_sig >= scan.sig.len() { continue }
+        if tokens[scan.sig[start]].text == "end" { continue }
+        let locals = measures_def_param_names(d)
+        let (a, b, c) = measures_abc_scan(ctx, scan, start, d.body_end_sig, locals, count_repeated, index)
+        let complexity = measures_round2(std.f64.sqrt((a * a + b * b + c * c).to_f64()))
+        if complexity > max {
+            let blk = scan.blocks[d.block_idx]
+            out.push(Diagnostic.new(code, measures_abc_message(d.name, a, b, c, max),
+                                    blk.span_start, blk.span_end))
+        }
+    }
+    let bi: u64 = 0
+    while bi < scan.blocks.len() {
+        let b = measures_block(ctx, scan, sites, bi)
+        if b.kind is .DoBlock || b.kind is .BraceBlock {
+            let (ok, mname) = measures_method_name_for_block(ctx, scan, sites, bi)
+            if ok {
+                if allowed.contains(mname)
+                    || measures_allowed_patterns_ok(ctx, code, mname) { bi += 1; continue }
+                let body_start = if b.body_start <= b.body_end { b.body_start } else { b.close }
+                if body_start > b.body_end || b.body_end >= scan.sig.len() { bi += 1; continue }
+                if tokens[scan.sig[body_start]].text == "end" { bi += 1; continue }
+                let locals = measures_block_param_names(ctx, scan, bi)
+                let (a, bcount, c) = measures_abc_scan(ctx, scan, body_start, b.body_end, locals, count_repeated, index)
+                let complexity = measures_round2(std.f64.sqrt((a * a + bcount * bcount + c * c).to_f64()))
+                if complexity > max {
+                    out.push(Diagnostic.new(code, measures_abc_message(mname, a, bcount, c, max),
+                                            b.span_start, b.span_end))
+                }
+            }
+        }
+        bi += 1
+    }
+}

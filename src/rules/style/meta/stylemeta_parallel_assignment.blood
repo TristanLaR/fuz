@@ -1,0 +1,489 @@
+namespace fuz
+
+// ParallelAssignment
+
+priv fn smx_indent_width(ctx: RuleContext) -> u64 {
+    if ctx.options.contains("Layout/IndentationWidth.Width") {
+        return ctx.number("Layout/IndentationWidth", "Width", 2)
+    }
+    ctx.number("Style/ParallelAssignment", "IndentationWidth", 2)
+}
+
+priv fn smx_spaces(n: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < n { s.push(" "); i += 1 }
+    s
+}
+
+// Mainspring owns argument and element boundaries. Only the target side
+// of a multiple write has no individual spans.
+priv fn smx_value_ranges(ctx: RuleContext, model: SmModel, items: [fuz.mainspring.Span]) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    for item in items {
+        let (from, to) = smo_sig_range(ctx, model, item.start, item.end)
+        if from >= to || sm_text(ctx, model, from) == "*" { return [] }
+        ranges.push((from, to))
+    }
+    ranges
+}
+
+priv fn smx_lhs_var_name(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let last = to - 1
+    let t = sm_text(ctx, model, last)
+    if t == "]" { return smx_norm_range(ctx, model, from, to) }
+    if t == ")" { return "" }
+    if last > from && sm_text(ctx, model, last - 1) == "." { return sm_slice(ctx, model, from, to) }
+    // Last identifier / variable token in the target.
+    let j = last + 1
+    while j > from {
+        j -= 1
+        let x = sm_text(ctx, model, j)
+        if sm_kind(ctx, model, j) is .Identifier {
+            if sm_is_const_text(x) { return sm_last_const_segment(x) }
+            return x.to_owned()
+        }
+        if x.starts_with("@") || x.starts_with("$") { return x.to_owned() }
+    }
+    ""
+}
+
+priv fn smx_uses_var(ctx: RuleContext, model: SmModel, from: u64, to: u64, name: str) -> bool {
+    if name.is_empty() { return false }
+    if name.ends_with("]") { return smx_norm_range(ctx, model, from, to) == name }
+    // A bare getter reads the same attribute as an explicit self receiver.
+    if name.starts_with("self.") && to == from + 1 && sm_kind(ctx, model, from) is .Identifier {
+        if sm_text(ctx, model, from) != name[5..name.len()] { return false }
+        let start = sm_start(ctx, model, from)
+        for binding in ctx.syntax.locals {
+            for read in binding.reads {
+                if read.start == start { return false }
+            }
+        }
+        return true
+    }
+    if sm_contains_str(name, ".") { return sm_slice(ctx, model, from, to) == name }
+    if from < to && sm_text(ctx, model, from) == "->" { return false }
+    let i = from
+    while i < to {
+        let tok = ctx.syntax.tokens[model.sig[i]]
+        let t = sm_text(ctx, model, i)
+        if tok.kind is .Identifier || t.starts_with("@") || t.starts_with("$") {
+            let prev_dot = i > from && (sm_text(ctx, model, i - 1) == "." || sm_text(ctx, model, i - 1) == "&." || sm_text(ctx, model, i - 1) == "::")
+            let label = i + 2 < to && sm_text(ctx, model, i + 1) == ":" &&
+                sm_end(ctx, model, i) == sm_start(ctx, model, i + 1) &&
+                sm_text(ctx, model, i + 2) != "," && sm_text(ctx, model, i + 2) != "}"
+            if !prev_dot && !label {
+                if sm_is_const_text(t) {
+                    if sm_last_const_segment(t) == name { return true }
+                } else if t == name { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn smx_valid_order(ctx: RuleContext, model: SmModel, lhs: [(u64, u64)], rhs: [(u64, u64)]) -> (bool, Vec<u64>) {
+    let n = lhs.len()
+    let order: Vec<u64> = []
+    if n != rhs.len() { return (false, order) }
+    let names: Vec<str> = []
+    for e in lhs { names.push(smx_lhs_var_name(ctx, model, e.0, e.1)) }
+    // Count outstanding readers once, then retire each RHS in source-stable order.
+    let pending: Vec<u64> = []
+    for i in 0..n {
+        let readers: u64 = 0
+        for j in 0..n {
+            if i != j && smx_uses_var(ctx, model, rhs[j].0, rhs[j].1, names[i]) { readers += 1 }
+        }
+        pending.push(readers)
+    }
+    while order.len() < n {
+        let pick = for i in 0..n {
+            if pending[i] == 0 { break i }
+        } else { return (false, order) }
+        pending[pick] = SM_NONE
+        order.push(pick)
+        for i in 0..n {
+            if pending[i] != SM_NONE && pending[i] > 0 && smx_uses_var(ctx, model, rhs[pick].0, rhs[pick].1, names[i]) {
+                pending[i] -= 1
+            }
+        }
+    }
+    (true, order)
+}
+
+// The value of a multiple assignment is the whole array, while a sequence
+// returns its last value. Follow the statement outwards until it is discarded.
+priv fn smx_value_used(ctx: RuleContext, body_id: u64, stmt: fuz.mainspring.Span) -> bool {
+    let syntax = ctx.syntax
+    let id = body_id
+    let current = stmt
+    loop {
+        let body = syntax.bodies[id]
+        let .Some(tail) = body.tail() else { return false }
+        if tail.span != current || ctx.text(body.header) == "ensure" { return false }
+        // The last value of an interpolation becomes part of the literal.
+        let .Some(parent) = body.parent else { return ctx.fragment_column > 0 }
+        let opener = ctx.text(body.opener)
+        if opener == "while" || opener == "until" || opener == "for" || opener == "class" || opener == "module" ||
+            opener == "BEGIN" || opener == "END" { return false }
+        if opener == "def" {
+            let definition = syntax.scopes[body.scope].definition ?? return true
+            let name = ctx.text(syntax.definitions[definition].name)
+            // Callers of new and of attribute writers never see the result.
+            return !(name == "initialize" || (name.ends_with("=") && sm_is_word_byte(name.byte(0))))
+        }
+        if opener != "if" && opener != "unless" && opener != "case" && opener != "begin" { return true }
+        let end = syntax.body_end(id).end
+        let found = for outer in syntax.bodies[parent].statements {
+            if outer.expression.start == body.opener.start && outer.expression.end == end {
+                current = outer.span
+                break true
+            }
+        } else { false }
+        if !found { return true }
+        id = parent
+    }
+    true
+}
+
+// How evaluating an expression can interact with the assignments around it.
+// Locals are tracked separately, through their bindings.
+priv const SMX_PLAIN: u64 = 0
+priv const SMX_STATE: u64 = 1  // reads an instance or global variable
+priv const SMX_CALL: u64 = 2   // runs other code, which can raise
+priv const SMX_JUMP: u64 = 3   // can leave the statement, or is not understood
+
+// The body of a lambda literal does not run with the assignment.
+priv fn smx_deferred(ctx: RuleContext, span: fuz.mainspring.Span, at: u64) -> bool {
+    for scope in ctx.syntax.scopes {
+        if scope.kind is .Lambda && scope.span.start >= span.start &&
+            scope.span.start < at && at < scope.span.end { return true }
+    }
+    false
+}
+
+priv fn smx_effect(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    if from >= to { return SMX_PLAIN }
+    let span = fuz.mainspring.Span { start: sm_start(ctx, model, from), end: sm_end(ctx, model, to - 1) }
+    let effect = SMX_PLAIN
+    for i in from..to {
+        let token = ctx.syntax.tokens[model.sig[i]]
+        let text = token.text
+        let found = if text.starts_with("@") || text.starts_with("$") { SMX_STATE }
+            else if token.dynamic && (text.starts_with("`") || text.starts_with("%x") || text.contains("#{") ||
+                text.contains("#@") || text.contains("#$")) { SMX_CALL }
+            else if token.kind is .Keyword {
+                match text {
+                    "nil" | "true" | "false" | "self" | "__FILE__" | "__LINE__" => SMX_PLAIN,
+                    "break" | "next" | "redo" | "retry" | "return" => SMX_JUMP,
+                    _ => SMX_CALL,
+                }
+            } else { SMX_PLAIN }
+        if found > effect && !smx_deferred(ctx, span, token.span.start) { effect = found }
+    }
+    if effect >= SMX_CALL { return effect }
+    for call in ctx.syntax.calls {
+        if call.local.is_some() || call.selector.start < span.start || call.selector.start >= span.end { continue }
+        if call.kind is .Bare && call.arguments.is_empty() && !call.parenthesized &&
+            sm_is_const_text(ctx.selector(call)) { continue }
+        if !smx_deferred(ctx, span, call.selector.start) { return SMX_CALL }
+    }
+    for op in ctx.syntax.operators {
+        if op.operator.start < span.start || op.operator.start >= span.end { continue }
+        // A signed number is still a literal.
+        if op.argument.is_none() && std.text.is_ascii_digit(ctx.source.byte(op.receiver.start)) { continue }
+        if !smx_deferred(ctx, span, op.operator.start) { return SMX_CALL }
+    }
+    effect
+}
+
+priv fn smx_receiver_effect(ctx: RuleContext, model: SmModel, pos: u64) -> u64 {
+    let text = sm_text(ctx, model, pos)
+    if text == "self" || sm_is_const_text(text) { return SMX_PLAIN }
+    if text.starts_with("@") || text.starts_with("$") { return SMX_STATE }
+    let start = sm_start(ctx, model, pos)
+    for binding in ctx.syntax.locals {
+        for read in binding.reads {
+            if read.start == start { return SMX_PLAIN }
+        }
+    }
+    SMX_CALL
+}
+
+// The effect of evaluating a target's receiver and index, before writing it.
+priv fn smx_target_effect(ctx: RuleContext, model: SmModel, from: u64, to: u64) -> u64 {
+    if to == from + 1 || (to == from + 2 && sm_text(ctx, model, from) == "::") { return SMX_PLAIN }
+    let last = to - 1
+    let end = sm_text(ctx, model, last)
+    if end == ")" { return SMX_JUMP }
+    if end == "]" && sm_text(ctx, model, from + 1) == "[" && sm_match_close_pos(ctx, model, from + 1) == last {
+        return std.num.max(smx_receiver_effect(ctx, model, from), smx_effect(ctx, model, from + 2, last))
+    }
+    if to == from + 3 && end != "]" { return smx_receiver_effect(ctx, model, from) }
+    SMX_CALL
+}
+
+// A handler around the statement can observe a partly finished sequence,
+// where a parallel assignment would not have written anything yet.
+priv fn smx_handler_sees(ctx: RuleContext, binding: fuz.mainspring.LocalBinding, declared: bool, at: u64) -> bool {
+    let syntax = ctx.syntax
+    let handlers: Vec<u64> = []
+    for body in syntax.bodies {
+        if body.header.start <= at || syntax.bodies[body.primary].opener.start > at { continue }
+        let header = ctx.text(body.header)
+        if (header == "rescue" || header == "ensure") &&
+            local_frame(syntax, body.scope) == local_frame(syntax, binding.scope) { handlers.push(body.header.start) }
+    }
+    for site in syntax.rescue_modifiers {
+        if site.protected.start <= at && at < site.protected.end { handlers.push(site.keyword.start) }
+    }
+    if handlers.is_empty() { return false }
+    // A retry can also reach reads before the statement.
+    if !declared { return true }
+    for read in binding.reads {
+        for handler in handlers {
+            if syntax.expression_offset(read.start) > handler { return true }
+        }
+    }
+    false
+}
+
+priv fn smx_element_at(ctx: RuleContext, model: SmModel, elements: [(u64, u64)], at: u64) -> u64 {
+    for i in 0..elements.len() {
+        let item = elements[i]
+        if sm_start(ctx, model, item.0) <= at && at < sm_end(ctx, model, item.1 - 1) { return i }
+    }
+    SM_NONE
+}
+
+// A parallel assignment evaluates its receivers and values before writing
+// anything. Check that writing in the given order cannot change any of them.
+priv fn smx_sequence_matches(ctx: RuleContext, model: SmModel, stmt: fuz.mainspring.StatementSite,
+                             lhs: [(u64, u64)], rhs: [(u64, u64)], order: [u64], listed: bool) -> bool {
+    let syntax = ctx.syntax
+    let n = lhs.len()
+    let node = stmt.expression
+    // In a, b = read rescue 8 the fallback is itself assigned.
+    for site in syntax.rescue_modifiers {
+        if site.protected.start >= node.start && site.protected.end == node.end { return false }
+    }
+    let targets: Vec<u64> = []
+    let values: Vec<u64> = []
+    let position: Vec<u64> = []
+    let calls: u64 = 0
+    let state = false
+    let setters = false
+    let sorted = true
+    for i in 0..n {
+        let target = smx_target_effect(ctx, model, lhs[i].0, lhs[i].1)
+        let value = if listed { SMX_PLAIN } else { smx_effect(ctx, model, rhs[i].0, rhs[i].1) }
+        if target == SMX_JUMP || value == SMX_JUMP { return false }
+        if target == SMX_CALL && (i != 0 || order[0] != 0) { return false }
+        if value == SMX_CALL { calls += 1 }
+        if value == SMX_STATE { state = true }
+        if lhs[i].1 > lhs[i].0 + 1 { setters = true }
+        if order[i] != i { sorted = false }
+        targets.push(target)
+        values.push(value)
+        position.push(0)
+    }
+    if targets[0] == SMX_CALL && calls > 0 { return false }
+    if !sorted {
+        if setters || calls > 1 || (calls == 1 && state) { return false }
+        for i in 0..n {
+            for j in i + 1..n {
+                if sm_slice(ctx, model, lhs[i].0, lhs[i].1) == sm_slice(ctx, model, lhs[j].0, lhs[j].1) { return false }
+            }
+        }
+    }
+    // Instance variables, setters and the like are visible to other code.
+    let visible = false
+    let wrote_setter = false
+    let called = false
+    let late_call = false
+    for p in 0..n {
+        let i = order[p]
+        position[i] = p
+        if targets[i] == SMX_STATE && (visible || called) { return false }
+        if visible && values[i] == SMX_CALL { return false }
+        if wrote_setter && values[i] == SMX_STATE { return false }
+        if values[i] == SMX_CALL {
+            called = true
+            if p > 0 { late_call = true }
+        }
+        let first = sm_text(ctx, model, lhs[i].0)
+        let single = lhs[i].1 == lhs[i].0 + 1
+        if !single || first.starts_with("@") || first.starts_with("$") || sm_is_const_text(first) { visible = true }
+        if !single { wrote_setter = true }
+    }
+    let values_start = sm_start(ctx, model, rhs[0].0)
+    let scope = syntax.scope_at(node.start)
+    for binding in syntax.locals {
+        let written = SM_NONE
+        let rewritten = false
+        let captured = false
+        for write in binding.writes {
+            if smx_deferred(ctx, node, write.start) { continue }
+            if syntax.scope_at(syntax.expression_offset(write.start)) != binding.scope { captured = true }
+            if write.start < node.start || write.start >= node.end { continue }
+            if write.start >= values_start { rewritten = true; continue }
+            let slot = smx_element_at(ctx, model, lhs, write.start)
+            if slot != SM_NONE { written = std.num.min(written, position[slot]) }
+        }
+        let declared = binding.declaration.start >= node.start && binding.declaration.start < node.end
+        let used = false
+        for read in binding.reads {
+            if smx_deferred(ctx, node, read.start) {
+                // The lambda needs the local to exist when it is parsed.
+                let slot = smx_element_at(ctx, model, rhs, read.start)
+                if written != SM_NONE && declared && slot != SM_NONE && position[slot] < written { return false }
+                continue
+            }
+            if syntax.scope_at(syntax.expression_offset(read.start)) != binding.scope { captured = true }
+            if read.start < node.start || read.start >= stmt.span.end { continue }
+            used = true
+            if written == SM_NONE { continue }
+            if read.start >= node.end {
+                // A modifier's condition moves ahead of the declaration.
+                if declared { return false }
+                continue
+            }
+            let slot = if read.start >= values_start { smx_element_at(ctx, model, rhs, read.start) }
+                else { smx_element_at(ctx, model, lhs, read.start) }
+            if slot == SM_NONE || position[slot] > written || (declared && position[slot] < written) { return false }
+        }
+        if written == SM_NONE {
+            if !sorted && called && used && (captured || rewritten) { return false }
+            continue
+        }
+        if rewritten || !binding.heredoc_reads.is_empty() { return false }
+        if late_call && (captured || binding.scope != scope ||
+            smx_handler_sees(ctx, binding, declared, node.start)) { return false }
+    }
+    true
+}
+
+// Only expand non-interpolated lists whose escapes can be preserved exactly.
+priv fn smx_literal_list(raw: str) -> Vec<str> {
+    let values: Vec<str> = []
+    if raw.len() < 4 || !(raw.starts_with("%w") || raw.starts_with("%i")) { return values }
+    if sm_contains_str(raw, "\\") || raw.byte(2) >= 128 || raw.byte(raw.len() - 1) >= 128 { return values }
+    let body = raw[3..raw.len() - 1].clone().replace("\n", " ").replace("\t", " ").replace("\r", " ")
+    for word in body.split(" ") {
+        if word.is_empty() { continue }
+        if raw.starts_with("%w") {
+            let escaped = word.replace("'", "\\'")
+            values.push("'${escaped}'")
+        } else {
+            let plain = !std.text.is_ascii_digit(word.byte(0))
+            for j in 0..word.len() {
+                if !sm_is_word_byte(word.byte(j)) { plain = false }
+            }
+            if plain { values.push(":${word}") }
+            else {
+                let escaped = word.replace("\"", "\\\"").replace("#", "\\#")
+                values.push(":\"${escaped}\"")
+            }
+        }
+    }
+    values
+}
+
+priv fn check_stylemeta_parallel_assignment(ctx: RuleContext, model: SmModel, writes: Map<u64, u64>, mut out: Vec<Diagnostic>) {
+    let code = "Style/ParallelAssignment"
+    if !ctx.enabled(code) { return }
+    let candidates: Vec<Diagnostic> = []
+    smx_collect_parallel(ctx, model, writes, code, mut candidates)
+    // RuboCop ignores descendants of an already reported multiple assignment.
+    candidates.sort_by_key { item => item.start }
+    let covered: u64 = 0
+    for item in candidates {
+        if item.start < covered { continue }
+        covered = item.end
+        out.push(item.clone())
+    }
+}
+
+priv fn smx_parallel_replacement(ctx: RuleContext, model: SmModel, body: fuz.mainspring.BodySite,
+    stmt: fuz.mainspring.StatementSite, assignments: Vec<str>, indent_width: u64) -> str {
+    let start = stmt.expression.start
+    let line = fuz.mainspring.line_number(model.line_starts, start)
+    let offset = smx_spaces(start - sm_line_start(model.line_starts, line))
+    if stmt.span.end == stmt.expression.end { return std.text.join(assignments, "\n${offset}") }
+
+    let pos = ctx.syntax.significant_at_or_after(stmt.expression.end)
+    let indent = "${offset}${smx_spaces(indent_width)}"
+    let nested = std.text.join(assignments, "\n${indent}")
+    if sm_text(ctx, model, pos) != "rescue" {
+        let guard = ctx.source[sm_start(ctx, model, pos)..stmt.span.end].trim()
+        return "${guard}\n${indent}${nested}\n${offset}end"
+    }
+    let fallback = ctx.source[sm_end(ctx, model, pos)..stmt.span.end].trim()
+    if body.statements.len() == 1 && ctx.text(body.opener) == "def" {
+        let def_line = fuz.mainspring.line_number(model.line_starts, body.opener.start)
+        let outer = smx_spaces(body.opener.start - sm_line_start(model.line_starts, def_line))
+        let joined = std.text.join(assignments, "\n${offset}")
+        return "${joined}\n${outer}rescue\n${offset}${fallback}"
+    }
+    "begin\n${indent}${nested}\n${offset}rescue\n${indent}${fallback}\n${offset}end"
+}
+
+priv fn smx_collect_parallel(ctx: RuleContext, model: SmModel, writes: Map<u64, u64>, code: str, mut out: Vec<Diagnostic>) {
+    let msg = "Do not use parallel assignment."
+    let indent_width = smx_indent_width(ctx)
+    let arrays = sm_positional_arrays(ctx)
+    for body_id in 0..ctx.syntax.bodies.len() {
+        let body = ctx.syntax.bodies[body_id]
+        for stmt in body.statements {
+            let .Some(index) = sm_statement_write(ctx, writes, stmt.expression, true) else { continue }
+            let site = ctx.syntax.assignments[index]
+            if site.body != body_id || sm_has_heredoc(ctx, site.value) { continue }
+            let (lf, lt) = smo_sig_range(ctx, model, site.target.start, site.target.end)
+            let lhs_elems = sm_split_top_level(ctx, model, lf, lt, ",")
+            if lhs_elems.len() < 2 { continue }
+            let rest = for e in lhs_elems {
+                if sm_text(ctx, model, e.0) == "*" { break true }
+            } else { false }
+            if rest { continue }
+            let rhs_elems = smx_value_ranges(ctx, model, site.value_items[..])
+            let literals: Vec<str> = []
+            if !site.value_list {
+                if arrays.get_cloned(site.value.start) is .Some(id) {
+                    let array = ctx.syntax.collections[id]
+                    if array.span != site.value { continue }
+                    rhs_elems = smx_value_ranges(ctx, model, array.elements[..])
+                } else {
+                    let (rf, rt) = smo_sig_range(ctx, model, site.value.start, site.value.end)
+                    if rt != rf + 1 { continue }
+                    literals = smx_literal_list(ctx.text(site.value))
+                    for _value in literals { rhs_elems.push((rf, rt)) }
+                }
+            }
+            if lhs_elems.len() != rhs_elems.len() { continue }
+            let order_res = smx_valid_order(ctx, model, lhs_elems[..], rhs_elems[..])
+            if !order_res.0 { continue }
+            let order = order_res.1
+            let node_s = site.target.start
+            let node_e = stmt.expression.end
+            let safe = !smx_value_used(ctx, body_id, stmt.span) &&
+                smx_sequence_matches(ctx, model, stmt, lhs_elems[..], rhs_elems[..], order[..], !literals.is_empty())
+            // Build assignments.
+            let assignments: Vec<str> = []
+            for oi in order {
+                let le = lhs_elems[oi]
+                let re = rhs_elems[oi]
+                let lhs_src = sm_slice(ctx, model, le.0, le.1).trim().clone()
+                let rhs_src = if literals.is_empty() { sm_slice(ctx, model, re.0, re.1).trim().clone() } else { literals[oi].clone() }
+                assignments.push("${lhs_src} = ${rhs_src}")
+            }
+            let replacement = smx_parallel_replacement(ctx, model, body, stmt, assignments, indent_width)
+            let finding = Diagnostic.edit(code, msg, node_s, node_e, stmt.span.start, stmt.span.end, replacement)
+            if !safe { require_unsafe_fix(mut finding) }
+            out.push(finding)
+        }
+    }
+}

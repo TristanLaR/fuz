@@ -1,0 +1,141 @@
+namespace fuz
+
+// ---- Repeated safe navigation ----
+
+// A safe navigation on a local, or a write that makes the next one count
+// again. The offset orders events that share a point.
+priv struct MeasuresSafeEvent {
+    point: u64
+    at: u64
+    name: str
+    write: bool
+}
+
+// Where a position falls when the tree is walked. A postfix condition is
+// the first child of its node, although it follows the guarded expression.
+// Conditions are recorded innermost first, so each swap nests in the next.
+priv fn measures_walk_point(ctx: RuleContext, at: u64) -> u64 {
+    let point = ctx.syntax.expression_offset(at)
+    for site in ctx.syntax.conditions {
+        let body = site.modified ?? continue
+        if point < body.start || point >= site.predicate.end { continue }
+        if point >= site.predicate.start { point = body.start + (point - site.predicate.start) }
+        else { point += site.predicate.end - site.predicate.start }
+    }
+    point
+}
+
+// Indexed in source order once. A method selects only its own events.
+// The two metric visitors can order a plain assignment differently.
+priv struct MeasuresSafeSite {
+    start: u64
+    name: str
+    write: bool = false
+    value_end: Option<u64> = .None
+}
+
+priv fn measures_safe_calls(
+    syntax: fuz.mainspring.RubySyntax, offset: u64,
+    names: Map<u64, str>, mut out: Vec<MeasuresSafeSite>
+) {
+    for call in syntax.calls {
+        if !(call.kind is .SafeSend) { continue }
+        let operator = call.operator ?? continue
+        let receiver = call.receiver ?? continue
+        let at = offset + operator.start
+        let name = names.get_cloned(offset + receiver.start) ?? continue
+        // A longer receiver can start with the same local.
+        if name.len() == receiver.end - receiver.start { out.push(MeasuresSafeSite { start: at, name }) }
+    }
+}
+
+priv fn measures_safe_sites(ctx: RuleContext) -> Vec<MeasuresSafeSite> {
+    if !ctx.source.contains("&.") { return [] }
+    let sites: Vec<MeasuresSafeSite> = []
+    let names: Map<u64, str> = Map.new()
+    for binding in ctx.syntax.locals {
+        for read in binding.reads { let _ = names.insert(read.start, binding.name.clone()) }
+    }
+    for fragment in ctx.fragments {
+        for binding in fragment.syntax.locals {
+            for read in binding.reads { let _ = names.insert(fragment.span.start + read.start, binding.name.clone()) }
+        }
+    }
+    // Named captures are locals too, although only the match binds them.
+    let captures: Vec<Set<str>> = [Set.new()]
+    for op in ctx.syntax.operators {
+        if ctx.text(op.operator) != "=~" { continue }
+        let index = ctx.syntax.single_token(op.receiver) ?? continue
+        let pattern = ctx.syntax.tokens[index]
+        if pattern.kind is .String && !pattern.text.contains("#{") { measures_abc_capture_locals(pattern.text, mut captures) }
+    }
+    if captures[0].len() > 0 {
+        for call in ctx.syntax.calls {
+            let name = ctx.selector(call)
+            if call.kind is .Bare && call.local.is_none() && captures[0].contains(name) {
+                let _ = names.insert(call.selector.start, name.to_owned())
+            }
+        }
+    }
+    measures_safe_calls(ctx.syntax, 0, names, mut sites)
+    for fragment in ctx.fragments {
+        measures_safe_calls(fragment.syntax, fragment.span.start, names, mut sites)
+    }
+    if sites.len() < 2 { return [] }
+    let checked: Set<str> = Set.new()
+    for site in sites { let _ = checked.insert(site.name.clone()) }
+    // Only a plain assignment holds its value. The target of a shorthand or
+    // multiple assignment is a separate node in front of the value.
+    let values: Map<u64, u64> = Map.new()
+    if ctx.enabled("Metrics/AbcSize") {
+        for site in ctx.syntax.assignments {
+            if !site.multiple && ctx.text(site.operator) == "=" {
+                let _ = values.insert(site.target.start, site.value.end)
+            }
+        }
+    }
+    let patterns: Set<u64> = Set.new()
+    for binding in ctx.syntax.pattern_bindings { let _ = patterns.insert(binding.start) }
+    for binding in ctx.syntax.locals {
+        if !checked.contains(binding.name) { continue }
+        for write in binding.writes {
+            if patterns.contains(write.start) { continue }
+            sites.push(MeasuresSafeSite { start: write.start, name: binding.name.clone(), write: true,
+                                          value_end: values.get_cloned(write.start) })
+        }
+    }
+    sites.sort_by { a, b => a.start.cmp(b.start) }
+    sites
+}
+
+// Safe navigation on a local counts once until the next write. AbcSize
+// visits a simple assignment after its value, the complexity rules before.
+priv fn measures_repeated_safe_calls(
+    ctx: RuleContext, scan: MeasuresScan, start: u64, end: u64, value_first: bool
+) -> Set<u64> {
+    let repeated: Set<u64> = Set.new()
+    let lo: u64 = 0
+    let hi = scan.safe_sites.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if scan.safe_sites[mid].start < start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo + 1 >= scan.safe_sites.len() || scan.safe_sites[lo + 1].start >= end { return repeated }
+    let events: Vec<MeasuresSafeEvent> = []
+    for i in lo..scan.safe_sites.len() {
+        let site = scan.safe_sites[i]
+        if site.start >= end { break }
+        let at = if value_first { site.value_end ?? site.start } else { site.start }
+        let point = measures_walk_point(ctx, if at > site.start { at - 1 } else { at })
+        events.push(MeasuresSafeEvent { point, at, name: site.name.clone(), write: site.write })
+    }
+    events.sort_by { a, b =>
+        if a.point != b.point { a.point.cmp(b.point) } else { a.at.cmp(b.at) }
+    }
+    let seen: Set<str> = Set.new()
+    for event in events {
+        if event.write { let _ = seen.remove(event.name) }
+        else if !seen.insert(event.name.clone()) { let _ = repeated.insert(event.at) }
+    }
+    repeated
+}

@@ -1,0 +1,391 @@
+namespace fuz
+
+@derive(Copy)
+priv struct LintFloatInfo {
+    is_float: bool
+    safe: bool
+}
+
+priv fn lintstrings_number_is_zero(text: str, floating: bool) -> bool {
+    if floating {
+        let clean = text.replace("_", "")
+        let v = std.num.parse_f64(clean) ?? 1.0
+        return v == 0.0
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= '1' && b <= '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lintstrings_float_range_eval(scan: LintScan,
+    start: u64, end: u64) -> LintFloatInfo {
+    let tokens = scan.tokens
+    let sig = scan.sig
+    if start >= end { return LintFloatInfo { is_float: false, safe: false } }
+    let from = start
+    let to = end
+    // Strip enclosing parentheses.
+    loop {
+        if from < to && tokens[sig[from]].text == "(" {
+            let close = lintstrings_close(scan, from)
+            if close == to - 1 {
+                from += 1
+                to -= 1
+                if from >= to { return LintFloatInfo { is_float: false, safe: false } }
+                continue
+            }
+        }
+        break
+    }
+    let len = to - from
+    if len == 1 {
+        let t = tokens[sig[from]]
+        if t.kind is .Number {
+            if t.floating {
+                let clean = t.text.replace("_", "")
+                let v = std.num.parse_f64(clean) ?? 1.0
+                return LintFloatInfo { is_float: true, safe: v == 0.0 }
+            }
+            return LintFloatInfo { is_float: false, safe: lintstrings_number_is_zero(t.text, false) }
+        }
+        if t.kind is .Keyword && t.text == "nil" {
+            return LintFloatInfo { is_float: false, safe: true }
+        }
+        return LintFloatInfo { is_float: false, safe: false }
+    }
+    // Signed numeric literal folds into a numeric node in Parser.
+    if len == 2 && (tokens[sig[from]].kind is .Punct) && (tokens[sig[from]].text == "-" || tokens[sig[from]].text == "+") && (tokens[sig[from + 1]].kind is .Number) {
+        let n = tokens[sig[from + 1]]
+        if n.floating {
+            let clean = n.text.replace("_", "")
+            let v = std.num.parse_f64(clean) ?? 1.0
+            return LintFloatInfo { is_float: true, safe: v == 0.0 }
+        }
+        return LintFloatInfo { is_float: false, safe: lintstrings_number_is_zero(n.text, false) }
+    }
+    // Top-level arithmetic binary operator.
+    {
+        let depth: u64 = 0
+        let i = from
+        while i < to {
+            let t = tokens[sig[i]]
+            if t.kind is .Punct {
+                if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                else if t.text == ")" || t.text == "]" || t.text == "}" { if depth > 0 { depth -= 1 } }
+                else if depth == 0 && lintstrings_arith_op(t.text) && i > from && i + 1 < to {
+                    // Treat as binary only when it has operands on both sides.
+                    let prev_ok = i > from
+                    let prev = tokens[sig[i - 1]]
+                    if prev_ok && lintstrings_tok_is_value_end(prev) {
+                        let left = lintstrings_float_range_eval(scan, from, i)
+                        let right = lintstrings_float_range_eval(scan, i + 1, to)
+                        return LintFloatInfo { is_float: left.is_float || right.is_float, safe: false }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    // Top-level method chain: find the last dot outside groups.
+    let dot_pos: u64 = 0
+    let has_dot = false
+    {
+        let depth: u64 = 0
+        let i = from
+        while i < to {
+            let t = tokens[sig[i]]
+            if t.kind is .Punct {
+                if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                else if t.text == ")" || t.text == "]" || t.text == "}" { if depth > 0 { depth -= 1 } }
+                else if depth == 0 && (t.text == "." || t.text == "&.") {
+                    dot_pos = i
+                    has_dot = true
+                }
+            }
+            i += 1
+        }
+    }
+    if has_dot {
+        let receiver_from = from
+        let receiver_to = dot_pos
+        if dot_pos + 1 >= to { return LintFloatInfo { is_float: false, safe: false } }
+        let method_tok = tokens[sig[dot_pos + 1]]
+        if !(method_tok.kind is .Identifier | .Keyword) { return LintFloatInfo { is_float: false, safe: false } }
+        let method = method_tok.text
+        let args_from = dot_pos + 2
+        let args_to = to
+        let inner_from = args_from
+        let inner_to = args_to
+        if args_from < args_to && tokens[sig[args_from]].text == "(" {
+            let close = lintstrings_close(scan, args_from)
+            if close == args_to - 1 {
+                inner_from = args_from + 1
+                inner_to = close
+            }
+        }
+        let info = lintstrings_float_send_eval(scan, receiver_from, receiver_to,
+            method, inner_from, inner_to)
+        return info
+    }
+    // Bare call with parentheses or command arguments.
+    let first = tokens[sig[from]]
+    if first.kind is .Identifier | .Keyword {
+        let method = first.text
+        let args_from = from + 1
+        if args_from < to && tokens[sig[args_from]].text == "(" {
+            let close = lintstrings_close(scan, args_from)
+            if close == to - 1 {
+                return lintstrings_float_send_eval(scan, from, from, method,
+                    args_from + 1, close)
+            }
+        }
+        if methods_callable_float(method) && tokens[sig[args_from]].text != "::" {
+            return lintstrings_float_send_eval(scan, from, from, method,
+                args_from, to)
+        }
+    }
+    LintFloatInfo { is_float: false, safe: false }
+}
+
+priv fn methods_callable_float(method: str) -> bool {
+    method == "to_f" || method == "Float" || method == "fdiv"
+}
+
+priv fn lintstrings_float_send_eval(scan: LintScan,
+    recv_from: u64, recv_to: u64, method: str, args_from: u64, args_to: u64) -> LintFloatInfo {
+    let tokens = scan.tokens
+    let sig = scan.sig
+    if methods_callable_float(method) {
+        return LintFloatInfo { is_float: true, safe: false }
+    }
+    if method == "+" || method == "-" || method == "*" || method == "/" || method == "%" || method == "**" {
+        let arg1_end = args_to
+        let depth: u64 = 0
+        let i = args_from
+        while i < args_to {
+            let t = tokens[sig[i]]
+            if t.kind is .Punct {
+                if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                else if t.text == ")" || t.text == "]" || t.text == "}" { if depth > 0 { depth -= 1 } }
+                else if depth == 0 && t.text == "," { arg1_end = i; break }
+            }
+            i += 1
+        }
+        let left = if recv_from < recv_to {
+            lintstrings_float_range_eval(scan, recv_from, recv_to)
+        } else {
+            LintFloatInfo { is_float: false, safe: false }
+        }
+        let right = if args_from < arg1_end {
+            lintstrings_float_range_eval(scan, args_from, arg1_end)
+        } else {
+            LintFloatInfo { is_float: false, safe: false }
+        }
+        return LintFloatInfo { is_float: left.is_float || right.is_float, safe: false }
+    }
+    // Only a literal float receiver enables instance methods.
+    if recv_from < recv_to && recv_to - recv_from == 1 {
+        let r = tokens[sig[recv_from]]
+        if r.kind is .Number && r.floating {
+            if method == "@-" || method == "abs" || method == "magnitude" || method == "modulo"
+                || method == "next_float" || method == "prev_float" || method == "quo" {
+                return LintFloatInfo { is_float: true, safe: false }
+            }
+            if method == "angle" || method == "arg" || method == "phase" {
+                let clean = r.text.replace("_", "")
+                let v = std.num.parse_f64(clean) ?? 0.0
+                if v < 0.0 { return LintFloatInfo { is_float: true, safe: false } }
+            }
+            if method == "ceil" || method == "floor" || method == "round" || method == "truncate" {
+                if args_from < args_to {
+                    let precision = tokens[sig[args_from]]
+                    if precision.kind is .Number && !precision.floating
+                        && args_to == args_from + 1 {
+                        let clean = precision.text.replace("_", "")
+                        let v = std.num.parse_i64(clean) ?? 0
+                        if v > 0 { return LintFloatInfo { is_float: true, safe: false } }
+                    }
+                }
+            }
+        }
+    }
+    LintFloatInfo { is_float: false, safe: false }
+}
+
+priv fn check_lintstrings_float_out_of_range(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    for t in scan.tokens {
+        if t.kind is .Number && t.floating {
+            let clean = t.text.replace("_", "")
+            let v = std.num.parse_f64(clean) ?? 0.0
+            let bad = !v.is_finite()
+            if !bad && v == 0.0 {
+                let i: u64 = 0
+                while i < t.text.len() {
+                    let b = t.text.byte(i)
+                    if b >= '1' && b <= '9' { bad = true; break }
+                    i += 1
+                }
+            }
+            if bad {
+                out.push(Diagnostic.new(LINTSTRINGS_FLOAT_OUT_OF_RANGE, "Float out of range.",
+                    t.start, t.end))
+            }
+        }
+    }
+}
+
+priv fn check_lintstrings_float_comparison(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        // Binary == / != comparisons.
+        if tok.kind is .Punct && (tok.text == "==" || tok.text == "!=") {
+            let prev_def = p > 0 && tokens[sig[p - 1]].kind is .Keyword && tokens[sig[p - 1]].text == "def"
+            if !prev_def && p > 0 && p + 1 < sig.len() {
+                let lhs_from = lintstrings_binary_expr_start(scan, p)
+                let rhs_to = lintstrings_binary_expr_end(scan, p + 1)
+                if lhs_from < p && rhs_to > p + 1 {
+                    let left = lintstrings_float_range_eval(scan, lhs_from, p)
+                    let right = lintstrings_float_range_eval(scan, p + 1, rhs_to)
+                    if !left.safe && !right.safe && (left.is_float || right.is_float) {
+                        let start = tokens[sig[lhs_from]].start
+                        let end = tokens[sig[rhs_to - 1]].end
+                        let msg = if tok.text == "!=" {
+                            "Avoid inequality comparisons of floats as they are unreliable."
+                        } else {
+                            "Avoid equality comparisons of floats as they are unreliable."
+                        }
+                        out.push(Diagnostic.new(LINTSTRINGS_FLOAT_COMPARISON, msg, start, end))
+                    }
+                }
+            }
+        }
+        // Method calls .eql? / .equal? with one argument.
+        if tok.kind is .Identifier && (tok.text == "eql?" || tok.text == "equal?") {
+            if p >= 2 && tokens[sig[p - 1]].kind is .Punct
+                && (tokens[sig[p - 1]].text == "." || tokens[sig[p - 1]].text == "&.") {
+                let recv_end = p - 1
+                let recv_from = lintstrings_binary_expr_start(scan, recv_end)
+                if recv_from < recv_end && p + 1 < sig.len() {
+                    let call_end_sig: u64 = p
+                    let arg_from: u64 = 0
+                    let arg_to: u64 = 0
+                    let ok = false
+                    if tokens[sig[p + 1]].kind is .Punct && tokens[sig[p + 1]].text == "(" {
+                        let close = lintstrings_close(scan, p + 1)
+                        if close < sig.len() && close > p + 2 {
+                            // Exactly one argument: no top-level comma.
+                            let depth: u64 = 0
+                            let has_comma = false
+                            let i = p + 2
+                            while i < close {
+                                let t = tokens[sig[i]]
+                                if t.kind is .Punct {
+                                    if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                                    else if t.text == ")" || t.text == "]" || t.text == "}" { if depth > 0 { depth -= 1 } }
+                                    else if depth == 0 && t.text == "," { has_comma = true }
+                                }
+                                i += 1
+                            }
+                            if !has_comma {
+                                arg_from = p + 2
+                                arg_to = close
+                                call_end_sig = close + 1
+                                ok = true
+                            }
+                        }
+                    } else {
+                        let arg_end = lintstrings_binary_expr_end(scan, p + 1)
+                        if arg_end > p + 1 {
+                            // Reject a second command argument on the same line.
+                            let second = false
+                            if arg_end < sig.len() {
+                                let after = tokens[sig[arg_end]]
+                                let last = tokens[sig[arg_end - 1]]
+                                let after_line = fuz.mainspring.line_number(scan.starts, after.start)
+                                let last_line = fuz.mainspring.line_number(scan.starts, if last.end > 0 { last.end - 1 } else { 0 })
+                                if after_line == last_line && !(after.kind is .Punct && (after.text == ")" || after.text == "]" || after.text == "}" || after.text == "," || after.text == ";" || after.text == "." || after.text == "&." || after.kind is .Keyword)) {
+                                    second = true
+                                }
+                            }
+                            if !second {
+                                arg_from = p + 1
+                                arg_to = arg_end
+                                call_end_sig = arg_end
+                                ok = true
+                            }
+                        }
+                    }
+                    if ok {
+                        let left = lintstrings_float_range_eval(scan, recv_from, recv_end)
+                        let right = lintstrings_float_range_eval(scan, arg_from, arg_to)
+                        if !left.safe && !right.safe && (left.is_float || right.is_float) {
+                            let start = tokens[sig[recv_from]].start
+                            let end = tokens[sig[call_end_sig - 1]].end
+                            out.push(Diagnostic.new(LINTSTRINGS_FLOAT_COMPARISON,
+                                "Avoid equality comparisons of floats as they are unreliable.",
+                                start, end))
+                        }
+                    }
+                }
+            }
+        }
+        // case/when float conditions.
+        if tok.kind is .Keyword && tok.text == "when" {
+            let when_line = fuz.mainspring.line_number(scan.starts, if tok.end > 0 { tok.end - 1 } else { 0 })
+            let cond_start = p + 1
+            let i = p + 1
+            let depth: u64 = 0
+            let seg_start = cond_start
+            let i = i
+            let depth = depth
+            while i < sig.len() {
+                let t = tokens[sig[i]]
+                let line = fuz.mainspring.line_number(scan.starts, t.start)
+                if depth == 0 && line > when_line { break }
+                if depth == 0 && t.kind is .Keyword
+                    && (t.text == "then" || t.text == "when" || t.text == "else" || t.text == "end"
+                        || t.text == "in" || t.text == "do" || t.text == "rescue") {
+                    break
+                }
+                if depth == 0 && t.kind is .Punct && (t.text == ";" || t.text == ")") { break }
+                if t.kind is .Punct {
+                    if t.text == "(" || t.text == "[" || t.text == "{" { depth += 1 }
+                    else if t.text == ")" || t.text == "]" || t.text == "}" {
+                        if depth == 0 { break }
+                        depth -= 1
+                    } else if depth == 0 && t.text == "," {
+                        lintstrings_check_case_condition(ctx, scan, seg_start, i, mut out)
+                        seg_start = i + 1
+                    }
+                }
+                i += 1
+            }
+            if seg_start < i {
+                lintstrings_check_case_condition(ctx, scan, seg_start, i, mut out)
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn lintstrings_check_case_condition(ctx: RuleContext, scan: LintScan, from: u64, to: u64,
+    mut out: Vec<Diagnostic>) {
+    if from >= to { return }
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let info = lintstrings_float_range_eval(scan, from, to)
+    if info.is_float && !info.safe {
+        let start = tokens[sig[from]].start
+        let end = tokens[sig[to - 1]].end
+        out.push(Diagnostic.new(LINTSTRINGS_FLOAT_COMPARISON,
+            "Avoid float literal comparisons in case statements as they are unreliable.",
+            start, end))
+    }
+}

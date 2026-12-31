@@ -1,0 +1,457 @@
+namespace fuz.mainspring
+
+priv fn simple_param_name(token: Token) -> bool {
+    bare_name(token) && !constant_name(token) && !token.text.ends_with("?") && !token.text.ends_with("!")
+}
+
+priv fn register_param(name: str, span: Span, mut seen: Set<str>) fails { ParseIssue } {
+    if numbered(name) { fail malformed(span, "Reserved numbered parameter name.") }
+    if !seen.insert(name.clone()) && !name.starts_with("_") {
+        fail malformed(span, "duplicated argument name")
+    }
+}
+
+priv fn param_start(token: Token) -> bool {
+    if token.text == "*" || token.text == "**" || token.text == "&" || token.text == "..."
+        || token.text == "(" {
+        return true
+    }
+    simple_param_name(token)
+}
+
+priv fn param_end_token(token: Token, closer: str) -> bool {
+    if token.kind is .Eof || token.kind is .Newline || token.text == "," || token.text == ";" {
+        return true
+    }
+    if !closer.is_empty() && token.text == closer { return true }
+    if closer.is_empty() && token.text == "=" { return true }
+    false
+}
+
+priv fn parse_destructured_element(
+    tokens: [Token], mut st: ParseState, mut seen: Set<str>
+) fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.text == "(" {
+        parse_destructured_param(tokens, mut st, mut seen)?
+        return
+    }
+    if token.text == "*" {
+        advance(tokens, mut st)
+        if simple_param_name(tokens[st.pos]) {
+            let name_token = tokens[st.pos]
+            register_param(name_token.text, name_token.span, mut seen)?
+            bind_local(mut st, name_token.text, name_token.span, .Parameter)
+            advance(tokens, mut st)
+        } else if tokens[st.pos].text == ")" || tokens[st.pos].text == "," {
+            return
+        } else {
+            fail malformed(tokens[st.pos].span, "Invalid destructured splat parameter.")
+        }
+        return
+    }
+    if !simple_param_name(token) {
+        fail malformed(token.span, "Invalid destructured parameter.")
+    }
+    register_param(token.text, token.span, mut seen)?
+    bind_local(mut st, token.text, token.span, .Parameter)
+    advance(tokens, mut st)
+}
+
+priv fn parse_destructured_param(
+    tokens: [Token], mut st: ParseState, mut seen: Set<str>
+) fails { ParseIssue } {
+    let open = tokens[st.pos].span
+    enter(mut st, open)?
+    defer { st.depth -= 1 }
+    advance(tokens, mut st)
+    skip_lines(tokens, mut st)
+    if tokens[st.pos].text == ")" || tokens[st.pos].text == "," {
+        fail malformed(point_at(open.end), "expected an identifier for the required parameter")
+    }
+    loop {
+        parse_destructured_element(tokens, mut st, mut seen)?
+        if tokens[next_line_token(tokens, st.pos)].text == ")" { skip_lines(tokens, mut st) }
+        if consume(tokens, mut st, ")") { return }
+        if !consume(tokens, mut st, ",") {
+            if st.scopes[st.scope].kind is .Method && tokens[st.pos].kind is .Identifier {
+                let token = tokens[st.pos]
+                st.related_issues.push(malformed(token.span, "${unexpected_token(token)}; expected a `)` to close the parameters"))
+            }
+            if stray_list_closer(tokens, st.pos, ")") is .Some(close) {
+                st.related_issues.push(malformed(close, "unexpected ')', expecting end-of-input"))
+                let i = token_lower_bound(tokens, close.start)
+                let next = next_significant(tokens, i + 1)
+                recover_after_closer(tokens, mut st, i, "")
+                let scope = st.scopes[st.scope]
+                if scope.kind is .Method | .Lambda && tokens[next].text == "," {
+                    if stray_list_closer(tokens, next, ")") is .Some(outer) {
+                        st.related_issues.push(malformed(outer, "unexpected ')', expecting end-of-input"))
+                    }
+                }
+                if scope.kind is .Lambda {
+                    st.related_issues.push(malformed(scope.span, "expected a lambda block beginning with `do` to end with `end`"))
+                    recover_signature_block(tokens, mut st, next, true)
+                }
+            }
+            fail malformed(point_at(st.last_end), "expected a `)` to end a required parameter")
+        }
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].text == ")" { fail malformed(tokens[st.pos].span, "unexpected `,` in parameters") }
+    }
+}
+
+// A line break can separate a prefix from its name inside delimiters.
+priv fn parameter_prefix(tokens: [Token], mut st: ParseState, closer: str) {
+    advance(tokens, mut st)
+    if closer == ")" && simple_param_name(tokens[next_line_token(tokens, st.pos)]) { skip_lines(tokens, mut st) }
+}
+
+priv fn parse_parameter_form(
+    tokens: [Token], mut st: ParseState, mut seen: Set<str>, closer: str,
+    collect_forwarding: bool
+) fails { ParseIssue } {
+    let token = tokens[st.pos]
+    if token.text == "*" {
+        parameter_prefix(tokens, mut st, closer)
+        if param_end_token(tokens[st.pos], closer) {
+            if collect_forwarding { st.allow_splat = true }
+            return
+        }
+        if !simple_param_name(tokens[st.pos]) {
+            fail malformed(tokens[st.pos].span, "Expected a parameter name after '*'.")
+        }
+        let name = tokens[st.pos]
+        register_param(name.text, name.span, mut seen)?
+        bind_local(mut st, name.text, name.span, .Parameter)
+        advance(tokens, mut st)
+        return
+    }
+    if token.text == "**" {
+        parameter_prefix(tokens, mut st, closer)
+        if tokens[st.pos].kind is .Keyword && tokens[st.pos].text == "nil" {
+            advance(tokens, mut st)
+            return
+        }
+        if param_end_token(tokens[st.pos], closer) {
+            if collect_forwarding { st.allow_kw_splat = true }
+            return
+        }
+        if !simple_param_name(tokens[st.pos]) {
+            fail malformed(tokens[st.pos].span, "Expected a parameter name after '**'.")
+        }
+        let name = tokens[st.pos]
+        register_param(name.text, name.span, mut seen)?
+        bind_local(mut st, name.text, name.span, .Parameter)
+        advance(tokens, mut st)
+        return
+    }
+    if token.text == "&" {
+        parameter_prefix(tokens, mut st, closer)
+        if param_end_token(tokens[st.pos], closer) {
+            let end = tokens[st.pos].span
+            require_version(mut st, end, 3, 1, "Anonymous block parameters")
+            if collect_forwarding { st.allow_block_forward = true }
+            return
+        }
+        if !simple_param_name(tokens[st.pos]) {
+            fail malformed(tokens[st.pos].span, "Expected a parameter name after '&'.")
+        }
+        let name = tokens[st.pos]
+        register_param(name.text, name.span, mut seen)?
+        bind_local(mut st, name.text, name.span, .Parameter)
+        advance(tokens, mut st)
+        return
+    }
+    if token.text == "..." {
+        advance(tokens, mut st)
+        require_version(mut st, token.span, 2, 7, "Argument forwarding")
+        if collect_forwarding { st.allow_all_forward = true }
+        return
+    }
+    if token.text == "(" {
+        parse_destructured_param(tokens, mut st, mut seen)?
+        return
+    }
+    if (simple_param_name(token) || token.kind is .Keyword) && tokens[st.pos + 1].text == ":"
+        && token.span.end == tokens[st.pos + 1].span.start {
+        register_param(token.text, token.span, mut seen)?
+        bind_local(mut st, token.text, token.span, .Parameter)
+        advance(tokens, mut st)
+        advance(tokens, mut st)
+        if closer == ")" { skip_lines(tokens, mut st) }
+        let next = tokens[st.pos]
+        if !param_end_token(next, closer) &&
+            !(closer.is_empty() && (next.text == ")" || next.text == "]" || next.text == "}")) {
+            parse_default_value(tokens, mut st, closer, .None)?
+        }
+        return
+    }
+    if !simple_param_name(token) {
+        fail malformed(token.span, "${unexpected_token(token)}; expected a parameter name")
+    }
+    register_param(token.text, token.span, mut seen)?
+    bind_local(mut st, token.text, token.span, .Parameter)
+    advance(tokens, mut st)
+    if tokens[st.pos].text == "=" {
+        let mark = tokens[st.pos].span
+        advance(tokens, mut st)
+        let split = tokens[st.pos].kind is .Newline
+        skip_lines(tokens, mut st)
+        let next = tokens[st.pos]
+        let bare = closer.is_empty() && collect_forwarding
+        if param_end_token(next, closer) || (bare && (next.text == ")" || next.text == "]" ||
+            next.text == "}" || next.text == "end")) {
+            fail missing_param_value(tokens, mut st, mark, closer, collect_forwarding, split)
+        }
+        parse_default_value(tokens, mut st, closer, .Some(mark))?
+    }
+}
+
+// The first newline separates an unfinished block header from its body.
+// The missing pipe belongs at the start of the next line, before indentation.
+priv fn block_parameter_boundary(tokens: [Token], mut st: ParseState, closer: str) -> u64 fails { ParseIssue } {
+    let next = tokens[st.pos]
+    if closer != "|" || !(next.kind is .Newline) { return st.last_end }
+    skip_lines(tokens, mut st)
+    if tokens[st.pos].text == "," {
+        fail malformed(point_at(next.span.end), "expected the block parameters to end with `|`")
+    }
+    next.span.end
+}
+
+priv fn parse_block_locals(
+    tokens: [Token], mut st: ParseState, mut seen: Set<str>, closer: str
+) fails { ParseIssue } {
+    loop {
+        let start = st.last_end
+        skip_lines(tokens, mut st)
+        let token = tokens[st.pos]
+        if !simple_param_name(token) {
+            fail malformed(point_at(start), "expected a local variable name in the block parameters")
+        }
+        register_param(token.text, token.span, mut seen)?
+        bind_local(mut st, token.text, token.span, .BlockLocal)
+        advance(tokens, mut st)
+        let boundary = block_parameter_boundary(tokens, mut st, closer)?
+        before_closer(tokens, mut st)?
+        if consume(tokens, mut st, closer) { return }
+        if !consume(tokens, mut st, ",") {
+            fail malformed(point_at(boundary), "expected the block parameters to end with `|`")
+        }
+    }
+}
+
+// A rejected parameter leaves the rest of the header in expression context.
+// Synchronize at its closing parenthesis, without binding any more locals.
+priv fn recover_parameter_tail(tokens: [Token], mut st: ParseState, lambda: bool) {
+    let i = st.pos
+    let assignment = false
+    let endless = tokens[i].text == "="
+    let multiple = false
+    if tokens[i].text == "," || endless { i = next_significant(tokens, i + 1) }
+    while !(tokens[i].kind is .Eof | .Newline) && tokens[i].text != ";" {
+        let token = tokens[i]
+        let next = next_significant(tokens, i + 1)
+        if token.text == "(" {
+            if tokens[next].text == "**" {
+                st.related_issues.push(malformed(point_at(token.span.end), "expected a matching `)`"))
+            } else {
+                let depth: u64 = 1
+                i = next
+                while !(tokens[i].kind is .Eof | .Newline) && depth > 0 {
+                    if tokens[i].text == "(" { depth += 1 }
+                    if tokens[i].text == ")" { depth -= 1 }
+                    i = next_significant(tokens, i + 1)
+                }
+                continue
+            }
+        }
+        if token.text == ")" {
+            st.related_issues.push(malformed(token.span, "unexpected ')', expecting end-of-input"))
+            if lambda { recover_signature_block(tokens, mut st, next, true) }
+            if endless {
+                for j in next..tokens.len() {
+                    if tokens[j].text == "end" {
+                        st.related_issues.push(malformed(tokens[j].span, "unexpected token end"))
+                        break
+                    }
+                }
+            }
+            return
+        }
+        if token.text == "..." && tokens[next].text == ")" {
+            st.related_issues.push(malformed(tokens[next].span, "unexpected ')'; expected an expression after the operator"))
+            for j in next..tokens.len() {
+                if tokens[j].text == "end" { break }
+                if tokens[j].text == "..." && tokens[next_significant(tokens, j + 1)].text == ")" {
+                    st.related_issues.push(malformed(tokens[j].span, "unexpected ... when the parent method is not forwarding"))
+                }
+            }
+            return
+        }
+        if token.text == "=" { assignment = true }
+        if token.text == "," {
+            multiple = true
+            if assignment && label_at(tokens, next) {
+                st.related_issues.push(malformed(token.span, "expected an element for the array"))
+            } else if assignment && simple_param_name(tokens[next]) && tokens[next_significant(tokens, next + 1)].text == "=" {
+                i = next
+                continue
+            } else {
+                st.related_issues.push(malformed(token.span, "unexpected ',', expecting end-of-input"))
+            }
+        } else if label_at(tokens, i) {
+            let span = Span { start: token.span.start, end: tokens[next].span.end }
+            let message = if assignment { "unexpected label, expecting end-of-input" } else { "unexpected token ${token.text}:" }
+            st.related_issues.push(malformed(span, message))
+            assignment = false
+            i = next
+        } else if token.text == "**" {
+            st.related_issues.push(malformed(token.span, "unexpected token **"))
+            if multiple && simple_param_name(tokens[next]) && tokens[next_significant(tokens, next + 1)].text == "," {
+                i = next_significant(tokens, next + 1)
+                let target = Span { start: tokens[next].span.start, end: tokens[i].span.end }
+                st.related_issues.push(malformed(target, "unexpected write target"))
+            }
+        } else if token.text == "&" {
+            st.related_issues.push(malformed(token.span, "unexpected '&', expecting end-of-input"))
+        }
+        i = next_significant(tokens, i + 1)
+    }
+}
+
+priv fn recover_signature_block(tokens: [Token], mut st: ParseState, from: u64, lambda: bool) {
+    let i = from
+    while !(tokens[i].kind is .Eof | .Newline) {
+        let token = tokens[i]
+        if token.text == "{" {
+            let message = if lambda { "unexpected token {" } else { "unexpected '{', expecting end-of-input" }
+            st.related_issues.push(malformed(token.span, message))
+            let next = tokens[next_significant(tokens, i + 1)]
+            if next.text == "|" { st.related_issues.push(malformed(next.span, "unexpected token |")) }
+        } else if token.text == "}" {
+            st.related_issues.push(malformed(token.span, "unexpected '}', expecting end-of-input"))
+        }
+        i += 1
+    }
+    st.related_issues.push(unexpected_eof(tokens[tokens.len() - 1].span))
+}
+
+priv fn parse_parameter(
+    tokens: [Token], mut st: ParseState, mut seen: Set<str>, mut order: ParameterOrder,
+    closer: str, collect_forwarding: bool
+) -> Span fails { ParseIssue } {
+    let start = tokens[st.pos].span.start
+    check_parameter_order(tokens, st.pos, mut order)?
+    parse_parameter_form(tokens, mut st, mut seen, closer, collect_forwarding)?
+    Span { start, end: st.last_end }
+}
+
+priv fn parameter_list(
+    tokens: [Token], mut st: ParseState, closer: str, collect_forwarding: bool
+) -> ParameterList fails { ParseIssue } {
+    let list = ParameterList {}
+    let seen: Set<str> = Set.new()
+    let order = ParameterOrder {}
+    let opening = st.pos
+    let comma_end = st.last_end
+    let trailing: Option<Span> = .None
+    skip_lines(tokens, mut st)
+    if consume(tokens, mut st, closer) { return list }
+    loop {
+        if collect_forwarding && tokens[st.pos].kind is .Eof {
+            fail missing_parameters(tokens[st.pos].span)
+        }
+        if !collect_forwarding && consume(tokens, mut st, ";") {
+            list.has_locals = true
+            parse_block_locals(tokens, mut st, mut seen, closer)?
+            return list
+        }
+        let token = tokens[st.pos]
+        if closer == ")" && !param_start(token) && !label_at(tokens, st.pos) && !(token.kind is .Eof) {
+            if collect_forwarding && token.kind is .Identifier {
+                if constant_name(token) { fail malformed(token.span, "formal argument cannot be a constant") }
+                if token.text.starts_with("@@") { fail malformed(token.span, "formal argument cannot be a class variable") }
+                if token.text.starts_with("@") { fail malformed(token.span, "formal argument cannot be an instance variable") }
+                if token.text.starts_with("$$") { fail malformed(token.span, "formal argument cannot be a global variable") }
+            }
+            fail broken_parameter_list(tokens, mut st, opening, comma_end, trailing, collect_forwarding, false)
+        }
+        let param = st.pos
+        list.parts.push(parse_parameter(tokens, mut st, mut seen, mut order, closer, collect_forwarding)?)
+        let boundary = block_parameter_boundary(tokens, mut st, closer)?
+        if !collect_forwarding && tokens[st.pos].text == ";" {
+            advance(tokens, mut st)
+            list.has_locals = true
+            parse_block_locals(tokens, mut st, mut seen, closer)?
+            return list
+        }
+        before_closer(tokens, mut st)?
+        if consume(tokens, mut st, closer) { return list }
+        let comma = tokens[st.pos].span
+        if !consume(tokens, mut st, ",") {
+            if collect_forwarding && tokens[st.pos].kind is .Eof { fail missing_parameters(comma) }
+            if closer == "|" {
+                if tokens[st.pos].text == ")" {
+                    let i = st.pos
+                    recover_after_closer(tokens, mut st, i, "")
+                }
+                fail malformed(point_at(boundary), "expected the block parameters to end with `|`")
+            }
+            let end = st.last_end
+            let defaulted = tokens[next_significant(tokens, param + 1)].text == "=" || label_at(tokens, param)
+            fail broken_parameter_list(tokens, mut st, opening, end, .None, collect_forwarding, defaulted)
+        }
+        trailing = .Some(comma)
+        comma_end = comma.end
+        skip_lines(tokens, mut st)
+        if closer == ")" && tokens[st.pos].text == closer {
+            if collect_forwarding {
+                let pos = st.pos
+                unbound_forwarding(tokens, mut st, pos)
+            }
+            fail malformed(comma, "unexpected `,` in parameters")
+        }
+        if closer == "|" && tokens[st.pos].text == closer {
+            advance(tokens, mut st)
+            return list
+        }
+        if tokens[st.pos].kind is .Eof {
+            if collect_forwarding {
+                st.related_issues.push(malformed(comma, "unexpected `,` in parameters"))
+                fail missing_parameters(tokens[st.pos].span)
+            }
+            fail malformed(tokens[st.pos].span, "Missing '$closer'.")
+        }
+    }
+}
+
+priv fn bare_parameter_list(
+    tokens: [Token], mut st: ParseState
+) -> ParameterList fails { ParseIssue } {
+    let list = ParameterList {}
+    let seen: Set<str> = Set.new()
+    let order = ParameterOrder {}
+    loop {
+        list.parts.push(parse_parameter(tokens, mut st, mut seen, mut order, "", true)?)
+        if tokens[st.pos].kind is .Eof || tokens[st.pos].kind is .Newline
+            || tokens[st.pos].text == ";" || tokens[st.pos].text == "=" {
+            return list
+        }
+        let next = tokens[st.pos]
+        if !consume(tokens, mut st, ",") {
+            if next.span.start > st.last_end && (next.text == ")" || next.text == "]" || next.text == "}") {
+                st.related_issues.push(malformed(next.span, "unexpected token ${next.text}"))
+            }
+            if next.kind is .Identifier && tokens[st.pos + 1].kind is .Eof {
+                st.related_issues.push(unexpected_eof(tokens[st.pos + 1].span))
+            }
+            fail malformed(point_at(st.last_end), "expected a delimiter to close the parameters")
+        }
+        skip_lines(tokens, mut st)
+        if tokens[st.pos].kind is .Eof || tokens[st.pos].text == ";" {
+            fail malformed(next.span, "unexpected `,` in parameters")
+        }
+    }
+}

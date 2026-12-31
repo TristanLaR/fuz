@@ -1,0 +1,313 @@
+namespace fuz
+
+// ---- Naming/AccessorMethodName ----
+
+// The parameter list omits `...`, `**nil` and destructured arguments.
+// Check its delimiters so that those still count.
+priv fn measures_takes_arguments(d: MeasuresDef) -> bool {
+    if d.param_open == std.u64.MAX { return !d.params.is_empty() }
+    d.param_close > d.param_open + 1
+}
+
+priv fn measures_takes_one_argument(ctx: RuleContext, scan: MeasuresScan, d: MeasuresDef) -> bool {
+    if d.params.is_empty() { return false }
+    let bare = d.param_open == std.u64.MAX
+    let first = if bare { d.name_sig_end } else { d.param_open + 1 }
+    let end = if bare { d.body_start_sig } else { d.param_close }
+    d.params[0].sig_start == first && !measures_range_has_top_comma(ctx.syntax.tokens, scan.sig, first, end)
+}
+
+priv fn measures_check_accessor(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/AccessorMethodName"
+    if !ctx.enabled(code) { return }
+    let defs = scan.defs
+    for d in defs {
+        let name = d.name
+        if name.ends_with("!") || name.ends_with("?") || name.ends_with("=") { continue }
+        if name.starts_with("get_") && !measures_takes_arguments(d) {
+            measures_add(mut out, code, "Do not prefix reader method names with `get_`.", d.name_start, d.name_end)
+        } else if name.starts_with("set_") && measures_takes_one_argument(ctx, scan, d) && d.params[0].kind is .Arg {
+            measures_add(mut out, code, "Do not prefix writer method names with `set_`.", d.name_start, d.name_end)
+        }
+    }
+}
+
+// ---- Naming/AsciiIdentifiers ----
+
+priv fn measures_check_ascii(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/AsciiIdentifiers"
+    if !ctx.enabled(code) { return }
+    let ascii_constants = ctx.flag(code, "AsciiConstants", true)
+    let tokens = ctx.syntax.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .Identifier && !tok.text.is_empty() {
+            let first = tok.text.byte(0)
+            if first != '@' && first != '$' {
+                let is_label = i + 1 < tokens.len() && tokens[i + 1].text == ":"
+                    && tokens[i + 1].span.start == tok.span.end
+                if !is_label {
+                    let constant = first >= 'A' && first <= 'Z'
+                    if constant && !ascii_constants { i += 1; continue }
+                    let at: u64 = 0
+                    let run_start: u64 = std.u64.MAX
+                    let run_end: u64 = 0
+                    while at < tok.text.len() {
+                        let b = tok.text.byte(at)
+                        if b >= 128 {
+                            if run_start == std.u64.MAX { run_start = at }
+                            run_end = at + 1
+                        } else if run_start != std.u64.MAX {
+                            break
+                        }
+                        at += 1
+                    }
+                    if run_start != std.u64.MAX {
+                        let msg = if constant {
+                            "Use only ascii symbols in constants."
+                        } else {
+                            "Use only ascii symbols in identifiers."
+                        }
+                        measures_add(mut out, code, msg, tok.span.start + run_start, tok.span.start + run_end)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---- Naming/ClassAndModuleCamelCase ----
+
+priv fn measures_constant_path(
+    tokens: [fuz.mainspring.Token], sig: [u64], from: u64, limit: u64
+) -> (str, u64, u64) {
+    // returns (name, start_byte, end_byte), empty when no constant path
+    let i = from
+    let start: u64 = std.u64.MAX
+    let end: u64 = 0
+    let name = ""
+    if i < limit && tokens[sig[i]].text == "::" {
+        start = tokens[sig[i]].span.start
+        name.push("::")
+        i += 1
+    }
+    if i >= limit { return ("", 0, 0) }
+    let tok = tokens[sig[i]]
+    if !(tok.kind is .Identifier) || tok.text.is_empty() { return ("", 0, 0) }
+    let b = tok.text.byte(0)
+    if !(b >= 'A' && b <= 'Z') { return ("", 0, 0) }
+    if start == std.u64.MAX { start = tok.span.start }
+    name.push(tok.text)
+    end = tok.span.end
+    i += 1
+    while i + 1 < limit && tokens[sig[i]].text == "::" {
+        let next = tokens[sig[i + 1]]
+        if !(next.kind is .Identifier) || next.text.is_empty() { break }
+        name.push("::")
+        name.push(next.text)
+        end = next.span.end
+        i += 2
+    }
+    (name, start, end)
+}
+
+priv fn measures_remove_allowed_names(name: str, allowed: Vec<str>) -> str {
+    let result = name.clone()
+    for allow in allowed {
+        if !allow.is_empty() { result = result.replace(allow, "") }
+    }
+    result
+}
+
+priv fn measures_default_allowed_class_names() -> Vec<str> {
+    ["module_parent"]
+}
+
+priv fn measures_check_class_camel(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/ClassAndModuleCamelCase"
+    if !ctx.enabled(code) { return }
+    let allowed = if ctx.options.contains("$code.AllowedNames") {
+        ctx.values(code, "AllowedNames")
+    } else {
+        measures_default_allowed_class_names()
+    }
+    let i: u64 = 0
+    while i < scan.blocks.len() {
+        let b = scan.blocks[i]
+        if b.kind is .Class || b.kind is .Module {
+            // skip `class << self`
+            if b.open + 1 < scan.sig.len() {
+                let t = ctx.syntax.tokens[scan.sig[b.open + 1]].text
+                if t != "<<" && !(t == "<" && b.open + 2 < scan.sig.len()
+                    && ctx.syntax.tokens[scan.sig[b.open + 2]].text == "<") {
+                    let (name, start, end) = measures_constant_path(ctx.syntax.tokens, scan.sig, b.open + 1, scan.sig.len())
+                    if !name.is_empty() && name.contains("_") {
+                        let rest = measures_remove_allowed_names(name, allowed)
+                        if rest.contains("_") {
+                            measures_add(mut out, code, "Use CamelCase for classes and modules.", start, end)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---- Naming/ConstantName ----
+
+priv fn measures_rhs_allowed(
+    ctx: RuleContext, scan: MeasuresScan, rhs: u64, block_idx: u64, value_end: u64
+) -> bool {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    if rhs >= sig.len() { return false }
+    let tok = tokens[sig[rhs]]
+    let text = tok.text
+    // A block-valued expression (do/end or braces) is allowed.
+    if text == "->" { return true }
+    // Conditional expressions containing a direct constant branch are allowed.
+    if (text == "if" || text == "unless") && measures_statement_keyword(tokens, sig, scan.lines, rhs) {
+        // find matching block
+        let bidx = scan.open_block[rhs]
+        if bidx != std.u64.MAX {
+            // Look for a branch that is a constant path right after then/newline/else.
+            return measures_conditional_has_constant(ctx, scan, bidx)
+        }
+        return false
+    }
+    // Only inspect the assigned expression. Later sibling blocks are unrelated.
+    let end = rhs
+    let depth: u64 = 0
+    while end < sig.len() && tokens[sig[end]].span.start < value_end {
+        let t = tokens[sig[end]].text
+        let block = scan.open_block[end]
+        if depth == 0 && block != std.u64.MAX && scan.blocks[block].parent == block_idx
+            && (scan.blocks[block].kind is .DoBlock || scan.blocks[block].kind is .BraceBlock)
+            && end > rhs { return true }
+        if depth == 0 && (t == "||" || t == "&&") { return false }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
+        end += 1
+    }
+    // In a chain like 2 * 3 + 4 the outer receiver is itself a send.
+    // In 2 + 3 * 4 the receiver is still the literal 2.
+    if tok.kind is .Number && end > rhs + 1 {
+        for op in ctx.syntax.operators {
+            if op.span.start == tok.span.start && op.span.end == value_end
+                && op.receiver.end > tok.span.end { return true }
+        }
+    }
+    if (text == "-" || text == "+") && rhs + 1 < end && tokens[sig[rhs + 1]].kind is .Identifier {
+        return true
+    }
+    if text == "::" { return true }
+    if tok.kind is .Identifier && end == rhs + 1 {
+        for local in ctx.syntax.locals {
+            if local.name != text { continue }
+            for read in local.reads {
+                if read.start == tok.span.start { return false }
+            }
+        }
+    }
+    // String/symbol/number/array/hash literals are not allowed assignments.
+    if tok.kind is .Number || tok.kind is .String || tok.kind is .Symbol { return false }
+    if text == "[" || text == "{" || text == "true" || text == "false" || text == "nil" {
+        return false
+    }
+    // `foo`, `self.foo`, `@x.foo`, `foo(...)` are method calls with non-literal receivers.
+    if tok.kind is .Identifier || text == "self" || text == "@" {
+        return true
+    }
+    if text.starts_with("@") || text.starts_with("$") { return true }
+    if text == "(" || text == "begin" {
+        // Parenthesized/began expressions that are calls are allowed; literals inside are not.
+        return rhs + 1 < sig.len() && tokens[sig[rhs + 1]].kind is .Identifier
+    }
+    // Bare literal-like or unrecognized expressions are not allowed.
+    false
+}
+
+priv fn measures_conditional_has_constant(ctx: RuleContext, scan: MeasuresScan, block_idx: u64) -> bool {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let b = scan.blocks[block_idx]
+    if b.close == std.u64.MAX { return false }
+    let i = b.body_start
+    // A leading :: on a new line starts a root constant, not a header continuation.
+    for pos in b.open + 1..i {
+        if tokens[sig[pos]].text == "::" && scan.lines[pos] != scan.lines[pos - 1] {
+            i = pos
+            break
+        }
+    }
+    let end = b.close
+    // Only a whole branch can be a constant. Multiple statements form a begin node.
+    let start = i
+    while i <= end {
+        let t = tokens[sig[i]].text
+        if i == end || t == "else" || t == "elsif" {
+            let limit = i
+            while start < limit && tokens[sig[start]].text == ";" { start += 1 }
+            while limit > start && tokens[sig[limit - 1]].text == ";" { limit -= 1 }
+            if start < limit {
+                let (_, _, last) = measures_constant_path(tokens, sig, start, limit)
+                if last == tokens[sig[limit - 1]].span.end { return true }
+            }
+            if i == end { break }
+            start = if t == "elsif" && i + 1 < end {
+                measures_header_end(tokens, sig, scan.lines, i + 1)
+            } else { i + 1 }
+            i = start
+            continue
+        }
+        let nested = scan.open_block[i]
+        if nested != std.u64.MAX && scan.blocks[nested].close < end {
+            i = scan.blocks[nested].close
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn measures_check_constant_name(ctx: RuleContext, scan: MeasuresScan, mut out: Vec<Diagnostic>) {
+    let code = "Naming/ConstantName"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    for assignment in ctx.syntax.assignments {
+        let first = measures_find_sig_at_byte(ctx, scan, assignment.target.start)
+        if first == std.u64.MAX { continue }
+        let i = first
+        while i < sig.len() && tokens[sig[i]].span.end <= assignment.target.end {
+            let tok = tokens[sig[i]]
+            let next = if i + 1 < sig.len() { tokens[sig[i + 1]].text } else { "" }
+            if tok.kind is .Identifier && !tok.text.is_empty() && measures_has_upper_ascii_byte(tok.text.byte(0))
+                && (tok.span.end == assignment.target.end || (assignment.multiple && next == ","))
+                && (i == first || tokens[sig[i - 1]].text != ".") && !measures_constant_snake(tok.text) {
+                if !assignment.multiple && (next == "=" || next == "||=")
+                    && measures_rhs_allowed(ctx, scan, i + 2, measures_enclosing(scan, i, true), assignment.value.end) { break }
+                measures_add(mut out, code, "Use SCREAMING_SNAKE_CASE for constants.", tok.span.start, tok.span.end)
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn measures_constant_snake(name: str) -> bool {
+    // Latin-1 lowercase letters, excluding the division sign.
+    for ch in name.chars() {
+        if (ch >= 224 && ch <= 246) || (ch >= 248 && ch <= 255) { return false }
+    }
+    let at: u64 = 0
+    while at < name.len() {
+        let b = name.byte(at)
+        if !(measures_has_upper_ascii_byte(b) || std.text.is_ascii_digit(b) || b == '_' || b >= 128) {
+            return false
+        }
+        at += 1
+    }
+    true
+}

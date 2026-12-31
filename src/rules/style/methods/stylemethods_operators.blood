@@ -1,0 +1,239 @@
+namespace fuz
+
+// OperatorMethodCall
+
+priv fn stylemethods_operator_names() -> Vec<str> {
+    let v: Vec<str> = []
+    for s in ["|", "^", "&", "<=>", "==", "===", "=~", ">", ">=", "<", "<=", "<<", ">>", "+", "-", "*", "/", "%", "**", "!=", "!~"] {
+        v.push(s.clone())
+    }
+    v
+}
+
+// Binary operators from loosest to tightest, or zero for other text.
+priv fn stylemethods_operator_level(op: str) -> u64 {
+    match op {
+        "<=>" | "==" | "===" | "!=" | "=~" | "!~" => 1,
+        "<" | "<=" | ">" | ">=" => 2,
+        "|" | "^" => 3,
+        "&" => 4,
+        "<<" | ">>" => 5,
+        "+" | "-" => 6,
+        "*" | "/" | "%" => 7,
+        "**" => 8,
+        _ => 0,
+    }
+}
+
+// Names, numbers and paths such as `@a`, `B::C` or `d.e`.
+priv fn stylemethods_plain_operand(text: str) -> bool {
+    if text.is_empty() || text.contains("..") { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !stylemethods_ident_continue(b) && b != '@' && b != '$' && b != ':' && b != '.' { return false }
+        i += 1
+    }
+    true
+}
+
+// Whether an argument keeps its meaning directly after an operator of this
+// level. Anything unrecognized needs parentheses.
+priv fn stylemethods_infix_argument(ctx: RuleContext, arg: fuz.mainspring.Span, level: u64) -> bool {
+    if stylemethods_plain_operand(ctx.text(arg)) { return true }
+    let first = ctx.syntax.token_at(arg.start)
+    if first < ctx.syntax.tokens.len() && ctx.syntax.tokens[first].span == arg { return true }
+    for site in ctx.syntax.collections {
+        if site.span == arg { return true }
+    }
+    for site in ctx.syntax.groupings {
+        if site.span == arg { return true }
+    }
+    for op in ctx.syntax.operators {
+        if op.span != arg { continue }
+        if op.argument is .Some(_) { return stylemethods_operator_level(ctx.text(op.operator)) > level }
+        return ctx.text(op.operator) != "not" && stylemethods_plain_operand(ctx.text(op.receiver))
+    }
+    for site_id in ctx.syntax.selector_at_or_after(arg.start)..ctx.syntax.selector_at_or_after(arg.end) {
+        let call = ctx.syntax.calls[site_id]
+        if call.span == arg { return call.kind is .Index || call.parenthesized || call.arguments.is_empty() }
+    }
+    false
+}
+
+// Whether the code around a call binds tighter than an infix operator.
+priv fn stylemethods_tight_operand(ctx: RuleContext, whole: fuz.mainspring.Span) -> bool {
+    for op in ctx.syntax.operators {
+        if op.receiver != whole && op.argument != .Some(whole) { continue }
+        let text = ctx.text(op.operator)
+        if text == "!" || text == "~" || stylemethods_operator_level(text) > 0 { return true }
+    }
+    for call in ctx.syntax.calls {
+        if call.receiver == .Some(whole) { return true }
+        // `a.* b.+(c)` can lose both dots in the same pass.
+        if !call.parenthesized && call.arguments.len() == 1 && call.arguments[0] == whole &&
+            stylemethods_operator_level(ctx.selector(call)) > 0 { return true }
+    }
+    false
+}
+
+// The finding for a dotted operator, with an edit only when infix syntax can
+// express the same call.
+priv fn stylemethods_infix_change(
+    ctx: RuleContext, dot: fuz.mainspring.Span, op: fuz.mainspring.Span,
+    trailing: Option<fuz.mainspring.Span>, scoped: bool
+) -> Diagnostic {
+    let code = "Style/OperatorMethodCall"
+    let msg = "Redundant dot detected."
+    let source = ctx.source
+    let finding = Diagnostic.new(code, msg, dot.start, dot.end)
+    let site = ctx.syntax.call_at_selector(op) ?? return finding
+    let call = ctx.syntax.calls[site]
+    let .Some(receiver) = call.receiver else { return finding }
+    // Keywords and command calls have no unparenthesized operand form.
+    if call.arguments.len() != 1 || call.implicit_hash is .Some(_) { return finding }
+    for site_id in ctx.syntax.selector_at_or_after(receiver.start)..ctx.syntax.selector_at_or_after(receiver.end) {
+        let other = ctx.syntax.calls[site_id]
+        if other.span == receiver && !other.parenthesized && !other.arguments.is_empty() &&
+            !(other.kind is .Index) { return finding }
+    }
+    if stylemethods_comment_overlaps(ctx.syntax.comments, receiver.end, op.end) { return finding }
+    let operator = ctx.text(op)
+    let level = stylemethods_operator_level(operator)
+    let arg = call.arguments[0]
+    // The sign of `-2.+(3)` belongs to the number, but `-2 ** 3` negates the power.
+    let start = receiver.start
+    if operator == "**" && (ctx.text(receiver).starts_with("-") || ctx.text(receiver).starts_with("+")) {
+        return finding
+    }
+    if std.text.is_ascii_digit(source.byte(start)) {
+        if operator == "**" && start > 0 && (source.byte(start - 1) == 45 || source.byte(start - 1) == 43) {
+            return finding
+        }
+        for prefix in ctx.syntax.operators {
+            let sign = ctx.text(prefix.operator)
+            if prefix.argument is .None && prefix.operator.end == start && (sign == "-" || sign == "+") {
+                start = prefix.operator.start
+            }
+        }
+    }
+    let tight = scoped || stylemethods_tight_operand(ctx, fuz.mainspring.Span { start, end: call.span.end })
+    let plain = stylemethods_infix_argument(ctx, arg, level)
+    if tight || (!plain && !call.parenthesized) {
+        // Rebuild the call, unless a comment or heredoc body lies inside it.
+        if stylemethods_comment_overlaps(ctx.syntax.comments, start, call.span.end) { return finding }
+        for heredoc in ctx.syntax.heredocs {
+            if heredoc.body.start < call.span.end && start < heredoc.body.end { return finding }
+        }
+        let argument = if plain { ctx.text(arg).to_owned() } else { "(${ctx.text(arg)})" }
+        let infix = "${source[start..receiver.end]} ${operator} ${argument}"
+        let replacement = if tight { "(${infix})" } else { infix }
+        return Diagnostic.edit(code, msg, dot.start, dot.end, start, call.span.end, replacement)
+    }
+    let replacement = " ${operator}"
+    if op.end < source.len() && !stylemethods_is_space_byte(source.byte(op.end)) { replacement.push(" ") }
+    // An operator on its own line would start another statement.
+    let from = if source[receiver.end..dot.start].contains("\n") { receiver.end } else { dot.start }
+    let edits: Vec<(u64, u64, str)> = [(from, op.end, replacement)]
+    if trailing is .Some(comma) { edits.push((comma.start, comma.end, "")) }
+    stylemethods_replace_all_edits(source, edits, dot.start, dot.end, code, msg, true)
+}
+
+priv fn check_stylemethods_operator_method_call(ctx: RuleContext, scan: StyleMethodsScan, mut out: Vec<Diagnostic>) {
+    let code = "Style/OperatorMethodCall"
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let ops = stylemethods_operator_names()
+    let i: u64 = 1
+    while i + 1 < sig.len() {
+        if tokens[sig[i]].text != "." { i += 1; continue }
+        let op_tok = tokens[sig[i + 1]]
+        if !ops.contains(op_tok.text) { i += 1; continue }
+        // Receiver must not be a constant.
+        let recv = tokens[sig[i - 1]]
+        if recv.kind is .Identifier && stylemethods_is_constant(recv.text) && !stylemethods_member_before(tokens, sig, i - 1) {
+            i += 1; continue
+        }
+        let sel = i + 1
+        let definition = for r in scan.regions {
+            if r.kind == .Def && r.name_pos == sel { break true }
+        } else { false }
+        if definition { i += 1; continue }
+        let call_end = sel
+        let bound = false
+        for site_id in ctx.syntax.selector_at_or_after(op_tok.span.start)..ctx.syntax.calls.len() {
+            let call = ctx.syntax.calls[site_id]
+            if call.selector.start != op_tok.span.start { break }
+            if call.block is .Some(_) { bound = true }
+            if call.span.end > op_tok.span.end {
+                call_end = stylemethods_sig_of_byte(scan, tokens, call.span.end - 1)
+            }
+        }
+        if bound || (call_end < sig.len() && call_end + 1 < sig.len() &&
+            (stylemethods_in_list(["do", "{"], tokens[sig[call_end + 1]].text) ||
+             (stylemethods_in_list([".", "&."], tokens[sig[call_end + 1]].text) && tokens[sig[call_end - 1]].text != ","))) { i += 1; continue }
+        let trailing_comma = std.u64.MAX
+        // Block literal attached to this call?
+        let has_block = for bi in stylemethods_block_regions(scan) {
+            let br = scan.regions[bi]
+            if br.selector == sel && br.open > sel { break true }
+        } else { false }
+        if has_block { i += 1; continue }
+        // Parse argument list: parenthesized or command.
+        let arg_count: u64 = 0
+        let first_arg: u64 = std.u64.MAX
+        let invalid = false
+        if i + 2 < sig.len() && tokens[sig[i + 2]].text == "("
+            && tokens[sig[i + 2]].span.start == op_tok.span.end {
+            let open = i + 2
+            let close = stylemethods_closing(scan.pair, open)
+            if close > open + 1 && close < sig.len() {
+                if tokens[sig[close - 1]].text == "," { trailing_comma = close - 1 }
+                let segs = stylemethods_split_top_level(tokens, sig, open + 1, close)
+                arg_count = segs.len()
+                if arg_count > 0 {
+                    first_arg = segs[0].0
+                    let ft = tokens[sig[first_arg]].text
+                    if ft == "*" || ft == "**" || ft == "&" || ft == "..." { invalid = true }
+                }
+            }
+        } else {
+            // Command argument runs to end of the logical line or a block opener.
+            let line = scan.lines[sel]
+            let j = sel + 1
+            let depth: u64 = 0
+            let seg_start = j
+            let segs: Vec<(u64, u64)> = []
+            while j < sig.len() {
+                if scan.lines[j] != line && depth == 0 {
+                    let prev = tokens[sig[j - 1]].text
+                    if prev != "\\" && prev != "," { break }
+                }
+                let t = tokens[sig[j]].text
+                if depth == 0 && stylemethods_in_list([";", "do", "{", ")", "]", "}"], t) { break }
+                if t == "(" || t == "[" || t == "{" { depth += 1 }
+                if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+                if depth == 0 && t == "," {
+                    if j > seg_start { segs.push((seg_start, j)) }
+                    seg_start = j + 1
+                }
+                j += 1
+            }
+            if seg_start < j { segs.push((seg_start, j)) }
+            arg_count = segs.len()
+            if arg_count > 0 {
+                first_arg = segs[0].0
+                let ft = tokens[sig[first_arg]].text
+                if ft == "*" || ft == "**" || ft == "&" || ft == "..." { invalid = true }
+            }
+        }
+        if arg_count != 1 || invalid { i += 1; continue }
+        let trailing: Option<fuz.mainspring.Span> = .None
+        if trailing_comma < sig.len() { trailing = .Some(tokens[sig[trailing_comma]].span) }
+        // `x.+(y)::Z` looks up a constant in the result of the call.
+        let scoped = call_end + 1 < sig.len() && tokens[sig[call_end + 1]].text == "::"
+        out.push(stylemethods_infix_change(ctx, tokens[sig[i]].span, op_tok.span, trailing, scoped))
+        i += 1
+    }
+}

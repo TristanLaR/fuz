@@ -1,0 +1,297 @@
+namespace fuz
+
+priv fn lintvars_is_const_arg(
+    tokens: [fuz.mainspring.Token], sig: [u64], start: u64, end: u64
+) -> bool {
+    if start >= end { return false }
+    let p = start
+    if tokens[sig[p]].text == "::" {
+        p += 1
+        if p >= end { return false }
+    }
+    if !(tokens[sig[p]].kind is .Identifier && lintvars_is_const_name(tokens[sig[p]].text)) {
+        return false
+    }
+    p += 1
+    while p < end {
+        if tokens[sig[p]].text != "::" { return false }
+        p += 1
+        if p >= end { return false }
+        if !(tokens[sig[p]].kind is .Identifier && lintvars_is_const_name(tokens[sig[p]].text)) {
+            return false
+        }
+        p += 1
+    }
+    true
+}
+
+priv fn lintvars_send_mixin_statement(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, call_start_sig: u64, end_sig: u64
+) -> bool {
+    let sig = scan.sig
+    if end_sig < sig.len() {
+        let after = tokens[sig[end_sig]].text
+        if after == "." || after == "&." || after == "{" || after == "::" { return false }
+    }
+    if call_start_sig == 0 { return true }
+    let prev = tokens[sig[call_start_sig - 1]]
+    let pt = prev.text
+    if pt == "=" || pt == "(" || pt == "[" || pt == "," || pt == "=>" || pt == "."
+        || pt == "&." || pt == "::" || pt == "return" || pt == "break" || pt == "next"
+        || pt == "yield" || pt == "if" || pt == "unless" || pt == "while" || pt == "until"
+        || pt == "case" || pt == "when" || pt == "elsif" || pt == "rescue" || pt == "&&"
+        || pt == "||" || pt == "and" || pt == "or" || pt == "not" || pt == "!"
+        || pt == "?" || pt == ":" || pt == "+" || pt == "-" || pt == "*"
+        || lintvars_all_assign_ops(pt) || pt == ".." || pt == "..." {
+        return false
+    }
+    if tokens[sig[call_start_sig - 1]].kind is .Newline || pt == ";" || pt == "then"
+        || pt == "else" || pt == "do" || pt == "begin" || pt == "ensure" {
+        return true
+    }
+    if pt == "{" {
+        let bi = scan.open_block[call_start_sig - 1]
+        if bi != std.u64.MAX && scan.blocks[bi].kind is .BraceBlock { return true }
+        return false
+    }
+    if prev.kind is .Keyword && pt == "do" { return true }
+    // A call directly in a class/module/def/block body on the same line as the
+    // header is a statement too.
+    false
+}
+
+priv fn check_lintvars_send_with_mixin(
+    ctx: RuleContext, scan: LintvarsScan, mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_SEND_WITH_MIXIN_ARGUMENT
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let p: u64 = 0
+    while p < sig.len() {
+        let tok = tokens[sig[p]]
+        let method = tok.text
+        if tok.kind is .Identifier
+            && (method == "send" || method == "public_send" || method == "__send__")
+            && !lint_label_at(tokens, sig, p) {
+            // Determine receiver and call start.
+            let receiver_ok = false
+            let call_start_sig = p
+            let member = lint_member_before(tokens, sig, p)
+            if member {
+                let sep = tokens[sig[p - 1]].text
+                if sep == "::" {
+                    // `Foo::send(...)` has a constant receiver Foo.
+                    let q = p - 2
+                    let rt = tokens[sig[q]]
+                    if rt.kind is .Identifier && lintvars_is_const_name(rt.text) {
+                        receiver_ok = true
+                        // Walk a constant path back.
+                        while q >= 2 && tokens[sig[q - 1]].text == "::"
+                            && tokens[sig[q - 2]].kind is .Identifier
+                            && lintvars_is_const_name(tokens[sig[q - 2]].text) {
+                            q -= 2
+                        }
+                        if q >= 1 && tokens[sig[q - 1]].text == "::" { q -= 1 }
+                        call_start_sig = q
+                    }
+                } else {
+                    let q = p - 2
+                    if tokens[sig[q]].kind is .Keyword && tokens[sig[q]].text == "self" {
+                        receiver_ok = true
+                        call_start_sig = q
+                    } else if tokens[sig[q]].kind is .Identifier
+                        && lintvars_is_const_name(tokens[sig[q]].text)
+                        && (!lint_member_before(tokens, sig, q) || tokens[sig[q - 1]].text == "::") {
+                        let rq = q
+                        while rq >= 2 && tokens[sig[rq - 1]].text == "::"
+                            && tokens[sig[rq - 2]].kind is .Identifier
+                            && lintvars_is_const_name(tokens[sig[rq - 2]].text) {
+                            rq -= 2
+                        }
+                        if rq >= 1 && tokens[sig[rq - 1]].text == "::" { rq -= 1 }
+                        // Reject when the chain is itself a member of something.
+                        let still_const = true
+                        if rq > 0 {
+                            let before = tokens[sig[rq - 1]].text
+                            if before == "." || before == "&." || before == ")" || before == "]" {
+                                still_const = false
+                            }
+                        }
+                        if still_const {
+                            receiver_ok = true
+                            call_start_sig = rq
+                        }
+                    }
+                }
+            } else {
+                // Bare `send(...)` or `self` cannot appear before without a
+                // dot; bare calls have a nil receiver.
+                let prev_text = if p > 0 { tokens[sig[p - 1]].text } else { "" }
+                if prev_text != "def" && prev_text != ":" && prev_text != "alias" {
+                    receiver_ok = true
+                    call_start_sig = p
+                }
+            }
+            if receiver_ok {
+                let parsed = lintvars_call_args(ctx, scan, p)
+                let args = parsed.0
+                let parenthesized = parsed.1
+                let end_byte = parsed.2
+                if args.len() >= 2 && !args[0].hash {
+                    let first = args[0]
+                    let mixin = ""
+                    if first.end == first.start + 1 {
+                        let ft = tokens[sig[first.start]]
+                        if ft.kind is .Symbol || ft.kind is .String {
+                            let v = ft.value
+                            if v == "include" || v == "prepend" || v == "extend" { mixin = v.clone() }
+                        }
+                    } else if first.end == first.start + 2
+                        && tokens[sig[first.start]].text == ":" {
+                        // e.g. :"include" is a single Symbol token, handled above.
+                    }
+                    if !mixin.is_empty() {
+                        let all_const = true
+                        let modules = ""
+                        let i: u64 = 1
+                        while i < args.len() {
+                            if args[i].hash
+                                || !lintvars_is_const_arg(tokens, sig, args[i].start, args[i].end) {
+                                all_const = false
+                            } else {
+                                if !modules.is_empty() { modules.push(", ") }
+                                modules.push(ctx.source[args[i].byte_start..args[i].byte_end].clone())
+                            }
+                            i += 1
+                        }
+                        if all_const {
+                            let bad_start = tok.span.start
+                            let bad_end = end_byte
+                            let bad_src = ctx.source[bad_start..bad_end].clone()
+                            let msg = "Use `$mixin $modules` instead of `$bad_src`."
+                            let end_sig = if parenthesized {
+                                // find closing paren
+                                let close = scan.brackets[p + 1]
+                                if close != std.u64.MAX { close + 1 } else { p + 1 }
+                            } else {
+                                p + 1
+                            };
+                            let is_stmt = lintvars_send_mixin_statement(tokens, scan, call_start_sig, end_sig)
+                            let replacement = if is_stmt {
+                                "$mixin $modules".clone()
+                            } else {
+                                "$mixin($modules)".clone()
+                            }
+                            out.push(Diagnostic.fix(code, msg, bad_start, bad_end, replacement))
+                        }
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn check_lintvars_useless_method_definition(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_USELESS_METHOD_DEFINITION
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let di: u64 = 0
+    while di < defs.len() {
+        let d = defs[di]
+        let eligible = true
+        let wrap_start = d.span_start
+        if d.def_pos > 0 {
+            let prev = tokens[sig[d.def_pos - 1]]
+            let same_line = scan.sig_lines[d.def_pos - 1] == scan.sig_lines[d.def_pos]
+            if prev.kind is .Identifier && same_line
+                && (prev.text == "private" || prev.text == "protected"
+                    || prev.text == "public" || prev.text == "module_function") {
+                wrap_start = prev.span.start
+            } else {
+                let pt = prev.text
+                let boundary = tokens[sig[d.def_pos - 1]].kind is .Newline || pt == ";"
+                    || pt == "then" || pt == "do" || pt == "else" || pt == "begin"
+                    || pt == "ensure" || pt == "rescue" || pt == "{" || pt == "elsif"
+                if !boundary { eligible = false }
+            }
+        }
+        if eligible {
+            for param in d.params {
+                if param.kind is .RestArg || param.kind is .OptArg
+                    || param.kind is .KwOptArg || param.kind is .KwRestArg {
+                    eligible = false
+                }
+            }
+        }
+        if eligible {
+            let p = d.body_start
+            let end = d.body_end
+            while p < end && (tokens[sig[p]].kind is .Newline || tokens[sig[p]].text == ";") {
+                p += 1
+            }
+            if p < end {
+                let super_tok = tokens[sig[p]]
+                if super_tok.kind is .Keyword && super_tok.text == "super"
+                    && lintvars_keyword_at(tokens, sig, p) {
+                    let zsuper = false
+                    let stmt_end = p + 1
+                    let super_args: Vec<LintvarsArg> = []
+                    let q = p + 1
+                    if q >= end || tokens[sig[q]].kind is .Newline || tokens[sig[q]].text == ";"
+                        || tokens[sig[q]].text == "end" {
+                        zsuper = true
+                        stmt_end = p + 1
+                    } else if tokens[sig[q]].text == "(" {
+                        let close = scan.brackets[q]
+                        if close != std.u64.MAX {
+                            super_args = lintvars_split_args(tokens, scan, q + 1, close)
+                            stmt_end = close + 1
+                        }
+                    } else {
+                        let stop = lintvars_value_end(tokens, scan, q, false)
+                        super_args = lintvars_split_args(tokens, scan, q, stop)
+                        stmt_end = stop
+                    }
+                    // Anything else in the body means it is not simply delegating.
+                    let rest = stmt_end
+                    while rest < end && (tokens[sig[rest]].kind is .Newline
+                        || tokens[sig[rest]].text == ";") {
+                        rest += 1
+                    }
+                    if rest >= end {
+                        let delegating = zsuper
+                        if !zsuper {
+                            delegating = super_args.len() == d.params.len()
+                            if delegating {
+                                let i: u64 = 0
+                                while i < d.params.len() {
+                                    let p_src = ctx.source[d.params[i].span_start..d.params[i].span_end].clone()
+                                    let a_src = ctx.source[super_args[i].byte_start..super_args[i].byte_end].clone()
+                                    if p_src != a_src { delegating = false }
+                                    i += 1
+                                }
+                            }
+                        }
+                        if delegating {
+                            let msg = "Useless method definition detected."
+                            if d.span_start == wrap_start {
+                                out.push(Diagnostic.unsafe_fix(code, msg, d.span_start, d.span_end, ""))
+                            } else {
+                                out.push(lintvars_unsafe_edit(
+                                    code, msg, d.span_start, d.span_end,
+                                    wrap_start, d.span_end, "",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        di += 1
+    }
+}

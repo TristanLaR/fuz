@@ -272,6 +272,32 @@ class FuzCliTest < Minitest::Test
     end
   end
 
+  def test_corrections_preserve_both_latin1_and_crlf_data
+    source = "# coding: ISO-8859-1\np ['caf\xE9',2]\n__END__\r\nraw\r\n".b
+    %w[-a -A].each do |mode|
+      write("edit.rb", source)
+      invoke(0, "rubocop", mode, "--only", "Layout/SpaceAfterComma", "edit.rb")
+      assert_equal source.sub(",2", ", 2"), File.binread(File.join(@dir, "edit.rb"))
+    end
+  end
+
+  def test_incompatible_encoding_is_reported_and_aborts_the_entire_batch
+    source = "# coding: UTF-16LE\np 1\n"
+    write("edit.rb", source)
+    write("good.rb", "p [1,2]\n")
+    args = %w[rubocop --only Layout/SpaceAfterComma -fj]
+    [[], ["-a"], ["-A"]].each do |flags|
+      report = JSON.parse(invoke(2, *args, *flags, "edit.rb").first)
+      assert_equal false, report.fetch("complete")
+      assert_equal 1, report.dig("summary", "inspected_file_count")
+      assert_equal "edit.rb", report.dig("files", 0, "path")
+      assert_equal "EncodingError", report.dig("files", 0, "offenses", 0, "cop_name")
+      assert_equal source, File.binread(File.join(@dir, "edit.rb"))
+      invoke(2, *args, *flags, "good.rb", "edit.rb")
+      assert_equal "p [1,2]\n", File.binread(File.join(@dir, "good.rb"))
+    end
+  end
+
   def test_source_encoding_errors_prevent_partial_corrections
     only = %w[--only Layout/TrailingWhitespace]
     good = "puts 1  \n"

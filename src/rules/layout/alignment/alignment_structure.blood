@@ -1,0 +1,169 @@
+namespace fuz
+
+// Layout keeps newlines in its token stream. Convert Mainspring byte spans
+// to half-open ranges in that stream without splitting expressions again.
+priv fn alignment_signature_at(sig: [alignment_Tok], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sig.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sig[mid].start < offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn alignment_project_statement(sig: [alignment_Tok], span: fuz.mainspring.Span,
+                                    mut out: Vec<alignment_Item>) {
+    let start = alignment_signature_at(sig, span.start)
+    let end = alignment_signature_at(sig, span.end)
+    if start < end { out.push(alignment_Item { start_sig: start, end_sig: end }) }
+}
+
+priv fn alignment_body_kind(ctx: RuleContext, body: fuz.mainspring.BodySite) -> Option<alignment_BlockKind> {
+    match ctx.text(body.opener) {
+        "def" => .Some(.Def),
+        "class" => {
+            if ctx.syntax.scopes[body.scope].definition is .Some(id)
+                && ctx.syntax.definitions[id].kind is .SingletonClass { return .Some(.SClass) }
+            .Some(.Class)
+        },
+        "module" => .Some(.Module),
+        "if" => .Some(.If),
+        "unless" => .Some(.Unless),
+        "while" => .Some(.While),
+        "until" => .Some(.Until),
+        "for" => .Some(.For),
+        "case" => .Some(.Case),
+        "begin" => .Some(.Begin),
+        "do" => .Some(.DoBlock),
+        "{" => .Some(.BraceBlock),
+        _ => .None,
+    }
+}
+
+priv fn alignment_branch_kind(keyword: str) -> alignment_SegKind {
+    match keyword {
+        "else" => .Else,
+        "elsif" => .Elsif,
+        "when" => .When,
+        "in" => .In,
+        "rescue" => .Rescue,
+        "ensure" => .Ensure,
+        _ => .Main,
+    }
+}
+
+priv fn alignment_body_block(ctx: RuleContext, sig: [alignment_Tok], first: u64,
+                             kind: alignment_BlockKind, open: u64) -> alignment_Block {
+    let block = alignment_Block { kind, open_sig: open, close_sig: sig.len(), segments: [] }
+    // A case starts with a subject, but its first executable body belongs
+    // to the first when/in. Keep segment zero for the case keyword.
+    if kind is .Case {
+        block.segments.push(alignment_Segment { kind: .Main, kw_sig: open, body_start: open + 1 })
+    }
+    let id = first
+    loop {
+        let body = ctx.syntax.bodies[id]
+        let kw = if kind is .Root { 0 } else { alignment_signature_at(sig, body.header.start) }
+        let branch = if kind is .Root { alignment_SegKind.Main } else { alignment_branch_kind(ctx.text(body.header)) }
+        let start = if body.statements.is_empty() { body.closing.start } else { body.statements[0].span.start }
+        let segment = alignment_Segment { kind: branch, kw_sig: kw, body_start: alignment_signature_at(sig, start) }
+        for stmt in body.statements { alignment_project_statement(sig, stmt.span, mut segment.statements) }
+        block.segments.push(move segment)
+        let .Some(next) = body.next_branch else {
+            if !(kind is .Root) {
+                block.close_sig = alignment_signature_at(sig, body.closing.start)
+                // Endless methods close just past the expression and can
+                // share their final token with a nested block.
+                if kind is .Def && body.closing.start == body.closing.end && block.close_sig > open {
+                    block.endless = true
+                    block.close_sig -= 1
+                }
+            }
+            break
+        }
+        id = next
+    }
+    block
+}
+
+priv fn alignment_delimiter(ctx: RuleContext, sig: [alignment_Tok], open: u64,
+                            kind: alignment_BlockKind) -> alignment_Block {
+    let pos = ctx.syntax.significant_at_or_after(sig[open].start)
+    let close = if ctx.syntax.index.matching_close(pos) is .Some(other) {
+        let raw = ctx.syntax.index.significant[other]
+        alignment_signature_at(sig, ctx.syntax.tokens[raw].span.start)
+    } else { sig.len() }
+    let segment = alignment_Segment { kind: .Main, kw_sig: open, body_start: open + 1 }
+    alignment_Block { kind, open_sig: open, close_sig: close, segments: [segment] }
+}
+
+priv fn alignment_structure(ctx: RuleContext, sig: [alignment_Tok]) -> Vec<alignment_Block> {
+    let blocks: Vec<alignment_Block> = []
+    if ctx.syntax.bodies.is_empty() {
+        let root = alignment_Segment { kind: .Main, kw_sig: 0, body_start: 0 }
+        blocks.push(alignment_Block { kind: .Root, open_sig: 0, close_sig: sig.len(), segments: [root] })
+    } else {
+        blocks.push(alignment_body_block(ctx, sig, 0, .Root, 0))
+    }
+    // Layout parents include punctuation and header expressions, while
+    // BodySite.parent describes lexical statement ownership. Visit openers
+    // in source order and use the known end of each enclosing range.
+    for i in 0..sig.len() {
+        let token = sig[i]
+        if !(token.kind is .Keyword | .Punct) { continue }
+        let body = ctx.syntax.body_opened_at(token.start)
+        let block = if body is .Some(id) && ctx.text(ctx.syntax.bodies[id].opener) != "(" {
+            let .Some(kind) = alignment_body_kind(ctx, ctx.syntax.bodies[id]) else { continue }
+            alignment_body_block(ctx, sig, id, kind, i)
+        } else {
+            let kind: alignment_BlockKind = match ctx.syntax.tokens[token.tok].text {
+                "(" => .Paren,
+                "[" => .Bracket,
+                "{" => .HashBrace,
+                _ => continue,
+            }
+            alignment_delimiter(ctx, sig, i, kind)
+        }
+        let parent = blocks.len() - 1
+        while parent != 0 && blocks[parent].close_sig <= i { parent = blocks[parent].parent }
+        block.parent = parent
+        blocks.push(move block)
+    }
+    blocks
+}
+
+// A grouping can have several statements. Parenthesized argument lists
+// and method parameters have no statement sequence of their own.
+priv fn alignment_delimiter_contents(ctx: RuleContext, mut model: alignment_Model) {
+    for i in 0..ctx.syntax.collections.len() {
+        let open = alignment_sig_at(model, ctx.syntax.collections[i].span.start)
+        let block = alignment_block_opening_at(model, open)
+        if block != alignment_none() { model.blocks[block].contents = .Collection(i) }
+    }
+    for i in 0..ctx.syntax.calls.len() {
+        let call = ctx.syntax.calls[i]
+        if !call.parenthesized { continue }
+        let open = alignment_next_code(model, alignment_sig_at(model, call.selector.end))
+        let block = alignment_block_opening_at(model, open)
+        if block != alignment_none() { model.blocks[block].contents = .Call(i) }
+    }
+    for group in ctx.syntax.groupings {
+        let open = alignment_sig_at(model, group.span.start)
+        let block = alignment_block_opening_at(model, open)
+        if block == alignment_none() || !(model.blocks[block].kind is .Paren) { continue }
+        let statements: Vec<alignment_Item> = []
+        for span in group.statements { alignment_project_statement(model.sig, span, mut statements) }
+        model.blocks[block].contents = .Group
+        model.blocks[block].segments[0].statements = move statements
+    }
+}
+
+priv fn alignment_block_opening_at(model: alignment_Model, i: u64) -> u64 {
+    if i < model.opening.len() { model.opening[i] } else { alignment_none() }
+}
+
+// First signature token at or after a source offset.
+priv fn alignment_sig_at(model: alignment_Model, offset: u64) -> u64 {
+    alignment_signature_at(model.sig, offset)
+}

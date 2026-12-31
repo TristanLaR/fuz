@@ -1,0 +1,403 @@
+namespace fuz
+
+// --- shared access-modifier statement helpers ------------------------------
+
+priv fn lintvars_stmt_token_bounds(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, start: u64, end: u64
+) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && s < scan.sig.len() {
+        let t = tokens[scan.sig[s]]
+        if t.kind is .Newline || t.text == ";" { s += 1; continue }
+        break
+    }
+    while e > s && e <= scan.sig.len() {
+        let t = tokens[scan.sig[e - 1]]
+        if t.kind is .Newline || t.text == ";" { e -= 1; continue }
+        break
+    }
+    (s, e)
+}
+
+priv fn lintvars_private_class_method_with_args(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, start: u64, end: u64
+) -> bool {
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, start, end)
+    let s = bounds.0
+    let e = bounds.1
+    if s >= e || s >= scan.sig.len() { return false }
+    let tok = tokens[scan.sig[s]]
+    if !(tok.kind is .Identifier || tok.kind is .Keyword) || tok.text != "private_class_method" {
+        return false
+    }
+    if lint_member_before(tokens, scan.sig, s) { return false }
+    if s + 1 >= e { return false }
+    let nx = tokens[scan.sig[s + 1]].text
+    if nx == "(" && s + 3 == e && tokens[scan.sig[s + 2]].text == ")" { return false }
+    true
+}
+
+priv fn lintvars_modifier_method(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, start: u64, end: u64
+) -> Option<str> {
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, start, end)
+    let s = bounds.0
+    let e = bounds.1
+    if s >= e || s >= scan.sig.len() { return .None }
+    let tok = tokens[scan.sig[s]]
+    if !(tok.kind is .Identifier || tok.kind is .Keyword) { return .None }
+    let name = tok.text
+    if name != "public" && name != "protected" && name != "private"
+        && name != "module_function" && name != "private_class_method" {
+        return .None
+    }
+    // Bare macro: no arguments. Parentheses with no contents are treated as no args.
+    let q = s + 1
+    if q < e && tokens[scan.sig[q]].text == "(" && q + 2 == e
+        && tokens[scan.sig[q + 1]].text == ")" {
+        q += 2
+    }
+    if q != e { return .None }
+    if lint_member_before(tokens, scan.sig, s) { return .None }
+    .Some(name.clone())
+}
+
+priv fn lintvars_modifier_is_bare(name: str) -> bool {
+    name == "public" || name == "protected" || name == "private" || name == "module_function"
+}
+
+priv fn lintvars_line_delete_range(ctx: RuleContext, start: u64, end: u64) -> (u64, u64) {
+    let lines = ctx.syntax.index.line_starts
+    let line = lintvars_line_at(lines, start)
+    let a = lintvars_line_start(lines, line)
+    let pos = if end > start { end - 1 } else { start }
+    let line_end = lintvars_line_at(lines, pos)
+    let b = if line_end < lines.len() { lines[line_end] } else { ctx.source.len() }
+    (a, b)
+}
+
+priv fn lintvars_access_offense(
+    ctx: RuleContext, scan: LintvarsScan, token_sig: u64, current: str, mut out: Vec<Diagnostic>
+) {
+    let tok = ctx.syntax.tokens[scan.sig[token_sig]]
+    let code = LINTVARS_USELESS_ACCESS_MODIFIER
+    let msg = "Useless `$current` access modifier."
+    let range = lintvars_line_delete_range(ctx, tok.span.start, tok.span.end)
+    out.push(Diagnostic.edit(
+        code, msg, tok.span.start, tok.span.end, range.0, range.1, "",
+    ))
+}
+
+priv struct LintvarsAccessState {
+    cur_vis: str
+    has_unused: bool
+    unused_sig: u64
+}
+
+priv fn lintvars_def_for_block(defs: [LintvarsDef], block_open: u64) -> u64 {
+    let i: u64 = 0
+    while i < defs.len() {
+        if defs[i].def_pos == block_open { return i }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+priv fn lintvars_block_context_creating(
+    ctx: RuleContext, scan: LintvarsScan, bi: u64
+) -> bool {
+    let name = lintvars_block_method(ctx, scan.blocks[bi])
+    if name.is_empty() { return false }
+    if name == "class_eval" || name == "instance_eval" { return true }
+    let recv = lintvars_block_receiver(ctx, scan.blocks[bi])
+    if (name == "new" && (recv == "Class" || recv == "Module" || recv == "Struct"))
+        || (name == "define" && recv == "Data") {
+        return true
+    }
+    let methods = ctx.values(LINTVARS_USELESS_ACCESS_MODIFIER, "ContextCreatingMethods")
+    for m in methods {
+        if m == "included" { continue }
+        if m == name {
+            if recv.is_empty() { return true }
+            if lintvars_is_const_name(recv) { return true }
+        }
+    }
+    false
+}
+
+priv fn lintvars_block_is_included(
+    ctx: RuleContext, scan: LintvarsScan, bi: u64
+) -> bool {
+    if !ctx.flag("AllCops", "ActiveSupportExtensionsEnabled", false) { return false }
+    let name = lintvars_block_method(ctx, scan.blocks[bi])
+    name == "included"
+}
+
+priv fn lintvars_stmt_method_def(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+    defs: [LintvarsDef], stmt: LintvarsStmt
+) -> bool {
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+    if bounds.0 >= bounds.1 { return false }
+    if stmt.block != std.u64.MAX {
+        let bk = scan.blocks[stmt.block].kind
+        if bk is .Def || bk is .Defs {
+            let di = lintvars_def_for_block(defs, scan.blocks[stmt.block].open)
+            if di != std.u64.MAX && defs[di].receiver_kind is .None { return true }
+            return false
+        }
+        if bk is .DoBlock || bk is .BraceBlock {
+            let block = scan.blocks[stmt.block]
+            let name = lintvars_block_method(ctx, block)
+            let bare = lintvars_block_receiver(ctx, block).is_empty()
+            if name == "define_method" && bare { return true }
+            let methods = ctx.values(LINTVARS_USELESS_ACCESS_MODIFIER, "MethodCreatingMethods")
+            for m in methods {
+                if m == "included" { continue }
+                if m == name && bare { return true }
+            }
+        }
+        return false
+    }
+    let tok = tokens[scan.sig[bounds.0]]
+    if !(tok.kind is .Identifier) || lint_member_before(tokens, scan.sig, bounds.0) {
+        return false
+    }
+    let name = tok.text
+    if name == "attr" || name == "attr_reader" || name == "attr_writer" || name == "attr_accessor"
+        || name == "define_method" {
+        return true
+    }
+    let methods = ctx.values(LINTVARS_USELESS_ACCESS_MODIFIER, "MethodCreatingMethods")
+    for m in methods {
+        if m == "included" { continue }
+        if m == name { return true }
+    }
+    false
+}
+
+priv fn lintvars_access_visit_scope(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], bi: u64,
+    mut visited: Set<u64>, mut out: Vec<Diagnostic>
+) {
+    if visited.contains(bi) { return }
+    let _ = visited.insert(bi)
+    let st = LintvarsAccessState {
+        cur_vis: "public", has_unused: false, unused_sig: 0,
+    }
+    lintvars_access_process_stmt_range(
+        ctx, scan, defs, bi, mut st, mut visited, mut out,
+    )
+    if st.has_unused {
+        lintvars_access_offense(ctx, scan, st.unused_sig, st.cur_vis, mut out)
+    }
+}
+
+priv fn lintvars_access_walk_children(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], bi: u64,
+    mut st: LintvarsAccessState, mut visited: Set<u64>, mut out: Vec<Diagnostic>
+) {
+    // Process the statements of a nested (non-scope) block in the same access
+    // context, including ordinary blocks and if/case/begin bodies.
+    if bi >= scan.blocks.len() { return }
+    let stmts = lintvars_body_stmts(ctx.syntax.tokens, scan, bi)
+    for stmt in stmts {
+        lintvars_access_process_stmt(
+            ctx, scan, defs, stmt, mut st, mut visited, mut out,
+        )
+    }
+}
+
+priv fn lintvars_nested_method_def_in_stmt(
+    ctx: RuleContext, tokens: [fuz.mainspring.Token], scan: LintvarsScan,
+    defs: [LintvarsDef], stmt: LintvarsStmt
+) -> bool {
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+    let s = bounds.0
+    let e = bounds.1
+    if s + 1 >= e || s >= scan.sig.len() { return false }
+    let q = s + 1
+    while q < e && q < scan.sig.len() {
+        let tok = tokens[scan.sig[q]]
+        if tok.kind is .Keyword && tok.text == "def" {
+            let bi = scan.open_block[q]
+            if bi != std.u64.MAX && scan.blocks[bi].open == q
+                && (scan.blocks[bi].kind is .Def || scan.blocks[bi].kind is .Defs) {
+                let di = lintvars_def_for_block(defs, q)
+                return di != std.u64.MAX && defs[di].receiver_kind is .None
+            }
+            return false
+        }
+        if tok.kind is .Identifier && !lint_member_before(tokens, scan.sig, q) {
+            let name = tok.text
+            if name == "attr" || name == "attr_reader" || name == "attr_writer"
+                || name == "attr_accessor" || name == "define_method" {
+                return true
+            }
+            let methods = ctx.values(LINTVARS_USELESS_ACCESS_MODIFIER, "MethodCreatingMethods")
+            for m in methods {
+                if m != "included" && m == name { return true }
+            }
+        }
+        q += 1
+    }
+    false
+}
+
+priv fn lintvars_stmt_is_nonbare_visibility(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, stmt: LintvarsStmt
+) -> bool {
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+    let s = bounds.0
+    let e = bounds.1
+    if s >= e || s + 1 >= e || s >= scan.sig.len() { return false }
+    let tok = tokens[scan.sig[s]]
+    if !(tok.kind is .Identifier || tok.kind is .Keyword) { return false }
+    let name = tok.text
+    if name != "public" && name != "protected" && name != "private"
+        && name != "module_function" { return false }
+    if lint_member_before(tokens, scan.sig, s) { return false }
+    if lintvars_modifier_method(tokens, scan, stmt.start, stmt.end) is .Some(_) {
+        return false
+    }
+    true
+}
+
+priv fn lintvars_access_process_stmt(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], stmt: LintvarsStmt,
+    mut st: LintvarsAccessState, mut visited: Set<u64>, mut out: Vec<Diagnostic>
+) {
+    let tokens = ctx.syntax.tokens
+    let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+    if bounds.0 >= bounds.1 { return }
+    // A macro call starts before its block opener, so the statement
+    // scanner can return the call without attaching the nested scope.
+    if stmt.block == std.u64.MAX {
+        for j in bounds.0..bounds.1 {
+            let child = scan.open_block[j]
+            if child >= scan.blocks.len() { continue }
+            let b = scan.blocks[child]
+            if !(b.kind is .DoBlock | .BraceBlock) || b.close + 1 != bounds.1 { continue }
+            let attached = LintvarsStmt { start: stmt.start, end: stmt.end, block: child }
+            lintvars_access_process_stmt(ctx, scan, defs, attached, mut st, mut visited, mut out)
+            return
+        }
+    }
+    if stmt.block != std.u64.MAX {
+        let bi = stmt.block
+        let bk = scan.blocks[bi].kind
+        if bk is .Class || bk is .Module || bk is .Sclass {
+            lintvars_access_visit_scope(ctx, scan, defs, bi, mut visited, mut out)
+            return
+        }
+        if bk is .DoBlock || bk is .BraceBlock {
+            if lintvars_block_is_included(ctx, scan, bi)
+                || lintvars_block_context_creating(ctx, scan, bi) {
+                lintvars_access_visit_scope(ctx, scan, defs, bi, mut visited, mut out)
+                return
+            }
+            if lintvars_stmt_method_def(ctx, tokens, scan, defs, stmt) {
+                st.has_unused = false
+                return
+            }
+            lintvars_access_walk_children(ctx, scan, defs, bi, mut st, mut visited, mut out)
+            return
+        }
+        if bk is .Def || bk is .Defs {
+            let di = lintvars_def_for_block(defs, scan.blocks[bi].open)
+            if di != std.u64.MAX && defs[di].receiver_kind is .None {
+                st.has_unused = false
+            }
+            return
+        }
+        // if/case/begin/while/for: recurse in the same access context.
+        lintvars_access_walk_children(ctx, scan, defs, bi, mut st, mut visited, mut out)
+        return
+    }
+    if lintvars_stmt_method_def(ctx, tokens, scan, defs, stmt) {
+        st.has_unused = false
+        return
+    }
+    if lintvars_stmt_is_nonbare_visibility(tokens, scan, stmt) {
+        if lintvars_nested_method_def_in_stmt(ctx, tokens, scan, defs, stmt) {
+            st.has_unused = false
+        }
+        return
+    }
+    if lintvars_nested_method_def_in_stmt(ctx, tokens, scan, defs, stmt) {
+        st.has_unused = false
+        return
+    }
+    if lintvars_modifier_method(tokens, scan, stmt.start, stmt.end) is .Some(name) {
+        if lintvars_modifier_is_bare(name) {
+            if name == st.cur_vis {
+                lintvars_access_offense(ctx, scan, bounds.0, st.cur_vis, mut out)
+            } else {
+                if st.has_unused {
+                    lintvars_access_offense(ctx, scan, st.unused_sig, st.cur_vis, mut out)
+                }
+                st.has_unused = true
+                st.unused_sig = bounds.0
+                st.cur_vis = name
+            }
+        } else if name == "private_class_method" {
+            lintvars_access_offense(ctx, scan, bounds.0, "private_class_method", mut out)
+        }
+    } else if lintvars_private_class_method_with_args(tokens, scan, stmt.start, stmt.end) {
+        // RuboCop's check_send_node returns nil for private_class_method with
+        // arguments, which clears the pending unused modifier.
+        st.has_unused = false
+        st.cur_vis = ""
+    }
+}
+
+priv fn lintvars_access_process_stmt_range(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], scope_bi: u64, mut st: LintvarsAccessState,
+    mut visited: Set<u64>, mut out: Vec<Diagnostic>
+) {
+    let stmts = lintvars_body_stmts(ctx.syntax.tokens, scan, scope_bi)
+    // A single call is not a statement sequence. Its block is visited
+    // independently only when the call creates a visibility context.
+    if stmts.len() == 1 && stmts[0].block == std.u64.MAX {
+        for j in stmts[0].start..stmts[0].end {
+            let child = scan.open_block[j]
+            if child < scan.blocks.len() && scan.blocks[child].kind is .DoBlock | .BraceBlock { return }
+        }
+    }
+    for stmt in stmts {
+        lintvars_access_process_stmt(ctx, scan, defs, stmt, mut st, mut visited, mut out)
+    }
+}
+
+priv fn check_lintvars_useless_access_modifier(
+    ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut out: Vec<Diagnostic>
+) {
+    let code = LINTVARS_USELESS_ACCESS_MODIFIER
+    if !ctx.enabled(code) { return }
+    let tokens = ctx.syntax.tokens
+    let visited: Set<u64> = Set.new()
+    // Top-level access modifiers have no effect and are always reported.
+    let root_stmts = lintvars_body_stmts(tokens, scan, 0)
+    for stmt in root_stmts {
+        if stmt.block != std.u64.MAX { continue }
+        let bounds = lintvars_stmt_token_bounds(tokens, scan, stmt.start, stmt.end)
+        if lintvars_modifier_method(tokens, scan, stmt.start, stmt.end) is .Some(name) {
+            if lintvars_modifier_is_bare(name) || name == "private_class_method" {
+                lintvars_access_offense(ctx, scan, bounds.0, name, mut out)
+            }
+        }
+    }
+    // Analyze class/module/sclass and eval/context-creating blocks.
+    let bi: u64 = 1
+    while bi < scan.blocks.len() {
+        let k = scan.blocks[bi].kind
+        if k is .Class || k is .Module || k is .Sclass
+            || ((k is .DoBlock || k is .BraceBlock)
+                && (lintvars_block_context_creating(ctx, scan, bi)
+                    || lintvars_block_is_included(ctx, scan, bi))) {
+            lintvars_access_visit_scope(ctx, scan, defs, bi, mut visited, mut out)
+        }
+        bi += 1
+    }
+}

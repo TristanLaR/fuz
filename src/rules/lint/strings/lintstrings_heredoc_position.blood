@@ -1,0 +1,136 @@
+namespace fuz
+
+// ---- HeredocMethodCallPosition ----
+
+priv fn lintstrings_heredoc_continuation(scan: LintScan, heredoc_idx: u64) -> (bool, u64, u64, bool) {
+    // Returns (has_continuation, call_end, first_dot_start, had_opener_line_call)
+    let tokens = scan.tokens
+    let sig = scan.sig
+    let h = tokens[heredoc_idx]
+    // Find heredoc position in sig.
+    let hi = std.u64.MAX
+    let i: u64 = 0
+    while i < sig.len() {
+        if sig[i] == heredoc_idx { hi = i; break }
+        i += 1
+    }
+    if hi == std.u64.MAX { return (false, h.end, 0, false) }
+    let had_opener_call = false
+    if hi + 1 < sig.len() && tokens[sig[hi + 1]].kind is .Punct
+        && (tokens[sig[hi + 1]].text == "." || tokens[sig[hi + 1]].text == "&.") {
+        had_opener_call = true
+    }
+    // Locate the heredoc body token following this opener.
+    let body_idx = std.u64.MAX
+    let j = heredoc_idx + 1
+    while j < tokens.len() {
+        if tokens[j].form is .HeredocBody { body_idx = j; break }
+        if tokens[j].form is .Heredoc && j != heredoc_idx { break }
+        j += 1
+    }
+    if body_idx == std.u64.MAX { return (false, h.end, 0, had_opener_call) }
+    // Find the first significant token after the body token.
+    let after = body_idx + 1
+    while after < tokens.len() && (tokens[after].kind is .Whitespace | .Newline | .Comment) { after += 1 }
+    if after >= tokens.len() || tokens[after].kind is .Eof { return (false, h.end, 0, had_opener_call) }
+    if !(tokens[after].kind is .Punct && (tokens[after].text == "." || tokens[after].text == "&.")) {
+        return (false, h.end, 0, had_opener_call)
+    }
+    let first_dot = tokens[after].start
+    // Walk the chained calls after the terminator.
+    let call_end = h.heredoc_end
+    let k = after
+    let saw_call = false
+    while k < tokens.len() {
+        let t = tokens[k]
+        if t.kind is .Whitespace | .Newline | .Comment { k += 1; continue }
+        if t.kind is .Punct && (t.text == "." || t.text == "&.") {
+            if k + 1 >= tokens.len() { break }
+            let meth = tokens[k + 1]
+            if !(meth.kind is .Identifier | .Keyword) { break }
+            call_end = meth.end
+            saw_call = true
+            k += 2
+            // Optional parenthesized arguments.
+            if k < tokens.len() && tokens[k].kind is .Punct && tokens[k].text == "(" {
+                let depth: u64 = 0
+                while k < tokens.len() {
+                    let a = tokens[k]
+                    if a.kind is .Punct && a.text == "(" { depth += 1 }
+                    else if a.kind is .Punct && a.text == ")" {
+                        depth -= 1
+                        call_end = a.end
+                        k += 1
+                        if depth == 0 { break }
+                        continue
+                    }
+                    if !(a.kind is .Whitespace | .Newline | .Comment) { call_end = a.end }
+                    k += 1
+                }
+            } else if k < tokens.len() {
+                // Command-style arguments on the same line, stopping at comma
+                // or a closing delimiter.
+                let line = fuz.mainspring.line_number(scan.starts, meth.start)
+                while k < tokens.len() {
+                    let a = tokens[k]
+                    if a.kind is .Whitespace | .Newline | .Comment { k += 1; continue }
+                    let l = fuz.mainspring.line_number(scan.starts, a.start)
+                    if l > line { break }
+                    if a.kind is .Punct && (a.text == "," || a.text == ")" || a.text == "]" || a.text == "}" || a.text == "." || a.text == "&.") { break }
+                    call_end = a.end
+                    k += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    (saw_call, call_end, first_dot, had_opener_call)
+}
+
+priv fn check_lintstrings_heredoc_position(ctx: RuleContext, scan: LintScan, mut out: Vec<Diagnostic>) {
+    let tokens = scan.tokens
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind is .String && tok.form is .Heredoc && tok.heredoc_end > 0 {
+            let (has_cont, call_end, _first_dot, had_opener_call) =
+                lintstrings_heredoc_continuation(scan, i)
+            if has_cont {
+                if call_end < ctx.source.len() && ctx.source.byte(call_end) == ',' { call_end += 1 }
+                let start = tok.heredoc_end + 1
+                if start < ctx.source.len() {
+                    let end = std.num.min(start + 1, ctx.source.len())
+                    let msg = "Put a method call with a HEREDOC receiver on the same line as the HEREDOC opening."
+                    // Reposition only a single call on its own line and only
+                    // when the chain was not spread across the opener line.
+                    let call_source = ctx.source[tok.heredoc_end..call_end].trim()
+                    let call_line = fuz.mainspring.line_number(scan.starts,
+                        if call_end > 0 { call_end - 1 } else { 0 })
+                    let ls = lintstrings_lex_line_start(scan.starts, call_line)
+                    let le = lintstrings_lex_line_end(scan.starts, ctx.source, call_line)
+                    let call_line_source = ctx.source[ls..le].trim()
+                    if call_source == call_line_source && !had_opener_call
+                        && !call_source.contains("\n") {
+                        let opener_line = fuz.mainspring.line_number(scan.starts, tok.start)
+                        let insert_pos = lintstrings_lex_line_end(scan.starts, ctx.source, opener_line)
+                        let remove_start = tok.heredoc_end
+                        let remove_end = call_end
+                        let low = std.num.min(insert_pos, remove_start)
+                        let high = std.num.max(remove_end, insert_pos)
+                        let replacement = if insert_pos <= remove_start {
+                            "${call_source}${ctx.source[insert_pos..remove_start]}${ctx.source[remove_end..high]}"
+                        } else {
+                            "${ctx.source[low..remove_start]}${ctx.source[remove_end..insert_pos]}${call_source}${ctx.source[insert_pos..high]}"
+                        }
+                        out.push(Diagnostic.edit(LINTSTRINGS_HEREDOC_POSITION, msg, start, end,
+                            low, high, replacement))
+                    } else {
+                        out.push(Diagnostic.new(LINTSTRINGS_HEREDOC_POSITION, msg, start, end))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}

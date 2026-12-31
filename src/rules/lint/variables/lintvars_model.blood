@@ -1,0 +1,296 @@
+namespace fuz
+
+// --- model construction ----------------------------------------------------
+
+priv fn lintvars_add_ref(
+    mut m: LintvarsModel, var_id: u64, scope: u64, sig: u64, start: u64, end: u64,
+    explicit: bool, op_ref: bool
+) {
+    let id = m.refs.len()
+    let last = m.vars[var_id].last_ref
+    if last == std.u64.MAX { m.vars[var_id].first_ref = id } else { m.refs[last].next = id }
+    m.vars[var_id].last_ref = id
+    m.refs.push(LintvarsRef { var_id, scope, sig, start, end, explicit, op_ref })
+}
+
+priv fn lintvars_add_assign(mut m: LintvarsModel, move a: LintvarsAsgn) {
+    let id = m.assigns.len()
+    let last = m.vars[a.var_id].last_assign
+    if last == std.u64.MAX { m.vars[a.var_id].first_assign = id } else { m.assigns[last].next = id }
+    m.vars[a.var_id].last_assign = id
+    m.assigns.push(move a)
+}
+
+priv fn lintvars_add_var(mut m: LintvarsModel, move v: LintvarsVar) {
+    let id = m.vars.len()
+    let last = m.scope_last[v.scope]
+    if last == std.u64.MAX { m.scope_first[v.scope] = id } else { m.vars[last].next = id }
+    m.scope_last[v.scope] = id
+    m.vars.push(move v)
+}
+
+priv fn lintvars_add_implicit_refs(
+    tokens: [fuz.mainspring.Token], mut m: LintvarsModel, scan: LintvarsScan,
+    defs: [LintvarsDef], pos: u64, scope: u64, method_args_only: bool
+) {
+    let start = if pos < scan.sig.len() { tokens[scan.sig[pos]].span.start } else { 0 }
+    let end = if pos < scan.sig.len() { tokens[scan.sig[pos]].span.end } else { 0 }
+    let accessible = lintvars_accessible_vars(m, scan, defs, scope)
+    for vi in accessible {
+        if method_args_only && m.vars[vi].decl != .MethodArg { continue }
+        lintvars_add_ref(mut m, vi, scope, pos, start, end, false, false)
+    }
+}
+
+priv fn lintvars_add_var_from_decl(mut m: LintvarsModel, d: LintvarsDecl, sig: u64) {
+    lintvars_add_var(mut m, LintvarsVar {
+        name: d.name.clone(), scope: d.scope, decl: d.decl, keyword: d.keyword,
+        blockarg: d.blockarg, optarg: d.optarg, destructured: d.destructured,
+        decl_start: d.name_start, decl_end: d.name_end,
+        decl_node_start: d.node_start, decl_node_end: d.node_end, decl_sig: sig,
+    })
+}
+
+priv fn lintvars_ident_declaration_context(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> bool {
+    if pos == 0 { return false }
+    let prev = tokens[scan.sig[pos - 1]]
+    if prev.kind is .Keyword && (prev.text == "def" || prev.text == "alias"
+        || prev.text == "undef" || prev.text == "class" || prev.text == "module") {
+        return true
+    }
+    false
+}
+
+priv fn lintvars_looks_like_method_call(
+    tokens: [fuz.mainspring.Token], scan: LintvarsScan, pos: u64
+) -> bool {
+    let sig = scan.sig
+    if pos + 1 >= sig.len() { return false }
+    let tok = tokens[sig[pos]]
+    let nx = tokens[sig[pos + 1]]
+    if nx.text == "(" && nx.span.start == tok.span.end { return true }
+    if nx.text == "{" && nx.span.start >= tok.span.end { return true }
+    if nx.kind is .Keyword && nx.text == "do" { return true }
+    if nx.text == "=" || nx.text == "||=" || nx.text == "&&=" { return true }
+    if lintvars_operator_assign(nx.text) { return true }
+    false
+}
+
+priv fn lintvars_build_model(ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef]) -> LintvarsModel {
+    let tokens = ctx.syntax.tokens
+    let sig = scan.sig
+    let n = sig.len()
+    let decl_pair = lintvars_build_decls(ctx, scan, defs)
+    let decls = decl_pair.0
+    let decl_by_sig = decl_pair.1
+    let patterns: Set<u64> = Set.new()
+    for binding in ctx.syntax.pattern_bindings { patterns.insert(binding.start) }
+    let drafts: Vec<LintvarsAsgnDraft> = []
+    let draft_by_sig = lintvars_no_indices(n)
+    lintvars_add_assignment_drafts(ctx, scan, mut drafts, mut draft_by_sig)
+    let scopes = scan.blocks.len() + defs.len()
+    let m = LintvarsModel {
+        vars: [], assigns: [], refs: [],
+        scope_first: lintvars_no_indices(scopes), scope_last: lintvars_no_indices(scopes),
+    }
+    let sequential_end: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[sig[i]]
+        if decl_by_sig[i] != std.u64.MAX {
+            lintvars_add_var_from_decl(mut m, decls[decl_by_sig[i]], i)
+            i += 1
+            continue
+        }
+        // Subsequent pattern bindings write an existing variable.
+        if patterns.len() > 0 && patterns.contains(tok.span.start) { i += 1; continue }
+        if draft_by_sig[i] != std.u64.MAX {
+            let d = drafts[draft_by_sig[i]]
+            let scope = lintvars_scope_at(scan, defs, i)
+            let var_id = if lintvars_find_var(m, scan, defs, tok.text, scope) is .Some(vi) {
+                vi
+            } else {
+                let vid = m.vars.len()
+                let node_end = if d.masgn || d.for_assign || d.exception_assign {
+                    tok.span.end
+                } else {
+                    d.expr_end
+                }
+                lintvars_add_var(mut m, LintvarsVar {
+                    name: tok.text.clone(), scope, decl: .Assignment, keyword: false,
+                    blockarg: false, optarg: false, destructured: false,
+                    decl_start: tok.span.start, decl_end: tok.span.end,
+                    decl_node_start: tok.span.start, decl_node_end: node_end, decl_sig: i,
+                })
+                vid
+            }
+            if d.compound {
+                lintvars_add_ref(mut m, var_id, scope, i, tok.span.start, tok.span.end, true, true)
+            }
+            let conditional = lintvars_assignment_conditional(
+                tokens, scan, i, scope, d.rhs_end_sig,
+            ) || d.exception_assign
+            let node_end = if d.masgn || d.for_assign || d.exception_assign {
+                tok.span.end
+            } else {
+                d.expr_end
+            }
+            // A write inside an array-valued assignment prevents correction
+            // of the containing assignment and of any of its children.
+            if d.sequential { sequential_end = std.num.max(sequential_end, d.expr_end) }
+            lintvars_add_assign(mut m, LintvarsAsgn {
+                var_id, scope, sig: i, start: tok.span.start, end: tok.span.end,
+                node_start: tok.span.start, node_end,
+                op_start: d.op_start, op_end: d.op_end,
+                expr_start: d.expr_start, expr_end: d.expr_end,
+                rhs_start_sig: d.rhs_start_sig, rhs_end_sig: d.rhs_end_sig,
+                stmt_start_sig: d.stmt_start_sig,
+                compound: d.compound, shorthand: d.shorthand, masgn: d.masgn,
+                for_assign: d.for_assign, exception_assign: d.exception_assign,
+                aux_start: d.aux_start, aux_end: d.aux_end, conditional,
+                value_list: d.value_list, sequential: tok.span.start < sequential_end,
+            })
+            i += 1
+            continue
+        }
+        if tok.kind is .Keyword && tok.text == "super" && ctx.syntax.call_at_selector(tok.span) is .Some(ci)
+            && lintvars_forwards_arguments(ctx.syntax.calls[ci]) {
+            let scope = lintvars_scope_at(scan, defs, i)
+            lintvars_add_implicit_refs(tokens, mut m, scan, defs, i, scope, true)
+            i += 1
+            continue
+        }
+        if tok.kind is .Identifier && lintvars_is_local_ident(tok) {
+            let scope = lintvars_scope_at(scan, defs, i)
+            if i > 0 && tokens[sig[i - 1]].text == "def" && i + 1 < n
+                && (tokens[sig[i + 1]].text == "." || tokens[sig[i + 1]].text == "::") {
+                let owner = lintvars_scope_at(scan, defs, i - 1)
+                if lintvars_find_var(m, scan, defs, tok.text, owner) is .Some(vi) {
+                    lintvars_add_ref(mut m, vi, owner, i, tok.span.start, tok.span.end, true, false)
+                }
+            }
+            if tok.text == "binding"
+                && lintvars_find_var(m, scan, defs, tok.text, scope).is_none()
+                && lintvars_is_binding_call(tokens, scan, i) {
+                lintvars_add_implicit_refs(tokens, mut m, scan, defs, i, scope, false)
+                i += 1
+                continue
+            }
+            if !lint_member_before(tokens, sig, i)
+                && !lint_label_at(tokens, sig, i)
+                && !lintvars_ident_declaration_context(tokens, scan, i)
+                && !lintvars_looks_like_method_call(tokens, scan, i) {
+                if lintvars_find_var(m, scan, defs, tok.text, scope) is .Some(vi) {
+                    lintvars_add_ref(
+                        mut m, vi, scope, i, tok.span.start, tok.span.end, true, false,
+                    )
+                }
+            }
+        }
+        i += 1
+    }
+    lintvars_include_local_reads(ctx, scan, defs, mut m)
+    m
+}
+
+// A read inside a string, regex, heredoc or omitted hash value has no
+// separate token in the outer stream. Use its declaration identity and
+// original byte range, preserving the position in the enclosing statement.
+priv fn lintvars_include_local_reads(ctx: RuleContext, scan: LintvarsScan, defs: [LintvarsDef], mut model: LintvarsModel) {
+    let by_decl: Map<u64, u64> = Map.new()
+    for i in 0..model.vars.len() { by_decl.insert(model.vars[i].decl_start, i) }
+    let seen: Set<u64> = Set.new()
+    for r in model.refs {
+        if r.explicit { let _ = seen.insert(r.start) }
+    }
+    // Interpolated calls have fragment-relative selectors. Attribute bare
+    // super to the enclosing expression, including a heredoc opener.
+    for fragment in ctx.fragments {
+        for call in fragment.syntax.calls {
+            if !lintvars_forwards_arguments(call) { continue }
+            let selector = fragment.syntax.single_token(call.selector) ?? continue
+            let token = fragment.syntax.tokens[selector]
+            if !(token.kind is .Keyword) || token.text != "super" { continue }
+            let at = ctx.syntax.expression_offset(fragment.span.start + call.selector.start)
+            let next = lintvars_sig_at(ctx, scan, at + 1)
+            if next == 0 { continue }
+            let scope = lintvars_scope_at(scan, defs, next - 1)
+            lintvars_add_implicit_refs(ctx.syntax.tokens, mut model, scan, defs, next - 1, scope, true)
+        }
+    }
+    for usage in ctx.syntax.embedded_names {
+        let reflective = usage.name == "binding" && usage.kind is .Bare | .ExplicitCall
+        if !reflective && !(usage.kind is .Compound) { continue }
+        let at = ctx.syntax.expression_offset(usage.at)
+        let next = lintvars_sig_at(ctx, scan, at + 1)
+        if next == 0 { continue }
+        let pos = next - 1
+        let scope = lintvars_scope_at(scan, defs, pos)
+        if reflective {
+            lintvars_add_implicit_refs(ctx.syntax.tokens, mut model, scan, defs, pos, scope, false)
+        } else {
+            let outer = ctx.syntax.visible_local(usage.name, at) ?? continue
+            let id = by_decl.get_cloned(ctx.syntax.locals[outer].declaration.start) ?? continue
+            let site = ctx.syntax.tokens[scan.sig[pos]].span
+            lintvars_add_ref(mut model, id, scope, pos, site.start, site.end, true, false)
+        }
+    }
+    for binding in ctx.syntax.locals {
+        let id = by_decl.get_cloned(binding.declaration.start) ?? continue
+        for span in binding.reads {
+            if !seen.insert(span.start) { continue }
+            let at = ctx.syntax.expression_offset(span.start)
+            let lo: u64 = 0
+            let hi = scan.sig.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if ctx.syntax.tokens[scan.sig[mid]].span.start <= at { lo = mid + 1 } else { hi = mid }
+            }
+            if lo == 0 { continue }
+            let pos = lo - 1
+            let scope = lintvars_scope_at(scan, defs, pos)
+            lintvars_add_ref(mut model, id, scope, pos, span.start, span.end, true, false)
+        }
+        // The text of these reads is outside this stream. Several of them
+        // can share one opener, so place each at the opener's token.
+        for read in binding.heredoc_reads {
+            let next = lintvars_sig_at(ctx, scan, ctx.syntax.expression_offset(read.at) + 1)
+            if next == 0 { continue }
+            let site = ctx.syntax.tokens[scan.sig[next - 1]].span
+            let scope = lintvars_scope_at(scan, defs, next - 1)
+            lintvars_add_ref(mut model, id, scope, next - 1, site.start, site.end, true, false)
+        }
+    }
+}
+
+// --- small shared queries --------------------------------------------------
+
+// Index of the def that opens a scope, or MAX.
+priv fn lintvars_def_for_scope(defs: [LintvarsDef], scan: LintvarsScan, scope: u64) -> u64 {
+    if scope == 0 { return std.u64.MAX }
+    if scope < scan.blocks.len() { return scan.def_at[scan.blocks[scope].open] }
+    let di = scope - scan.blocks.len()
+    if di < defs.len() && defs[di].block == std.u64.MAX { di } else { std.u64.MAX }
+}
+
+priv fn lintvars_var_assigns(model: LintvarsModel, var_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = model.vars[var_id].first_assign
+    while i != std.u64.MAX {
+        out.push(i)
+        i = model.assigns[i].next
+    }
+    out
+}
+
+priv fn lintvars_scope_vars(model: LintvarsModel, scope: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = model.scope_first[scope]
+    while i != std.u64.MAX {
+        out.push(i)
+        i = model.vars[i].next
+    }
+    out
+}
