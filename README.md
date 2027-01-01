@@ -16,11 +16,11 @@ for known differences and the [changelog](CHANGELOG.md) for recent changes.
 
 ## Benchmarks
 
-On a Mac with an Apple M2 and little background activity, Fuz ran
-**over 30× as fast as RuboCop**<sup>*</sup> on all three samples.
-We linted the `app/` directories of GitLab and Mastodon and 1,000 files from
-the RuboCop and Rack gems. Both tools started with empty result caches and
-agreed on all 52,503 findings.
+Fuz 0.5.5 delivered a **30×+ speedup over RuboCop**<sup>*</sup> in all three
+benchmarks, measured by median lint time with empty result caches.
+
+We checked the `app/` directories of GitLab and Mastodon and 1,000 files from
+the RuboCop and Rack gems. Both tools agreed on all **52,503 findings**.
 
 ![Median lint time for Fuz versus RuboCop. GitLab 1.57 s vs 69.64 s (44.2×). Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
 
@@ -38,7 +38,8 @@ agreed on all 52,503 findings.
 Speedup is RuboCop’s median wall time divided by Fuz’s, using unrounded
 times. Each bar pair uses RuboCop’s time for that sample as its scale.
 
-We timed six runs per tool per sample, alternating which tool ran first.
+We timed six runs per tool per sample on an Apple M2 Mac with little
+background activity, alternating which tool ran first.
 Timing covered startup through JSON output and exit. Each run used an empty
 result cache and a warm filesystem cache. We paused Spotlight indexing
 (`corespotlightd`) and crash reporting (`ReportCrash`) and waited for at least
