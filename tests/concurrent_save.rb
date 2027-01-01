@@ -39,9 +39,8 @@ class FuzConcurrentSaveTest < Minitest::Test
     result
   end
 
-  # Pause the writer once it has moved past the edited file, save, then
-  # interrupt the batch. Only rollback can see the new version.
-  def interrupt_after_save
+  # Pause the writer once it has moved past the first file, save, then resume.
+  def save_while_paused(interrupt:)
     log = path("output.log")
     pid = Process.spawn(BINARY, "check", "--fix", "--only", "Layout/TrailingWhitespace", "--no-cache", ".",
                         chdir: @dir, in: File::NULL, %i[out err] => log)
@@ -61,10 +60,10 @@ class FuzConcurrentSaveTest < Minitest::Test
     assert_equal FORMATTED, File.binread(path(FILES.first))
     assert_equal SOURCE, File.binread(path(FILES.last)), "The batch must still be in progress"
 
-    yield path(FILES.first)
-    Process.kill("TERM", pid)
+    yield
+    Process.kill("TERM", pid) if interrupt
     Process.kill("CONT", pid)
-    _, status = wait_until("Interrupted writer did not stop") { Process.wait2(pid, Process::WNOHANG) }
+    _, status = wait_until("Writer did not stop") { Process.wait2(pid, Process::WNOHANG) }
     pid = nil
     assert_equal 2, status.exitstatus, "#{status.inspect}\n#{File.read(log)}"
     File.read(log)
@@ -73,6 +72,11 @@ class FuzConcurrentSaveTest < Minitest::Test
       Process.kill("KILL", pid)
       Process.wait(pid)
     end
+  end
+
+  # Only rollback can see the new version.
+  def interrupt_after_save
+    save_while_paused(interrupt: true) { yield path(FILES.first) }
   end
 
   def assert_edit_and_original_kept(output)
@@ -100,5 +104,17 @@ class FuzConcurrentSaveTest < Minitest::Test
       File.rename(replacement, file)
     end
     assert_edit_and_original_kept(output)
+  end
+
+  # The batch is already staged, so only the check before each write can
+  # notice a save to a file whose turn has not come.
+  def test_a_save_before_its_write_stops_the_batch
+    last = FILES.last
+    output = save_while_paused(interrupt: false) { File.binwrite(path(last), EDITED) }
+    assert_includes output, "file changed during inspection: "
+    assert_includes output, last
+    assert_equal EDITED, File.binread(path(last)), "The correction overwrote the editor's version"
+    FILES[0...-1].each { |name| assert_equal SOURCE, File.binread(path(name)), name }
+    assert_empty Dir.glob(".*blood-tmp*", base: @dir)
   end
 end

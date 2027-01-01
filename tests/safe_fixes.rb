@@ -1116,4 +1116,76 @@ class FuzSafeFixesTest < Minitest::Test
       RUBY
     end
   end
+
+  def test_not_keeps_relational_comparisons_with_nan
+    %w[< > <= >=].each do |operator|
+      assert_unsafe_only("Style/Not", "x = Float::NAN\np((not x #{operator} 1.0))\n", "true\n")
+    end
+    assert_correction("Style/Not", "x = 1\np((not x == 2))\n", "x = 1\np((x != 2))\n", output: "true\n")
+    assert_correction("Style/Not", "x = nil\np((not x))\n", "x = nil\np((!x))\n", output: "true\n")
+  end
+
+  def test_operator_parameter_is_not_renamed_over_another_name
+    cop = "Naming/BinaryOperatorParameterName"
+    [["other = 5\n    x + other", ""], ["x + other", "  def other = 5\n"],
+     ["x + \"\#{other}\".to_i", "  def other = 5\n"], ["[5].sum { |other| x + other }", ""]].each do |body, extra|
+      assert_unsafe_only(cop, "class Box\n#{extra}  def +(x)\n    #{body}\n  end\nend\np Box.new + 1\n", "6\n")
+    end
+    assert_correction(cop, "class Box\n  def +(x) = x.other + x\nend\nclass Integer\n  def other = 5\nend\np Box.new + 1\n",
+                      "class Box\n  def +(other) = other.other + other\nend\nclass Integer\n  def other = 5\nend\np Box.new + 1\n",
+                      output: "6\n")
+  end
+
+  def test_regexp_escape_cannot_form_a_class_intersection
+    cop = "Style/RedundantRegexpEscape"
+    ['[a&\&b]', '[a\&&b]'].each do |pattern|
+      assert_unsafe_only(cop, "p '&'.match?(/#{pattern}/)\n", "true\n")
+    end
+    assert_correction(cop, "p '&'.match?(/[a\\&b]/)\n", "p '&'.match?(/[a&b]/)\n", output: "true\n")
+  end
+
+  def test_trailing_underscore_is_kept_while_something_reads_it
+    cop = "Style/TrailingUnderscoreVariable"
+    ["p [a, _]", "p [a, \"\#{_}\".to_i]", "[1].each { p [a, _] }"].each do |read|
+      assert_unsafe_only(cop, "a, _ = 1, 2\n#{read}\n", "[1, 2]\n")
+    end
+    assert_correction(cop, "a, _ = [1, 2]\np a\n", "a, = [1, 2]\np a\n", output: "1\n")
+  end
+
+  def test_self_assignment_branch_keeps_a_used_value
+    cop = "Style/RedundantSelfAssignmentBranch"
+    ["x = c ? x : 5", "x = c ? 5 : x", "x = if c\n    x\n  else\n    5\n  end"].each do |body|
+      source = "def sample(x, c)\n  #{body}\nend\np [sample(1, true), sample(1, false)]\n"
+      assert_unsafe_only(cop, source, execute(source))
+    end
+    assert_correction(cop, "def sample(x, c)\n  x = c ? x : 5\n  x\nend\np [sample(1, true), sample(1, false)]\n",
+                      "def sample(x, c)\n  x = 5 unless c\n  x\nend\np [sample(1, true), sample(1, false)]\n",
+                      output: "[1, 5]\n")
+  end
+
+  def test_keyword_order_keeps_defaults_that_name_a_later_parameter
+    cop = "Style/KeywordParametersOrder"
+    ["b", "[b].first", "\"\#{b}\".to_i"].each do |default|
+      assert_unsafe_only(cop, "def b = 9\ndef sample(a: #{default}, b:) = [a, b]\np sample(b: 1)\n", "[9, 1]\n")
+    end
+    assert_correction(cop, "def sample(a: 9, b:) = [a, b]\np sample(b: 1)\n",
+                      "def sample(b:, a: 9) = [a, b]\np sample(b: 1)\n", output: "[9, 1]\n")
+  end
+
+  def test_reverse_each_keeps_a_used_result
+    cop = "Performance/ReverseEach"
+    File.write(File.join(@dir, ".rubocop.yml"), "plugins: rubocop-performance\n#{CONFIG}")
+    ["def sample = [1, 2].reverse.each { |x| x }\n", "def sample\n  [1, 2].reverse.each { |x| x }\nend\n"].each do |body|
+      assert_unsafe_only(cop, "#{body}p sample\n", "[2, 1]\n")
+    end
+    assert_correction(cop, "def sample\n  [1, 2].reverse.each { |x| p x }\n  nil\nend\nsample\n",
+                      "def sample\n  [1, 2].reverse_each { |x| p x }\n  nil\nend\nsample\n", output: "2\n1\n")
+  end
+
+  def test_empty_parentheses_call_a_method_shadowed_outside_an_interpolation
+    cop = "Style/MethodCallWithoutArgsParentheses"
+    assert_untouched(cop, "def t = 3\nt = 1\np \"\#{t()}\"\n", output: "\"3\"\n")
+    assert_untouched(cop, "def t = 3\nt = 1\nputs <<~TEXT\n  \#{[0].map { t() }}\nTEXT\n", output: "[3]\n")
+    assert_correction(cop, "def t = 3\np \"\#{t()}\"\n", "def t = 3\np \"\#{t}\"\n", output: "\"3\"\n")
+  end
 end
