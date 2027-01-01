@@ -90,25 +90,23 @@ Before publishing, complete the [Linux floor check](#required-linux-floor-check)
 and [Ruby compatibility checks](#packaged-ruby-compatibility) on the verified
 packages. For signed candidates also follow the [macOS checks](#optional-macos-notarization-rehearsal).
 
-## Publication is a separate decision
+## Publish after approval
 
-Wait for the maintainer's approval before doing any of the following.
+One-time setup for the gem owner — in [Fuz on RubyGems](https://rubygems.org/gems/fuz),
+open **Trusted publishers** and register GitHub owner `TristanLaR`, repository
+`fuz`, workflow `ci.yml` and environment `release`. Keep the environment
+restricted to the main branch with maintainer approval required.
 
-- Confirm the intended account can publish `fuz` on RubyGems.org. The first
-  [successful upload](https://guides.rubygems.org/publishing/) claims the
-  name. The configured push host restricts the destination only.
-- Publish the two platform gems from the verified release bundle,
-  `fuz-0.6.0-arm64-darwin.gem` and
-  `fuz-0.6.0-x86_64-linux-gnu.gem`. Check that both platforms are
-  listed before announcing the release.
-- Decide who can see the repository. The gem links to the source and
-  release notes on GitHub. A private repository limits access to those
-  links and its releases. Review the repository and history before any
-  visibility change.
-- For GitHub, tag the chosen commit as `v0.6.0` and mark its release
-  as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
-  Attach only the four files named in `SHA256SUMS`, their four `.sha256`
-  files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.
+The default run only builds and verifies. To release, select `main` and
+enable **Publish** when starting Release checks. Review the commit, release
+notes and bundle, then complete the checks above before approving the
+`release` deployment. Approval authorizes both gem pushes and the GitHub
+prerelease. No saved API key is needed.
+
+If a push fails, rerun the failed job within seven days using the same
+bundle. The job skips matching published gems and rejects different bytes
+for an existing version. If the GitHub tag already exists, inspect it and
+finish the release manually rather than moving the tag.
 
 ## Required Linux floor check
 

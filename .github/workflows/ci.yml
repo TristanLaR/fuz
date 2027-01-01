@@ -2,6 +2,12 @@ name: Release checks
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both gems and a GitHub prerelease after approval (main only)
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -176,3 +182,98 @@ jobs:
           path: ${{ runner.temp }}/bundle/*
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    name: Publish verified packages
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'TristanLaR/fuz'
+    needs: bundle
+    environment: release
+    concurrency: fuz-production-release
+    permissions:
+      contents: write
+      id-token: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
+        with:
+          ruby-version: "3.4.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fuz-release-${{ github.sha }}
+          path: ${{ runner.temp }}/bundle
+
+      - name: Verify release files and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -nE 's/^ +version: "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' package.blood)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fqx "# Fuz $version (alpha)" RELEASE_NOTES.md
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tags=$(git ls-remote --tags origin "refs/tags/v$version")
+          test -z "$tags"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP/bundle"
+          sha256sum --strict -c SHA256SUMS
+          for platform in arm64-darwin x86_64-linux-gnu; do
+            for suffix in gem tar.gz; do
+              file="fuz-$version-$platform.$suffix"
+              sha256sum "$file" | grep -Fxf - SHA256SUMS
+              sha256sum "$file" | cmp - "$file.sha256"
+            done
+          done
+          test "$(ls -A | wc -l)" -eq 9
+
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          trusted-publisher: "true"
+
+      - name: Push both platforms and confirm registry checksums
+        run: |
+          cd "$RUNNER_TEMP/bundle"
+          registry() {
+            curl -fsS --retry 3 https://rubygems.org/api/v1/versions/fuz.json > "$RUNNER_TEMP/versions.json"
+          }
+          pending() {
+            jq -er --arg v "$VERSION" --arg p "$1" 'map(select(.number == $v and .platform == $p)) | if length == 0 then "missing" else .[0].sha end' "$RUNNER_TEMP/versions.json"
+          }
+          registry
+          missing=()
+          for platform in arm64-darwin x86_64-linux-gnu; do
+            file="fuz-$VERSION-$platform.gem"
+            remote=$(pending "$platform")
+            if [[ "$remote" == missing ]]; then
+              missing+=("$file")
+            else
+              echo "$remote  $file" | sha256sum -c -
+            fi
+          done
+          for file in "${missing[@]}"; do
+            gem push --host https://rubygems.org "$file"
+          done
+          for attempt in {1..12}; do
+            registry
+            ready=true
+            for platform in arm64-darwin x86_64-linux-gnu; do
+              remote=$(pending "$platform")
+              if [[ "$remote" == missing ]]; then
+                ready=false
+              else
+                echo "$remote  fuz-$VERSION-$platform.gem" | sha256sum -c -
+              fi
+            done
+            if [[ "$ready" == true ]]; then exit 0; fi
+            sleep 10
+          done
+          exit 1
+
+      - name: Create GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --prerelease \
+            --title "Fuz $VERSION" --notes-file RELEASE_NOTES.md "$RUNNER_TEMP"/bundle/*
