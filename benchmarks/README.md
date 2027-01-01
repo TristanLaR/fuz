@@ -13,6 +13,36 @@ Set `FUZ_BIN` to use a different native executable.
 - [A single rule](#single-rule-benchmark) and [the original baseline](#running-this-baseline)
 - [Comparing fixes](#comparing-edits-on-real-ruby-sources) and [upstream examples](#rule-examples)
 
+## Portable comparison
+
+On macOS or Linux, point `FUZ_BIN` at the native release binary for that
+machine. Use the same Fuz and Ruby versions across hosts. The default sample
+is 1,000 pinned Ruby files from RuboCop and Rack.
+
+```sh
+export FUZ_BIN="$PWD/fuz"
+./benchmarks/compatibility/full_bench portable > results.json
+```
+
+To include Mastodon and GitLab, download the pinned archives once and reuse them.
+
+```sh
+ruby benchmarks/compatibility/repository_sources.rb --large /tmp/fuz-archives
+./benchmarks/compatibility/full_bench portable /tmp/fuz-archives > large.json
+```
+
+Each tool gets two warm-ups and five timed runs per sample, alternating
+which goes first. Set `RUNS=6` for equal turns going first or `RUNS=1` for a
+smoke test. Each invocation gets a new empty result cache. This preserves
+RuboCop’s default parallelism. Neither command uses a persistent server.
+The timer includes startup, inspection, JSON capture and exit.
+
+The runner rejects differences in lint findings and reports differences in
+fix availability separately. It prints medians to stderr. JSON includes the
+hardware, versions, Fuz digest, run order, wall and child CPU times, and
+pre-run load averages when available. Compare median ratios within each
+host. This measures fresh CLI checks, not cached edits or server mode.
+
 ## Repository benchmarks
 
 [Read the results](../docs/performance.md#direct-cli-comparison) or

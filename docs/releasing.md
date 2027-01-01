@@ -33,7 +33,7 @@ both platforms pass, the **Release bundle** job rejects the packages unless:
   every other file matches the commit
 
 Download `fuz-release-<commit>` within seven days and unpack it into
-`dist/fuz-0.5.5`. It holds the four packages, their sidecars and
+`dist/fuz-0.6.0`. It holds the four packages, their sidecars and
 `SHA256SUMS`. The `fuz-linux-x86_64-<commit>` and `fuz-macos-arm64-<commit>`
 artifacts are inputs to this job, not a release. If a check fails, fix the
 cause and start a new run instead of assembling the files by hand.
@@ -41,7 +41,7 @@ cause and start a new run instead of assembling the files by hand.
 Check the download from the repository root:
 
 ```sh
-(cd dist/fuz-0.5.5 && shasum -a 256 -c SHA256SUMS)
+(cd dist/fuz-0.6.0 && shasum -a 256 -c SHA256SUMS)
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` also works. Keep the tested files
@@ -64,7 +64,7 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-release=fuz-0.5.5
+release=fuz-0.6.0
 out="dist/$release"
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
@@ -98,14 +98,14 @@ Wait for the maintainer's approval before doing any of the following.
   [successful upload](https://guides.rubygems.org/publishing/) claims the
   name. The configured push host restricts the destination only.
 - Publish the two platform gems from the verified release bundle,
-  `fuz-0.5.5-arm64-darwin.gem` and
-  `fuz-0.5.5-x86_64-linux-gnu.gem`. Check that both platforms are
+  `fuz-0.6.0-arm64-darwin.gem` and
+  `fuz-0.6.0-x86_64-linux-gnu.gem`. Check that both platforms are
   listed before announcing the release.
 - Decide who can see the repository. The gem links to the source and
   release notes on GitHub. A private repository limits access to those
   links and its releases. Review the repository and history before any
   visibility change.
-- For GitHub, tag the chosen commit as `v0.5.5` and mark its release
+- For GitHub, tag the chosen commit as `v0.6.0` and mark its release
   as a prerelease. Use [the notes](../RELEASE_NOTES.md) for the description.
   Attach only the four files named in `SHA256SUMS`, their four `.sha256`
   files and `SHA256SUMS` itself. Never upload the entire `dist/` directory.
@@ -123,8 +123,8 @@ release. Stop on failure. Keep the workflow's objdump report for diagnosis.
   set -eu
   printf '%s\n' "$IMAGE" | grep -Eq '^python@sha256:[0-9a-f]{64}$'
   docker run --rm -i --pull=never --network none --platform linux/amd64 \
-    -v "$PWD/dist/fuz-0.5.5:/release:ro" "$IMAGE" python3 - \
-    /release/fuz-0.5.5-x86_64-linux-gnu.tar.gz 0.5.5 < script/linux_floor.py
+    -v "$PWD/dist/fuz-0.6.0:/release:ro" "$IMAGE" python3 - \
+    /release/fuz-0.6.0-x86_64-linux-gnu.tar.gz 0.6.0 < script/linux_floor.py
 )
 ```
 
