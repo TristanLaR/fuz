@@ -2,6 +2,25 @@ namespace fuz
 
 // ArgumentsForwarding
 
+// Where the name before an argument list without parentheses ends.
+priv fn stylemethods_bare_list(
+    source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan, first_arg: u64
+) -> Option<u64> {
+    let first = stylemethods_sig_of_byte(scan, tokens, first_arg)
+    if first < scan.sig.len() && tokens[scan.sig[first]].span.start == first_arg {
+        if first == 0 { return .None }
+        let prev = tokens[scan.sig[first - 1]]
+        if prev.span.end >= first_arg || stylemethods_in_list(["(", "[", "{", ","], prev.text) { return .None }
+        return .Some(prev.span.end)
+    }
+    // Interpolated code is opaque to the outer tokens.
+    let at = first_arg
+    while at > 0 && stylemethods_is_space_byte(source.byte(at - 1)) { at -= 1 }
+    if at == first_arg || at == 0 { return .None }
+    let prev = source.byte(at - 1)
+    if prev == '(' || prev == '[' || prev == '{' || prev == ',' { .None } else { .Some(at) }
+}
+
 // Replace one argument and parenthesize its list. Without parentheses, Ruby
 // can read a bare `*`, `**` or `&` as an operator on the following code.
 // Every edit to the same list shares the two parentheses.
@@ -10,15 +29,12 @@ priv fn stylemethods_forward_edit(
     msg: str, start: u64, end: u64, list: fuz.mainspring.Span, replacement: str
 ) -> Diagnostic {
     let code = "Style/ArgumentsForwarding"
-    let first = stylemethods_sig_of_byte(scan, tokens, list.start)
-    if first == 0 || first >= scan.sig.len() { return Diagnostic.fix(code, msg, start, end, replacement) }
-    let prev = tokens[scan.sig[first - 1]]
-    if prev.span.end >= list.start || prev.text == "(" || prev.text == "[" || prev.text == "{" || prev.text == "," {
+    let .Some(open) = stylemethods_bare_list(source, tokens, scan, list.start) else {
         return Diagnostic.fix(code, msg, start, end, replacement)
     }
-    let d = Diagnostic.edit(code, msg, start, end, prev.span.end, list.end,
+    let d = Diagnostic.edit(code, msg, start, end, open, list.end,
         "(${source[list.start..start]}${replacement}${source[end..list.end]})")
-    d.parts = [Edit { start: prev.span.end, end: list.start, replacement: "(", shared: true },
+    d.parts = [Edit { start: open, end: list.start, replacement: "(", shared: true },
                Edit { start, end, replacement: replacement.clone() },
                Edit { start: list.end, end: list.end, replacement: ")", shared: true }]
     d
@@ -30,12 +46,9 @@ priv fn stylemethods_forward_wrap(
     source: str, tokens: [fuz.mainspring.Token], scan: StyleMethodsScan,
     msg: str, start: u64, end: u64, first_arg: u64, replacement: str
 ) -> Option<Diagnostic> {
-    let first = stylemethods_sig_of_byte(scan, tokens, first_arg)
-    if first == 0 || first >= scan.sig.len() { return .None }
-    let prev = tokens[scan.sig[first - 1]]
-    if prev.span.end >= first_arg || prev.text == "(" || prev.text == "[" { return .None }
+    let open = stylemethods_bare_list(source, tokens, scan, first_arg) ?? return .None
     .Some(Diagnostic.edit("Style/ArgumentsForwarding", msg, start, end,
-        prev.span.end, end, "(${source[first_arg..start]}${replacement})"))
+        open, end, "(${source[first_arg..start]}${replacement})"))
 }
 
 priv fn stylemethods_forward_all(
@@ -54,7 +67,6 @@ priv struct StyleMethodsForward {
     block: Option<fuz.mainspring.Span> = .None
     first_arg: u64
     last_end: u64
-    parenthesized: bool = false
     // Start of the last anonymous `*`.
     star: Option<u64> = .None
     // `...` can replace the forwarded arguments.
@@ -77,17 +89,81 @@ priv fn stylemethods_inside_block(syntax: fuz.mainspring.RubySyntax, span: fuz.m
     false
 }
 
+// The same for a call that may be interpolated into a literal.
+priv fn stylemethods_forward_in_block(ctx: RuleContext, span: fuz.mainspring.Span) -> bool {
+    let at = span.start
+    for part in ctx.fragments {
+        if part.span.start > span.start || part.span.end < span.end { continue }
+        at = part.span.start
+        let inner = fuz.mainspring.Span { start: span.start - at, end: span.end - at }
+        if stylemethods_inside_block(part.syntax, inner) { return true }
+    }
+    if at == span.start { return stylemethods_inside_block(ctx.syntax, span) }
+    let outer = ctx.syntax.expression_offset(at)
+    stylemethods_inside_block(ctx.syntax, fuz.mainspring.Span { start: outer, end: outer })
+}
+
+priv fn stylemethods_shift(span: fuz.mainspring.Span, origin: u64) -> fuz.mainspring.Span {
+    fuz.mainspring.Span { start: span.start + origin, end: span.end + origin }
+}
+
+priv struct StyleMethodsArgumentCall {
+    // Where the call runs. A heredoc runs where it is opened.
+    at: u64
+    span: fuz.mainspring.Span
+    selector: fuz.mainspring.Span
+    arguments: Vec<fuz.mainspring.Span>
+    // How many pairs the implicit hash holds, and where it starts.
+    entries: u64
+    pairs_from: u64
+    block: bool
+}
+
+// Every call with arguments, including those interpolated into literals, in
+// source offsets.
+priv fn stylemethods_argument_calls(ctx: RuleContext) -> Vec<StyleMethodsArgumentCall> {
+    let out: Vec<StyleMethodsArgumentCall> = []
+    stylemethods_collect_argument_calls(ctx, ctx.syntax, 0, mut out)
+    for part in ctx.fragments { stylemethods_collect_argument_calls(ctx, part.syntax, part.span.start, mut out) }
+    out
+}
+
+priv fn stylemethods_collect_argument_calls(
+    ctx: RuleContext, syntax: fuz.mainspring.RubySyntax, origin: u64, mut out: Vec<StyleMethodsArgumentCall>
+) {
+    for call in syntax.calls {
+        if call.arguments.is_empty() { continue }
+        let span = stylemethods_shift(call.span, origin)
+        let arguments: Vec<fuz.mainspring.Span> = []
+        for a in call.arguments { arguments.push(stylemethods_shift(a, origin)) }
+        let entries: u64 = 1
+        let pairs_from = std.u64.MAX
+        if call.implicit_hash is .Some(id) {
+            entries = syntax.implicit_hashes[id].entries
+            pairs_from = origin + syntax.implicit_hashes[id].span.start
+        }
+        out.push(StyleMethodsArgumentCall {
+            span, selector: stylemethods_shift(call.selector, origin), arguments, entries, pairs_from,
+            block: call.block.is_some(),
+            at: if origin == 0 { span.start } else { ctx.syntax.expression_offset(origin) },
+        })
+    }
+}
+
 // `...` can replace a splat only when nothing but keywords or a block follows.
-priv fn stylemethods_no_post_splat(ctx: RuleContext, call: fuz.mainspring.CallSite, rest: Option<fuz.mainspring.Span>) -> bool {
+priv fn stylemethods_no_post_splat(ctx: RuleContext, call: StyleMethodsArgumentCall, rest: Option<fuz.mainspring.Span>) -> bool {
     let .Some(splat) = rest else { return true }
     for a in call.arguments {
         if a.start < splat.end { continue }
         if ctx.source.byte(a.start) == '&' { return true }
-        if call.implicit_hash is .Some(id) {
-            if ctx.syntax.implicit_hashes[id].span.start <= a.start { return true }
-        }
+        if call.pairs_from <= a.start { return true }
         for site in ctx.syntax.collections {
             if site.hash && site.span == a { return true }
+        }
+        for part in ctx.fragments {
+            for site in part.syntax.collections {
+                if site.hash && stylemethods_shift(site.span, part.span.start) == a { return true }
+            }
         }
         return false
     }
@@ -120,6 +196,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
     let msg_block = "Use anonymous block arguments forwarding (`&`)."
     // Sends in a nested method belong to every enclosing method as well.
     let reported: Set<fuz.mainspring.Span> = Set.new()
+    let calls = stylemethods_argument_calls(ctx)
     for def_idx in stylemethods_regions_of(scan, .Def) {
         let r = scan.regions[def_idx]
         let params = stylemethods_params(ctx.syntax, scan, def_idx)
@@ -202,6 +279,13 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             for pos in 0..nested.len() {
                 let token = nested_tokens[nested[pos]]
                 if !(token.kind is .Identifier) || stylemethods_is_member_or_label(nested_tokens, nested, pos) { continue }
+                let forwards = pos > 0 && {
+                    let prev = nested_tokens[nested[pos - 1]]
+                    let next = if pos + 1 < nested.len() { nested_tokens[nested[pos + 1]].text } else { "" }
+                    stylemethods_in_list(["*", "**", "&"], prev.text) && prev.span.end == token.span.start &&
+                        !stylemethods_in_list([".", "&.", "::", "["], next)
+                }
+                if forwards { continue }
                 if token.text == rest_name { rest_referenced = true }
                 if token.text == kwrest_name { kwrest_referenced = true }
                 if token.text == block_name { block_referenced = true }
@@ -221,12 +305,12 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
         let forwards: Vec<StyleMethodsForward> = []
         // Another call passes on an anonymous `*` or `**` by itself.
         let anonymous_elsewhere = false
-        for call in ctx.syntax.calls {
-            if call.arguments.is_empty() { continue }
-            if call.span.start < body_start_byte || call.span.end > body_end_byte { continue }
+        for call in calls {
+            let inline = call.at == call.span.start
+            if call.at < body_start_byte || call.at >= body_end_byte || (inline && call.span.end > body_end_byte) { continue }
             let argc = call.arguments.len()
             let fwd = StyleMethodsForward { span: call.span, first_arg: call.arguments[0].start,
-                last_end: call.arguments[argc - 1].end, parenthesized: call.parenthesized }
+                last_end: call.arguments[argc - 1].end }
             let anonymous_kwrest = false
             for a in call.arguments {
                 let text: view str = source[a.start..a.end]
@@ -256,12 +340,11 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                 continue
             }
             // An implicit hash is one argument, however many pairs it has.
-            let entries: u64 = 1
-            if call.implicit_hash is .Some(id) { entries = ctx.syntax.implicit_hashes[id].entries }
-            let selector = ctx.selector(call)
+            let entries = call.entries
+            let selector = ctx.text(call.selector)
             fwd.anonymous = params_anonymous && argc >= 3 && entries == 1 && selector != "super" && selector != "yield" &&
-                fwd.star == .Some(call.arguments[argc - 3].start) && ctx.argument(call, argc - 2) == "**" &&
-                ctx.argument(call, argc - 1) == "&" && !stylemethods_inside_block(ctx.syntax, call.span)
+                fwd.star == .Some(call.arguments[argc - 3].start) && ctx.text(call.arguments[argc - 2]) == "**" &&
+                ctx.text(call.arguments[argc - 1]) == "&" && !stylemethods_forward_in_block(ctx, call.span)
             let missing = (has_rest && !rest_name.is_empty() && fwd.rest is .None) ||
                 (has_kwrest && !kwrest_name.is_empty() && fwd.kwrest is .None)
             fwd.all = fwd.anonymous || (!rest_referenced && !kwrest_referenced && !block_referenced &&
@@ -269,7 +352,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                 (version.at_least(3, 1) || !params_have_default) &&
                 // Ruby 3.2 can forward a lone `*args` or `**kwargs` anonymously.
                 (!version.at_least(3, 2) || (fwd.rest is .Some(_) && fwd.kwrest is .Some(_))) &&
-                call.block is .None && (if has_block { fwd.block is .Some(_) } else { !allow_only_rest }) &&
+                !call.block && (if has_block { fwd.block is .Some(_) } else { !allow_only_rest }) &&
                 !params_have_keyword && (fwd.kwrest is .None || entries == 1) &&
                 ((!missing && params_len == forwardable_count && argc - (entries - 1) == forwardable_count) ||
                  (version.at_least(3, 0) && stylemethods_no_post_splat(ctx, call, fwd.rest))))
@@ -298,6 +381,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             if a.span.start == b.span.start { b.span.end.cmp(a.span.end) } else { a.span.start.cmp(b.span.start) }
         }
         let params_list = fuz.mainspring.Span { start: params[0].start, end: last_param_end }
+        let reported_from = out.len()
         let forward_all = !anonymous_elsewhere
         for fwd in forwards {
             if !fwd.all { forward_all = false }
@@ -314,7 +398,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                     // A block alone never becomes `...`. Ruby 3.1 can forward it anonymously.
                     block_only = true
                     if fwd.block is .Some(block) {
-                        if version.at_least(3, 1) && !block_name.is_empty() && !stylemethods_inside_block(ctx.syntax, fwd.span) {
+                        if version.at_least(3, 1) && !block_name.is_empty() && !stylemethods_forward_in_block(ctx, fwd.span) {
                             let list = fuz.mainspring.Span { start: fwd.first_arg, end: fwd.last_end }
                             stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_block, block_start, block_end, params_list, "&"))
                             stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_block, block.start, block.end, list, "&"))
@@ -334,7 +418,7 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
             let correctable = true
             if !version.at_least(3, 4) {
                 for fwd in forwards {
-                    if stylemethods_inside_block(ctx.syntax, fwd.span) { correctable = false; break }
+                    if stylemethods_forward_in_block(ctx, fwd.span) { correctable = false; break }
                 }
             }
             if !correctable { continue }
@@ -353,6 +437,9 @@ priv fn check_stylemethods_arguments_forwarding(ctx: RuleContext, scan: StyleMet
                     stylemethods_push_once(mut reported, mut out, stylemethods_forward_edit(source, tokens, scan, msg_block, block.start, block.end, list, "&"))
                 }
             }
+        }
+        if ctx.reads_names_at_runtime(method.span) {
+            for i in reported_from..out.len() { withhold_safe_edit(mut out[i]) }
         }
     }
 }

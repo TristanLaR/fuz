@@ -1,6 +1,16 @@
 # Changelog
 
-## [0.6.0](RELEASE_NOTES.md) (alpha)
+## [0.6.1](RELEASE_NOTES.md) (alpha)
+
+- Keep assignments that a later branch, loop pass or error handler still
+  reads. Safe fixes could delete them in 0.6.0.
+- Stop several safe fixes from moving code to the wrong branch, including
+  around pattern guards such as `in x if y`.
+- Keep renamed arguments from changing hash keys or capturing other variables.
+- Skip only the file whose correction fails instead of stopping the run.
+- Match RuboCop's findings more closely on 19 public Ruby projects.
+
+## 0.6.0 (alpha)
 
 - Encode JSON reports in parallel while preserving file order.
 
