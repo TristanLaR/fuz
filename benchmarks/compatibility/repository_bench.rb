@@ -36,7 +36,6 @@ class RepositoryBench
       @paths = RepositorySources.install(archives, name, @dir, pins: @pins)
     end
     File.write(File.join(@dir, ".rubocop.yml"), CONFIG)
-    @memory = MacOSMemory.new if MEMORY_RUNS.positive?
   end
 
   def scan(tool, memory: false)
@@ -47,7 +46,7 @@ class RepositoryBench
       args[0] = tool == :fuz ? FUZ : File.join(Gem.bindir, "rubocop")
       GC.start
       if memory
-        out, err, status, observation = @memory.capture(env, args, @dir, "")
+        out, err, status, observation = (@memory ||= MacOSMemory.new).capture(env, args, @dir, "")
         code = status.exitstatus
         raise "#{tool}: #{err[0, 300]}" unless err.empty?
         raise "RuboCop workers missing" if tool == :rubocop && observation[:max_processes] < 3
