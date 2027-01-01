@@ -16,40 +16,36 @@ for known differences and the [changelog](CHANGELOG.md) for recent changes.
 
 ## Benchmarks
 
-Fuz 0.5.5 delivered a **30×+ speedup over RuboCop**<sup>*</sup> in all three
+Fuz 0.6.0 delivered a **30×+ speedup over RuboCop**<sup>*</sup> in all three
 benchmarks, measured by median lint time with empty result caches.
 
 We checked the `app/` directories of GitLab and Mastodon and 1,000 files from
-the RuboCop and Rack gems. Both tools agreed on all **52,503 findings**.
+the RuboCop and Rack gems. Both tools flagged the same **52,503 findings**.
+Fuz withheld automatic fixes for 15 of them.
 
-![Median lint time for Fuz versus RuboCop. GitLab 1.57 s vs 69.64 s (44.2×). Mastodon 218 ms vs 7.33 s (33.6×). Ruby libraries 283 ms vs 9.97 s (35.3×).](docs/assets/benchmarks.svg)
+![Median lint time for Fuz 0.6.0 versus RuboCop 1.93.0. GitLab 1.66 s vs 82.89 s (49.9×). Mastodon 218 ms vs 7.23 s (33.2×). Ruby libraries 298 ms vs 12.32 s (41.3×).](docs/assets/benchmarks.svg)
 
-![Median peak memory for Fuz versus RuboCop. GitLab 166 MiB vs 1,148 MiB (86% less). Mastodon 41 MiB vs 630 MiB (93% less). Ruby libraries 37 MiB vs 681 MiB (95% less).](docs/assets/memory.svg)
+![Median peak memory for Fuz 0.6.0 versus RuboCop 1.93.0. GitLab 169 MiB vs 1,159 MiB (85% less). Mastodon 42 MiB vs 635 MiB (93% less). Ruby libraries 39 MiB vs 695 MiB (94% less).](docs/assets/memory.svg)
 
 <details>
 <summary>* Benchmark results and methodology</summary>
 
 | Sample | Files | Fuz median | RuboCop median | Speedup | Pairs ≥30× |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| GitLab | 6,882 | 1.57 s | 69.64 s | **44.2×** | 5 of 6 |
-| Mastodon | 1,301 | 218 ms | 7.33 s | **33.6×** | 5 of 6 |
-| Ruby libraries | 1,000 | 283 ms | 9.97 s | **35.3×** | 5 of 6 |
+| GitLab | 6,882 | 1.66 s | 82.89 s | **49.9×** | 6 of 6 |
+| Mastodon | 1,301 | 218 ms | 7.23 s | **33.2×** | 4 of 6 |
+| Ruby libraries | 1,000 | 298 ms | 12.32 s | **41.3×** | 6 of 6 |
 
-We ran each tool six times on an Apple M2 with minimal background activity,
-alternating which ran first. Timings include startup through JSON output
-and exit, with empty result caches and a warm filesystem cache.
+We timed six runs per tool on an Apple M2 with minimal background activity,
+alternating which ran first. Timings cover startup through JSON output and
+exit. We calculated speedups from unrounded medians.
 
-Fuz 0.5.5 and RuboCop 1.93.0 (Ruby 3.4.3, server off) used the same default
-core rules. We verified findings on every run and calculated speedups from
-unrounded medians.
+Fuz 0.6.0 and RuboCop 1.93.0 (Ruby 3.4.3, server off) used the same default
+core rules. We verified findings on every run. Memory figures include workers
+and show the median peak across four separate runs under normal system load.
 
-Memory figures show median peak usage across four separate runs, including
-workers. Mastodon and library memory tests used an earlier 0.5.5 build
-with other workloads running.
-
-[GitLab timings and memory](benchmarks/results/2026-12-31-mac-m2-gitlab.json) ·
-[Mastodon and library timings](benchmarks/results/2026-12-31-mac-m2.json) ·
-[Earlier timings and memory results](benchmarks/results/2026-12-31-large-projects.json) ·
+[Timing data](benchmarks/results/2027-01-01-fuz-0.6.0-m2-controlled.json) ·
+[Memory and diagnostic data](benchmarks/results/2026-12-31-fuz-0.6.0-m2.json) ·
 [Run the benchmarks](benchmarks/README.md#repository-benchmarks)
 
 </details>
