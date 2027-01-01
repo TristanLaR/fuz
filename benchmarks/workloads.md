@@ -49,23 +49,25 @@ runs four additional pairs per state, sampling concurrent group footprint
 every 5 ms and recording process peak RSS separately. Brief peaks can be missed.
 Keep the raw JSON with host details, load averages before and after, input sizes, output hashes and all samples.
 
-## Illustrative report excerpt
+## Control run
 
-Synthetic values only. Each cell shows median ± median absolute deviation
-(MAD). Change uses wall time. MiB refers to peak group footprint.
+The [recorded control](results/2026-12-31-workload-control.json) used two copies
+of the same `a833806` executable. Both returned identical JSON in every cache
+state. This measures noise on a busy Apple M2 during local verification.
+Each cell shows median ± median absolute deviation (MAD). The change column
+uses wall time. Memory is the peak footprint of the process group.
 
 | Project | Files | Bytes | Cache | Findings | Base ms | Head ms | Change | Base MiB | Head MiB |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| rack | 49 | 300000 | cold | 20 | 20.00 ± 0.40 | 24.00 ± 0.50 | +20.0% | 15.0 ± 0.2 | 15.2 ± 0.3 |
-| rack | 49 | 300000 | warm | 20 | 5.00 ± 0.20 | 5.10 ± 0.30 | +2.0% | 9.0 ± 0.1 | 9.0 ± 0.1 |
-| mastodon | 1301 | 4000000 | cold | 900 | 200.00 ± 4.00 | 204.00 ± 5.00 | +2.0% | 40.0 ± 1.0 | 41.0 ± 1.0 |
-| mastodon | 1301 | 4000000 | warm | 900 | 40.00 ± 1.00 | 40.00 ± 1.00 | +0.0% | 24.0 ± 0.5 | 24.0 ± 0.5 |
-| gitlab | 6882 | 24000000 | cold | 5000 | 1500.00 ± 25.00 | 1515.00 ± 22.00 | +1.0% | 160.0 ± 3.0 | 162.0 ± 3.0 |
-| gitlab | 6882 | 24000000 | warm | 5000 | 300.00 ± 6.00 | 303.00 ± 5.00 | +1.0% | 90.0 ± 2.0 | 91.0 ± 2.0 |
+| rack | 49 | 300222 | cold | 3386 | 152.11 ± 68.87 | 165.68 ± 75.93 | +8.9% | 25.0 ± 0.5 | 24.2 ± 0.2 |
+| rack | 49 | 300222 | warm | 3386 | 80.48 ± 18.82 | 91.73 ± 25.27 | +14.0% | 15.6 ± 0.3 | 15.4 ± 0.1 |
+| mastodon | 1301 | 1938681 | cold | 6086 | 1555.68 ± 242.55 | 1579.33 ± 174.53 | +1.5% | 41.9 ± 0.1 | 42.5 ± 0.2 |
+| mastodon | 1301 | 1938681 | warm | 6086 | 400.98 ± 69.44 | 387.85 ± 100.59 | -3.3% | 36.1 ± 0.2 | 35.8 ± 0.3 |
+| gitlab | 6882 | 13929738 | cold | 42099 | 5185.26 ± 847.77 | 5529.55 ± 1253.26 | +6.6% | 177.3 ± 0.6 | 175.0 ± 1.6 |
+| gitlab | 6882 | 13929738 | warm | 42099 | 817.38 ± 77.32 | 783.58 ± 75.70 | -4.1% | 161.0 ± 0.1 | 160.9 ± 0.3 |
 
 Investigate a median increase above both 10% and three times the larger
-MAD in that row and metric. For time also require more than 2 ms. Here only
-Rack cold time crosses those thresholds. This heuristic is a screening rule.
-Inspect paired samples for outliers and order effects, then repeat on the
-same idle machine with build order reversed. Confirm the same build loses
-again before calling a regression, especially with only four memory pairs.
+MAD in that row and metric. For time also require more than 2 ms. The
+warm Rack difference exceeds 10% here but falls within normal variation.
+Inspect paired samples for outliers and order effects, then repeat on an
+idle machine with build order reversed before calling a regression.

@@ -6,35 +6,25 @@ The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 4
 
 **Binary strings.** For `String.new`, `Style/EmptyLiteral` keeps RuboCop’s diagnostic wording and adds `.b` to the suggested literal when applying the fix. Both `''.b` and `"".b` produce mutable ASCII-8BIT strings. In a UTF-8 source file, appending `255` to a plain literal would write two bytes instead of one.
 
-The [0.5.2 example report](../benchmarks/results/2026-12-30-fuz-0.5.2-examples.json) records **37,061 of 37,066** comparable diagnostic inputs and **14,281 of 14,365** comparable correction inputs matching RuboCop. It includes the digest of the packaged Mac executable and the fixture name of every exception. The inputs are the same as in the [earlier run](../benchmarks/results/2026-12-30-verified-examples.json). These results apply to the specified inputs. They cannot establish compatibility with every Ruby program or plugin.
+### Full comparison at `d1a13e6`
 
-The comparison uses the actual pinned gems as the reference. For each input it checks the rule name, message, severity and source range, including cases where the correct result is no finding. For corrections it compares the final bytes and remaining finding count. It uses `--fix` when RuboCop classifies all the edits as safe and `-A` otherwise.
+The [December 31 verification report](../benchmarks/results/2026-12-31-d1a13e6-examples.json.gz) covers one local Apple Silicon release build at commit `d1a13e6`, targeting Ruby 3.4 with RuboCop 1.93.0. The executable still identifies itself as 0.5.5. Its SHA-256 is `bd2bff9b3feb4cb55aa87799d163f29ac260d63976ec300fe7b8326971204476`. These results apply to this development build only.
 
 | Inputs | Comparable diagnostic cases matched | Comparable corrections matched |
 | --- | ---: | ---: |
-| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,906 / 22,911 | 10,012 / 10,093 |
-| [Extension upstream specs](../benchmarks/README.md#upstream-extension-tests) | 9,467 / 9,467 | 2,862 / 2,862 |
-| Core examples and hand-written fixtures | 3,185 / 3,185 | 1,043 / 1,046 |
-| Extension examples | 1,503 / 1,503 | 364 / 364 |
+| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,911 / 22,911 | 9,663 / 10,093 |
+| [Extension upstream specs](../benchmarks/README.md#upstream-extension-tests) | 9,471 / 9,471 | 2,862 / 2,862 |
+| Core examples and hand-written fixtures | 3,185 / 3,185 | 1,037 / 1,046 |
+| Extension examples | 1,542 / 1,542 | 364 / 364 |
+| **Total** | **37,109 / 37,109** | **13,926 / 14,365** |
 
-The recorded comparison covered the previous 1,037 rule names. Static extraction from the upstream specs covers 608 core and 418 extension rules. The extractor expands supported literal loops and shared examples without running the upstream test suites. The counts measure those inputs only.
+The probes compare rule name, message, severity and source range, including inputs with no findings. For corrections they compare final bytes and remaining finding counts, using `--fix` for edits RuboCop classifies as safe and `-A` otherwise. Upstream spec inputs come from static extraction. The comparison does not run every upstream test or cover arbitrary projects.
 
-**Fuz 0.5.3 fixed the five scope names that differed in 0.5.2.** A targeted comparison matched all 80 upstream `Lint/DuplicateMethods` cases, including classes assigned to constants such as `self::A` and blocks with implicit parameters. The full comparison above is from 0.5.2.
+**Strict verification exited 1.** Of 438 differing `--fix` cases, Fuz left 429 unchanged and edited nine differently. Rechecking with `-A` matched 85 more. Of the 353 remaining differences, 322 involved `Style/ConditionalAssignment`. Some differences protect program behavior, as illustrated by the [safe correction tests](../tests/safe_fixes.rb). Review the individual cases before relying on equivalent edits.
 
-**84 corrections differ under `--fix`.** Fuz 0.5.2 makes more conservative edits in safe mode. It left 82 of these inputs unchanged and applied part of the correction in the other two. With `-A` all 84 match RuboCop. The report lists the rule and fixture for each one.
+One additional correction failed validation. Fuz preserved the original file when rewriting a nested ternary passed to a bare command. A focused replay at `ddb8049` matched all 15 `Style/NestedTernaryOperator` diagnostic cases and all 13 applicable corrections. The table retains the original full-run result.
 
-A targeted replay with the regexp fix in `5e53177` used the same
-corpus digests and regenerated the RuboCop 1.93.0 results for those 89
-exceptions. All five diagnostic cases matched. One of the 84 corrections
-now matches in safe mode. In `Lint/LiteralInInterpolation` spec 698, Fuz
-can remove a string interpolation because the resulting regexp has the
-same source. An odd number of backslashes before the slash can change
-`Regexp#source`, so the [behavior tests](../tests/safe_fixes.rb) cover both
-even and odd runs. Of the remaining 83 cases, safe mode left 81 unchanged
-and partially corrected two. All 83 matched with `-A`. This replay did
-not rerun the full example suite.
-
-The spec probes still report a failing overall status. RuboCop rejected 10 core and one extension input. The reference could not produce valid results for another three core and six extension cases. Two reference corrections also produced invalid Ruby by changing `self.it` to `it` in blocks with explicit parameters on Ruby 3.4. Fuz preserves the receiver, including under `-A`. The example runs had three core and one extension rejection. These cases are unchanged from the earlier run and outside the comparable totals.
+The reference rejected 15 inputs and could not provide valid expectations for 10 more diagnostic cases and two corrections. These are excluded from the comparable counts and retained in the report. The [0.5.2 report](../benchmarks/results/2026-12-30-fuz-0.5.2-examples.json) covers an older input set.
 
 ## Project checks
 
@@ -200,6 +190,8 @@ ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \
 The [runner](../benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes the known differences, reference failures and rejected inputs above. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
 
 ### Reviewing a release candidate
+
+To inspect the recorded inventory, run `gzip -dc benchmarks/results/2026-12-31-d1a13e6-examples.json.gz > /tmp/fuz-d1a13e6.json`. It records the observed failures and is not an approved exception list.
 
 Keep the strict JSON alongside the candidate version, archive checksums and executable. Review every exception before adopting it as a baseline. Older totals-only reports lack the required inventory. Repeat the command with the same inputs, adding `--baseline reviewed.json` and redirecting output to a **different** file. Compare the new executable digest with the release artifact. The digest may change between releases.
 

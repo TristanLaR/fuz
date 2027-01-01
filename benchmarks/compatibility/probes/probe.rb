@@ -242,6 +242,8 @@ module Probes
             stale_reason = "oracle corpus digest changed"
           elsif selected_ids.any? { |id| !doc["fixtures"].key?(id) }
             stale_reason = "oracle lacks selected fixtures"
+          elsif selected.any? { |fixture| Oracle.stale_path?(fixture, doc["fixtures"].fetch(fixture.id)) }
+            stale_reason = "oracle messages refer to another checkout"
           end
         rescue OracleError => e
           stale_reason = e.message

@@ -51,6 +51,15 @@ module Probes
       oracle.multipass_fix_expectation(fixture, record)
     end
 
+    # Some reference messages embed the absolute path even though fixture IDs
+    # and source hashes remain stable when a checkout moves.
+    def self.stale_path?(fixture, record)
+      Array(record["offenses"]).any? do |offense|
+        message = offense.fetch("message")
+        message.include?("/#{fixture.path}") && !message.include?(fixture.abs_path)
+      end
+    end
+
     def self.load(path = Paths::ORACLE_PATH)
       raise OracleError, "oracle not found: #{path}" unless File.file?(path)
 

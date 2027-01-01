@@ -516,7 +516,7 @@ curl -fL https://codeload.github.com/rubocop/rubocop/tar.gz/refs/tags/v1.93.0 -o
 
 ### Upstream extension tests
 
-Set `archives` to the absolute directory containing the nine release
+Set `archives` to the absolute directory containing the eleven release
 tarballs listed in [archives.sha256](compatibility/plugins/probes/archives.sha256).
 The driver checks these digests before extracting examples.
 
@@ -548,3 +548,14 @@ model bytes across both binaries before timing uncached parallel checks.
 A temporary model with trailing whitespace verifies that each fix pass
 actually writes a correction. The probe is removed before timing.
 The JSON samples are in seconds, in baseline then candidate order.
+
+On 2026-12-31 the packaged macOS arm64 0.5.5 binary and a release build
+of `a833806` matched on Mastodon at `aa681189f3ef03f319cdb8674c3bdb623f6da4f1`.
+The 264 original models produced no schema findings. To exercise the rule,
+the disposable copy also contained `app/models/fuz_schema_probe.rb` with
+`class AccountAlias < ApplicationRecord`, `self.ignored_columns = [:fuz_removed_column]`
+and `end` on separate lines. Both modes reported the missing column and
+produced identical corrected files. Five uncached parallel runs had medians
+of 4.586 s and 0.081 s respectively. The machine was busy and the builds
+differ in more than schema indexing, so these timings describe this workload
+only. The executable hashes are recorded in `compatibility/lsp_dense.rb`.

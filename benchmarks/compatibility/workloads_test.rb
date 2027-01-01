@@ -9,6 +9,7 @@ class WorkloadsTest < Minitest::Test
     attr_reader :calls
 
     def capture(env, args, mode)
+      raise "Debug changes message prefixes" unless args.include?("--display-cop-names")
       cache = env.fetch("XDG_CACHE_HOME")
       raise "Unresolved cache path" unless File.realdirpath(cache) == cache
       hit = File.directory?("#{cache}/fuz")

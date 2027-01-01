@@ -251,12 +251,14 @@ class FuzCliTest
   def test_rubocop_lsp_reserves_unsafe_edits_for_autocorrect_all
     path = File.join(@dir, "edit.rb")
     uri = "file://#{path}"
-    text = "def _x = 2\ndef sample(x) = _x\np sample(1)\n"
+    # Renaming x to _x would shadow the method call. Use Ruby 2.7 syntax
+    # because the isolated server defaults to that parser.
+    text = "def _x\n  2\nend\ndef sample(x)\n  _x\nend\np sample(1)\n"
     with_language_server("--lsp", rules: "Lint/UnusedMethodArgument") do |send_message, receive, send_frame|
       send_message.call("initialize", { capabilities: {} }, 1)
       receive.call
       send_message.call("textDocument/didOpen", { textDocument: { uri:, text:, version: 1 } })
-      receive.call
+      assert_equal ["Lint/UnusedMethodArgument"], receive.call.dig("params", "diagnostics").map { |d| d.fetch("code") }
       params = { command: "rubocop.formatAutocorrects", arguments: [{ uri: }] }
       send_message.call("workspace/executeCommand", params, 2)
       assert_equal({ "jsonrpc" => "2.0", "id" => 2, "result" => nil }, receive.call)
