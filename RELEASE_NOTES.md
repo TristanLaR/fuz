@@ -1,4 +1,4 @@
-# Fuz 0.6.0 (alpha)
+# Fuz 0.6.1 (alpha)
 
 Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
@@ -6,16 +6,15 @@ This MIT-licensed alpha is ready to try alongside your current CI check.
 
 Fuz ran **more than 20× faster than RuboCop** on all five benchmark projects. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
 
-## Changes in 0.6.0
+## Changes in 0.6.1
 
-- Check Ruby code blocks in Markdown and apply fixes inside the original fences.
-- Add native Packaging and I18n checks, bringing the total to 1,047 rules.
-- Share Rails schema data across model checks and reuse source positions
-  when editors request many diagnostics on one line.
-- Handle sparse Git indexes in changed-file scans. Preview cache cleanup
-  with `fuz clean --dry-run`.
-- Protect report inputs and symlink targets from accidental overwrites.
-  Keep reporting offenses when Fuz cannot safely rewrite the expression.
+- Keep assignments that a later branch, loop pass or error handler still
+  reads. Safe fixes could delete them in 0.6.0.
+- Stop several safe fixes from moving code to the wrong branch, including
+  around pattern guards such as `in x if y`.
+- Keep renamed arguments from changing hash keys or capturing other variables.
+- Skip only the file whose correction fails instead of stopping the run.
+- Match RuboCop's findings more closely on 19 public Ruby projects.
 
 ## Installation
 
