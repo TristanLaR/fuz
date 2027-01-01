@@ -170,3 +170,43 @@ class ExampleGateTest < Minitest::Test
     assert_raises(KeyError) { ExampleGate.compare({}, snapshot) }
   end
 end
+
+class KnownDifferencesTest < Minitest::Test
+  def result(*rows, cases: 3)
+    exceptions = rows.map do |fixture, digest|
+      { "kind" => "corrections", "cop" => "Style/Not", "fixture" => fixture, "bucket" => "mismatch",
+        "actual_sha256" => digest, "reason" => "not recorded" }
+    end
+    { "runs" => { "core_specs" => { "exceptions" => exceptions, "cases" => Array.new(cases) } } }
+  end
+
+  def known(...)
+    JSON.parse(KnownDifferences.dump(result(...)))
+  end
+
+  def test_only_the_listed_differences_pass
+    listed = known(%w[one aa], %w[two bb])
+    assert KnownDifferences.compare(listed, result(%w[two bb], %w[one aa]))["passed"]
+    added = KnownDifferences.compare(listed, result(%w[one aa], %w[two bb], %w[three cc]))
+    refute added["passed"]
+    assert_equal ["three"], added["added"].map { |row| row["fixture"] }
+    fixed = KnownDifferences.compare(listed, result(%w[one aa]))
+    refute fixed["passed"]
+    assert_equal ["two"], fixed["missing"].map { |row| row["fixture"] }
+  end
+
+  def test_changed_output_and_missing_cases_fail
+    refute KnownDifferences.compare(known(%w[one aa]), result(%w[one ab]))["passed"]
+    refute KnownDifferences.compare(known(%w[one aa]), result(%w[one aa], cases: 2))["passed"]
+  end
+
+  def test_reference_failures_are_not_differences
+    current = result(%w[one aa])
+    current.dig("runs", "core_specs", "exceptions").first["bucket"] = "invalid_reference"
+    assert KnownDifferences.compare(known, current)["passed"]
+  end
+
+  def test_an_empty_list_is_valid
+    assert KnownDifferences.compare(known, result)["passed"]
+  end
+end

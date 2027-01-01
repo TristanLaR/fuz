@@ -7,6 +7,7 @@ require "json"
 require "optparse"
 require "tmpdir"
 require_relative "example_gate"
+require_relative "known_differences"
 
 module VerifyExamples
   BUCKETS = %w[match mismatch unsupported invalid rejected].freeze
@@ -114,6 +115,8 @@ module VerifyExamples
       o.on("--plugin-specs DIR") { |v| options[:plugins] = File.realpath(v) }
       o.on("--fuz-bin FILE") { |v| options[:binary] = v }
       o.on("--baseline FILE", "Compare against a reviewed verification report") { |v| options[:baseline] = v }
+      o.on("--known FILE", "Fail unless the differences are exactly those listed") { |v| options[:known] = v }
+      o.on("--write-known FILE", "Record the current differences for review") { |v| options[:write_known] = File.expand_path(v) }
       o.on("--jobs N", Integer) { |v| options[:jobs] = v }
       o.on("--no-build", "Require prepared reference data") { options[:no_build] = true }
       o.on("--results-dir DIR", "Keep detailed reports in a new directory") { |v| options[:dir] = File.expand_path(v) }
@@ -121,6 +124,10 @@ module VerifyExamples
     parser.parse!(argv)
     raise OptionParser::InvalidArgument, parser.to_s unless argv.empty? && options[:core] && options[:plugins] &&
                                                             options[:jobs].positive?
+    if options.keys.count { |key| %i[baseline known write_known].include?(key) } > 1
+      raise OptionParser::InvalidArgument, "choose one of --baseline, --known and --write-known"
+    end
+    known = JSON.load_file(options[:known]) if options[:known]
     baseline = JSON.load_file(options[:baseline]) if options[:baseline]
     ExampleGate.index(baseline) if baseline
     options[:binary] = File.realpath(options[:binary])
@@ -131,8 +138,15 @@ module VerifyExamples
                Dir.mktmpdir("fuz-verification-") { |dir| compare(options, dir) }
              end
     result["gate"] = ExampleGate.compare(baseline, result) if baseline
+    if options[:write_known]
+      File.write(options[:write_known], KnownDifferences.dump(result))
+      return 0
+    end
+    result["known"] = KnownDifferences.compare(known, result) if known
     puts JSON.pretty_generate(result)
-    passed = baseline ? result["gate"].fetch("passed") : result.fetch("all_matched")
+    KnownDifferences.report(result["known"]) if known
+    gate = result["gate"] || result["known"]
+    passed = gate ? gate.fetch("passed") : result.fetch("all_matched")
     passed ? 0 : 1
   rescue StandardError => e
     warn "verify_examples: #{e.message}"

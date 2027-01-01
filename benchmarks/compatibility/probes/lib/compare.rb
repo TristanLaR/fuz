@@ -838,6 +838,14 @@ module Probes
         result["source_preserved"] = result.fetch("actual_sha256") == record.fetch("sha256")
         result["unsafe_recheck"] = retry_result.fetch("bucket")
       end
+      # The reference requires opt-in here. A safe run must not write.
+      if flag == "-A" && result.fetch("bucket") == "match"
+        safe_result = compare_fix_copy(fixture, record, run_root, expected, "--fix")
+        unless safe_result.fetch("actual_sha256") == record.fetch("sha256")
+          result["bucket"] = "mismatch"
+          result["reason"] = "--fix applied a correction that the reference marks unsafe"
+        end
+      end
       result
     end
 
