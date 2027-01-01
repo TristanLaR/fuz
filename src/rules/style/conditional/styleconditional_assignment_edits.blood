@@ -82,6 +82,52 @@ priv fn sic_conditional_branch_bodies(ctx: RuleContext, model: SicModel, block_i
     (branches, else_seg)
 }
 
+// A local read can precede the condition only if it already resolves
+// to a binding and the conditional cannot rebind it before a branch.
+priv fn sic_stable_local(ctx: RuleContext, name: str, start: u64, end: u64) -> bool {
+    if name == "self" { return true }
+    let .Some(id) = ctx.syntax.visible_local(name, start) else { return false }
+    if ctx.syntax.locals[id].declaration.start >= start { return false }
+    for site in ctx.syntax.assignments {
+        if site.target.start >= start && site.target.start < end &&
+            (site.multiple || ctx.text(site.target) == name) { return false }
+    }
+    for usage in ctx.syntax.embedded_names {
+        if usage.at >= start && usage.at < end && usage.name == name { return false }
+    }
+    let sig = ctx.syntax.index.significant
+    let first = ctx.syntax.significant_at_or_after(start)
+    let last = ctx.syntax.significant_at_or_after(end)
+    for i in first..last {
+        let token = ctx.syntax.tokens[sig[i]].text
+        if token == "in" || token == "=>" || token == "=~" || token == "for" { return false }
+        if token == name && i + 1 < last && fuz.mainspring.assignment_op(ctx.syntax.tokens[sig[i + 1]].text) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sic_stable_prefix(ctx: RuleContext, prefix: str, start: u64, end: u64) -> bool {
+    let space = prefix.find(" ") ?? return false
+    let target = prefix[0..space]
+    let op = prefix[space + 1..].trim()
+    if sic_assignment_operator(op) { return sic_stable_local(ctx, target, start, end) }
+    if op != "=" { return false }
+    if target.ends_with("]") {
+        let open = target.find("[") ?? return false
+        let key = target[open + 1..target.len() - 1]
+        if !sic_stable_local(ctx, target[0..open], start, end) { return false }
+        if key.starts_with(":") { return sic_plain_write(key[1..], "=") }
+        if key.len() >= 2 && key.starts_with("\"") && key.ends_with("\"") {
+            return sic_plain_write(key[1..key.len() - 1], "=")
+        }
+        return sic_stable_local(ctx, key, start, end)
+    }
+    let dot = target.find(".") ?? return false
+    sic_plain_write(target[dot + 1..], "=") && sic_stable_local(ctx, target[0..dot], start, end)
+}
+
 priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
                               code: str, mut out: Vec<Diagnostic>) -> bool {
     let branch_info = sic_conditional_branch_bodies(ctx, model, block_idx)
@@ -119,7 +165,12 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
     if tails.len() < 2 { return false }
     let span = sic_block_span(ctx, model, block_idx)
     let first_lhs = infos[0].0.clone()
-    if sic_crosses_name(ctx, first_lhs, span.0, span.0, tails[0].start) { editable = false }
+    let unstable_prefix = !editable
+    if editable {
+        if sic_crosses_name(ctx, first_lhs, span.0, span.0, tails[0].start) { editable = false }
+    } else if single_line_only {
+        editable = sic_stable_prefix(ctx, first_lhs, span.0, tails[tails.len() - 1].start)
+    }
     if sic_max_line_length_opt(ctx) is .Some(limit) {
         let width = std.text.char_count(first_lhs)
         for line in ctx.source[span.0..span.1].clone().split("\n") {
@@ -152,9 +203,14 @@ priv fn sic_move_outside_edit(ctx: RuleContext, model: SicModel, block_idx: u64,
         pad
     } else { "" };
     edits.push(sic_edit(end_tok.span.start, end_tok.span.start, indent_text));
-    out.push(sic_diag(code,
+    // RuboCop also hoists receivers, indices and old-value reads that may
+    // change during the condition. Keep every part behind unsafe correction.
+    let unsafe_prefix = ctx.rubocop && unstable_prefix && !editable
+    let finding = sic_diag(code,
         "Use the return of the conditional for variable assignment and comparison.",
-        span.0, span.1, ctx.source, if editable { edits } else { [] }));
+        span.0, span.1, ctx.source, if editable || unsafe_prefix { edits } else { [] })
+    if unsafe_prefix { require_unsafe_fix(mut finding) }
+    out.push(finding)
     true
 }
 
@@ -212,6 +268,7 @@ priv fn styleconditional_check_conditional_assignment(ctx: RuleContext, model: S
             let close = model.blocks[i].close
             if (kind is .If | .Unless | .Case) && close != SIC_NONE
                 && (sic_node_is_direct_statement(ctx, i, model)
+                    || (model.blocks[i].open > 0 && sic_mtext(ctx, model, model.blocks[i].open - 1) == "=")
                     || (close + 1 < model.sig.len() && sic_is_modifier_keyword(ctx, model, close + 1))) {
                 // The conditional must not have an elsif node as parent itself.
                 let _ = sic_move_outside_edit(ctx, model, i, code, mut out)
@@ -234,7 +291,24 @@ priv fn styleconditional_check_conditional_assignment(ctx: RuleContext, model: S
     }
     if include_ternary {
         for t in model.ternaries {
+            let before = out.len()
             sic_assignment_ternary(ctx, model, t, code, style, mut out)
+            if ctx.rubocop && style == "assign_to_condition" && out.len() > before &&
+                out[before].edit.is_none() {
+                // The existing finding establishes identical prefixes and a
+                // single-line ternary. Send operators bind tighter than ?:.
+                let yes = fuz.mainspring.Span { start: sic_start_byte(ctx, model, t.true_start),
+                                                end: sic_end_byte(ctx, model, t.true_end) }
+                let no = fuz.mainspring.Span { start: sic_start_byte(ctx, model, t.false_start), end: t.end_byte }
+                let .Some(a) = sic_assignment_tail_info(ctx, model, yes) else { continue }
+                let .Some(b) = sic_assignment_tail_info(ctx, model, no) else { continue }
+                let space = a.0.find(" ") ?? continue
+                if !sic_assignment_operator(a.0[space + 1..].trim()) { continue }
+                let cond = sic_slice(ctx, model, t.cond_start, t.q)
+                let fixed = "${a.0}($cond ? ${a.1} : ${b.1})"
+                let message = out[before].message.clone()
+                out[before] = Diagnostic.unsafe_fix(code, message, t.start_byte, t.end_byte, fixed)
+            }
         }
     }
 }
