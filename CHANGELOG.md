@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## [0.6.0](RELEASE_NOTES.md#changes-in-060) (alpha)
+
+- Lint and correct fenced Ruby in Markdown.
+- Add Packaging and I18n rules and share Rails schema lookups across workers.
+- Support sparse Git indexes and reftable references in changed-file checks.
+- Preserve Ruby behavior in Style corrections and protect patch destinations
+  reached through symlinks.
 
 - Complete LSP autocorrect commands when the editor applies or rejects the
   edit. Commands with no changes finish immediately.
