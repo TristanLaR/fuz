@@ -51,23 +51,8 @@ Keep the raw JSON with host details, load averages before and after, input sizes
 
 ## Control run
 
-The [recorded control](results/2026-12-31-workload-control.json) used two copies
-of the same `a833806` executable. Both returned identical JSON in every cache
-state. This measures noise on a busy Apple M2 during local verification.
-Each cell shows median ± median absolute deviation (MAD). The change column
-uses wall time. Memory is the peak footprint of the process group.
-
-| Project | Files | Bytes | Cache | Findings | Base ms | Head ms | Change | Base MiB | Head MiB |
-|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| rack | 49 | 300222 | cold | 3386 | 152.11 ± 68.87 | 165.68 ± 75.93 | +8.9% | 25.0 ± 0.5 | 24.2 ± 0.2 |
-| rack | 49 | 300222 | warm | 3386 | 80.48 ± 18.82 | 91.73 ± 25.27 | +14.0% | 15.6 ± 0.3 | 15.4 ± 0.1 |
-| mastodon | 1301 | 1938681 | cold | 6086 | 1555.68 ± 242.55 | 1579.33 ± 174.53 | +1.5% | 41.9 ± 0.1 | 42.5 ± 0.2 |
-| mastodon | 1301 | 1938681 | warm | 6086 | 400.98 ± 69.44 | 387.85 ± 100.59 | -3.3% | 36.1 ± 0.2 | 35.8 ± 0.3 |
-| gitlab | 6882 | 13929738 | cold | 42099 | 5185.26 ± 847.77 | 5529.55 ± 1253.26 | +6.6% | 177.3 ± 0.6 | 175.0 ± 1.6 |
-| gitlab | 6882 | 13929738 | warm | 42099 | 817.38 ± 77.32 | 783.58 ± 75.70 | -4.1% | 161.0 ± 0.1 | 160.9 ± 0.3 |
+Run the same binary on both sides first to estimate measurement noise.
 
 Investigate a median increase above both 10% and three times the larger
-MAD in that row and metric. For time also require more than 2 ms. The
-warm Rack difference exceeds 10% here but falls within normal variation.
-Inspect paired samples for outliers and order effects, then repeat on an
+median absolute deviation (MAD) for that metric. For time also require more than 2 ms. Inspect paired samples for outliers and order effects, then repeat on an
 idle machine with build order reversed before calling a regression.

@@ -263,7 +263,7 @@ anything. Avoid running another formatter on the same files concurrently.
 Use Ruby 3.4 or later and Bundler for the reference commands. The launchers
 keep locked dependencies under `benchmarks/vendor/`. Compare positions,
 messages and exit behavior before comparing speed. See the
-[performance report](performance.md) for the recorded medians and p95s.
+[benchmark charts](../README.md#benchmarks) for median times and peak memory.
 
 ```sh
 ./benchmarks/duplicate_hash_key/parity --fuz-bin "$PWD/fuz"

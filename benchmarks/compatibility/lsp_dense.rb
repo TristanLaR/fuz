@@ -83,14 +83,3 @@ Dir.mktmpdir("fuz-lsp-dense") do |dir|
     printf "%-6s %5s baseline %.2f candidate %.2f speedup %.2fx\n", mode, label, before, after, before / after
   end
 end
-
-# Local verification, 2026-12-31, macOS arm64, Ruby 2.6.10. Both report 0.5.5.
-# Original SHA256 4c560ba603d09240d8c1c6b4c60fc9dedbc675b4f4df6237dc0dcd88a24a590b
-# a833806 SHA256 fb0a39d7d7950fc81d038277bd72441b6c218c87e26bbb63ac446babd4206394
-# Diagnostics and shutdown matched byte for byte in all eight cases. Native
-# initialize changed diagnosticProvider.interFileDependencies from false to true.
-# Median ms, original -> candidate, in order short / 500 / 1000 / 5000:
-# server  68.69 -> 56.56 | 62.21 -> 113.48 | 144.01 -> 57.50 | 2378.38 -> 87.81
-# --lsp  115.14 -> 124.07 | 99.26 -> 187.90 | 639.51 -> 227.79 | 4560.26 -> 439.97
-# Busy shared host (one-minute load average 99.52 during run). Treat small
-# cases as noisy. These binaries include other changes besides issue #88.

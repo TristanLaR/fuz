@@ -1,7 +1,10 @@
 # Reproducing Fuz benchmarks
 
-To check the published numbers, use the offline reader below. To measure
-your own machine, [build a release](../docs/development.md#build-from-source)
+The [README charts](../README.md#benchmarks) use one [five-project report](results/2027-01-01-five-projects-m2-autofix.json).
+It records source revisions, file scopes, commands, checksums and individual runs.
+The portable and development workloads below use different inputs.
+
+To measure on your own machine, [build a release](../docs/development.md#build-from-source)
 and use Ruby 3.4 with Bundler. Run commands from the project root unless
 noted. The launchers install locked development gems in `benchmarks/vendor/`.
 Set `FUZ_BIN` to use a different native executable.
@@ -44,14 +47,6 @@ pre-run load averages when available. Compare median ratios within each
 host. This measures fresh CLI checks, not cached edits or server mode.
 
 ## Repository benchmarks
-
-[Read the results](../docs/performance.md#direct-cli-comparison) or
-recompute the tables from the [recorded samples](results/2026-12-30-repositories.json)
-without installing either linter.
-
-```sh
-ruby benchmarks/compatibility/repository_report.rb benchmarks/results/2026-12-30-repositories.json
-```
 
 To run the comparison, use a quiet machine and a fresh directory.
 The [downloader](compatibility/repository_sources.rb) needs `curl`.
@@ -128,8 +123,6 @@ error. Those cases contribute no matching files or speed claims.
 
 The [resource benchmark](compatibility/resource_bench.rb) runs the same
 1,010 Ruby files through two linters, a parser and Ruby's syntax checker.
-See the [results](../docs/performance.md#linting-parsing-and-syntax-checks)
-for the distinction between these workloads.
 
 Use macOS, Ruby 3.4 with Fiddle, Bundler and a [release build](../docs/development.md#build-from-source).
 From the project root, run the following in a terminal with the machine otherwise idle.
@@ -142,12 +135,7 @@ RUNS=24 ./benchmarks/compatibility/full_bench resources > "$out/resources.json" 
 
 The [offline reader](compatibility/resource_report.rb) checks the recorded
 diagnostic agreement, file counts, order, worker observations and sample
-counts. It recomputes the medians and p95s. To check the archived run
-without starting any benchmarks, use Ruby alone.
-
-```sh
-ruby benchmarks/compatibility/resource_report.rb benchmarks/results/2026-12-30-resources.json
-```
+counts. It recomputes the medians and p95s.
 
 - **Linting.** The driver starts with the default project and diagnostic
   checks from [the full benchmark](compatibility/full_bench.rb). Each run
@@ -238,7 +226,7 @@ Each scenario has a conditioning round followed by rotating tool order. The wall
 Use the [offline report reader](compatibility/full_report.rb) on an `all`, `plugins`, `mixed`, `stdlib` or `default` run with at least 20 rounds. It works with or without `--compare-fuz`. It needs Ruby and the saved JSON only.
 
 ```sh
-ruby benchmarks/compatibility/full_report.rb benchmarks/results/2026-12-29-core-single-positions.json
+ruby benchmarks/compatibility/full_report.rb /path/to/report.json
 ```
 
 It prints the Markdown table with **median / p95 in milliseconds**. It recalculates both statistics from the recorded samples and checks diagnostic comparisons, unique edit results, RuboCop parallelism, cache hits, file counts and writes. This checks the recorded evidence. Repeat the benchmark to verify behavior on another build or machine.
@@ -331,7 +319,7 @@ BLOOD_CPU=generic BLOOD_CC=clang-19 LLVM_PROFDATA=llvm-profdata-19 \
   ruby benchmarks/compatibility/build_pgo.rb /path/to/training /path/to/evaluation /path/to/new-output
 ```
 
-Both commands build with `--release --opt 3 --lto thin`. The driver rejects partial reports, syntax errors, inspection warnings and identical files shared between training and evaluation. It checks the instrumented binary's training output and the profile-guided binary's evaluation output against the unprofiled build, then smoke-tests both standalone executables. It keeps `release` and `pgo` in the requested directory and removes the temporary profile. The normal release build stays unchanged. See the [performance review](../docs/engineering/performance.md) for measurements and limitations.
+Both commands build with `--release --opt 3 --lto thin`. The driver rejects partial reports, syntax errors, inspection warnings and identical files shared between training and evaluation. It checks the instrumented binary's training output and the profile-guided binary's evaluation output against the unprofiled build, then smoke-tests both standalone executables. It keeps `release` and `pgo` in the requested directory and removes the temporary profile. The normal release build stays unchanged.
 
 ### Independent project checks
 
@@ -352,15 +340,10 @@ Treat a pinned RuboCop release as the reference for each supported rule. Let pro
 
 Keep Fuz’s own commands. Offer compatible diagnostics and exit behavior for adoption. Compare rule ID, path, severity, complete span, suppression behavior, outcome and the resulting bytes of safe fixes. Require a second fix pass to be a no-op. Keep unsafe edits opt-in. Check formatters separately for idempotence and semantic preservation. Never count skipped checks as successful matches.
 
-## Initial results
-
-Archived reports retain their original names, keys and hashes. The [reader](compatibility/full_report.rb) handles both old and current executable names.
-
-[Raw samples](baseline.json) cover 20 measured rounds per scenario on an Apple M2 running Ruby 3.4.3. The full project has 1,010 files and 1,570 matching findings. Of these, 1,530 are Style/StringLiterals. This distribution makes it especially important to repeat the work on additional applications. The machine was in normal use, so treat these as local observations.
-
-The original measurements and earlier multi-tool experiments remain in the raw data. The current comparisons use Fuz and RuboCop. The legacy `shared` and `matched` modes remain available to reproduce archived selections.
-
 ## Running this baseline
+
+The [original eight-rule baseline](baseline.json) is a development fixture.
+It uses a different workload from the README charts.
 
 Run these commands from the `benchmarks/` directory.
 
@@ -405,7 +388,7 @@ The [corpus driver](compatibility/corpus.rb) runs each tool on a separate copy a
 ./benchmarks/compatibility/corpus --stdlib --only Lint/UselessAssignment,Lint/UselessTimes --autocorrect
 ```
 
-A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [the safety example](../docs/engineering/review.md#a-valid-edit-can-still-break-a-program) and [the compatibility report](../docs/compatibility.md#earlier-correction-comparisons).
+A difference exits with status 1. Check `corrected`, `sources` and `recheck` separately. The same findings can lead to different writes when one tool withholds a risky correction. See [project checks](../docs/compatibility.md#project-checks).
 
 ## Single-rule benchmark
 
@@ -434,8 +417,6 @@ The edit case changes values and moves the reported line each round.
 Each scenario uses its own temporary project and cache, one warm-up,
 rotating launch order and validation after every run. Timings cover startup
 through JSON capture and exit, including Bundler for the reference.
-[Earlier samples](duplicate_hash_key/results.json) retain their original
-tool selection.
 
 ## Rule examples
 
@@ -578,14 +559,3 @@ model bytes across both binaries before timing uncached parallel checks.
 A temporary model with trailing whitespace verifies that each fix pass
 actually writes a correction. The probe is removed before timing.
 The JSON samples are in seconds, in baseline then candidate order.
-
-On 2026-12-31 the packaged macOS arm64 0.5.5 binary and a release build
-of `a833806` matched on Mastodon at `aa681189f3ef03f319cdb8674c3bdb623f6da4f1`.
-The 264 original models produced no schema findings. To exercise the rule,
-the disposable copy also contained `app/models/fuz_schema_probe.rb` with
-`class AccountAlias < ApplicationRecord`, `self.ignored_columns = [:fuz_removed_column]`
-and `end` on separate lines. Both modes reported the missing column and
-produced identical corrected files. Five uncached parallel runs had medians
-of 4.586 s and 0.081 s respectively. The machine was busy and the builds
-differ in more than schema indexing, so these timings describe this workload
-only. The executable hashes are recorded in `compatibility/lsp_dense.rb`.

@@ -1,7 +1,7 @@
 # Preparing a Fuz alpha
 
 Release checks build packages on GitHub Actions. You can also build locally.
-Neither process creates a Git tag, GitHub release or RubyGems registration.
+By default, neither process publishes anything. Only an approved release run can publish.
 Keep one directory per version under the ignored `dist/`
 directory. Older directories may contain packages with different terms.
 
@@ -10,7 +10,7 @@ directory. Older directories may contain packages with different terms.
 1. Set the same numeric version in [fuz.gemspec](../fuz.gemspec),
    [package.blood](../package.blood) and `FUZ_VERSION` in
    [arguments.blood](../src/cli/arguments.blood). Update the gem date, version tests,
-   this checklist, [README](../README.md), [install guide](../ALPHA.md) and
+   this checklist, [README](../README.md), [install guide](install.md) and
    [release notes](../RELEASE_NOTES.md). The numeric version lets
    `gem install fuz` resolve the gem without a prerelease flag. Label the
    alpha in the docs. Include the MIT license and [third-party notices](../licenses/README.md)

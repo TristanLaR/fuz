@@ -5,8 +5,8 @@ command and works with Bundler. The standalone archive needs no Ruby
 installation. Both contain the same native executable for your platform.
 Run `fuz --version` to confirm you have `fuz 0.6.0`.
 
-Fuz is [MIT licensed](LICENSE). See the [release notes](RELEASE_NOTES.md)
-for known differences and the [third-party notices](licenses/README.md)
+Fuz is [MIT licensed](../LICENSE). See the [release notes](../RELEASE_NOTES.md)
+for known differences and the [third-party notices](../licenses/README.md)
 for bundled materials. Keep RuboCop as the required CI check while you
 compare results.
 
