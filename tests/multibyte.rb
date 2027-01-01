@@ -75,7 +75,8 @@ class FuzMultibyteTest < Minitest::Test
       refute doc.fetch("complete")
       assert_equal "EncodingError", doc.dig("diagnostics", 0, "code")
       invoke(2, "rubocop", "-A", "-P", *LAYOUT, *files.keys)
-      files.each { |path, data| assert_equal data, File.binread(File.join(@dir, path)) }
+      assert_equal bad, File.binread(File.join(@dir, "bad.rb"))
+      assert_equal "puts 1\n", File.binread(File.join(@dir, "good.rb"))
     end
   end
 end

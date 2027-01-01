@@ -236,16 +236,16 @@ class FuzCliTest < Minitest::Test
     end
   end
 
-  def test_invalid_static_regexps_block_batch_corrections_and_report_syntax
+  def test_invalid_static_regexps_are_skipped_and_report_syntax
     write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
     good = "p [1,2]\n"
-    write("good.rb", good)
     ['/(a)\k<2>/', '%r{(a)\k<-2>}', '/*abc/', '%r{a|+b}'].each do |literal|
       source = "pattern = #{literal}\np [1,2]\n"
+      write("good.rb", good)
       write("edit.rb", source)
       assert_equal "SyntaxError", check_json(2, "edit.rb").dig("diagnostics", 0, "code")
       invoke(2, "check", "-a", "--only", "Layout/SpaceAfterComma", "good.rb", "edit.rb")
-      assert_equal good, File.binread(File.join(@dir, "good.rb"))
+      assert_equal "p [1, 2]\n", File.binread(File.join(@dir, "good.rb"))
       assert_equal source, File.binread(File.join(@dir, "edit.rb"))
       report = JSON.parse(invoke(1, "rubocop", "--only", "Lint/Syntax", "-fj", "edit.rb").first)
       assert_equal "Lint/Syntax", report.dig("files", 0, "offenses", 0, "cop_name")
@@ -316,10 +316,9 @@ class FuzCliTest < Minitest::Test
     end
   end
 
-  def test_incompatible_encoding_is_reported_and_aborts_the_entire_batch
+  def test_incompatible_encoding_is_reported_and_skipped
     source = "# coding: UTF-16LE\np 1\n"
     write("edit.rb", source)
-    write("good.rb", "p [1,2]\n")
     args = %w[rubocop --only Layout/SpaceAfterComma -fj]
     [[], ["-a"], ["-A"]].each do |flags|
       report = JSON.parse(invoke(2, *args, *flags, "edit.rb").first)
@@ -328,15 +327,14 @@ class FuzCliTest < Minitest::Test
       assert_equal "edit.rb", report.dig("files", 0, "path")
       assert_equal "EncodingError", report.dig("files", 0, "offenses", 0, "cop_name")
       assert_equal source, File.binread(File.join(@dir, "edit.rb"))
+      write("good.rb", "p [1,2]\n")
       invoke(2, *args, *flags, "good.rb", "edit.rb")
-      assert_equal "p [1,2]\n", File.binread(File.join(@dir, "good.rb"))
+      assert_equal flags.empty? ? "p [1,2]\n" : "p [1, 2]\n", File.binread(File.join(@dir, "good.rb"))
     end
   end
 
-  def test_source_encoding_errors_prevent_partial_corrections
+  def test_source_encoding_errors_leave_only_that_file
     only = %w[--only Layout/TrailingWhitespace]
-    good = "puts 1  \n"
-    write("good.rb", good)
     { "# encoding: bogus\np 1\n" => "Unknown encoding name - bogus.",
       "# coding: ASCII\np 'é'\n" => '"\xc3" on us-ascii.',
       "p 1\n__END__\n\xff".b => "Invalid byte sequence in utf-8." }.each do |source, message|
@@ -345,8 +343,9 @@ class FuzCliTest < Minitest::Test
       assert_equal ["Lint/Syntax", "fatal", message, false], error.values_at("cop_name", "severity", "message", "correctable")
       assert_equal [1, 1, 0], error.fetch("location").values_at("line", "column", "length")
       assert_equal "EncodingError", check_json(2, *only, "edit.rb").dig("diagnostics", 0, "code")
+      write("good.rb", "puts 1  \n")
       invoke(2, "rubocop", "-A", "-P", *only, "good.rb", "edit.rb")
-      assert_equal good, File.binread(File.join(@dir, "good.rb"))
+      assert_equal "puts 1\n", File.binread(File.join(@dir, "good.rb"))
       assert_equal source.b, File.binread(File.join(@dir, "edit.rb"))
     end
     write("edit.rb", "# coding: UTF-16LE\np 1\n")

@@ -324,7 +324,9 @@ class FuzCliTest
     assert_equal original, File.read(path)
     write("bad.rb", "x = {\n")
     invoke(2, "check", "-a", ".")
-    assert_equal original, File.read(path)
+    assert_equal "x = 1\n", File.read(path)
+    assert_equal "x = {\n", read_output("bad.rb")
+    write("edit.rb", original)
     invoke(0, "check", "-a", "edit.rb")
     assert_equal "x = 1\n", File.read(path)
     assert_equal 0o755, File.stat(path).mode & 0o777

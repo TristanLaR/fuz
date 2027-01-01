@@ -285,6 +285,7 @@ class FuzCliTest
     assert_equal SAMPLE, read_output("edit.rb")
     write("broken.rb", "x = [\n")
     invoke(2, "check", "--disable-uncorrectable", "-A", ".")
-    assert_equal SAMPLE, read_output("edit.rb")
+    assert_equal "x = [\n", read_output("broken.rb")
+    assert_equal out, read_output("edit.rb")
   end
 end

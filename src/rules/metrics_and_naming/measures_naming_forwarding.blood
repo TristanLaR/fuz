@@ -2,8 +2,42 @@ namespace fuz
 
 // ---- Naming/BlockForwarding ----
 
+@derive(Copy)
+priv struct MeasuresBlockPass {
+    start: u64
+    end: u64
+    // Where a list without parentheses opens and its first argument starts.
+    bare: Option<(u64, u64)> = .None
+}
+
+// Block passes of exactly `&name`. In `&name.curry` the name is a receiver.
+// Includes calls interpolated into literals.
+priv fn measures_block_passes(ctx: RuleContext, name: str) -> Vec<MeasuresBlockPass> {
+    let out: Vec<MeasuresBlockPass> = []
+    measures_collect_passes(ctx, ctx.syntax.calls, 0, name, mut out)
+    for part in ctx.fragments { measures_collect_passes(ctx, part.syntax.calls, part.span.start, name, mut out) }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out
+}
+
+priv fn measures_collect_passes(ctx: RuleContext, calls: [fuz.mainspring.CallSite], origin: u64, name: str,
+                                mut out: Vec<MeasuresBlockPass>) {
+    let text = "&$name"
+    for call in calls {
+        if call.arguments.is_empty() { continue }
+        let last = call.arguments[call.arguments.len() - 1]
+        let pass = MeasuresBlockPass { start: origin + last.start, end: origin + last.end }
+        if ctx.source[pass.start..pass.end] != text { continue }
+        let open = origin + call.selector.end
+        let first = origin + call.arguments[0].start
+        if !call.parenthesized && open < first && ctx.source[open..first].trim().is_empty() { pass.bare = .Some((open, first)) }
+        out.push(pass)
+    }
+}
+
 priv fn measures_name_used_as_local(
-    ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64, name: str
+    ctx: RuleContext, scan: MeasuresScan, body_start: u64, body_end: u64, name: str,
+    passes: [MeasuresBlockPass]
 ) -> bool {
     if body_start > body_end || body_end >= scan.sig.len() { return false }
     let tokens = ctx.syntax.tokens
@@ -13,17 +47,33 @@ priv fn measures_name_used_as_local(
         if tok.kind is .Identifier && tok.text == name {
             let member = measures_member_before(tokens, scan.sig, i)
             let label = measures_label_before_colon(tokens, scan.sig, i)
-            let prev_amp = i > 0 && tokens[scan.sig[i - 1]].text == "&"
-                && tokens[scan.sig[i - 1]].span.end == tok.span.start
+            let prev_amp = passes.any { pass => pass.end == tok.span.end }
             let next_text = if i + 1 < scan.sig.len() { tokens[scan.sig[i + 1]].text } else { "" }
             let next_adjacent = i + 1 < scan.sig.len()
                 && tokens[scan.sig[i + 1]].span.start == tok.span.end
             let call_with_parens = next_text == "(" && next_adjacent
-            if !member && !label && !prev_amp && !call_with_parens {
+            let declares = ctx.syntax.locals.any { local => local.declaration.start == tok.span.start }
+            if !member && !label && !prev_amp && !call_with_parens && !declares {
                 return true
             }
         }
         i += 1
+    }
+    false
+}
+
+priv fn measures_reads(ctx: RuleContext, declaration: u64, end: u64) -> bool {
+    for local in ctx.syntax.locals {
+        if local.declaration.start == declaration { return local.reads.any { read => read.end == end } }
+    }
+    false
+}
+
+// A nested method reports the passes of its own parameter.
+priv fn measures_method_parameter(ctx: RuleContext, name: str, end: u64) -> bool {
+    for local in ctx.syntax.locals {
+        if local.name == name && ctx.syntax.scopes[local.scope].kind is .Method &&
+            (local.reads.any { read => read.end == end }) { return true }
     }
     false
 }
@@ -56,45 +106,35 @@ priv fn measures_check_block_forwarding(ctx: RuleContext, scan: MeasuresScan, mu
             if has_kwarg { continue }
             // Interpolation reads may be absent from the outer token stream.
             let used = false
+            let passes = measures_block_passes(ctx, last.name)
+            let method_end: u64 = 0
             for local in ctx.syntax.locals {
                 if local.declaration.start != last.name_start { continue }
                 if !local.heredoc_reads.is_empty() { used = true; break }
+                method_end = ctx.syntax.scopes[local.scope].span.end
                 for read in local.reads {
-                    if read.start == 0 || ctx.source.byte(read.start - 1) != '&' { used = true }
+                    if !(passes.any { pass => pass.end == read.end }) { used = true }
                 }
             }
             if used { continue }
             let body_start = if d.param_close < scan.sig.len() { d.param_close + 1 } else { d.body_start_sig }
             let body_end = d.body_end_sig
-            if measures_name_used_as_local(ctx, scan, body_start, body_end, last.name) { continue }
-            // Find `&name` block-pass forwards inside the body.
-            let forward_offsets: Vec<(u64, u64)> = []
-            if body_start <= body_end && body_end < scan.sig.len() {
-                let i = body_start
-                while i <= body_end {
-                    let t = tokens[scan.sig[i]]
-                    if t.text == "&" && i + 1 < scan.sig.len() {
-                        let nt = tokens[scan.sig[i + 1]]
-                        if nt.kind is .Identifier && nt.text == last.name
-                            && nt.span.start == t.span.end {
-                            forward_offsets.push((t.span.start, nt.span.end))
-                        }
-                    }
-                    i += 1
-                }
-            }
+            if measures_name_used_as_local(ctx, scan, body_start, body_end, last.name, passes) { continue }
             let message = "Use anonymous block forwarding."
-            for f in forward_offsets {
-                let edit = Diagnostic.fix(code, message, f.0, f.1, "&")
-                for call in ctx.syntax.calls {
-                    if call.parenthesized || call.arguments.is_empty() || call.span.end != f.1 { continue }
-                    let first = call.arguments[0].start
-                    if first > f.0 || first <= call.selector.end || ctx.source[call.selector.end..first].trim() != "" { continue }
-                    let args = ctx.source[first..f.0]
-                    edit = Diagnostic.edit(code, message, f.0, f.1, call.selector.end, f.1, "(${args}&)")
-                    break
+            for pass in passes {
+                if pass.start < last.source_end || pass.end > method_end { continue }
+                if measures_reads(ctx, last.name_start, pass.end) {
+                    let edit = Diagnostic.fix(code, message, pass.start, pass.end, "&")
+                    if pass.bare is .Some(list) {
+                        edit = Diagnostic.edit(code, message, pass.start, pass.end, list.0, pass.end,
+                            "(${ctx.source[list.1..pass.start]}&)")
+                    }
+                    out.push(edit)
+                } else if !measures_method_parameter(ctx, last.name, pass.end) {
+                    // RuboCop also flags a pass of the block's own parameter.
+                    // Renaming that one would forward a different block.
+                    out.push(Diagnostic.new(code, message, pass.start, pass.end))
                 }
-                out.push(edit)
             }
             if d.param_open == std.u64.MAX && d.params[0].source_start >= d.name_end {
                 let args = ctx.source[d.params[0].source_start..last.source_start]
@@ -106,7 +146,7 @@ priv fn measures_check_block_forwarding(ctx: RuleContext, scan: MeasuresScan, mu
         } else {
             if named { continue }
             let msg = "Use explicit block forwarding."
-            let used = measures_name_used_as_local(ctx, scan, d.body_start_sig, d.body_end_sig, explicit_name)
+            let used = measures_name_used_as_local(ctx, scan, d.body_start_sig, d.body_end_sig, explicit_name, measures_block_passes(ctx, explicit_name))
             // Anonymous block passes in the body also match the anonymous arg.
             let body_start = d.body_start_sig
             let body_end = d.body_end_sig

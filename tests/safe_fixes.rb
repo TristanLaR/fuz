@@ -1188,4 +1188,51 @@ class FuzSafeFixesTest < Minitest::Test
     assert_untouched(cop, "def t = 3\nt = 1\nputs <<~TEXT\n  \#{[0].map { t() }}\nTEXT\n", output: "[3]\n")
     assert_correction(cop, "def t = 3\np \"\#{t()}\"\n", "def t = 3\np \"\#{t}\"\n", output: "\"3\"\n")
   end
+
+  # The cases below come from public projects whose tests failed after a fix.
+  def test_anonymous_forwarding_adds_parentheses
+    cop = "Style/ArgumentsForwarding"
+    head = "def show(*values) = p(values)\n"
+    assert_correction(cop, "#{head}def sample(first, *args)\n  if first\n    show first, *args\n  end\nend\nsample(1, 2, 3)\n",
+                      "#{head}def sample(first, *)\n  if first\n    show(first, *)\n  end\nend\nsample(1, 2, 3)\n",
+                      output: "[1, 2, 3]\n")
+    # A bare `*` here would take the next line as its operand.
+    assert_correction(cop, "#{head}def sample(*args)\n  show 0, *args\n  [9]\nend\nsample(1)\n",
+                      "#{head}def sample(*)\n  show(0, *)\n  [9]\nend\nsample(1)\n", output: "[0, 1]\n")
+  end
+
+  def test_block_forwarding_follows_the_parameter_everywhere
+    cop = "Naming/BlockForwarding"
+    assert_correction(cop, "def run = yield\ndef sample(&block)\n  \"<\#{run(&block)}>\"\nend\np sample { 1 }\n",
+                      "def run = yield\ndef sample(&)\n  \"<\#{run(&)}>\"\nend\np sample { 1 }\n", output: "\"<1>\"\n")
+    assert_untouched(cop, "def run = yield\ndef sample(&block)\n  run(&block.itself)\nend\np sample { 1 }\n", output: "1\n")
+  end
+
+  def test_block_forwarding_leaves_a_shadowing_parameter
+    source = "def run = yield\ndef sample(&block)\n  ->(&block) { run(&block) }.call { 2 }\nend\np sample { 1 }\n"
+    assert_equal "2\n", execute(source)
+    File.write(@path, source)
+    check("Naming/BlockForwarding", "--fix")
+    assert_equal "2\n", execute(File.read(@path))
+  end
+
+  def test_parentheses_around_several_statements_are_kept
+    cop = "Style/RedundantParentheses"
+    ["; ", "\n "].each do |separator|
+      assert_untouched(cop, "a = []\nstop = true\n(a.push(1.abs)#{separator}a.push(2)) unless stop\np a\n", output: "[]\n")
+      assert_untouched(cop, "def sample(n: (p(1.abs)#{separator}2.abs)) = n\np sample\n", output: "1\n2\n")
+    end
+  end
+
+  def test_redundant_line_break_keeps_separate_statements
+    cop = "Layout/RedundantLineBreak"
+    File.write(File.join(@dir, ".rubocop.yml"), "#{CONFIG}#{cop}:\n  Enabled: true\n")
+    assert_untouched(cop, "MAP = { 1 => 2 }\nkey = 1\nvalue = MAP[key]\n\n::Kernel.p(value)\n", output: "2\n")
+    assert_untouched(cop, "def id(x = 7) = x\na = 1\np a if a && (b = id\n           id 3\n           b)\np b\n", output: "1\n7\n")
+  end
+
+  def test_top_level_return_ignores_parameter_defaults
+    assert_untouched("Lint/TopLevelReturnWithArgument",
+                     "def sample(value = nil || (return 5)) = value\np [sample, sample(1)]\n", output: "[5, 1]\n")
+  end
 end

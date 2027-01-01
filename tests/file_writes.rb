@@ -424,13 +424,13 @@ class FuzFileWritesTest < Minitest::Test
     assert_empty Dir.glob(".*blood-tmp*", base: @dir)
   end
 
-  def test_unreadable_encoding_withholds_the_whole_batch
+  def test_unreadable_encoding_leaves_only_that_file
     broken = "puts 1  \n__END__\n\xFF\n".b
     write("broken.rb", broken)
     write("good.rb")
     fuz("fmt", "good.rb", "broken.rb", status: 2)
     assert_source broken, "broken.rb"
-    assert_source SOURCE, "good.rb"
+    assert_source FORMATTED, "good.rb"
   end
 
   def test_encoded_bytes_survive
