@@ -1235,4 +1235,101 @@ class FuzSafeFixesTest < Minitest::Test
     assert_untouched("Lint/TopLevelReturnWithArgument",
                      "def sample(value = nil || (return 5)) = value\np [sample, sample(1)]\n", output: "[5, 1]\n")
   end
+
+  # The cases below were cut down from programs that script/random_programs.rb
+  # generated. Each one lost or moved a value under a safe correction.
+  def assert_kept(cop, source)
+    original = execute(source)
+    File.write(@path, source)
+    check(cop, "--fix")
+    assert_equal original, execute(File.read(@path)), File.read(@path)
+  end
+
+  def test_assignment_survives_an_overwrite_in_another_branch
+    assert_kept(ASSIGNMENT, <<~RUBY)
+      def sample(codes)
+        start = nil
+        found = []
+        codes.each_with_index do |code, at|
+          case code
+          when 1
+            start = at
+          when 2
+            begin
+              found << start if start
+              start = nil
+            end
+          end
+        end
+        while (code = codes.shift)
+          if code == 1
+            start = code
+          else
+            begin
+              found << start if start
+              start = nil
+            end
+          end
+        end
+        found
+      end
+      p sample([1, 2, 1, 2])
+    RUBY
+  end
+
+  def test_assignment_in_a_condition_survives_a_skipped_body
+    assert_kept(ASSIGNMENT, "def sample(a)\n  if (x = a)\n    begin\n      x = 0\n    end\n  end\n  x\nend\np sample(false), sample(1)\n")
+    assert_kept(ASSIGNMENT, "def sample(a)\n  if a == 1\n    2\n  elsif (x = a)\n    x, z = 0, 1\n    p z\n  end\n  x\nend\np sample(false), sample(3)\n")
+    assert_kept(ASSIGNMENT, "def sample(a)\n  case 1\n  when (x = a)\n    x = 0\n  end\n  x\nend\np sample(1), sample(2)\n")
+    assert_kept(ASSIGNMENT, "def sample(a)\n  while (x = a.shift)\n    x = 0\n  end\n  x\nend\np sample([1, false])\n")
+  end
+
+  def test_assignment_survives_an_overwrite_that_fails_or_is_skipped
+    assert_kept(ASSIGNMENT, "def sample\n  y = 1\n  if (y = Integer('x'))\n    2\n  end\nrescue ArgumentError\n  y\nend\np sample\n")
+    assert_kept(ASSIGNMENT, "def sample(list)\n  y = 1\n  begin\n    for y in list\n    end\n  rescue NoMethodError\n    y\n  end\nend\np sample(5)\n")
+    assert_kept(ASSIGNMENT, "def sample(list)\n  x = 9\n  until list.empty?\n    next unless (x = list.shift)\n\n    x = 7\n  end\n  x\nend\np sample([1, nil])\n")
+  end
+
+  # RuboCop swaps the branches and turns else into elsif in the same pass.
+  def test_branch_swap_keeps_each_condition_with_its_branch
+    source = "def sample(a, b)\n  if !a\n    :first\n  else\n    :second if b\n  end\nend\n#{CALLS}p sample(nil, nil)\n"
+    assert_kept("Style/NegatedIfElseCondition,Style/IfInsideElse", source)
+  end
+
+  def test_pattern_guard_does_not_swallow_an_end
+    guard = "case [a, 1]\n  in [Integer, 1] if b\n    p :matched\n  else\n    p :other\n  end"
+    assert_kept("Style/UnlessElse", "def sample(a, b)\n  if a\n  unless b\n  #{guard}\n  end\n  else\n    :none\n  end\nend\n#{CALLS}")
+    assert_kept("Style/Next", "def sample(a, b)\n  [1].each do\n  #{guard}\n  end\n  if a\n    p 1\n    p 2\n    p 3\n  end\nend\n#{CALLS}")
+  end
+
+  def test_next_does_not_discard_a_return_in_progress
+    assert_kept("Style/Next", "def sample\n  [1].each do\n    return 5\n  ensure\n    unless false\n      p 1\n      p 2\n      p 3\n    end\n  end\nend\np sample\n")
+  end
+
+  def test_renames_keep_a_shorthand_hash_key
+    assert_correction("Naming/BinaryOperatorParameterName",
+                      "class Box\n  def +(x) = { x: }\nend\np Box.new + 1\n",
+                      "class Box\n  def +(other) = { x: other }\nend\np Box.new + 1\n")
+    File.write(File.join(@dir, ".rubocop.yml"), "#{CONFIG}Style/SingleLineBlockParams:\n  Enabled: true\n")
+    assert_kept("Style/SingleLineBlockParams", "p [1, 2].reduce { |x, y| p({ x:, y: }); x + y }\n")
+    assert_kept("Style/SingleLineBlockParams", "acc = 5\np [1, 2].reduce { |x, y| acc + y }, acc\n")
+  end
+
+  def test_renames_keep_code_that_reads_locals_by_name
+    assert_kept("Naming/BinaryOperatorParameterName", "class Box\n  def +(x) = eval('x')\nend\np Box.new + 1\n")
+    assert_kept(METHOD_ARGUMENT, "def sample(x) = eval('x')\np sample(1)\n")
+    assert_kept(BLOCK_ARGUMENT, "_x = 2\n[1].each { |x| _x = 5 }\np _x\n")
+    assert_kept("Style/TrailingUnderscoreVariable", "a, _ = 1, 2\np a, eval('_')\n")
+    assert_kept("Style/ArgumentsForwarding", "def show(*a) = p(a)\ndef sample(*args)\n  p binding.local_variables\n  show(*args)\nend\nsample(1)\n")
+    assert_kept("Naming/BlockForwarding", "def run = yield\ndef sample(&block)\n  p eval('block').call\n  run(&block)\nend\np sample { 1 }\n")
+  end
+
+  def test_forwarding_inside_an_interpolation
+    assert_correction("Style/ArgumentsForwarding", "def show(*a) = a.sum\ndef sample(*args) = \"<\#{show(*args)}>\"\np sample(1, 2)\n",
+                      "def show(*a) = a.sum\ndef sample(*) = \"<\#{show(*)}>\"\np sample(1, 2)\n", output: "\"<3>\"\n")
+  end
+
+  def test_empty_literal_keeps_a_class_defined_in_the_file
+    assert_kept("Style/EmptyLiteral", "module Box\n  class Hash\n    def initialize = p(:built)\n  end\n  Hash.new\nend\n")
+  end
 end

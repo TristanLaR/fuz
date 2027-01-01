@@ -1,0 +1,170 @@
+# frozen_string_literal: true
+
+# Correct generated programs and run each before and after. This finds wrong
+# fixes in combinations of branches, loops and handlers nobody would write by
+# hand, and in rules that are only wrong together.
+#
+#   ruby script/random_programs.rb [COUNT] [SEED]
+#
+# A seed always gives the same programs. Failing ones are kept, with their
+# correction, in the directory printed at the end. Set RULES to a list of rules
+# to narrow a failure down. Needs a built ./fuz (or FUZ_BIN).
+require "fileutils"
+require "json"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+module RandomPrograms
+  RULES = ENV.fetch("RULES", "Lint,Style,Naming,Layout,Security")
+  CONFIG = "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: enable\n  SuggestExtensions: false\n"
+  WORKERS = Integer(ENV.fetch("JOBS", 4))
+
+  # t flips a repeatable coin, l records a value and g stops a loop.
+  PROGRAM = <<~'RUBY'
+    $log = []
+    def sample(k)
+      n = 0
+      i = 0
+      t = -> { k = (k * 1103515245 + 12345) & 0x7fffffff; (k >> 16).odd? }
+      l = ->(z) { $log << z; z }
+      g = -> { (n += 1) < 12 }
+      x = nil
+      y = 1
+    %s
+      l.(x)
+    rescue StandardError => e
+      $log << e.class
+    end
+  RUBY
+  RUN = <<~'RUBY'
+    30.times do |k|
+      $log = []
+      begin
+        sample(k * 7919 + 3)
+      rescue StandardError => e
+        $log << e.class
+      end
+      p $log
+    end
+  RUBY
+  # Ruby 3.4 cannot compile some valid programs, such as a break in a loop
+  # condition. That says nothing about Fuz.
+  CRASH = /raw disasm|\[BUG\]/
+
+  class Generator
+    LEAVES = 9
+    FORMS = 36
+
+    def initialize(random) = @random = random
+
+    def program = format(PROGRAM, body(4, false))
+
+    private
+
+    def pick(list) = list[@random.rand(list.size)]
+    def name = pick(%w[x y])
+    def value = pick(["#{@random.rand(4)}", "nil", name, "i", "l.(#{name})"])
+
+    def test
+      pick(["t.()", "t.()", "t.()", "#{name} == #{@random.rand(3)}", name, "t.() && #{name}", "!#{name}", "(#{name} = t.())"])
+    end
+
+    def body(depth, looped) = Array.new(1 + @random.rand(3)) { statement(depth, looped) }.join("\n")
+
+    def statement(depth, looped)
+      inner = -> { body(depth - 1, looped) }
+      repeated = -> { body(depth - 1, true) }
+      case @random.rand(depth.zero? ? LEAVES : FORMS)
+      when 0..2 then "#{name} = #{value}"
+      when 3 then "l.(#{name})"
+      when 4 then "l.(#{name}) if #{test}"
+      when 5 then looped ? pick(["next if t.()", "break if t.()", "i += 1"]) : "#{name} = #{value} if #{test}"
+      when 6 then "t.() && (#{name} = #{value})"
+      when 7 then "l.(\"\#{#{name} = #{value}}\")"
+      when 8 then "return l.(#{name}) if t.()"
+      when 9..11 then "if #{test}\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 12 then "if #{test}\n#{inner.()}\nend"
+      when 13 then "unless #{test}\n#{inner.()}\nend"
+      when 14 then "if #{test}\n#{inner.()}\nelsif #{test}\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 15 then "if (#{name} = t.()) || (#{name} = #{value})\n#{inner.()}\nend"
+      when 16 then "case #{value}\nwhen 0, nil\n#{inner.()}\nwhen 1\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 17 then "case #{value}\nwhen (#{name} = #{value})\n#{inner.()}\nwhen (#{name} = t.()), 1\n#{inner.()}\nend"
+      when 18 then "case #{name} = #{value}\nwhen nil\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 19
+        "case [#{value}, #{value}]\nin [0, #{name}] if #{test}\n#{inner.()}\nin [#{name}, nil]\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 20, 21 then "begin\n#{inner.()}\nend"
+      when 22 then "begin\n#{inner.()}\nraise 'e' if t.()\n#{inner.()}\nrescue\n#{inner.()}\nend"
+      when 23 then "begin\n#{inner.()}\nraise 'e' if t.()\nrescue => #{name}\n#{inner.()}\nelse\n#{inner.()}\nend"
+      when 24 then "begin\n#{inner.()}\nraise 'e' if t.()\n#{inner.()}\nrescue\n#{inner.()}\nretry if g.()\nend"
+      when 25
+        "begin\n#{inner.()}\nraise 'e' if t.()\n#{inner.()}\nrescue\n#{inner.()}\nensure\n#{body(depth - 1, false)}\nend"
+      when 26, 27 then "while g.()\n#{repeated.()}\nend"
+      when 28 then "while g.() && (#{name} = t.())\n#{repeated.()}\nend"
+      when 29 then "until !g.() || (#{name} = t.())\n#{repeated.()}\nend"
+      when 30 then "begin\n#{repeated.()}\nend while g.()"
+      when 31 then "for #{name} in [1, nil]\n#{repeated.()}\nend"
+      when 32 then "2.times do\n#{repeated.()}\nend"
+      when 33 then "[1, 2].each { |z|\n#{repeated.()}\n}"
+      when 34 then "#{name} ||= #{value}\nx, y = #{value}, #{value}"
+      when 35 then "#{name} = t.() ? #{value} : #{value}"
+      end
+    end
+  end
+
+  module_function
+
+  def execute(source)
+    Open3.capture2e("/usr/bin/perl", "-e", "alarm 10; exec @ARGV", RbConfig.ruby, "--disable=gems", "-W0", "-",
+                    stdin_data: source + RUN).first
+  end
+
+  def correct(binary, dir, paths)
+    out, err, = Open3.capture3(binary, "rubocop", "-a", "--only", RULES, "--cache", "false", "--format", "json", *paths, chdir: dir)
+    abort "Fuz did not finish\n#{err}" unless JSON.parse(out).fetch("files").size == paths.size
+    abort "Fuz skipped corrections\n#{err}" if err.match?(/^fuz: /)
+  end
+
+  def compare(pairs)
+    queue = Queue.new
+    pairs.each { |pair| queue << pair }
+    failed = Queue.new
+    Array.new(WORKERS) do
+      Thread.new do
+        while (pair = queue.pop(true) rescue nil)
+          before, after = pair.last(2)
+          next if before == after
+          outputs = [before, after].map { |source| execute(source) }
+          failed << pair unless outputs.uniq.one? || outputs.any?(CRASH)
+        end
+      end
+    end.each(&:join)
+    Array.new(failed.size) { failed.pop }
+  end
+
+  def main(argv)
+    count = Integer(argv.fetch(0, 400))
+    seed = Integer(argv.fetch(1, 1))
+    binary = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+    random = Random.new(seed)
+    pairs = Dir.mktmpdir("fuz-random-") do |dir|
+      File.write(File.join(dir, ".rubocop.yml"), CONFIG)
+      sources = Array.new(count) { |i| ["#{seed}-#{i}.rb", Generator.new(random).program] }
+      sources.each { |path, source| File.write(File.join(dir, path), source) }
+      sources.each_slice(200) { |batch| correct(binary, dir, batch.map(&:first)) }
+      sources.map { |path, source| [path, source, File.read(File.join(dir, path))] }
+    end
+    failed = compare(pairs)
+    puts "#{count} programs, #{pairs.count { |_, before, after| before != after }} corrected, #{failed.size} changed behavior"
+    return if failed.empty?
+
+    kept = Dir.mktmpdir("fuz-random-failures-")
+    failed.each do |path, before, after|
+      File.write(File.join(kept, path), before)
+      File.write(File.join(kept, path.sub(".rb", ".fixed.rb")), after)
+    end
+    abort "See #{kept}"
+  end
+end
+
+RandomPrograms.main(ARGV.dup) if $PROGRAM_NAME == __FILE__
