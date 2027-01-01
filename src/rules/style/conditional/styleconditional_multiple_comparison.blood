@@ -13,22 +13,29 @@ priv fn sic_eager_literal(value: str) -> bool {
     !value.is_empty()
 }
 
-priv fn sic_or_chain_end(ctx: RuleContext, model: SicModel, op_pos: u64) -> u64 {
-    let re = sic_expr_end_after(ctx, model, op_pos + 1)
-    if re == SIC_NONE { return SIC_NONE }
-    // The shared expression scanner stops at keyword operators.
-    while re + 1 < model.sig.len() && sic_mtext(ctx, model, re + 1) == "or" {
-        re = sic_expr_end_after(ctx, model, re + 2)
-        if re == SIC_NONE { return SIC_NONE }
-    }
-    let depth: u64 = 0
-    for k in op_pos + 1..=re {
-        let t = sic_mtext(ctx, model, k)
-        if depth == 0 && t == "?" && sic_mtext(ctx, model, k - 1) != "==" { return k - 1 }
-        if t == "(" || t == "[" || t == "{" { depth += 1 }
-        else if depth > 0 && (t == ")" || t == "]" || t == "}") { depth -= 1 }
-    }
-    re
+// The operands of `a || b || c` in source order. A grouped operand is one
+// expression of its own.
+priv fn sic_or_operands(
+    sites: [fuz.mainspring.LogicalSite], ors: Map<fuz.mainspring.Span, u64>, span: fuz.mainspring.Span,
+    mut out: Vec<fuz.mainspring.Span>
+) {
+    if ors.get_cloned(span) is .Some(id) {
+        sic_or_operands(sites, ors, sites[id].left, mut out)
+        sic_or_operands(sites, ors, sites[id].right, mut out)
+    } else { out.push(span) }
+}
+
+@derive(Copy, Eq)
+priv enum SicOperand { Local, Call, Other }
+
+priv fn sic_operand_kind(ctx: RuleContext, sends: Set<fuz.mainspring.Span>, span: fuz.mainspring.Span) -> SicOperand {
+    let text = ctx.text(span)
+    if ctx.syntax.visible_local(text, span.start).is_some() { return .Local }
+    if text == "super" || text.starts_with("super(") || text.starts_with("super ") || text.starts_with("yield") { return .Other }
+    // The sign of a numeric literal is not a call.
+    if (text.starts_with("-") || text.starts_with("+")) && text.len() > 1 && std.text.is_ascii_digit(text.byte(1)) &&
+        !(ctx.syntax.operators.any { op => op.span == span && op.argument is .Some(_) }) { return .Other }
+    if sends.contains(span) { .Call } else { .Other }
 }
 
 priv fn styleconditional_check_multiple_comparison(ctx: RuleContext, model: SicModel, mut out: Vec<Diagnostic>) {
@@ -36,162 +43,86 @@ priv fn styleconditional_check_multiple_comparison(ctx: RuleContext, model: SicM
     if !ctx.enabled(code) { return }
     let allow_method = ctx.flag(code, "AllowMethodComparison", true)
     let threshold = ctx.number(code, "ComparisonsThreshold", 2)
-    let last_end: u64 = SIC_NONE
-    let i: u64 = 0
-    while i < model.sig.len() {
-        let tok = ctx.syntax.tokens[model.sig[i]]
-        if (tok.text == "||" || tok.text == "or") && !sic_is_member_or_label(ctx, model, i) {
-            if last_end != SIC_NONE && i <= last_end { i += 1; continue }
-            // Walk back to the root of the OR chain.
-            let ls = sic_expr_start_before(ctx, model, i)
-            loop {
-                if ls == 0 { break }
-                let prev = sic_mtext(ctx, model, ls - 1)
-                if prev == "||" || prev == "or" {
-                    let op = ls - 1
-                    ls = sic_expr_start_before(ctx, model, op)
-                } else { break }
-            }
-            if ls >= i || (tok.text == "or" && ls > 0 && sic_mtext(ctx, model, ls - 1) == "=") {
-                i += 1
-                continue
-            }
-            let re = sic_or_chain_end(ctx, model, i)
-            if re == SIC_NONE { i += 1; continue }
-            // A command selector is outside its argument's comparison chain.
-            if ls + 1 < i && ctx.syntax.tokens[model.sig[ls]].kind is .Identifier &&
-                sic_end_byte(ctx, model, ls) < sic_start_byte(ctx, model, ls + 1) {
-                for call in ctx.syntax.calls {
-                    if call.selector.end != sic_end_byte(ctx, model, ls) || call.parenthesized || call.arguments.is_empty() { continue }
-                    if call.arguments[0].start == sic_start_byte(ctx, model, ls + 1) { ls += 1; break }
-                }
-            }
-            last_end = re
-            // Split the chain into top-level OR segments.
-            let seg_starts: Vec<u64> = []
-            let seg_ends: Vec<u64> = []
-            let s = ls
-            let depth: u64 = 0
-            let k = ls
-            while k <= re {
-                let t = sic_mtext(ctx, model, k)
-                if depth == 0 && (t == "||" || t == "or") {
-                    seg_starts.push(s)
-                    seg_ends.push(k - 1)
-                    s = k + 1
-                }
-                if t == "(" || t == "[" || t == "{" { depth += 1 }
-                else if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
-                k += 1
-            }
-            seg_starts.push(s)
-            seg_ends.push(re)
-            let valid = true
-            let safe = true
-            let var_text = ""
-            let values: Vec<str> = []
-            let first_kept: u64 = 0
-            let last_kept: u64 = 0
-            let n = seg_starts.len()
-            let si: u64 = 0
-            while si < n {
-                let a = seg_starts[si]
-                let b = seg_ends[si]
-                let eq = sic_top_token(ctx, model, a, b + 1, ["=="], false) ?? SIC_NONE
-                if eq == SIC_NONE || eq == a || eq == b || sic_expr_has_top_token(ctx, model, a, b + 1, "&&") {
-                    valid = false
-                    break
-                }
-                let lhs_text = sic_slice(ctx, model, a, eq)
-                let rhs_text = sic_slice(ctx, model, eq + 1, b + 1)
-                // simple_double_comparison? skips two lvar-like names.
-                let lhs_single = eq == a + 1
-                let rhs_single = b == eq + 1
-                let lhs_ident = lhs_single && ctx.syntax.tokens[model.sig[a]].kind is .Identifier
-                    && !lhs_text.is_empty() && !std.text.is_ascii_upper(lhs_text.byte(0))
-                let rhs_ident = rhs_single && ctx.syntax.tokens[model.sig[eq + 1]].kind is .Identifier
-                    && !rhs_text.is_empty() && !std.text.is_ascii_upper(rhs_text.byte(0))
-                let lhs_call = !lhs_single && ctx.syntax.tokens[model.sig[a]].kind is .Identifier && (sic_expr_has_top_token(ctx, model, a, eq, ".") || lhs_text.contains("&.") || lhs_text.contains("["))
-                let rhs_call = !rhs_single && ctx.syntax.tokens[model.sig[eq + 1]].kind is .Identifier && (sic_expr_has_top_token(ctx, model, eq + 1, b + 1, ".") || rhs_text.contains("&.") || rhs_text.contains("["))
-                let reversed = lhs_single && !lhs_ident && (rhs_ident || rhs_call)
-                if reversed {
-                    let original = lhs_text.clone()
-                    lhs_text = rhs_text.clone()
-                    rhs_text = original
-                    lhs_ident = rhs_ident
-                    lhs_call = rhs_call
-                }
-                let lhs_ok = (lhs_ident || (allow_method && lhs_call)) && !lhs_text.starts_with("@") && !lhs_text.starts_with("$$")
-                if lhs_ok && !allow_method {
-                    // When method comparisons are disallowed, a bare name that
-                    // looks like a method call (no assignment before it) is not
-                    // accepted as the compared variable.
-                    let assigned = false
-                    let q = 0
-                    while q < a {
-                        let qt = ctx.syntax.tokens[model.sig[q]]
-                        if qt.kind is .Identifier && qt.text == lhs_text && q + 1 < model.sig.len() {
-                            let nt = sic_mtext(ctx, model, q + 1)
-                            if nt != "%=" && nt != "**=" && fuz.mainspring.assignment_op(nt) {
-                                assigned = true
-                                break
-                            }
-                        }
-                        q += 1
-                    }
-                    if !assigned { lhs_ok = false }
-                }
-                if !lhs_ok {
-                    valid = false
-                    break
-                }
-                // Unary plus and minus on strings are method calls.
-                let unary_string = b == eq + 2 && (sic_mtext(ctx, model, eq + 1) == "-"
-                    || sic_mtext(ctx, model, eq + 1) == "+") && ctx.syntax.tokens[model.sig[b]].kind is .String
-                let rhs_is_call = sic_top_token(ctx, model, eq + 1, b + 1, [".", "&."], false).is_some()
-                    || (b > eq + 1 && sic_mtext(ctx, model, eq + 2) == "(")
-                // A call used as the value is skipped even when the repeated
-                // expression is also a call. Reversed comparisons use the
-                // original left operand as the value.
-                if allow_method && !reversed && ((lhs_ident && rhs_ident) || unary_string || rhs_is_call || rhs_call) {
-                    si += 1
-                    continue
-                }
-                // Only replace a contiguous range, preserving skipped calls
-                // at either end and never dropping one in the middle.
-                if values.is_empty() { first_kept = si }
-                else if si != last_kept + 1 { valid = false; break }
-                last_kept = si
-                if var_text.is_empty() { var_text = lhs_text.clone() }
-                else if var_text != lhs_text { valid = false; break }
-                // A bare name can dispatch a method. Only collapse lexical reads.
-                if !lhs_ident || (!reversed && !rhs_single) || !sic_eager_literal(rhs_text) {
-                    safe = false
-                }
-                values.push(rhs_text)
-                si += 1
-            }
-            if valid && !values.is_empty() && values.len() >= threshold {
-                let off_start = sic_start_byte(ctx, model, seg_starts[first_kept])
-                let off_end = sic_end_byte(ctx, model, seg_ends[last_kept])
-                let elements = std.text.join(values, ", ")
-                let replacement = "[$elements].include?($var_text)"
-                let message = "Avoid comparing a variable with multiple items in a conditional, use `Array#include?` instead."
-                if sic_comments_in(ctx, off_start, off_end) {
-                    out.push(Diagnostic.new(code, message, off_start, off_end))
-                } else if safe && ctx.syntax.visible_local(var_text, off_start).is_some() {
-                    out.push(Diagnostic.fix(code, message, off_start, off_end, replacement))
-                } else if ctx.rubocop {
-                    // Compatibility mode offers the rewrite even when it changes
-                    // equality dispatch, evaluates values eagerly or removes calls.
-                    out.push(Diagnostic.unsafe_fix(code, message, off_start, off_end, replacement))
-                } else {
-                    out.push(Diagnostic.new(code, message, off_start, off_end))
-                }
-            }
-            i += 1
+    let sites = ctx.syntax.logical
+    let ors: Map<fuz.mainspring.Span, u64> = Map.new()
+    let nested: Set<fuz.mainspring.Span> = Set.new()
+    for i in 0..sites.len() {
+        let op = ctx.text(sites[i].operator)
+        if op != "||" && op != "or" { continue }
+        let _ = ors.insert(sites[i].span, i)
+        let _ = nested.insert(sites[i].left)
+        let _ = nested.insert(sites[i].right)
+    }
+    if ors.len() == 0 { return }
+    let equalities: Map<fuz.mainspring.Span, u64> = Map.new()
+    let sends: Set<fuz.mainspring.Span> = Set.new()
+    for i in 0..ctx.syntax.operators.len() {
+        let op = ctx.syntax.operators[i]
+        if ctx.text(op.operator) == "==" { let _ = equalities.insert(op.span, i) }
+        let _ = sends.insert(op.span)
+    }
+    for call in ctx.syntax.calls { if call.block is .None { let _ = sends.insert(call.span) } }
+    let message = "Avoid comparing a variable with multiple items in a conditional, use `Array#include?` instead."
+    for root in sites {
+        if !ors.contains(root.span) || nested.contains(root.span) { continue }
+        let op = ctx.text(root.operator)
+        if op != "||" && op != "or" { continue }
+        let operands: Vec<fuz.mainspring.Span> = []
+        sic_or_operands(sites, ors, root.span, mut operands)
+        let valid = true
+        let safe = true
+        let distinct = false
+        let variable: Option<fuz.mainspring.Span> = .None
+        let values: Vec<str> = []
+        let first: u64 = 0
+        let last: u64 = 0
+        let skipped: Vec<u64> = []
+        let pairs: Vec<u64> = []
+        for i in 0..operands.len() {
+            let .Some(id) = equalities.get_cloned(operands[i]) else { valid = false; break }
+            let left = ctx.syntax.operators[id].receiver
+            let .Some(right) = ctx.syntax.operators[id].argument else { valid = false; break }
+            let left_kind = sic_operand_kind(ctx, sends, left)
+            let right_kind = sic_operand_kind(ctx, sends, right)
+            if left_kind == .Other && right_kind == .Other { valid = false; break }
+            let reversed = left_kind == .Other
+            let subject = if reversed { right } else { left }
+            let subject_kind = if reversed { right_kind } else { left_kind }
+            if subject_kind == .Call && !allow_method { valid = false; break }
+            if left_kind == .Local && right_kind == .Local { pairs.push(i); continue }
+            // A call used as the value is skipped even when the repeated
+            // expression is also a call.
+            if allow_method && !reversed && right_kind == .Call { skipped.push(i); continue }
+            if variable is .Some(known) {
+                if ctx.text(known) != ctx.text(subject) { distinct = true }
+            } else { variable = .Some(subject) }
+            // Only the comparisons before a second variable are collected.
+            if distinct { continue }
+            let value = ctx.text(if reversed { left } else { right }).to_owned()
+            if values.is_empty() { first = i }
+            last = i
+            // A bare name can dispatch a method. Only collapse lexical reads.
+            if subject_kind != .Local || !sic_eager_literal(value) { safe = false }
+            values.push(value)
+        }
+        let .Some(subject) = variable else { continue }
+        if !valid || values.len() < threshold || (skipped.any { i => i > first && i < last }) { continue }
+        let start = operands[first].start
+        let end = operands[last].end
+        // A comparison of two locals would be lost from inside the range.
+        if sic_comments_in(ctx, start, end) || (pairs.any { i => i > first && i < last }) {
+            out.push(Diagnostic.new(code, message, start, end))
             continue
         }
-        i += 1
+        let replacement = "[${std.text.join(values, ", ")}].include?(${ctx.text(subject)})"
+        if safe {
+            out.push(Diagnostic.fix(code, message, start, end, replacement))
+        } else if ctx.rubocop {
+            // Compatibility mode offers the rewrite even when it changes
+            // equality dispatch, evaluates values eagerly or removes calls.
+            out.push(Diagnostic.unsafe_fix(code, message, start, end, replacement))
+        } else {
+            out.push(Diagnostic.new(code, message, start, end))
+        }
     }
 }
