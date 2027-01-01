@@ -35,32 +35,17 @@ the RuboCop and Rack gems. Both tools agreed on all **52,503 findings**.
 | Mastodon | 1,301 | 218 ms | 7.33 s | **33.6×** | 5 of 6 |
 | Ruby libraries | 1,000 | 283 ms | 9.97 s | **35.3×** | 5 of 6 |
 
-Speedup is RuboCop’s median wall time divided by Fuz’s, using unrounded
-times. Each bar pair uses RuboCop’s time for that sample as its scale.
+We ran each tool six times on an Apple M2 with minimal background activity,
+alternating which ran first. Timings include startup through JSON output
+and exit, with empty result caches and a warm filesystem cache.
 
-We timed six runs per tool per sample on an Apple M2 Mac with little
-background activity, alternating which tool ran first.
-Timing covered startup through JSON output and exit. Each run used an empty
-result cache and a warm filesystem cache. We paused Spotlight indexing
-(`corespotlightd`) and crash reporting (`ReportCrash`) and waited for at least
-85% idle CPU over one second before each command. Median estimated background CPU
-usage was 5.8% of total capacity for GitLab and 5.9% across the other two
-samples.
+Fuz 0.5.5 and RuboCop 1.93.0 (Ruby 3.4.3, server off) used the same default
+core rules. We verified findings on every run and calculated speedups from
+unrounded medians.
 
-We used release builds of Fuz 0.5.5 (`e42c28f` for GitLab and `26dd466` for
-the other samples) and RuboCop 1.93.0 with Ruby 3.4.3. Both tools used the
-same default core rules, their usual parallelism and JSON output. RuboCop
-ran without its server.
-
-We compared each finding’s file, rule, source range, message, severity and
-correctability before timing and on every run. We normalized paths and rule
-prefixes in messages. Both tools agreed on 42,099 findings in GitLab, 6,086
-in Mastodon and 4,318 in the libraries.
-
-For memory, we sampled each tool and its workers together every 5 ms and
-took the median peak across four separate runs. GitLab used the same build
-as its timing runs. The other two memory measurements came from an earlier
-Fuz 0.5.5 build with other workloads active.
+Memory figures show median peak usage across four separate runs, including
+workers. Mastodon and library memory tests used an earlier 0.5.5 build
+with other workloads running.
 
 [GitLab timings and memory](benchmarks/results/2026-12-31-mac-m2-gitlab.json) ·
 [Mastodon and library timings](benchmarks/results/2026-12-31-mac-m2.json) ·
