@@ -4,11 +4,7 @@ Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
 This MIT-licensed alpha is ready to try alongside your current CI check.
 
-In the 0.5.0 benchmark on 1,000 Ruby files from RuboCop and Rack, Fuz reported the
-same 4,318 findings as RuboCop 1.93.0. Median time from startup through
-JSON output was 606 ms versus 12.74 s on an Apple M2 and 398 ms versus
-7.42 s on x86-64 Linux. Each comparison used four runs with empty caches
-and the same default rules.
+Fuz runs **more than 20× faster than RuboCop**. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
 
 ## Changes in 0.6.0
 
