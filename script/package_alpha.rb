@@ -100,9 +100,9 @@ abort "Choose --from-gem or FUZ_BIN" if source && ENV.key?("FUZ_BIN")
 out = File.expand_path(ARGV.first || File.join(ROOT, "dist"))
 spec = release_spec
 
-%w[ALPHA.md RELEASE_NOTES.md].each do |name|
+%w[docs/install.md RELEASE_NOTES.md].each do |name|
   title = File.open(File.join(ROOT, name), &:gets)
-  prefix = name == "ALPHA.md" ? "Install Fuz" : "Fuz"
+  prefix = name == "docs/install.md" ? "Install Fuz" : "Fuz"
   abort "Update the version in #{name} for #{spec.version}" unless title&.strip == "# #{prefix} #{spec.version} (alpha)"
 end
 

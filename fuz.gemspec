@@ -30,7 +30,7 @@ Gem::Specification.new do |spec|
   spec.metadata["fuz_native"] = "libexec/fuz"
   spec.files = %w[
     exe/fuz lib/rubygems_plugin.rb libexec/fuz
-    LICENSE ALPHA.md RELEASE_NOTES.md
+    LICENSE docs/install.md RELEASE_NOTES.md
     RUBOCOP-LICENSE.txt RUBOCOP-PLUGIN-LICENSES.txt
     licenses/README.md
     licenses/blood/LICENSE licenses/blood/THIRD-PARTY-NOTICES.md licenses/blood/UNICODE-LICENSE.txt

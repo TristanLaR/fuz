@@ -38,7 +38,7 @@ warm-ups. Peak memory includes workers and is the median of four separate runs.
 
 ## Getting started
 
-Choose a [platform package](ALPHA.md) for Apple Silicon or x86-64 Linux,
+Choose a [platform package](docs/install.md) for Apple Silicon or x86-64 Linux,
 or [build from source](docs/development.md#build-from-source). For versions
 published on RubyGems, run `gem install fuz`.
 

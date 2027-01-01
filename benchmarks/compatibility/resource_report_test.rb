@@ -2,12 +2,23 @@
 
 require "minitest/autorun"
 require_relative "resource_report"
+require_relative "fixtures/reports/samples"
 
 class ResourceReportTest < Minitest::Test
-  FILE = File.expand_path("../results/2026-12-30-resources.json", __dir__)
+  include ReportSamples
 
   def data
-    JSON.parse(File.read(FILE))
+    tools = %w[fuz rubocop prism ruby_wc]
+    report = read("resources")
+    report.update("runs" => 24, "warmups" => 1, "memory_runs" => 4, "order" => tools.permutation.to_a)
+    report["timing"] = tools.to_h do |tool|
+      [tool, { "samples_ms" => (1..24).to_a.reverse, "median_ms" => 12.5, "p95_ms" => 23 }]
+    end
+    report["memory"] = tools.to_h do |tool|
+      median = { "peak_process_rss_bytes" => 2.5 * 1024**2, "peak_group_footprint_bytes" => 5 * 1024**2 }
+      [tool, { "samples" => memory_samples(tool), "median" => median }]
+    end
+    report
   end
 
   def reject_change(message)

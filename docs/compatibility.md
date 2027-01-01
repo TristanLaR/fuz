@@ -6,162 +6,19 @@ The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 4
 
 **Binary strings.** For `String.new`, `Style/EmptyLiteral` keeps RuboCop’s diagnostic wording and adds `.b` to the suggested literal when applying the fix. Both `''.b` and `"".b` produce mutable ASCII-8BIT strings. In a UTF-8 source file, appending `255` to a plain literal would write two bytes instead of one.
 
-### Full comparison at `d1a13e6`
-
-The [December 31 verification report](../benchmarks/results/2026-12-31-d1a13e6-examples.json.gz) covers one local Apple Silicon release build at commit `d1a13e6`, targeting Ruby 3.4 with RuboCop 1.93.0. The executable still identifies itself as 0.5.5. Its SHA-256 is `bd2bff9b3feb4cb55aa87799d163f29ac260d63976ec300fe7b8326971204476`. These results apply to this development build only.
-
-| Inputs | Comparable diagnostic cases matched | Comparable corrections matched |
-| --- | ---: | ---: |
-| [Core upstream specs](../benchmarks/README.md#upstream-specification-inputs) | 22,911 / 22,911 | 9,663 / 10,093 |
-| [Extension upstream specs](../benchmarks/README.md#upstream-extension-tests) | 9,471 / 9,471 | 2,862 / 2,862 |
-| Core examples and hand-written fixtures | 3,185 / 3,185 | 1,037 / 1,046 |
-| Extension examples | 1,542 / 1,542 | 364 / 364 |
-| **Total** | **37,109 / 37,109** | **13,926 / 14,365** |
-
-The probes compare rule name, message, severity and source range, including inputs with no findings. For corrections they compare final bytes and remaining finding counts, using `--fix` for edits RuboCop classifies as safe and `-A` otherwise. Upstream spec inputs come from static extraction. The comparison does not run every upstream test or cover arbitrary projects.
-
-**Strict verification exited 1.** Of 438 differing `--fix` cases, Fuz left 429 unchanged and edited nine differently. Rechecking with `-A` matched 85 more. Of the 353 remaining differences, 322 involved `Style/ConditionalAssignment`. Some differences protect program behavior, as illustrated by the [safe correction tests](../tests/safe_fixes.rb). Review the individual cases before relying on equivalent edits.
-
-One additional correction failed validation. Fuz preserved the original file when rewriting a nested ternary passed to a bare command. A focused replay at `ddb8049` matched all 15 `Style/NestedTernaryOperator` diagnostic cases and all 13 applicable corrections. The table retains the original full-run result.
-
-The reference rejected 15 inputs and could not provide valid expectations for 10 more diagnostic cases and two corrections. These are excluded from the comparable counts and retained in the report. The [0.5.2 report](../benchmarks/results/2026-12-30-fuz-0.5.2-examples.json) covers an older input set.
-
 ## Project checks
 
-Fuz 0.5.2, 0.5.3 and 0.5.4 each matched all **32,125 default-rule findings** and **486 Lint
-findings** in separate runs on 2,788 files from [nine projects](performance.md#all-nine-projects).
-The [replay test](../benchmarks/compatibility/repository_report_test.rb)
-compared the file list, exit status and full diagnostics against the
-recorded RuboCop results. It used one configuration for all projects.
-This resolved the 17 missing and 27 extra default-rule findings in the
-[0.5.0 run](../benchmarks/results/2026-12-30-repositories.json).
+The [five-project benchmark](../README.md#benchmarks) compares diagnostics
+and autofix availability. Matching these fields does not guarantee identical
+edits. Compare the resulting files and run the project’s tests before
+enabling automatic writes.
 
-The separate Lint comparison uses `fuz --lint`. The native `fuz check --lint`
-command can report additional `Lint/RedundantCopDisableDirective` findings.
-For instance, it reported 25 more on the RubyGems.org application files.
-Use the same command mode when reproducing a result.
-
-### Using each project's own configuration
-
-In a [separate test of 12 configurations](../benchmarks/results/2026-12-30-project-configs.json),
-Fuz and RuboCop agreed on 68 findings across 664 original files in RSpec,
-Sinatra, Fizzy, Rake, IRB, redis-rb and Thor. Six of those samples were
-clean. Adding a file with deliberate offenses to each project produced
-57 more matching findings, with at least one in every project.
-
-The other five configurations stopped with exit 2. Rails required
-`rubocop-md`, Rack required `rubocop-packaging`, and Mastodon required
-`rubocop-i18n`. Jekyll loaded custom Ruby code and RubyGems.org used Ruby
-YAML tags. Keep RuboCop for these configurations. None of these five
-projects counted as a clean scan.
-
-### Follow-up plugin comparisons
-
-- **Rack** loads `rubocop-packaging`. Version 0.6.0 checks Bundler setup
-  in tests, git commands in gemspecs and two forms of hard-coded library
-  paths. Rack disables cops by default and enables none of these four.
-  As a control, removing the require from a copy gave identical reports
-  on 49 library files with 19 findings. The native registry now includes
-  the four rules. The pinned examples in
-  `benchmarks/compatibility/plugins/native_examples.rb` check messages,
-  ranges and safe edits. The development binary and RuboCop 1.93.0 also matched
-  on Rack’s original configuration at `52941a0`. Both selected 49 library
-  files, reported 19 findings and exited with status 1. Run
-  `benchmarks/compatibility/plugins/native_replay.rb` with the pinned
-  plugin bundle, `FUZ_BIN` and `RACK_ROOT` to repeat the comparison.
-- **Rails** loads Packaging and `rubocop-md`. The latter transforms fenced
-  code and prose before inspection, filters reports and restores Markdown
-  during correction. Rails enables invalid-snippet warnings and disables
-  autodetection. Version 2.0.4 also adds a line-length ignore pattern.
-  Fuz supports both plugins and both Markdown settings. All eight cases
-  passed in the [Markdown fixture](../benchmarks/compatibility/markdown.rb)
-  covering two Rails guide excerpts, a spacing mutation, mixed languages,
-  invalid syntax and a second correction pass. Run it with the benchmark
-  bundle and set `FUZ_BIN` to compare an existing executable. Fuz uses
-  Mainspring for autodetection, so syntax acceptance may differ from Ripper.
-  Fuz also recognizes CRLF fences, which the 2.0.4 preprocessor skips.
-  Without these plugins and the Markdown section, a control on 289
-  Active Support files still differed on four files, including indentation
-  after `module_function` and syntax diagnostics.
-- **Mastodon** uses the RailsI18n group of `rubocop-i18n` and disables
-  GetText. The six native checks target version 3.3.0. Although its YAML
-  declares both groups disabled, the pinned RuboCop 1.93.0 fixture reports
-  both groups when omitted. Explicitly disabling GetText leaves just the
-  RailsI18n diagnostics. The unmodified project still has a custom Ruby dependency in `.rubocop/custom.yml` for `Style/MiddleDot`.
-  Fuz does not load that Ruby code.
-
-### Earlier project checks
-
-Fuz matched **45,078 findings across 6,882 Ruby files** in the [pinned GitLab application tree](../benchmarks/README.md#full-rule-benchmarks). Each comparison included the path, rule, message, severity, exact range, length and correctability. This check used Ruby 3.4, core defaults with pending rules enabled and no project indexing. GitLab’s own configuration, custom cops and plugins were outside the comparison. The application files helped find and fix bugs, so this result measures regression coverage.
-
-The [engineering review](engineering/review.md) used source from Homebrew and seven of its dependencies outside the original project set. A second sample used different, nested Homebrew files after the first round of fixes. The reports retain both the starting result on each sample and the recheck with the release build from `29509b8`. The samples now serve as regression tests.
-
-| Ruby 3.4 default policy | Files | RuboCop findings | First missing / extra | First differing files | Final missing / extra |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [Review sample](../benchmarks/results/2026-12-30-review.json) | 662 | 39,700 | 246 / 234 | 96 | 0 / 0 |
-| [Additional nested files](../benchmarks/results/2026-12-30-nested.json) | 1,259 | 55,298 | 28 / 28 | 10 | 0 / 0 |
-
-Equal counts on the nested files initially hid 28 wrong results. One valid spec with `it %Q(description) do` accounted for 26 missing findings. Other cases included alignment in heredoc interpolations, forwarding via `super` and a delegated method alias on a continuation line.
-
-On the recheck, all 94,998 findings matched by file, rule, severity, message, exact range, length and correctability, including duplicate reports. No scan was incomplete. A [separate test](../benchmarks/results/2026-12-30-metrics.json) set seven metrics limits to zero and matched 39,097 reports on the 662 review files. This checks scores in messages and does not add unique files. See [reproduction instructions](../benchmarks/README.md#independent-project-checks).
-
-The [supplemental comparison](../benchmarks/compatibility/supplemental_matrix.rb) includes 41 array and 27 hash examples inside string interpolation, heredocs and other literals. It compares reports and corrected bytes under three indentation styles, including cases with an enclosing method call or a multibyte prefix. That gives 408 file comparisons across check and safe correction modes.
-
-The same suite also compares 19 interpolated assignment cases and 23 nested assignment cases in check and safe correction modes. It covers 17 files with signed integer receivers under Ruby 3.2 and 3.4 in check and aggressive correction modes. The [initial 42 groups](../benchmarks/results/2026-12-30-supplemental.json) matched, including individual edits in RuboCop JSON. The [alpha recheck](../benchmarks/results/2026-12-30-alpha-supplemental.json) matched all 46 groups after adding embedded writes in literals and shadowed arguments with both settings for `IgnoreImplicitReferences`.
-
-A [separate comparison](../benchmarks/results/2026-12-30-alpha-match-safety.json) runs 47 small programs chosen to stress conditional writes. Both tools reported the same `Lint/UselessAssignment` offenses when ignoring the correction safety flag. RuboCop's `-a` changed the observed result in 41 programs. Fuz's `-a` preserved the result in all 47 and produced identical source on a second pass. Under `-A` both tools wrote the same bytes, including the behavior-changing edits. These cases target a known hazard and cannot estimate its frequency in projects.
-
-The alignment checks include 75 cases where a block is part of a list or a command and 101 chained calls under three indentation styles. Each runs in check and safe correction modes. These 756 file comparisons cover both unnecessary changes and missed corrections. [Behavior tests](../tests/safe_fixes.rb) separately execute authored Ruby snippets before and after safe fixes, including postfix conditions, nested scopes, side effects and heredocs.
-
-## Earlier correction comparisons
-
-The [corpus driver](../benchmarks/compatibility/corpus.rb) uses a Ruby 3.4 target with pending cops and the project index disabled. The correction runs compare reports, rewritten bytes, file permissions and independent rechecks of separate copies. The table records matched counts from the initial project runs. The standard library has a separate comparison below because the safe corrections differed in two files.
-
-| Project | Ruby files | Findings before edits | Corrected with `-a` | Corrected with `-A` |
-| --- | ---: | ---: | ---: | ---: |
-| RuboCop and Rack | 1,010 | 4,350 | 4,028 | 4,259 |
-| Nine other libraries | 661 | 12,989 | 14,475 | 16,210 |
-| ActiveSupport and four dependencies | 507 | 9,904 | 9,664 | 10,968 |
-| The same dependencies with Rails enabled | 507 | 10,050 | 9,771 | 11,101 |
-| Extension sources | 551 | 410 | 171 | 217 |
-
-A fix can expose more findings on a subsequent pass, so the number corrected can exceed the starting count. On the release from `29509b8`, the RuboCop and Rack safe run again matched all 4,028 corrections, the contents and permissions of 191 changed files, and the 1,103 findings on recheck.
-
-### Ruby 3.4.3 standard library
-
-The [earlier correction comparison](../benchmarks/results/2026-12-30-corrections.json) matched all **82,458 findings on 975 original files**. Each correction mode used fresh writable copies. These results predate the stricter safe fixes in 0.5.2.
-
-| Mode | RuboCop corrections | Fuz corrections | Different files | RuboCop remaining | Fuz remaining |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Safe (`-a`) | 84,260 | 84,253 | 2 | 20,608 | 20,612 |
-| All (`-A`) | 108,467 | 108,467 | 0 | 15,510 | 15,510 |
-
-Under `-a`, Fuz retained four assignments in `lib/rdoc/markdown.rb` and `lib/rdoc/parser/ruby.rb`. That affected later corrections and shifted line numbers. The remaining difference in counts came entirely from `Lint/UselessAssignment`. One guard is conservative even when an early return also skips the read. File permissions matched throughout. Under `-A` the two tools agreed on all reported corrections, final bytes and recheck diagnostics.
-
-A focused standard-library run with `--only Lint/UselessAssignment,Lint/UselessTimes` reported the same 14 findings in both tools. In safe mode Fuz kept three assignments in `lib/rdoc/markdown.rb` that RuboCop removed. A `break` may skip a later assignment and leave the first value in use. The [behavior test](engineering/review.md#a-valid-edit-can-still-break-a-program) demonstrates why the distinction matters. Under `-A` both tools corrected all 14 findings and produced identical files.
-
-### Additional policies
-
-The 3,153 files in the first three projects and the standard library also matched with `--enable-pending-cops` (115,589 findings) and `--preview` (83,306 findings). The separate [project index matrix](../benchmarks/compatibility/index_matrix.rb) matched 61 of 61 cases using the optional Rubydex reference gem.
-
-## Syntax, configuration and integrations
-
-The [0.5.2 parser results](../benchmarks/results/2026-12-30-fuz-0.5.2-syntax.json) include each comparison's summary, the names of mismatched inputs and the executable and input digests.
-
-- The [mutation matrix](../benchmarks/compatibility/mutation_matrix.rb) removes individual Ruby tokens and compares validity and exact diagnostics. It matched all 796 cases for Ruby 3.4.
-- [Syntax checks](../benchmarks/compatibility/syntax_matrix.rb) matched 183 of 183 cases. The [editing comparison](../benchmarks/compatibility/edit_matrix.rb) matched 376 of 376 cases, including partial Ruby input.
-- The [operand matrix](../benchmarks/compatibility/operand_matrix.rb) combines commands, jumps, negation and assignments. Since 0.5.2, the parser has closed all 73 diagnostic differences in that report. All five modes agree with RuboCop on 479 valid and 907 invalid Ruby 3.4 inputs. CI checks all 1,183 syntax diagnostics in the four lint modes, including messages, ranges and follow-up errors. Native `check` verifies validity and scan completeness.
-- The [assignment matrix](../benchmarks/compatibility/assignment_matrix.rb) matched all 560 comparisons of 80 inputs on seven targets. It includes writes through call results, block receivers, signed literals, nested rest targets, low-precedence operators and interrupted edits. The native check also verifies that malformed inputs are marked incomplete.
-- The [version matrix](../benchmarks/compatibility/version_matrix.rb) covers Ruby 2.7, 3.0 through 3.4, and 4.0. All 4,305 comparisons match RuboCop. Targets through 3.2 follow its legacy parser, which accepts nine examples involving `retry`, nested jumps inside `defined?` and alternative pattern captures. A clean syntax report for those targets does not guarantee that Ruby will compile the file.
-- The CLI comparison matched 71 scenarios. Separate checks matched 61 commands, 64 file discovery cases, 108 configuration cases, 58 directive cases, 40 preview cases and 31 TODO scenarios.
-- The [multibyte comparison](../benchmarks/compatibility/multibyte_matrix.rb) matched 24 valid and 99 malformed files across 20 encodings and aliases. Both correction modes preserved the original encoding on 48 valid files, including 24 with data after `__END__`. Each withheld all writes when the batch also contained invalid files. The [round-trip check](../benchmarks/compatibility/multibyte_roundtrip.rb) compares source-encoded patch additions and corrected bytes for 1,335,511 reversible non-ASCII mappings against Ruby 3.4.3.
-- The [editor tests](../benchmarks/compatibility/editor_matrix.rb) cover eight configurations. The [protocol matrix](../benchmarks/compatibility/protocol_matrix.rb) checks diagnostics, UTF-16 edits, quick fixes and formatting. Both compare proposed command edits separately from request IDs. Fuz waits for the editor’s acknowledgement before completing a command and skips empty edits.
-- The [MCP request matrix](../benchmarks/compatibility/mcp_matrix.rb) matched all 24 responses with the optional `mcp` 1.15.0 gem. The separate protocol comparison matched inspection, correction and exit. Initialization and tool discovery differ because Fuz identifies itself, has a fixed tool list and documents an additional write safeguard. MCP corrections preview by default and require `apply: true` for a disk write.
+For example, a `break` can skip a later assignment and leave the first
+value in use. A safe fix may therefore retain an apparently unused assignment.
 
 ## Boundaries
 
-- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing. The [review](engineering/review.md) explains when variable analysis falls back to the outer document and why a failed pattern match can make an apparently unused assignment observable.
-
+- Passing the catalog and project checks does not establish universal compatibility. Syntax ownership in embedded expressions, dynamic configuration and automatic edits all need project-specific testing.
 - Unsupported syntax or configuration prevents an ordinary check from reporting clean. Native JSON uses exclusive end positions. RuboCop JSON identifies Fuz and uses RuboCop's location fields.
 - The output comparison matched 37 of 38 cases. When two formatters target one file, Fuz writes the final report atomically. RuboCop left part of the previous report at the end of that file. Use a separate output path for each report.
 - The language server and MCP run in the foreground over stdio. Fuz never starts a Ruby VM or a RuboCop server daemon.
@@ -187,11 +44,9 @@ ruby benchmarks/compatibility/verify_examples.rb --core-specs "$archive" \
   --plugin-specs "$archives" --fuz-bin "$PWD/fuz" > /tmp/fuz-examples.json
 ```
 
-The [runner](../benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes the known differences, reference failures and rejected inputs above. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
+The [runner](../benchmarks/compatibility/verify_examples.rb) checks the binary digest after each comparison. The JSON includes separate diagnostic and correction totals plus the fixture name and rule for each exception. Exit 0 requires every result to match. Exit 1 includes differences, reference failures and rejected inputs. Exit 2 indicates a harness error. Add `--results-dir NEW_DIRECTORY` to keep the per-fixture reports. Use `--no-build` when the reference data is already prepared.
 
 ### Reviewing a release candidate
-
-To inspect the recorded inventory, run `gzip -dc benchmarks/results/2026-12-31-d1a13e6-examples.json.gz > /tmp/fuz-d1a13e6.json`. It records the observed failures and is not an approved exception list.
 
 Keep the strict JSON alongside the candidate version, archive checksums and executable. Review every exception before adopting it as a baseline. Older totals-only reports lack the required inventory. Repeat the command with the same inputs, adding `--baseline reviewed.json` and redirecting output to a **different** file. Compare the new executable digest with the release artifact. The digest may change between releases.
 
@@ -208,8 +63,6 @@ ruby benchmarks/compatibility/config_parity.rb
 ```
 
 The fixed projects compare target lists, selected effective `--show-cops` fields, JSON offenses, exit codes, warnings and file contents after `-A` on separate copies. Paired cases vary exclusion inheritance, heredoc whitespace and Ruby shorthand syntax. The plugin case uses rubocop-rspec 3.11.0. These checks cover only the named settings. For portable configs, vendor remote or home-relative imports as relative YAML, replace dynamic ERB with literal values and move custom Ruby cops to a separate RuboCop run. Fuz cannot execute project Ruby.
-
-A focused run with Fuz 0.5.5 (SHA-256 `4c560ba603d09240d8c1c6b4c60fc9dedbc675b4f4df6237dc0dcd88a24a590b`) and RuboCop 1.93.0 matched six of seven projects exactly. All seven produced identical files. With `AllowInHeredoc: false`, RuboCop reported two insertions around the trailing spaces and Fuz reported one replacement of those spaces. This differs in both lint and correction JSON, so the runner exits 1. Harness failures exit 2. Consumers comparing edits should check the resulting bytes as well.
 
 Run the standalone, encoding and project checks from the same directory.
 
@@ -256,7 +109,3 @@ Add `--autocorrect` or `--autocorrect-all` to compare writes and recheck the cop
 The version matrix requires exact agreement. The encoding matrix reports
 all differences and fails on unexpected results or unsafe writes. The
 rule-change test varies the configuration between runs and compares both cached and fresh results.
-
-## Release timings
-
-The [release measurements](performance.md) compare startup through JSON output and exit. The benchmark validates full diagnostic details before timing each workload. The [cache tests](performance.md#what-changed-in-the-cache) compare cache population, reuse and an edit to one file, then check the effect of adding 10,000 files from unrelated projects. [Earlier results](performance.md#earlier-measurements) are retained separately.

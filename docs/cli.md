@@ -1,7 +1,7 @@
 # Using Fuz
 
 Run commands from the root of your Ruby project. See the [installation
-guide](../ALPHA.md) for standalone and Bundler instructions.
+guide](install.md) for standalone and Bundler instructions.
 
 - [Check a file](#check-a-file)
 - [Inspect a project](#inspect-a-project)
@@ -56,7 +56,7 @@ rewrites none, and an edit updates only the affected cache file. Small
 Use `--debug` to see hits and misses, `--no-cache` for a one-off check, or
 `fuz clean --dry-run` to count the results that `fuz clean` would remove.
 Stdin, corrections and project-index checks bypass this cache. See the
-[release measurements](compatibility.md#release-timings).
+[release measurements](../README.md#benchmarks).
 
 `--changed` reads the local Git repository and includes untracked source
 files. `--changed=REVISION` changes the base.

@@ -2,17 +2,38 @@
 
 require "minitest/autorun"
 require_relative "repository_report"
+require_relative "fixtures/reports/samples"
 
 class RepositoryReportTest < Minitest::Test
+  include ReportSamples
+
   def setup
-    @report = read("repositories")
+    @report = repository_data("repositories")
     @control = @report.fetch("control")
     @default = @control.fetch("default")
     @projects = @report.fetch("repositories")
   end
 
-  def read(name)
-    JSON.parse(File.read(File.join(__dir__, "../results/2026-12-30-#{name}.json")))
+  def repository_data(name)
+    data = read(name)
+    if name == "repositories"
+      data.update("runs" => 4, "warmups" => 1, "order" => [%w[fuz rubocop], %w[rubocop fuz]] * 2)
+    end
+    add_samples(data.fetch("control").fetch("default"), data.fetch("memory_runs"))
+    data.fetch("repositories").each_value do |project|
+      project.fetch("policies").each_value do |result|
+        add_samples(result, data.fetch("repository_memory_runs", data.fetch("memory_runs"))) if result.fetch("match")
+      end
+    end
+    data
+  end
+
+  def add_samples(result, memory_runs)
+    result["timing"] = %w[fuz rubocop].to_h do |tool|
+      scale = tool == "fuz" ? 1 : 10
+      [tool, { "samples_ms" => [2, 1, 4, 3].map { |n| n * scale }, "median_ms" => 2.5 * scale }]
+    end
+    result["memory"] = %w[fuz rubocop].to_h { |tool| [tool, memory_samples(tool)] } if memory_runs.positive?
   end
 
   def table
@@ -48,7 +69,7 @@ class RepositoryReportTest < Minitest::Test
   end
 
   def test_large_suite_uses_the_pinned_sample_and_complete_application_trees
-    @report = read("large-projects")
+    @report = repository_data("large-projects")
     rows = table.lines
     assert_equal 5, rows.size
     assert_includes rows[2], "| libraries | default | 1000 |"
@@ -60,36 +81,35 @@ class RepositoryReportTest < Minitest::Test
   end
 
   def test_large_suite_rejects_replaced_sources_and_missing_diagnostics
-    @report = read("large-projects")
+    @report = repository_data("large-projects")
     @report.fetch("control")["source_sha256"] = "0" * 64
     reject_report(/large benchmark inputs/)
-    @report = read("large-projects")
+    @report = repository_data("large-projects")
     @report.dig("repositories", "gitlab", "policies", "default", "diagnostic_sha256")["fuz"] = "0" * 64
     reject_report(/diagnostics/)
   end
 
   def test_large_suite_checks_application_memory_when_sampled
-    @report = read("large-projects")
-    samples = JSON.parse(File.read(File.join(__dir__, "../results/2026-12-31-large-projects-memory.json")))
-    @report["repository_memory_runs"] = samples.fetch("memory_runs")
-    @report.fetch("repositories").each do |name, project|
-      project.dig("policies", "default")["memory"] = samples.fetch("samples").fetch(name).fetch("memory")
+    @report = repository_data("large-projects")
+    @report["repository_memory_runs"] = 4
+    @report.fetch("repositories").each_value do |project|
+      project.dig("policies", "default")["memory"] = %w[fuz rubocop].to_h { |tool| [tool, memory_samples(tool)] }
     end
 
     assert_match(/× \| \d+\.\d+ \| \d+\.\d+ \|/, table.lines[3])
-    samples.dig("samples", "mastodon", "memory", "fuz").pop
+    @report.dig("repositories", "mastodon", "policies", "default", "memory", "fuz").pop
     reject_report(/process samples/)
   end
 
   def test_large_suite_rejects_inconsistent_memory_run_counts
-    @report = read("large-projects")
+    @report = repository_data("large-projects")
     @report["repository_memory_runs"] = 1
     reject_report(/large benchmark inputs/)
   end
 
   def test_linux_and_macos_compare_the_same_work_and_findings
-    mac = read("large-projects")
-    linux = read("large-projects-linux")
+    mac = repository_data("large-projects")
+    linux = repository_data("large-projects-linux")
     assert_equal "Darwin", mac.dig("machine", "sysname")
     assert_equal "Linux", linux.dig("machine", "sysname")
     [mac, linux].each { |report| RepositoryReport.new(report).table }

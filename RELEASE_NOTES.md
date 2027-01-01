@@ -4,7 +4,7 @@ Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
 This MIT-licensed alpha is ready to try alongside your current CI check.
 
-Fuz runs **more than 20× faster than RuboCop**. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
+Fuz ran **more than 20× faster than RuboCop** on all five benchmark projects. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
 
 ## Changes in 0.6.0
 
@@ -17,70 +17,14 @@ Fuz runs **more than 20× faster than RuboCop**. [See benchmarks](https://github
 - Protect report inputs and symlink targets from accidental overwrites.
   Keep reporting offenses when Fuz cannot safely rewrite the expression.
 
-## Changes in 0.5.5
+## Installation
 
-- Restore `Style/SafeNavigation` diagnostics when you exclude
-  `Lint/SafeNavigationChain` with `--except`.
+Run `gem install fuz` on Apple Silicon (macOS 15+) or x86-64 Linux
+(glibc 2.36+), then try `fuz check .`. Use `fuz check --diff` to preview fixes.
 
-## Changes in 0.5.4
-
-- Build with Blood 0.0.28. Parser error handling, editor quick fixes and
-  `Rails/WhereExists` were adapted for its ownership checks. This release
-  adds no new features.
-
-## Changes in 0.5.3
-
-- Fix `Lint/DuplicateMethods` for dynamically scoped constants and implicit
-  block parameters.
-
-## Changes in 0.5.2
-
-- Withhold fixes that can change evaluation order, variable bindings,
-  block arguments, or return values. Review opt-in changes with `-A --diff`.
-- Recheck files before writing, preserve hard links and permissions, and
-  roll back earlier writes if another file fails. Stage generated TODOs
-  together with the config that loads them.
-- Handle incomplete edits inside interpolations and nested expressions.
-  Reject excessive nesting with a diagnostic.
-- Match configuration warnings in `fuz rubocop` and keep `fuz check` strict.
-  Cache entries follow the running executable, even through a launcher.
-
-## Changes in 0.5.1
-
-- Keep RubyGems version selection working across updates and uninstalls.
-- Respect the Ruby target for frozen regular expressions and recognize
-  guarded environment variable reads in conditional expressions.
-
-## Get started
-
-Use the standalone archive without Ruby, or install the platform gem
-with Ruby 2.6 or later. Both contain the same executable for each platform.
-Each package includes `ALPHA.md` with checksum, installation and Bundler
-instructions, the MIT license and third-party notices.
-
-- **Apple Silicon, macOS 15+** uses `arm64-darwin`. The executable has an
-  ad hoc signature. Apple has not notarized it, so macOS may block it
-  on first launch.
-- **Linux x86-64, glibc 2.36+** uses `x86_64-linux-gnu`. The Linux build
-  requires glibc and does not support Alpine's default musl environment.
-
-Once the gem is on RubyGems.org, use the following commands in a Ruby project.
-
-```sh
-gem install fuz
-fuz check .
-```
-
-## What to try
-
-- Check a file or a project with `fuz check`. Use `--only` to isolate a
-  rule and `--format json` for machine-readable diagnostics.
-- Run `fuz rubocop --format json .` to compare with RuboCop 1.93.0.
-  The registry covers 613 core rules and 434 rules from eleven extensions.
-- Repeat a project scan to exercise the cache. Try `fuz check --changed`
-  for tracked changes and new files in a local Git checkout.
-- Preview corrections with `fuz check --diff` in a clean working tree.
-  Keep automatic writes out of the initial CI trial.
+See the [installation guide](https://github.com/TristanLaR/fuz/blob/main/docs/install.md) for standalone downloads,
+checksums, macOS Gatekeeper and Bundler. See the [changelog](https://github.com/TristanLaR/fuz/blob/main/CHANGELOG.md)
+for earlier releases.
 
 ## Known differences
 

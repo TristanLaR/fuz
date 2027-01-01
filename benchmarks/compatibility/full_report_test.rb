@@ -2,10 +2,30 @@
 
 require "minitest/autorun"
 require_relative "full_report"
+require_relative "fixtures/reports/samples"
 
 class FullReportTest < Minitest::Test
+  include ReportSamples
+
   def report(name = "core-single-positions")
-    JSON.parse(File.read(File.join(__dir__, "../results/2026-12-29-#{name}.json")))
+    data = read(name)
+    runs = data.fetch("runs")
+    data["edit_reference"] = (1..runs + 1).map { |i| { "revision" => i, "diagnostic_sha256" => format("%064x", i) } }
+    if data.key?("base_sweep_sha256")
+      data["sweep_outputs"] = (0..runs + 1).to_h { |i| [i.to_s, { "sha256" => format("%064x", i) }] }
+    end
+    tools = data.fetch("scenarios").fetch("unchanged").keys
+    data["result_cache_writes"] = { "unchanged" => 0, "edit_one" => 1 }.transform_values do |writes|
+      tools.to_h { |tool| [tool, Array.new(runs, writes)] }
+    end
+    data.fetch("scenarios").each_value do |scenario|
+      scenario.transform_values! do |median, p95|
+        # For both 20 and 30 rounds, p95 excludes exactly one outlier.
+        samples = [p95 + 1, p95] + Array.new(runs / 2, median - 0.001) + Array.new(runs / 2 - 2, median + 0.001)
+        { "samples_ms" => samples, "median_ms" => median, "p95_ms" => p95 }
+      end
+    end
+    data
   end
 
   def test_reproduces_paired_and_unpaired_measurements

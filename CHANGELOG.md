@@ -1,13 +1,14 @@
 # Changelog
 
-## [0.6.0](RELEASE_NOTES.md#changes-in-060) (alpha)
+## [0.6.0](RELEASE_NOTES.md) (alpha)
+
+- Encode JSON reports in parallel while preserving file order.
 
 - Lint and correct fenced Ruby in Markdown.
 - Add Packaging and I18n rules and share Rails schema lookups across workers.
 - Support sparse Git indexes and reftable references in changed-file checks.
 - Preserve Ruby behavior in Style corrections and protect patch destinations
   reached through symlinks.
-
 - Complete LSP autocorrect commands when the editor applies or rejects the
   edit. Commands with no changes finish immediately.
 - Restore partial writes and earlier corrections when a process file-size
@@ -37,16 +38,36 @@
 - Add contributor guides and checks for stale generated rules and mismatched
   package documentation.
 
-## Alpha releases
+## 0.5.5
 
-The packaged [release notes](RELEASE_NOTES.md) include installation
-requirements and known compatibility differences.
+- Restore `Style/SafeNavigation` diagnostics when you exclude
+  `Lint/SafeNavigationChain` with `--except`.
 
-- [0.5.5](RELEASE_NOTES.md#changes-in-055) restores safe navigation findings
-  when the related chain rule is excluded.
-- [0.5.4](RELEASE_NOTES.md#changes-in-054) updates the Blood toolchain.
-- [0.5.3](RELEASE_NOTES.md#changes-in-053) fixes duplicate method detection.
-- [0.5.2](RELEASE_NOTES.md#changes-in-052) improves correction safety, file
-  writes, parser recovery and configuration handling.
-- [0.5.1](RELEASE_NOTES.md#changes-in-051) fixes gem selection and Ruby
-  version handling.
+## 0.5.4
+
+- Build with Blood 0.0.28. Parser error handling, editor quick fixes and
+  `Rails/WhereExists` were adapted for its ownership checks. This release
+  adds no new features.
+
+## 0.5.3
+
+- Fix `Lint/DuplicateMethods` for dynamically scoped constants and implicit
+  block parameters.
+
+## 0.5.2
+
+- Withhold fixes that can change evaluation order, variable bindings,
+  block arguments, or return values. Review opt-in changes with `-A --diff`.
+- Recheck files before writing, preserve hard links and permissions, and
+  roll back earlier writes if another file fails. Stage generated TODOs
+  together with the config that loads them.
+- Handle incomplete edits inside interpolations and nested expressions.
+  Reject excessive nesting with a diagnostic.
+- Match configuration warnings in `fuz rubocop` and keep `fuz check` strict.
+  Cache entries follow the running executable, even through a launcher.
+
+## 0.5.1
+
+- Keep RubyGems version selection working across updates and uninstalls.
+- Respect the Ruby target for frozen regular expressions and recognize
+  guarded environment variable reads in conditional expressions.
