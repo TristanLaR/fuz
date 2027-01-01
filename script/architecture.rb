@@ -14,6 +14,7 @@ module Architecture
     "layout/spacing/spacing_line_length" => %w[spacing_nested_allowed_lines parse_ruby(input)],
     "lint/variables/lintvars_inline" => %w[check_lintvars_inlined parse_literal_view(view.source,ctx.syntax.version,view.literals)],
     # Proposed edits, including a synthetic method for begin removal.
+    "style/collections/stylecollections_picks" => %w[sc_push_merge parse_versioned(merged,ctx.syntax.version)],
     "style/literals/literals_interpolation" => %w[literals_redundant_interpolation parse_ruby(fix)],
     "style/redundant/styleredundant_grouping" => %w[check_styleredundant_line_continuation parse_ruby(corrected)],
     "style/redundant/styleredundant_begin" => %w[sr_reparse_statement parse_versioned(source,ctx.syntax.version)]

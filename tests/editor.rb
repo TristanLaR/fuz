@@ -44,7 +44,8 @@ class FuzCliTest
     assert_equal 0o644, mode.call
     write("partial.rb", "items = [")
     invoke(2, *args, "-a", "script.rb", "partial.rb")
-    assert_equal 0o644, mode.call
+    assert_equal 0o755, mode.call
+    File.chmod(0o644, path)
     invoke(0, *args, "--stdin", "script.rb", input: original)
     invoke(0, *args, "-a", "script.rb")
     assert_equal 0o755, mode.call

@@ -282,16 +282,79 @@ priv fn normalize_corrected(move source: str, mut history: Vec<Vec<Revision>>) -
     text
 }
 
-// The output is provisional until every pass has parsed and all changes
-// have converged. An error in a later pass discards the entire transaction.
+// Find the rules behind a pass that produced invalid Ruby. A rule is judged
+// as a whole because its edits can depend on each other, such as a renamed
+// parameter and its reads.
+priv fn reject_rules(file: str, source: str, registry: Registry, policy: FilePolicy, diagnostics: Vec<Diagnostic>,
+                     batch: Vec<Candidate>, mut rejected: Set<str>) {
+    let codes: Vec<str> = []
+    for item in batch {
+        if !codes.contains(diagnostics[item.index].code) { codes.push(diagnostics[item.index].code.clone()) }
+    }
+    let kept: Set<str> = Set.new()
+    let pending: Vec<(u64, u64)> = [(0, codes.len())]
+    while !pending.is_empty() {
+        let (from, to) = pending.pop() ?? break
+        for i in from..to { let _ = kept.insert(codes[i].clone()) }
+        if rewrite_parses(file, source, registry, policy, diagnostics, correction_subset(diagnostics, batch, kept)) { continue }
+        for i in from..to { let _ = kept.remove(codes[i]) }
+        if from + 1 == to {
+            let _ = rejected.insert(codes[from].clone())
+            continue
+        }
+        let middle = from + (to - from) / 2
+        pending.push((middle, to))
+        pending.push((from, middle))
+    }
+}
+
+priv fn correction_subset(diagnostics: Vec<Diagnostic>, batch: Vec<Candidate>, codes: Set<str>) -> Vec<Candidate> {
+    batch.filter { item => codes.contains(diagnostics[item.index].code) }
+}
+
+priv fn rewrite_parses(file: str, source: str, registry: Registry, policy: FilePolicy, diagnostics: Vec<Diagnostic>,
+                       batch: Vec<Candidate>) -> bool {
+    let corrected: Vec<Diagnostic> = []
+    let history: Vec<Vec<Revision>> = []
+    let text = rewrite_pass(source, diagnostics, batch, mut corrected, mut history)
+    // Syntax problems are reported even when no rule is selected.
+    let syntax_only = copy_policy(policy)
+    syntax_only.selected = Set.new()
+    syntax_only.groups = Set.new()
+    invalid_rewrite(analyze(file, text, registry, syntax_only, true)) is .None
+}
+
+// A rule whose correction would break the file loses its corrections there,
+// and the file starts again without them. Its findings are still reported.
 priv fn inspect_source(file: str, move source: str, registry: Registry, policy: FilePolicy,
                        mode: FixMode) -> CheckedFile {
+    let rejected: Set<str> = Set.new()
+    loop {
+        let known = rejected.len()
+        let result = correct_source(file, source, registry, policy, mode, mut rejected)
+        if rejected.len() > known { continue }
+        for code in rejected.items_view() { result.rejected.push(code.clone()) }
+        result.rejected.sort()
+        return result
+    }
+}
+
+priv fn allowed_corrections(source: str, diagnostics: Vec<Diagnostic>, mode: FixMode, rejected: Set<str>) -> Vec<Candidate> {
+    let choices = correction_envelopes(source, diagnostics, mode)
+    if rejected.is_empty() { return choices }
+    choices.filter { item => !rejected.contains(diagnostics[item.index].code) }
+}
+
+// The output is provisional until every pass has parsed and all changes
+// have converged. An error in a later pass discards the entire transaction.
+priv fn correct_source(file: str, source: str, registry: Registry, policy: FilePolicy,
+                       mode: FixMode, mut rejected: Set<str>) -> CheckedFile {
     let initial = analyze(file, source, registry, policy, !(mode is .None))
     if mode is .None || initial.any(is_error_diagnostic) || initial.is_empty() {
-        return CheckedFile { file: file.clone(), source, diagnostics: initial }
+        return CheckedFile { file: file.clone(), source: source.clone(), diagnostics: initial }
     }
-    let choices = correction_envelopes(source, initial, mode)
-    if choices.is_empty() { return CheckedFile { file: file.clone(), source, diagnostics: initial } }
+    let choices = allowed_corrections(source, initial, mode, rejected)
+    if choices.is_empty() { return CheckedFile { file: file.clone(), source: source.clone(), diagnostics: initial } }
     let corrected: Vec<Diagnostic> = []
     let history: Vec<Vec<Revision>> = []
     let seen: Set<str> = Set.new()
@@ -299,6 +362,10 @@ priv fn inspect_source(file: str, move source: str, registry: Registry, policy: 
     if policy.rubocop { record_corrections(source, initial, choices, 0, mut report) }
     let scheduled = schedule_corrections(registry, source, initial, move choices)
     let current = rewrite_pass(source, initial, scheduled, mut corrected, mut history)
+    // The input, findings and edits of the latest pass, in case it fails.
+    let previous = source.clone()
+    let proposed = initial
+    let applied = scheduled
     if !policy.options.contains("Fuz.Markdown") { current = normalize_corrected(move current, mut history) }
     // Match the runner's pass limit. A run can take one pass per nested
     // construct or line of a comment. Bound retained text as well, so a
@@ -321,11 +388,12 @@ priv fn inspect_source(file: str, move source: str, registry: Registry, policy: 
         } else { [] }
         let findings = analyze_with_annotations(file, current, registry, copy_policy(policy), true, move prior)
         if invalid_rewrite(findings) is .Some(i) {
+            reject_rules(file, previous, registry, policy, proposed, applied, mut rejected)
             let location = original_offset(history, findings[i].start, false)
             return correction_error(file, source, "correction produced invalid Ruby, no changes written: ${findings[i].message}",
                                     location, pass, corrected[first_applied..])
         }
-        let next = correction_envelopes(current, findings, mode)
+        let next = allowed_corrections(current, findings, mode, rejected)
         if next.is_empty() {
             if changes_data(source, current, policy) {
                 return correction_error(file, source, "correction would change Ruby DATA, no changes written",
@@ -335,7 +403,7 @@ priv fn inspect_source(file: str, move source: str, registry: Registry, policy: 
                 recheck_annotations(file, source, current, registry, policy, mode, mut report)
                 corrected = std.mem.take(mut report.completed)
             } else { corrected.sort_by(diagnostic_order) }
-            return CheckedFile { file: file.clone(), source, diagnostics: findings,
+            return CheckedFile { file: file.clone(), source: source.clone(), diagnostics: findings,
                                  updated: .Some(current), corrected, snapshots: report.snapshots }
         }
         if policy.rubocop {
@@ -347,8 +415,11 @@ priv fn inspect_source(file: str, move source: str, registry: Registry, policy: 
         let batch = schedule_corrections(registry, current, findings, move next)
         first_applied = corrected.len()
         let updated = rewrite_pass(current, findings, batch, mut corrected, mut history)
-        if policy.rubocop { report.snapshots.push(move current) }
-        else { let _ = seen.insert(move current) }
+        if policy.rubocop { report.snapshots.push(current.clone()) }
+        else { let _ = seen.insert(current.clone()) }
+        previous = move current
+        proposed = move findings
+        applied = move batch
         current = updated
     }
 }
