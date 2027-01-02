@@ -48,6 +48,9 @@ module PluginProbes
         raise RuntimeError, "lockfile pins RuboCop #{rubocop_version}, expected #{Paths::RUBOCOP_VERSION}"
       end
 
+      # RuboCop loads URI before the plugin that depends on it. Ruby's
+      # default gem can be newer than the copy installed from our lockfile.
+      gem "uri", Manifest.locked_version("uri")
       gem "rubocop", rubocop_version
       require "rubocop"
       verify_spec!("rubocop", rubocop_version, Paths::CORE_GEMS_ROOT)
