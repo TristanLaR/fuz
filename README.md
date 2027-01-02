@@ -68,6 +68,35 @@ fuz fmt lib                # Format files in lib/
 fuz check --format json .  # Get machine-readable results
 ```
 
+### Recovering interrupted writes
+
+If a correction stops halfway through, run `fuz check .` before trying
+another fix. On a directory scan Fuz warns on stderr about possible
+recovery copies from exited writers. Each line pairs a source with its
+hidden copy, for example `lib/user.rb` and
+`lib/.fuz-recovery.user.rb.blood-tmp-92163-12345`. Older versions used
+`.user.rb.blood-tmp-92163-12345`. Long filenames may be shortened.
+Fuz never restores or removes these leftovers automatically.
+
+1. Stop other writers. Check the process ID after `blood-tmp-` with
+   `ps -p 92163` using the actual ID. Leave live writers' files alone.
+   On shared storage check the originating host too.
+2. Inspect `git status --short` and `git diff`. Compare each pair with
+   `diff -u ./lib/user.rb ./lib/.fuz-recovery.user.rb.blood-tmp-92163-12345`.
+   Verify both paths are regular files and correspond to the same source.
+   A forced kill can also leave an incomplete copy.
+3. To restore a verified original, save the current source outside the
+   project first, then copy the backup's contents into the source. Keep
+   both versions if either contains edits you cannot account for.
+4. Remove a copy only after verifying it matches the source byte for byte.
+   For the example above, with writers stopped, use
+   `cmp -s ./lib/user.rb ./lib/.fuz-recovery.user.rb.blood-tmp-92163-12345 && rm -i ./lib/.fuz-recovery.user.rb.blood-tmp-92163-12345`.
+   Move differing copies somewhere private outside the repository before
+   staging changes. Avoid bulk cleanup and `git add -A` until reviewed.
+
+Fuz attempts rollback on SIGINT, SIGTERM, SIGHUP and SIGQUIT. SIGKILL and
+power loss can interrupt a batch before rollback.
+
 ## Why it’s fast
 
 🚀 **Written in [Blood](https://blood-lang.org/).** Fuz compiles to native code

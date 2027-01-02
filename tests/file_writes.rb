@@ -3,6 +3,7 @@
 # Corrections rewrite the user's only copy of a file. These tests check what
 # must survive a write, and what must be refused.
 require "fileutils"
+require "json"
 require "minitest/autorun"
 require "open3"
 require "tmpdir"
@@ -398,7 +399,7 @@ class FuzFileWritesTest < Minitest::Test
 
   # Interrupt after the first write to exercise restoration, not just
   # cancellation during the inspection or backup phase.
-  def test_interrupted_parallel_correction_rolls_back
+  def interrupt_batch(signal)
     files = Array.new(192) { |i| format("%03d.rb", i) }
     files.each { |name| write(name) }
     first = path(files.first)
@@ -412,16 +413,77 @@ class FuzFileWritesTest < Minitest::Test
           flunk "Timed out waiting for first correction" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
           sleep 0.0005
         end
-        Process.kill("TERM", wait.pid)
+        Process.kill(signal, wait.pid)
         assert wait.join(15), "Interrupted writer did not stop"
-        assert_equal 2, wait.value.exitstatus, "#{wait.value.inspect}\n#{output.value}"
-        assert_includes output.value.downcase, "interrupted"
+        if signal == "KILL"
+          assert_equal Signal.list.fetch(signal), wait.value.termsig
+        else
+          assert_equal 2, wait.value.exitstatus, "#{wait.value.inspect}\n#{output.value}"
+          assert_includes output.value.downcase, "interrupted"
+        end
       ensure
         Process.kill("KILL", wait.pid) if wait.alive?
       end
     end
-    files.each { |name| assert_source SOURCE, name }
-    assert_empty Dir.glob(".*blood-tmp*", base: @dir)
+    files
+  end
+
+  def test_interrupted_parallel_correction_rolls_back
+    %w[TERM QUIT].each do |signal|
+      interrupt_batch(signal).each { |name| assert_source SOURCE, name }
+      assert_empty Dir.glob(".*blood-tmp*", base: @dir)
+    end
+  end
+
+  def read_only_report
+    Open3.capture3(BINARY, "check", "--only", "Layout/TrailingWhitespace", "--format", "json",
+                   "--no-cache", ".", chdir: @dir)
+  end
+
+  def test_killed_batch_warns_on_follow_up_without_touching_copies
+    files = interrupt_batch("KILL")
+    copies = Dir.glob(".fuz-recovery.*.blood-tmp-*", base: @dir).sort
+    assert_equal files.size, copies.size
+    assert_source FORMATTED, files.first
+    assert_source SOURCE, files.last
+    # Neither the current file nor its correction matches this saved data.
+    write(copies.first, "private edits\n", mode: 0o600)
+    out, err, status = read_only_report
+    assert_equal 1, status.exitstatus
+    assert_equal files.size, JSON.parse(out).fetch("files").size
+    assert_includes err, "interrupted write"
+    assert_includes err, "Compare each source"
+    copies.each { |name| assert_includes err, name }
+    assert_source "private edits\n", copies.first
+    copies.drop(1).each { |name| assert_source SOURCE, name }
+    # Outside the inspected subtree there should be no change to the report.
+    Dir.mkdir(path(".git"))
+    copies.each { |name| File.rename(path(name), path(".git/#{name}")) }
+    clean_out, clean_err, clean_status = read_only_report
+    assert_equal status.exitstatus, clean_status.exitstatus
+    assert_equal out, clean_out
+    assert_empty clean_err
+  end
+
+  def test_recovery_scan_ignores_live_writers_links_and_lookalikes
+    write("one.rb", FORMATTED)
+    live = ".fuz-recovery.one.rb.blood-tmp-#{Process.pid}-42"
+    write(live, mode: 0o600)
+    write(".fuz-recovery.one.rb.blood-tmp-9999999-42.tmp")
+    write(".fuz-recovery.one.rb.blood-tmp-0-42")
+    write(".fuz-recovery.one.rb.blood-tmp-2147483648-42")
+    write(".cache.blood-tmp-9999999-42")
+    File.symlink("one.rb", path(".fuz-recovery.one.rb.blood-tmp-9999999-42"))
+    _, err, status = read_only_report
+    assert_equal 0, status.exitstatus
+    assert_empty err
+    assert_source SOURCE, live
+    legacy = ".one.rb.blood-tmp-9999999-12"
+    write(legacy, mode: 0o600)
+    _, err, status = read_only_report
+    assert_equal 0, status.exitstatus
+    assert_includes err, legacy
+    refute_includes err, live
   end
 
   def test_unreadable_encoding_leaves_only_that_file
