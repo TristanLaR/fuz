@@ -159,7 +159,9 @@ module RandomPrograms
             next
           end
           results = [before, after].map { |source| execute(source, extension: extension) }
-          if !extension && results.any? { |result| stack_underflow?(result) }
+          # A working input must still run on the same compiler. An alternate
+          # parser cannot excuse a failure introduced by safe correction.
+          if !extension && stack_underflow?(results.first)
             warn "Ruby compiler stack underflow in #{pair.first}, cross-checking with parse.y"
             alternate = [before, after].map { |source| execute(source, parser: ["--parser=parse.y"]) }
             # Neither compiler can execute either version. There is no

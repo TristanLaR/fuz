@@ -1,4 +1,4 @@
-# Fuz 0.6.2 (alpha)
+# Fuz 0.6.3 (alpha)
 
 Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
@@ -6,27 +6,12 @@ This MIT-licensed alpha is ready to try alongside your current CI check.
 
 Fuz 0.6.0 ran **more than 20× faster than RuboCop** on all five benchmark projects. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
 
-## Changes in 0.6.2
+## Changes in 0.6.3
 
-- Keep blocks attached to the intended Ruby call and protect rescue
-  variables from named regexp captures during safe correction.
-- Withhold overlapping fixes and preserve comments and evaluation order
-  in Rails, RSpec and Performance corrections.
-- Report unreadable files and warn when no files match.
-- Restore interrupted writes on SIGQUIT.
-- Prevent crashes on multibyte Ruby text and long decimal numbers.
-- Preserve splatted returns, literal regexp text, RSpec matcher calls and
-  setup order during safe correction.
-- Use `--ignore-unrecognized-cops` to skip unsupported plugins and custom
-  cops. Fuz reports what it skipped on stderr and in JSON.
-- Warn about obsolete settings accepted by RuboCop in `fuz rubocop`.
-- Keep assignments that a later branch, loop pass or error handler still
-  reads. Safe fixes could delete them in 0.6.0.
-- Stop several safe fixes from moving code to the wrong branch, including
-  around pattern guards such as `in x if y`.
-- Keep renamed arguments from changing hash keys or capturing other variables.
-- Skip only the file whose correction fails instead of stopping the run.
-- Match RuboCop's findings more closely on 19 public Ruby projects.
+- Withhold safe fixes around early returns that cross a nested `ensure`
+  inside a `rescue` clause’s `else` branch. Ruby 3.4 can fail to compile
+  the rewritten code even when the original runs successfully.
+  [#163](https://github.com/TristanLaR/fuz/issues/163)
 
 ## Installation
 

@@ -209,3 +209,35 @@ class FuzSafeFixesTest
     RUBY
   end
 end
+
+class FuzSafeFixesTest
+  # Reduced from script/random_programs.rb seed 1755034619, program 627.
+  # Ruby 3.4 accepts the rewritten syntax but fails generating bytecode.
+  def test_conditional_return_crossing_ensure_in_rescue_else
+    source = <<~'RUBY'
+      def sample(y)
+        begin
+          nil
+        rescue
+          nil
+        else
+          begin
+            unless !y
+              return 1 if y
+            end
+          rescue
+            nil
+          ensure
+            nil
+          end
+        end
+        nil
+      end
+      p sample(true), sample(false)
+    RUBY
+    %w[Style/NegatedUnless Style/SoleNestedConditional].each do |cop|
+      assert_unsafe_only(cop, source, "1\nnil\n")
+    end
+    assert_kept("Lint,Style,Naming,Layout,Security", source)
+  end
+end
