@@ -1532,3 +1532,89 @@ class FuzSafeFixesTest
     assert_correction("Style/MultilineTernaryOperator", source, expected, output: "1\n2\n")
   end
 end
+
+class FuzSafeFixesTest
+  def test_conditional_review_preserves_assigned_jumps
+    source = <<~'RUBY'
+      def sample
+        x = begin
+          return :early if true
+        ensure
+          puts :cleanup
+        end
+      end
+      p sample
+    RUBY
+    assert_unsafe_only("Lint/LiteralAsCondition", source, "cleanup\n:early\n")
+  end
+
+  def test_conditional_review_keeps_endless_method_defined
+    source = <<~'RUBY'
+      def sample(flag) = if true
+        :ready if flag
+      end
+      p sample(false), sample(true)
+    RUBY
+    expected = source.sub(/if true.*?end/m, "(:ready if flag)")
+    assert_correction("Lint/LiteralAsCondition", source, expected, output: "nil\n:ready\n")
+  end
+
+  def test_conditional_review_keeps_heredoc_out_of_else_rewrite
+    source = <<~'RUBY'
+      def matches?(text)
+        p text
+        true
+      end
+      if false
+        puts :first
+      else
+        if matches?(<<~TEXT)
+          key
+        TEXT
+          puts :found
+        end
+      end
+    RUBY
+    assert_unsafe_only("Style/IfInsideElse", source, "\"key\\n\"\nfound\n")
+  end
+
+  def test_conditional_review_keeps_symbol_bytes
+    source = "items = [\n  :'foo\n  bar'\n] if true\np items.first.to_s\n"
+    expected = "if true\n  items = [\n    :'foo\n  bar'\n  ]\nend\np items.first.to_s\n"
+    assert_correction("Style/MultilineIfModifier", source, expected, output: "\"foo\\n  bar\"\n")
+  end
+
+  def test_conditional_review_preserves_negated_comments
+    %w[if unless while].each do |keyword|
+      source = "count = 0\ncount += 1 #{keyword} (! # keep\n  count.positive?)\np count\n"
+      expected = keyword == "unless" ? "0\n" : "1\n"
+      assert_unsafe_only("Style/Negated#{keyword.capitalize}", source, expected)
+    end
+  end
+
+  def test_conditional_review_does_not_activate_magic_comment
+    source = "s = true ? # frozen_string_literal: true\n  'yes' : 'no'\np s << '!'\n"
+    assert_unsafe_only("Style/MultilineTernaryOperator", source, "\"yes!\"\n")
+  end
+
+  def test_conditional_review_keeps_comments_exactly_once
+    source = "p(true ? # keep\n  [1, # keep\n   2] : [])\n"
+    expected = "# keep\np(true ? [1, # keep\n   2] : [])\n"
+    assert_correction("Style/MultilineTernaryOperator", source, expected, output: "[1, 2]\n")
+  end
+
+  def test_conditional_review_appends_boolean_results
+    source = <<~'RUBY'
+      flags = []
+      [1, 2].each do |n|
+        flags << if n == 1 then true else false end
+      end
+      p flags
+    RUBY
+    expected = source.sub("if n == 1 then true else false end", "(n == 1)")
+    assert_correction("Style/RedundantConditional", source, expected, output: "[true, false]\n")
+  end
+end
+
+require_relative "safe_layout_fixes"
+require_relative "safe_dispatch_fixes"
