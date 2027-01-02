@@ -9,7 +9,7 @@ listing = YAML.safe_load(File.read(File.join(__dir__, "script/gem-listing.yml"))
 Gem::Specification.new do |spec|
   spec.name = "fuz"
   spec.version = "0.6.2"
-  spec.date = "2027-01-01"
+  spec.date = "2027-01-02"
   spec.required_ruby_version = ">= 2.6"
   spec.authors = [listing.fetch("author")]
   spec.summary = listing.fetch("summary")
