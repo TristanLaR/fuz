@@ -196,3 +196,16 @@ class FuzSafeFixesTest
     RUBY
   end
 end
+
+class FuzSafeFixesTest
+  def test_rescue_rename_does_not_let_a_named_capture_replace_the_exception
+    assert_unsafe_only("Naming/RescuedExceptionsVariableName", <<~'RUBY', "failure\n")
+      begin
+        raise "failure"
+      rescue => err
+        /(?<e>x)/ =~ "x"
+        puts err.message
+      end
+    RUBY
+  end
+end
