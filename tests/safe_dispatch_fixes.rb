@@ -175,3 +175,24 @@ class FuzSafeFixesTest
     RUBY
   end
 end
+
+class FuzSafeFixesTest
+  def test_an_unrelated_binding_call_does_not_hide_runtime_parameter_lookup
+    assert_unsafe_only("Naming/BinaryOperatorParameterName", <<~'RUBY', ":argument\n")
+      class Box
+        def self.binding(value) = value
+        def +(value)
+          Box.binding(1)
+          binding.local_variable_get(:value)
+        end
+      end
+      p Box.new + :argument
+    RUBY
+  end
+
+  def test_regexp_capture_does_not_overwrite_renamed_accumulator
+    assert_unsafe_only("Style/SingleLineBlockParams", <<~'RUBY', "3\n")
+      p [1, 2].reduce { |sum, item| /(?<acc>x)/ =~ "x"; sum + item }
+    RUBY
+  end
+end
