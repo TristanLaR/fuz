@@ -8,6 +8,7 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 require "yaml"
+require_relative "extension_coverage"
 require_relative "plugins/probes/lib/manifest"
 
 ENV["BUNDLE_GEMFILE"] = File.expand_path("plugins/Gemfile", __dir__)
@@ -19,9 +20,9 @@ CONFIG = { "plugins" => PluginProbes::Manifest::PLUGINS.values,
                           "NewCops" => "disable", "SuggestExtensions" => false,
                           "UseProjectIndex" => false, "UseCache" => false } }.to_yaml
 COMMANDS = { "rubocop" => [RbConfig.ruby, "-rbundler/setup", "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--"],
-             "fuz" => [BINARY, "rubocop"] }.freeze
+             "fuz" => [BINARY, "rubocop", "--no-parallel"] }.freeze
 
-def inspect_files(dir, command, fix, errors)
+def inspect_files(dir, command, fix, errors, paths)
   args = ["--format", "json", "--except", "Bundler,Gemspec,Layout,Lint,Metrics,Migration,Naming,Security,Style"]
   args << "-a" if fix
   out, err, status = Open3.capture3(*command, *args, ".", chdir: dir)
@@ -31,7 +32,9 @@ def inspect_files(dir, command, fix, errors)
     errors << { correction: fix, detail: line.strip.gsub("#{dir}/", "") }
   end
   abort "#{command.first} failed (#{status}) #{out[0, 500]}" unless [0, 1].include?(status.exitstatus)
-  JSON.parse(out).fetch("files").to_h do |f|
+  files = JSON.parse(out).fetch("files")
+  ExtensionCoverage.verify!(paths, files, "#{command.first} #{fix ? '-a' : 'analysis'}")
+  files.to_h do |f|
     [f.fetch("path"), f.fetch("offenses").map do |o|
       [o.fetch("cop_name"), *o.fetch("location").fetch_values("start_line", "start_column", "last_line", "last_column"), o.fetch("message")]
     end.sort]
@@ -64,16 +67,11 @@ ARGV.each do |root|
       end
       File.write(File.join(dir, ".rubocop.yml"), CONFIG)
       warn "#{root} #{name} (#{paths.size} files)"
-      rows = inspect_files(dir, command, false, errors)
-      inspect_files(dir, command, true, errors)
+      rows = inspect_files(dir, command, false, errors, paths)
+      inspect_files(dir, command, true, errors, paths)
       rows
     end
     ref, actual = reports
-    reports.each do |rows|
-      next if paths.sort == rows.keys.sort
-
-      abort "Unexpected file selection: missing #{(paths - rows.keys).first(5)}, unexpected #{(rows.keys - paths).first(5)}"
-    end
     mismatches = {}
     changed = []
     ref.each do |path, expected|

@@ -75,7 +75,7 @@ module RuleCases
 
   def update
     entries = each_result(JSON.parse(File.read(LIST))) do |entry, expected|
-      kept = entry.slice("rule", "source", "filename", "config", "why")
+      kept = entry.slice("rule", "source", "filename", "config", "project", "why")
       actual = fuz(entry)
       kept["rubocop"] = expected
       if actual != expected
