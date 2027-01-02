@@ -69,6 +69,16 @@ class FuzSafeFixesTest < Minitest::Test
     assert_correction(cop, source, source, output: output)
   end
 
+  def test_lambda_in_memoized_endless_method
+    source = <<~RUBY
+      def build = @build ||= begin
+        lambda { |x| x * 2 }
+      end
+      p build.call(3), build.equal?(build)
+    RUBY
+    assert_correction("Style/Lambda", source, source.sub("lambda { |x|", "->(x) {"), output: "6\ntrue\n")
+  end
+
   def test_random_offset_precedence
     cop = "Style/RandomWithOffset"
     assert_untouched(cop, "p(10 * rand(1) + 2)\np(2 + rand(1) * 10)\np(rand(1..1) + 2 * 3)\n",
