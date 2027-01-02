@@ -104,6 +104,23 @@ Fuz treats configuration as data. It cannot execute custom Ruby plugins or
 configuration code. Some fixes are more conservative. See the
 [compatibility guide](docs/compatibility.md) for details.
 
+### Keep custom cops in RuboCop
+
+If your config loads custom Ruby cops or unsupported plugins, split the
+checks between Fuz and RuboCop. Replace the example names with the cops
+your project loads.
+
+```sh
+fuz check --ignore-unrecognized-cops .
+bundle exec rubocop --only MyOrg/NoFoo,MyOrg/NoBar .
+```
+
+Fuz still applies settings for built-in rules and bundled plugins. It
+lists skipped requires, plugins and unknown config sections once on stderr
+and in the JSON report’s `skipped` array. Check that list for misspellings.
+The flag also leaves unknown cop names in inline directives alone. Without
+the flag, unsupported loaders and unknown cops remain configuration errors.
+
 ## Contributing
 
 [Report a bug or request a feature](https://github.com/TristanLaR/fuz/issues/new/choose)

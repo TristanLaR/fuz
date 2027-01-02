@@ -33,7 +33,7 @@ class FuzSafeFixesTest < Minitest::Test
 
   def check(cop, *flags)
     out, err, status = Open3.capture3(BINARY, "check", *flags, "--no-cache", "--format", "json",
-                                      "--only", cop, "sample.rb", chdir: @dir)
+                                      "--only", cop, File.basename(@path), chdir: @dir)
     assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
     report = JSON.parse(out)
     assert report.fetch("complete"), out
@@ -635,7 +635,7 @@ class FuzSafeFixesTest < Minitest::Test
 
     # The RuboCop-compatible entry point must keep the same safety decision.
     out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
-                                      "--only", cop, "sample.rb", chdir: @dir)
+                                      "--only", cop, File.basename(@path), chdir: @dir)
     assert_equal 1, status.exitstatus, "#{out}\n#{err}"
     offenses = JSON.parse(out).fetch("files").first.fetch("offenses")
     assert_equal findings.size, offenses.size
@@ -874,7 +874,7 @@ class FuzSafeFixesTest < Minitest::Test
 
   def rubocop_autocorrect(cop)
     out, err, status = Open3.capture3(BINARY, "rubocop", "-a", "--cache", "false", "--format", "json",
-                                     "--only", cop, "sample.rb", chdir: @dir)
+                                     "--only", cop, File.basename(@path), chdir: @dir)
     assert_includes [0, 1], status.exitstatus, "#{out}\n#{err}"
     assert_equal 1, JSON.parse(out).dig("summary", "inspected_file_count")
   end
@@ -1331,5 +1331,194 @@ class FuzSafeFixesTest < Minitest::Test
 
   def test_empty_literal_keeps_a_class_defined_in_the_file
     assert_kept("Style/EmptyLiteral", "module Box\n  class Hash\n    def initialize = p(:built)\n  end\n  Hash.new\nend\n")
+  end
+end
+
+class FuzSafeFixesTest
+  def test_splatted_returns_preserve_array_coercion
+    source = "def a(x)\n  return *x\nend\np a(1), a(nil), a(1..2)\n"
+    assert_correction("Style/RedundantReturn", source, source.sub("return *x", "[*x]"), output: "[1]\n[]\n[1, 2]\n")
+  end
+
+  def test_regexp_escape_keeps_literal_interpolation
+    assert_unsafe_only("Style/RedundantRegexpEscape", <<~'RUBY', "true\nfalse\n")
+      @_id = "other"
+      pattern = /#@\_id/
+      p pattern.match?('#@_id'), pattern.match?('other')
+    RUBY
+  end
+
+  # A small executable DSL records matcher dispatch and hook order without
+  # loading any project code or requiring the RSpec gem.
+  def spec_file
+    @path = File.join(@dir, "sample_spec.rb")
+    File.write(File.join(@dir, ".rubocop.yml"), CONFIG + "plugins: [rubocop-rspec]\n")
+  end
+
+  def test_compact_equality_keeps_argument
+    spec_file
+    source = <<~RUBY
+      def it = yield
+      def expect(x) = self
+      def self.to(result) = p(result)
+      def be = 42
+      def eq(x) = (x == 42)
+      it { expect(42).to be ==42 }
+    RUBY
+    assert_correction("RSpec/Eq", source, source.sub("be ==42", "eq(42)"), output: "true\n")
+  end
+
+  def test_be_match_keeps_predicate_dispatch
+    spec_file
+    assert_unsafe_only("RSpec/RedundantPredicateMatcher", <<~'RUBY', "false\n")
+      def expect(x) = self
+      def self.to(result) = p(result)
+      def be_match(pattern) = 'foo'.match?(pattern)
+      def match(pattern) = true
+      expect('foo').to be_match('FOO')
+    RUBY
+  end
+
+  def test_scattered_hooks_keep_eager_setup_order
+    spec_file
+    assert_unsafe_only("RSpec/ScatteredSetup", <<~'RUBY', ":a\n:user\n:touch\n")
+      def describe(*) = yield
+      def before = yield
+      def let!(*) = yield
+      describe 'setup' do
+        before { p :a }
+        let!(:user) { p :user }
+        before { p :touch }
+      end
+    RUBY
+  end
+
+  def test_scattered_hooks_keep_heredoc_body
+    spec_file
+    assert_unsafe_only("RSpec/ScatteredSetup", <<~'RUBY', "first\nsecond\n")
+      def describe(*) = yield
+      def before = yield
+      describe 'setup' do
+        before do
+          puts <<~TEXT
+            first
+          TEXT
+        end
+        before { puts 'second' }
+      end
+    RUBY
+  end
+
+  def test_splat_with_other_return_values
+    source = "def a(ids)\n  return *ids, :ready\nend\np a([1, 2])\n"
+    assert_correction("Style/RedundantReturn", source, source.sub("return *ids, :ready", "[*ids, :ready]"),
+                      output: "[1, 2, :ready]\n")
+  end
+
+  def test_regexp_character_class_does_not_extend_variable
+    assert_unsafe_only("Style/RedundantRegexpCharacterClass", <<~'RUBY', "true\nfalse\n")
+      @bar = 'b'
+      @bara = 'other'
+      pattern = /#@bar[a]/
+      p pattern.match?('ba'), pattern.match?('other')
+    RUBY
+  end
+
+  def test_message_chain_preserves_quoted_symbol
+    spec_file
+    source = <<~'RUBY'
+      def receive_message_chain(hash) = p(hash)
+      def receive(name) = (@name = name; self)
+      def self.and_return(value) = p({@name => value})
+      receive_message_chain('bar-baz': 42)
+    RUBY
+    assert_correction("RSpec/SingleArgumentMessageChain", source,
+                      source.sub("receive_message_chain('bar-baz': 42)", "receive(:'bar-baz').and_return(42)"))
+  end
+
+  def test_after_hooks_keep_reverse_order
+    spec_file
+    assert_unsafe_only("RSpec/ScatteredSetup", <<~'RUBY', "second\nfirst\n")
+      def describe(*) = yield
+      def after(&hook) = (@hooks ||= []).unshift(hook)
+      describe 'cleanup' do
+        after { puts 'first' }
+        after { puts 'second' }
+      end
+      @hooks.each(&:call)
+    RUBY
+  end
+
+  def test_preserve_assigned_alias_method
+    assert_untouched("Style/Alias", <<~RUBY, output: ":ala\n:ala\n")
+      class Example
+        def original; end
+        direct = alias_method :ala, :original
+        p direct
+        result = (alias_method :ala, :original)
+        p result
+      end
+    RUBY
+  end
+
+  def test_preserve_defined_backref
+    assert_untouched("Style/PerlBackrefs", <<~'RUBY', output: "nil\nnil\nnil\n")
+      p defined?($1)
+      p defined? $1
+      puts "#{defined?(($1)).inspect}"
+    RUBY
+  end
+
+  def test_preserve_block_heredoc
+    assert_untouched("Layout/EmptyLinesAroundBlockBody", <<~'RUBY', output: "\"\\ntext\\n\"\n" * 2)
+      [<<~TEXT].each do |text|
+
+          text
+        TEXT
+        p text
+      end
+      1.times do; text = <<~TEXT
+
+          text
+        TEXT
+        p text
+      end
+    RUBY
+  end
+
+  def test_redundant_conditional_receiver
+    source = <<~RUBY
+      def sample(left, right)
+        if left == right
+          true
+        else
+          false
+        end.to_s
+      end
+      p sample(1, 1), sample(1, 2)
+    RUBY
+    expected = source.sub(/if left == right.*?end/m, "(left == right)")
+    assert_correction("Style/RedundantConditional", source, expected, output: "\"true\"\n\"false\"\n")
+  end
+
+  def test_multiline_ternary_continued_return
+    source = <<~'RUBY'
+      def sample(flag)
+        return \
+          flag ? # choose
+            1 :
+            2
+      end
+      p sample(true), sample(false)
+    RUBY
+    expected = <<~'RUBY'
+      def sample(flag)
+      # choose
+        return \
+          flag ? 1 : 2
+      end
+      p sample(true), sample(false)
+    RUBY
+    assert_correction("Style/MultilineTernaryOperator", source, expected, output: "1\n2\n")
   end
 end

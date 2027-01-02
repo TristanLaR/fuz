@@ -8,7 +8,7 @@ listing = YAML.safe_load(File.read(File.join(__dir__, "script/gem-listing.yml"))
 # from the actual executable (which may differ from the build host).
 Gem::Specification.new do |spec|
   spec.name = "fuz"
-  spec.version = "0.6.1"
+  spec.version = "0.6.2"
   spec.date = "2027-01-01"
   spec.required_ruby_version = ">= 2.6"
   spec.authors = [listing.fetch("author")]
