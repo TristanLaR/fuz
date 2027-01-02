@@ -117,8 +117,8 @@ module RandomPrograms
 
   module_function
 
-  def execute(source, extension: false)
-    output, status = Open3.capture2e("/usr/bin/perl", "-e", "alarm 10; exec @ARGV", RbConfig.ruby, "--disable=gems", "-W0", "-",
+  def execute(source, extension: false, parser: [])
+    output, status = Open3.capture2e("/usr/bin/perl", "-e", "alarm 10; exec @ARGV", RbConfig.ruby, "--disable=gems", "-W0", *parser, "-",
                     stdin_data: extension ? source : source + RUN)
     [output, status.exitstatus, status.termsig]
   end
@@ -136,6 +136,15 @@ module RandomPrograms
     end
   end
 
+  # Ruby 3.4 can parse both programs but fail during bytecode generation
+  # for only one (seed 1755034619, case 627). Require both parse.y runs to
+  # agree with every successful default run. Other failures still fail.
+  def stack_underflow?(result)
+    output, status, = result
+    status == 1 && output.include?("-- raw disasm") &&
+      output.match?(/argument stack underflow \(-?\d+\) \(SyntaxError\)\s*\z/)
+  end
+
   def compare(pairs, extension:)
     queue = Queue.new
     pairs.each { |pair| queue << pair }
@@ -150,7 +159,11 @@ module RandomPrograms
             next
           end
           results = [before, after].map { |source| execute(source, extension: extension) }
-          if !extension && results.first.first.match?(CRASH)
+          if !extension && results.any? { |result| stack_underflow?(result) }
+            warn "Ruby compiler stack underflow in #{pair.first}, cross-checking with parse.y"
+            results.reject! { |result| stack_underflow?(result) }
+            results.concat([before, after].map { |source| execute(source, parser: ["--parser=parse.y"]) })
+          elsif !extension && results.first.first.match?(CRASH)
             skipped << pair.first
             next
           end
