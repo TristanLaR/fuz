@@ -4,8 +4,7 @@ Fuz is a native Ruby linter and formatter. It reads your RuboCop
 configuration and runs without starting Ruby or loading your application.
 
 **Fuz is in alpha.** Keep RuboCop as your required CI check while you
-[compare results](#coming-from-rubocop). See the [release notes](RELEASE_NOTES.md)
-for known differences and the [changelog](CHANGELOG.md) for recent changes.
+[compare results](#coming-from-rubocop). See the [wiki](https://github.com/TristanLaR/fuz/wiki) and [releases](https://github.com/TristanLaR/fuz/releases).
 
 - 💎 **1,047 built-in rules** covering Ruby, Rails, RSpec and more.
 - ⚙️ **Keep your RuboCop setup** with support for `.rubocop.yml` and inline directives.
@@ -38,9 +37,9 @@ warm-ups. Peak memory includes workers and is the median of four separate runs.
 
 ## Getting started
 
-Choose a [platform package](docs/install.md) for Apple Silicon or x86-64 Linux,
-or [build from source](docs/development.md#build-from-source). For versions
-published on RubyGems, run `gem install fuz`.
+Install with `gem install fuz` on Apple Silicon (macOS 15+) or x86-64 Linux
+(glibc 2.36+). See [installation](https://github.com/TristanLaR/fuz/wiki/Installation) for standalone packages
+and [development](https://github.com/TristanLaR/fuz/wiki/Development) for source builds.
 
 Start with a read-only check and preview fixes before applying them.
 
@@ -67,6 +66,20 @@ fuz fmt --check            # Check formatting without writing files
 fuz fmt lib                # Format files in lib/
 fuz check --format json .  # Get machine-readable results
 ```
+
+## For your agents
+
+Your coding agent can run Fuz from the terminal after each edit. Once you’ve installed Fuz, add this to your project’s `AGENTS.md` so the agent can catch mistakes before it hands the work back to you.
+
+```markdown
+After editing Ruby files, run `fuz check --changed` from the project root.
+Preview fixes with `fuz check --diff --changed`.
+Fix only the issues you introduced, then run the check again.
+```
+
+[Claude Code](https://code.claude.com/docs/en/memory#agentsmd) can read `AGENTS.md` directly. If you already use `CLAUDE.md`, add `@AGENTS.md` on its own line there to share the same instructions.
+
+[MCP](https://github.com/TristanLaR/fuz/wiki/Editors#mcp) is optional.
 
 ## Why it’s fast
 
@@ -102,7 +115,7 @@ Performance, Minitest, Capybara, Factory Bot, Rake, Thread Safety, Packaging and
 
 Fuz treats configuration as data. It cannot execute custom Ruby plugins or
 configuration code. Some fixes are more conservative. See the
-[compatibility guide](docs/compatibility.md) for details.
+[compatibility guide](https://github.com/TristanLaR/fuz/wiki/RuboCop) for details.
 
 ## Contributing
 
@@ -110,9 +123,7 @@ configuration code. Some fixes are more conservative. See the
 with a small Ruby example. For suspected vulnerabilities, follow the
 [private reporting instructions](SECURITY.md).
 
-The [contributor guide](CONTRIBUTING.md) covers setup and review.
-[Follow a file through Fuz](docs/architecture.md) or
-[trace your first rule](docs/first-rule.md) from Ruby input to a regression test.
+See the [development guide](https://github.com/TristanLaR/fuz/wiki/Development) for setup and tests.
 
 ## Acknowledgements
 
