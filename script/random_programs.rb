@@ -6,10 +6,13 @@
 #
 #   ruby script/random_programs.rb [COUNT] [SEED]
 #
+# With no SEED, run the original COUNT cases at seed 1 plus a fresh
+# quarter-sized batch. An explicit SEED runs just that seed. Both include
+# extension probes unless RULES restricts the run to selected core rules.
 # A seed always gives the same programs. Failing ones are kept, with their
 # correction, in the directory printed at the end. Set RULES to a list of rules
 # to narrow a failure down. Needs a built ./fuz (or FUZ_BIN).
-require "fileutils"
+require_relative "random_extensions"
 require "json"
 require "open3"
 require "rbconfig"
@@ -114,48 +117,68 @@ module RandomPrograms
 
   module_function
 
-  def execute(source)
-    Open3.capture2e("/usr/bin/perl", "-e", "alarm 10; exec @ARGV", RbConfig.ruby, "--disable=gems", "-W0", "-",
-                    stdin_data: source + RUN).first
+  def execute(source, extension: false)
+    output, status = Open3.capture2e("/usr/bin/perl", "-e", "alarm 10; exec @ARGV", RbConfig.ruby, "--disable=gems", "-W0", "-",
+                    stdin_data: extension ? source : source + RUN)
+    [output, status.exitstatus, status.termsig]
   end
 
-  def correct(binary, dir, paths)
-    out, err, = Open3.capture3(binary, "rubocop", "-a", "--only", RULES, "--cache", "false", "--format", "json", *paths, chdir: dir)
-    abort "Fuz did not finish\n#{err}" unless JSON.parse(out).fetch("files").size == paths.size
+  def correct(binary, dir, paths, rules, extension:)
+    out, err, = Open3.capture3(binary, "rubocop", "-a", "--only", rules.join(","), "--cache", "false", "--format", "json", *paths, chdir: dir)
+    files = JSON.parse(out).fetch("files")
+    abort "Fuz did not finish\n#{err}" unless files.size == paths.size
     abort "Fuz skipped corrections\n#{err}" if err.match?(/^fuz: /)
+    return unless extension
+    files.each do |file|
+      corrected = file.fetch("offenses").select { |o| o["corrected"] }.map { |o| o.fetch("cop_name") }
+      missing = rules - corrected
+      abort "#{file.fetch('path')}: missing corrections #{missing.join(', ')}" unless missing.empty?
+    end
   end
 
-  def compare(pairs)
+  def compare(pairs, extension:)
     queue = Queue.new
     pairs.each { |pair| queue << pair }
+    skipped = Queue.new
     failed = Queue.new
     Array.new(WORKERS) do
       Thread.new do
         while (pair = queue.pop(true) rescue nil)
           before, after = pair.last(2)
-          next if before == after
-          outputs = [before, after].map { |source| execute(source) }
-          failed << pair unless outputs.uniq.one? || outputs.any?(CRASH)
+          if before == after
+            failed << pair if extension
+            next
+          end
+          results = [before, after].map { |source| execute(source, extension: extension) }
+          if !extension && results.first.first.match?(CRASH)
+            skipped << pair.first
+            next
+          end
+          failed << pair if results.uniq.size != 1 || results.any? { |_, status,| status != 0 }
         end
       end
-    end.each(&:join)
+    end.each(&:value)
+    warn "Skipped #{skipped.size} original Ruby compiler crashes" unless skipped.empty?
     Array.new(failed.size) { failed.pop }
   end
 
-  def main(argv)
-    count = Integer(argv.fetch(0, 400))
-    seed = Integer(argv.fetch(1, 1))
-    binary = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+  def batch(binary, count, seed, suite)
+    extension = suite != :core
+    rules = RandomExtensions::RULES.fetch(suite, [RULES])
     random = Random.new(seed)
     pairs = Dir.mktmpdir("fuz-random-") do |dir|
-      File.write(File.join(dir, ".rubocop.yml"), CONFIG)
-      sources = Array.new(count) { |i| ["#{seed}-#{i}.rb", Generator.new(random).program] }
+      config = extension ? CONFIG + "plugins: [rubocop-#{suite}]\n" : CONFIG
+      File.write(File.join(dir, ".rubocop.yml"), config)
+      sources = Array.new(count) do |i|
+        source = extension ? RandomExtensions.public_send(suite, random) : Generator.new(random).program
+        ["#{suite}-#{seed}-#{i}#{'_spec' if suite == :rspec}.rb", source]
+      end
       sources.each { |path, source| File.write(File.join(dir, path), source) }
-      sources.each_slice(200) { |batch| correct(binary, dir, batch.map(&:first)) }
+      sources.each_slice(200) { |group| correct(binary, dir, group.map(&:first), rules, extension: extension) }
       sources.map { |path, source| [path, source, File.read(File.join(dir, path))] }
     end
-    failed = compare(pairs)
-    puts "#{count} programs, #{pairs.count { |_, before, after| before != after }} corrected, #{failed.size} changed behavior"
+    failed = compare(pairs, extension: extension)
+    puts "#{suite} seed=#{seed}: #{count} programs, #{pairs.count { |_, before, after| before != after }} corrected, #{failed.size} mismatches or execution errors"
     return if failed.empty?
 
     kept = Dir.mktmpdir("fuz-random-failures-")
@@ -164,6 +187,21 @@ module RandomPrograms
       File.write(File.join(kept, path.sub(".rb", ".fixed.rb")), after)
     end
     abort "See #{kept}"
+  end
+
+  def main(argv)
+    count = Integer(argv.fetch(0, 400))
+    abort "COUNT and JOBS must be positive" unless count.positive? && WORKERS.positive?
+    binary = File.realpath(ENV.fetch("FUZ_BIN", File.expand_path("../fuz", __dir__)))
+    batches = [[count, Integer(argv.fetch(1, 1))]]
+    batches << [[count / 4, 1].max, Random.rand(2...2**31)] unless argv[1]
+    batches.each do |size, seed|
+      $stdout.flush
+      warn "Replay with ruby script/random_programs.rb #{size} #{seed}"
+      batch(binary, size, seed, :core)
+      next if ENV.key?("RULES")
+      RandomExtensions::RULES.each_key { |suite| batch(binary, (size + 19) / 20, seed, suite) }
+    end
   end
 end
 
