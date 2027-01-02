@@ -1,4 +1,4 @@
-# Fuz 0.6.1 (alpha)
+# Fuz 0.6.2 (alpha)
 
 Fuz is a native Ruby linter and formatter. It reads your existing
 `.rubocop.yml` and runs without a Ruby runtime or a background service.
@@ -6,8 +6,14 @@ This MIT-licensed alpha is ready to try alongside your current CI check.
 
 Fuz ran **more than 20× faster than RuboCop** on all five benchmark projects. [See benchmarks](https://github.com/TristanLaR/fuz#benchmarks)
 
-## Changes in 0.6.1
+## Changes in 0.6.2
 
+- Prevent crashes on multibyte Ruby text and long decimal numbers.
+- Preserve splatted returns, literal regexp text, RSpec matcher calls and
+  setup order during safe correction.
+- Use `--ignore-unrecognized-cops` to skip unsupported plugins and custom
+  cops. Fuz reports what it skipped on stderr and in JSON.
+- Warn about obsolete settings accepted by RuboCop in `fuz rubocop`.
 - Keep assignments that a later branch, loop pass or error handler still
   reads. Safe fixes could delete them in 0.6.0.
 - Stop several safe fixes from moving code to the wrong branch, including

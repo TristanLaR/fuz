@@ -1,7 +1,13 @@
 # Changelog
 
-## [0.6.1](RELEASE_NOTES.md) (alpha)
+## [0.6.2](RELEASE_NOTES.md) (alpha)
 
+- Prevent crashes on multibyte Ruby text and long decimal numbers.
+- Preserve splatted returns, literal regexp text, RSpec matcher calls and
+  setup order during safe correction.
+- Use `--ignore-unrecognized-cops` to skip unsupported plugins and custom
+  cops. Fuz reports what it skipped on stderr and in JSON.
+- Warn about obsolete settings accepted by RuboCop in `fuz rubocop`.
 - Keep assignments that a later branch, loop pass or error handler still
   reads. Safe fixes could delete them in 0.6.0.
 - Stop several safe fixes from moving code to the wrong branch, including

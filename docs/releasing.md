@@ -33,7 +33,7 @@ both platforms pass, the **Release bundle** job rejects the packages unless:
   every other file matches the commit
 
 Download `fuz-release-<commit>` within seven days and unpack it into
-`dist/fuz-0.6.1`. It holds the four packages, their sidecars and
+`dist/fuz-0.6.2`. It holds the four packages, their sidecars and
 `SHA256SUMS`. The `fuz-linux-x86_64-<commit>` and `fuz-macos-arm64-<commit>`
 artifacts are inputs to this job, not a release. If a check fails, fix the
 cause and start a new run instead of assembling the files by hand.
@@ -41,7 +41,7 @@ cause and start a new run instead of assembling the files by hand.
 Check the download from the repository root:
 
 ```sh
-(cd dist/fuz-0.6.1 && shasum -a 256 -c SHA256SUMS)
+(cd dist/fuz-0.6.2 && shasum -a 256 -c SHA256SUMS)
 ```
 
 On Linux, `sha256sum -c SHA256SUMS` also works. Keep the tested files
@@ -64,7 +64,7 @@ Ruby is needed for packaging and the installation tests. The standalone
 executable runs without it.
 
 ```sh
-release=fuz-0.6.1
+release=fuz-0.6.2
 out="dist/$release"
 ruby script/package_alpha.rb "$out"
 case "$(uname -sm)" in
@@ -121,8 +121,8 @@ release. Stop on failure. Keep the workflow's objdump report for diagnosis.
   set -eu
   printf '%s\n' "$IMAGE" | grep -Eq '^python@sha256:[0-9a-f]{64}$'
   docker run --rm -i --pull=never --network none --platform linux/amd64 \
-    -v "$PWD/dist/fuz-0.6.1:/release:ro" "$IMAGE" python3 - \
-    /release/fuz-0.6.1-x86_64-linux-gnu.tar.gz 0.6.1 < script/linux_floor.py
+    -v "$PWD/dist/fuz-0.6.2:/release:ro" "$IMAGE" python3 - \
+    /release/fuz-0.6.2-x86_64-linux-gnu.tar.gz 0.6.2 < script/linux_floor.py
 )
 ```
 
