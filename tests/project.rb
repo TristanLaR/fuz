@@ -273,6 +273,24 @@ class FuzCliTest
     assert_nil version.call("--isolated", env: env)
   end
 
+  def test_ruby_4_leading_logical_operators_survive_formatting_and_safe_corrections
+    write(".ruby-version", "4.0.0\n")
+    write(".rubocop.yml", "AllCops:\n  NewCops: disable\n  SuggestExtensions: false\n")
+    %w[&& || and or].each do |op|
+      source = "if ready\n  # keep this\n  #{op} allowed\n  run\nend\n"
+      [%w[fmt], %w[check --fix --only Layout/TrailingWhitespace,Layout/MultilineOperationIndentation]].each do |args|
+        write("edit.rb", source.sub("ready", "ready  "))
+        _, err = invoke(0, *args, "edit.rb")
+        assert_equal 1, err.scan("partial support for Ruby 4.0").size
+        assert_equal source, File.read(File.join(@dir, "edit.rb"))
+      end
+      next unless %w[and or].include?(op)
+
+      invoke(0, "rubocop", "-A", "--only", "Style/AndOr", "edit.rb")
+      assert_equal source.sub("  #{op} ", op == "and" ? "  && " : "  || "), File.read(File.join(@dir, "edit.rb"))
+    end
+  end
+
   def test_project_target_changes_parser_and_cop_availability
     write("edit.rb", "def f(&);g(&);end\n")
     diagnostics = check_json(1, "--only", "Lint/Syntax", "--target-ruby-version=2.7", "edit.rb").fetch("diagnostics")

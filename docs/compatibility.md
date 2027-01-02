@@ -2,6 +2,20 @@
 
 The development branch targets **RuboCop 1.93.0** and covers 613 core cops and 434 cops from [eleven pinned extensions](../benchmarks/README.md#bundled-extensions). Fuz runs without Ruby. Projects that rely on executing custom Ruby cops, formatter classes or configuration code still need RuboCop for those features.
 
+## Ruby 4 syntax
+
+Ruby 4.0 and 4.1 support is partial. Fuz warns when either version is selected, including through a project's `.ruby-version`. Ruby 4.0 allows a new line before `&&`, `||`, `and` or `or`. Ruby 4.1 also accepts `&nil` and trailing commas in method parameter lists, except after a block parameter or `...`.
+
+We compared syntax acceptance for all ten [Prism 2.3.0 fixtures for Ruby 4.0 and 4.1](https://github.com/ruby/prism/tree/v2.3.0/test/prism/fixtures) at each supported Prism target. These files still differ.
+
+| Ruby target | Fixture | Difference |
+| --- | --- | --- |
+| 3.3, 3.4 | `4.0/block_call_chaining.txt`, `4.0/endless_methods_command_call.txt` | Fuz accepts newer call syntax on older targets. |
+| 3.3, 3.4, 4.0 | `4.1/void_value.txt` | Fuz accepts a `begin` expression with non-value branches that Prism rejects. |
+| 4.0, 4.1 | `4.0/endless_method_command_argument.txt` | Fuz rejects `outer(def f = not return v rescue 2)` and `outer defined? (x) {}`. |
+
+This comparison checks whether each whole file parses. It does not compare syntax trees or cover every Ruby construct.
+
 ## Rule behavior
 
 **Binary strings.** For `String.new`, `Style/EmptyLiteral` keeps RuboCop’s diagnostic wording and adds `.b` to the suggested literal when applying the fix. Both `''.b` and `"".b` produce mutable ASCII-8BIT strings. In a UTF-8 source file, appending `255` to a plain literal would write two bytes instead of one.
