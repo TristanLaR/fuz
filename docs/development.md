@@ -77,6 +77,22 @@ ruby benchmarks/compatibility/verify_examples_test.rb
 ruby benchmarks/compatibility/encoding_matrix_test.rb
 ```
 
+### Local syntax and scaling checks
+
+With Ruby 3.4.3 and the unpacked [Prism v1.2.0 source](https://github.com/ruby/prism/releases/tag/v1.2.0),
+compare each fixture and annotated error file with `ruby -c`. The script
+checks the fixture digest and fails if the [named differences](../benchmarks/compatibility/prism_1_2_0.txt)
+change in either direction. It checks whole files without executing them.
+
+```sh
+ruby benchmarks/compatibility/prism_syntax.rb /path/to/prism-1.2.0
+ruby benchmarks/compatibility/array_scaling.rb
+```
+
+Both commands use `./fuz` unless you set `FUZ_BIN`. Use a release build
+for timing. The scaling check measures the median of three runs at each
+size for both checking and formatting a generated one-line hash.
+
 ### Reproducing a behavior change
 
 Add a small, deterministic Ruby program to `tests/safe_fixes.rb`. Use
