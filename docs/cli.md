@@ -184,8 +184,14 @@ contain useful findings.
 | Exit | Meaning |
 | --- | --- |
 | 0 | The check completed and no remaining finding reached the failure threshold. |
-| 1 | Findings reached the threshold, or a format check found changes. |
+| 1 | Findings reached the threshold, a format check found changes, or no files matched with `--fail-on-empty`. |
 | 2 | An error or unsupported input prevented a complete check. |
+
+When no files match, `fuz check` and `fuz fmt --check` warn on stderr and
+exit 0 by default. Add `--fail-on-empty` to exit 1 instead. If stderr
+carries a structured report, Fuz omits the warning to keep it parseable.
+Incomplete runs mark SARIF execution as unsuccessful. JUnit reports a
+failure for an unreadable file instead of listing checks as passed.
 
 A native document is clean when `complete` is true and `diagnostics` is
 empty. With `--only Lint/Syntax`, a recognized syntax error is itself a
