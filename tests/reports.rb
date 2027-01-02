@@ -264,6 +264,49 @@ class FuzCliTest
     assert_nil row["justification"]
   end
 
+  def test_empty_native_runs_warn_without_changing_report_payloads
+    Dir.mkdir(File.join(@dir, "empty"))
+    write(".rubocop.yml", "AllCops:\n  Exclude:\n    - ignored/**/*.rb\n")
+    Dir.mkdir(File.join(@dir, "ignored"))
+    write("ignored/edit.rb", SAMPLE)
+    [%w[check empty], %w[fmt --check ignored]].each do |args|
+      out, err = invoke(0, *args)
+      assert_empty out
+      assert_includes err, "no files matched"
+      assert_includes invoke(1, *args, "--fail-on-empty").last, "no files matched"
+    end
+    out, err = invoke(0, "check", "-f", "json", "empty")
+    assert_equal [], JSON.parse(out).fetch("files")
+    assert_includes err, "no files matched"
+    assert_equal ["", out], invoke(0, "check", "-f", "json", "--stderr", "empty")
+  end
+
+  def test_missing_path_explains_omitted_results_and_marks_sarif_incomplete
+    project_config
+    out, err = invoke(2, "check", "edit.rb", "missing.rb")
+    assert_empty out
+    assert_includes err, "missing.rb"
+    assert_includes err, "results for other paths were not reported"
+    %w[check rubocop].each do |command|
+      sarif = JSON.parse(invoke(2, command, "-f", "sarif", "edit.rb", "missing.rb").first)
+      assert_equal false, sarif.dig("runs", 0, "invocations", 0, "executionSuccessful")
+    end
+  end
+
+  def test_rubocop_junit_only_reports_failure_for_an_unreadable_file
+    project_config
+    write("bad.rb", SAMPLE)
+    path = File.join(@dir, "bad.rb")
+    File.chmod(0, path)
+    skip "process can still read mode 000" if File.readable?(path)
+    out, = invoke(2, "rubocop", "--only", COP, "-f", "junit", "bad.rb")
+    suite = REXML::Document.new(out).root.elements["testsuite"]
+    assert_equal "1", suite.attributes["tests"]
+    assert_equal "1", suite.attributes["failures"]
+    assert_equal ["IOError"], suite.get_elements("testcase").map { |c| c.attributes["name"] }
+    assert_equal "IOError", suite.elements["testcase/failure"].attributes["type"]
+  end
+
   def test_native_junit_reports_syntax_errors_with_failed_only_display
     write(".rubocop.yml", "AllCops:\n  TargetRubyVersion: 3.4\n  NewCops: disable\n")
     write("edit.rb", "x = /[[:bogus:]]/  \n")
