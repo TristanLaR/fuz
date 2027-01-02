@@ -161,8 +161,15 @@ module RandomPrograms
           results = [before, after].map { |source| execute(source, extension: extension) }
           if !extension && results.any? { |result| stack_underflow?(result) }
             warn "Ruby compiler stack underflow in #{pair.first}, cross-checking with parse.y"
+            alternate = [before, after].map { |source| execute(source, parser: ["--parser=parse.y"]) }
+            # Neither compiler can execute either version. There is no
+            # behavior to compare (seed 1, cases 2921 and 3620).
+            if (results + alternate).all? { |result| stack_underflow?(result) }
+              skipped << pair.first
+              next
+            end
             results.reject! { |result| stack_underflow?(result) }
-            results.concat([before, after].map { |source| execute(source, parser: ["--parser=parse.y"]) })
+            results.concat(alternate)
           elsif !extension && results.first.first.match?(CRASH)
             skipped << pair.first
             next
