@@ -1,6 +1,13 @@
 # Changelog
 
-## [0.6.2](RELEASE_NOTES.md) (alpha)
+## [0.6.3](RELEASE_NOTES.md) (alpha)
+
+- Withhold safe fixes around early returns that cross a nested `ensure`
+  inside a `rescue` clause’s `else` branch. Ruby 3.4 can fail to compile
+  the rewritten code even when the original runs successfully.
+  [#163](https://github.com/TristanLaR/fuz/issues/163)
+
+## [0.6.2](https://github.com/TristanLaR/fuz/releases/tag/v0.6.2) (alpha)
 
 - Keep blocks attached to the intended Ruby call and protect rescue
   variables from named regexp captures during safe correction.
