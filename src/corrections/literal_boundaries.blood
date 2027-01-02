@@ -1,0 +1,122 @@
+namespace fuz
+
+@derive(Copy, Eq)
+priv enum LiteralUse { LineEnds, DisableComment, BlankEdit }
+
+@derive(Copy, Eq)
+priv enum SpacingLiteralKind { Code, Words, Text, Heredoc }
+
+// Literals, heredoc bodies and interpolated expressions nest. The innermost
+// one decides whether whitespace at a position belongs to a Ruby value.
+@derive(Copy)
+priv struct SpacingLiteral {
+    kind: SpacingLiteralKind
+    start: u64
+    end: u64
+    // Heredocs only. The opener's position, whether its delimiter is quoted
+    // and how it strips indentation. A static delimiter leaves '#{' and '\' as plain text.
+    opener: u64 = 0
+    static_delim: bool = false
+    squiggly: bool = false
+    // The columns <<~ would remove, or None if every line is blank.
+    // Ruby versions disagree about a body with only blank lines.
+    dedent: Option<u64> = .None
+    // RuboCop's measure of the same margin.
+    indent: u64 = 0
+}
+
+priv struct SpacingLiteralWalk {
+    next: u64 = 0
+    open: Vec<u64> = []
+}
+
+// The innermost literal at an offset. Offsets must not decrease between calls.
+priv fn spacing_literal_at(literals: Vec<SpacingLiteral>, mut walk: SpacingLiteralWalk, at: u64) -> Option<u64> {
+    while walk.next < literals.len() && literals[walk.next].start <= at {
+        spacing_close_literals(literals, mut walk, literals[walk.next].start)
+        walk.open.push(walk.next)
+        walk.next += 1
+    }
+    spacing_close_literals(literals, mut walk, at)
+    if walk.open.is_empty() { .None } else { .Some(walk.open[walk.open.len() - 1]) }
+}
+
+priv fn spacing_close_literals(literals: Vec<SpacingLiteral>, mut walk: SpacingLiteralWalk, at: u64) {
+    while !walk.open.is_empty() && literals[walk.open[walk.open.len() - 1]].end <= at {
+        let _ = walk.open.try_pop()
+    }
+}
+
+priv fn spacing_token_literals(tokens: Vec<fuz.mainspring.Token>, origin: u64, mut out: Vec<SpacingLiteral>, usage: LiteralUse) {
+    for token in tokens {
+        // A comment cannot split an escaped newline or a block comment.
+        if usage is .DisableComment && ((token.kind is .Whitespace && token.text.ends_with("\n")) ||
+                      (token.kind is .Comment && token.text.starts_with("=begin"))) {
+            out.push(SpacingLiteral { kind: .Text, start: origin + token.span.start, end: origin + token.span.end })
+            continue
+        }
+        if !(token.kind is .String | .Symbol | .Identifier) { continue }
+        let text = token.text
+        if text.is_empty() { continue }
+        // Only a token that crosses a line or ends in a blank can own the
+        // whitespace at the end of a line. Names may contain Unicode blanks.
+        let inspect_inside = usage is .BlankEdit && !(token.kind is .Identifier)
+        if !inspect_inside && !text.contains("\n") && !spacing_is_blank(spacing_codepoint(text, spacing_last_char_start(text, 0, text.len()))) { continue }
+        let words = text.starts_with("%w") || text.starts_with("%W") || text.starts_with("%i") || text.starts_with("%I")
+        out.push(SpacingLiteral { kind: if words { .Words } else { .Text },
+                                  start: origin + token.span.start, end: origin + token.span.end })
+    }
+}
+
+// Every literal in the document in source order, with outer ones first.
+priv fn spacing_literals(ctx: RuleContext, lines: SpacingLines, usage: LiteralUse = .LineEnds) -> Vec<SpacingLiteral> {
+    let out: Vec<SpacingLiteral> = []
+    spacing_token_literals(ctx.syntax.tokens, 0, mut out, usage)
+    for child in ctx.fragments {
+        // A line can start with the closing brace, which is not text either.
+        let end = child.span.end
+        if end < ctx.source.len() && ctx.source.byte(end) == '}' { end += 1 }
+        out.push(SpacingLiteral { kind: .Code, start: child.span.start, end })
+        spacing_token_literals(child.syntax.tokens, child.span.start, mut out, usage)
+    }
+    for site in fuz.mainspring.document_heredocs(ctx.syntax, ctx.fragments) {
+        let opener = ctx.source[site.opener.start..site.opener.end]
+        out.push(SpacingLiteral { kind: .Heredoc, start: site.body.start, end: site.body.end,
+                                  opener: site.opener.start, static_delim: opener.ends_with("'"), squiggly: opener.starts_with("<<~"),
+                                  indent: if !(usage is .LineEnds) { 0 } else { spacing_heredoc_indent(ctx.source, lines, site.body) } })
+    }
+    out.sort_by { (a: SpacingLiteral, b: SpacingLiteral) -> Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) }
+        else if a.end != b.end { b.end.cmp(a.end) }
+        else { (b.kind is .Code).cmp(a.kind is .Code) }
+    }
+    if usage is .LineEnds { spacing_measure_dedent(ctx.source, lines, mut out) }
+    out
+}
+
+// Diagnostics are sorted by start, so line ends advance monotonically.
+// A heredoc includes its terminator, which must also stay free of comments.
+priv fn mark_unsafe_disables(ctx: RuleContext, mut findings: Vec<Diagnostic>) {
+    let lines = spacing_lines(ctx, ctx.source.len())
+    let literals = spacing_literals(ctx, lines, .DisableComment)
+    let walk = SpacingLiteralWalk {}
+    if lines.ends.is_empty() { return }
+    for i in 0..findings.len() {
+        let start = findings[i].start
+        if ctx.syntax.data_section is .Some(data) {
+            if start >= data.start { findings[i].unsafe_disable = true; continue }
+        }
+        if start == ctx.source.len() && ctx.source.ends_with("\n") { continue }
+        let end = lines.ends[spacing_line_index(lines, start)]
+        // Without a final LF, the terminator ends exactly at the insertion.
+        if end == ctx.source.len() && end > 0 {
+            if spacing_literal_at(literals, mut walk, end - 1) is .Some(last) {
+                if literals[last].kind is .Heredoc { findings[i].unsafe_disable = true }
+            }
+            continue
+        }
+        if spacing_literal_at(literals, mut walk, end) is .Some(at) {
+            findings[i].unsafe_disable = !(literals[at].kind is .Code)
+        }
+    }
+}
