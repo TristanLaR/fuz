@@ -186,6 +186,19 @@ contain useful findings.
 | 0 | The check completed and no remaining finding reached the failure threshold. |
 | 1 | Findings reached the threshold, a format check found changes, or no files matched with `--fail-on-empty`. |
 | 2 | An error or unsupported input prevented a complete check. |
+| 101 | A Blood runtime trap stopped the process. Discard any partial report. |
+
+A runtime trap in one worker stops all workers. Earlier findings can be
+lost, and the backtrace may identify only a Blood source location. If
+this happens, rerun a read-only check on smaller groups of files to isolate
+the input. [Report the crash](https://github.com/TristanLaR/fuz/issues)
+with the Fuz version, command and a reduced example. If a write was in
+progress, [inspect recovery copies](../README.md#recovering-interrupted-writes)
+before retrying.
+
+If the editor connection stops, restart the language server from your
+editor or reconnect your MCP client. The client must launch a fresh
+`fuz server` or `fuz --mcp` process and resend open documents as needed.
 
 When no files match, `fuz check` and `fuz fmt --check` warn on stderr and
 exit 0 by default. Add `--fail-on-empty` to exit 1 instead. If stderr
