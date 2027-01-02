@@ -188,12 +188,20 @@ contain useful findings.
 | 2 | An error or unsupported input prevented a complete check. |
 | 101 | A Blood runtime trap stopped the process. Discard any partial report. |
 
-A runtime trap in one worker stops all workers. Earlier findings can be
-lost, and the backtrace may identify only a Blood source location. If
-this happens, rerun a read-only check on smaller groups of files to isolate
-the input. [Report the crash](https://github.com/TristanLaR/fuz/issues)
-with the Fuz version, command and a reduced example. If a write was in
-progress, [inspect recovery copies](../README.md#recovering-interrupted-writes)
+A runtime trap in one worker stops all workers. Blood 0.0.28 cannot
+[isolate a failed task](https://github.com/anomalyco/blood/issues/9085).
+Fuz defers source and report writes until inspection finishes, so a trap
+during inspection leaves those files untouched.
+
+The CLI uses Blood’s process-wide exit cleanup slot to print context on
+stderr when available. Serial inspection names the current input. Parallel
+inspection lists candidates for runs of up to eight files. To identify the
+input, repeat the command with `--no-parallel --no-cache` on a disposable
+copy if using `--fix`. A parallel-only failure may not reproduce.
+[Report the crash](https://github.com/TristanLaR/fuz/issues) with the Fuz
+version, command and a reduced example. To skip the input, add its path to
+`AllCops.Exclude` and use `--force-exclusion` for explicitly named files.
+If a write was in progress, [inspect recovery copies](../README.md#recovering-interrupted-writes)
 before retrying.
 
 If the editor connection stops, restart the language server from your

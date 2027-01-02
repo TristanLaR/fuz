@@ -52,3 +52,9 @@ The [file inventory](2027-01-01-extension-differences.json) lists the relevant r
 * In Discourse, Fuz avoids combining hooks across declarations that can register setup, moving response-specific setup into an outer group, or reversing cleanup order. In `post_alerter_spec.rb`, the pinned HooksBeforeExamples and ScatteredSetup corrections together duplicate a group membership operation. Fuz inserts it once.
 
 These are reviewed differences on the pinned sources. The comparison does not execute the applications or establish compatibility with other plugin versions or configurations.
+
+## Local verification
+
+Run `ruby benchmarks/compatibility/extension_projects_test.rb` to check the inventory totals, reduced rule coverage and file selection guard. The runner now requires every staged file exactly once in both analysis and correction output from each tool. The historical replay above checked selection during analysis only. The lightweight checks do not rerun the applications or revalidate the historical correction output.
+
+With the locked plugin gems on the gem path, run `FUZ_BIN="$PWD/fuz" ruby benchmarks/compatibility/extension_projects_test.rb --replay` to compare the six reduced cases under the full extension configuration. This checks which files differ after correction and which diagnostics differ. Run `FUZ_BIN="$PWD/fuz" ruby tests/rule_cases.rb` for exact expected diagnostics and corrected bytes with the individual rules selected.
