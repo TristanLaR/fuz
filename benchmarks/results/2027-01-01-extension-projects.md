@@ -32,19 +32,23 @@ done
 
 The runner emits one JSON object per project or shard. Inspect `errors` before interpreting `mismatches` and `different_fixes`. Set `FIX_OUTPUT` to an empty scratch directory to retain both corrected versions of differing files. Reference and Fuz runs use fresh copies without application configuration.
 
-## Focused replay
+## Full replay at 7600e11
 
-We replayed the union of files with different findings or corrections at baseline against 6d7dced. After 4905f57 we replaced the results for the 50 GitLab files with differences in NamedSubject or LeadingSubject. The other files were not rerun after that last change. This replay cannot detect new differences in files that matched at baseline.
+On January 2 we compared all 34,069 files again. RuboCop reported 357,404 findings. Fuz matched 357,403 and emitted no additional findings. The comparison includes duplicate counts, messages and source ranges. Each tool applied safe corrections to its own copy. Fuz ran with `--no-parallel`. The reference again reported an internal MatchArray error during correction of the GitLab file identified above, so its output on that file is inconclusive.
 
-| Project | Replayed | Different findings | Different corrections | Of those, blank lines only |
+| Project | Files | Matching findings | Different findings (files) | Different corrections (files) |
 | --- | ---: | ---: | ---: | ---: |
-| GitLab | 707 | 103 | 169 | 118 |
-| Discourse | 145 | 14 | 24 | 1 |
-| Rails | 50 | 1 | 0 | 0 |
-| Homebrew | 120 | 10 | 3 | 0 |
-| Mastodon | 15 | 0 | 0 | 0 |
-| Total | 1,037 | 128 | 196 | 119 |
+| GitLab | 21,465 | 249,589 | 0 | 11 |
+| Discourse | 4,078 | 68,269 | 0 | 17 |
+| Rails | 3,216 | 10,209 | 1 | 0 |
+| Homebrew | 2,721 | 16,799 | 0 | 0 |
+| Mastodon | 2,589 | 12,537 | 0 | 0 |
+| Total | 34,069 | 357,403 | 1 | 28 |
 
-The [remaining differences](2027-01-01-extension-differences.json) list each affected file and the rules with different findings. The marker `blank lines` means the sequences of nonblank lines were identical. The marker `bytes` covers other correction differences. Neither classification establishes runtime equivalence. A rule listed for a file may be unrelated to the correction difference in that file.
+The [file inventory](2027-01-01-extension-differences.json) lists the relevant rules. The `bytes` marker indicates different corrected source. Reduced examples are in [rule cases](../../tests/rule_cases.json).
 
-The Rails diagnostic is a deliberate GetText difference recorded in [rule cases](../../tests/rule_cases.json). The pinned rule reports a variable named `string` as a message literal. Other recorded exceptions include RSpec hook order around eager setup and matcher rewrites that can change behavior. Remaining differences include RSpec mock handling, Capybara selectors and hook placement. They need individual review before claiming compatibility across these applications.
+* In Rails, the pinned GetText rule treats a variable named `string` as a message literal. Fuz leaves that expression alone.
+* In GitLab, LeadingSubject moves an adjacent `rubocop:enable` comment with a subject. Fuz keeps that comment with the declarations it governs.
+* In Discourse, Fuz avoids combining hooks across declarations that can register setup, moving response-specific setup into an outer group, or reversing cleanup order. In `post_alerter_spec.rb`, the pinned HooksBeforeExamples and ScatteredSetup corrections together duplicate a group membership operation. Fuz inserts it once.
+
+These are reviewed differences on the pinned sources. The comparison does not execute the applications or establish compatibility with other plugin versions or configurations.
