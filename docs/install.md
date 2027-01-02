@@ -167,8 +167,8 @@ tools differently, and some fixes are marked unsafe in Fuz.
 Custom Ruby cops, dynamically executed configuration and Ruby formatter
 classes require RuboCop. Keep automatic correction off for this trial. When you try fixes, start
 with a clean working tree. A power loss or forced kill can interrupt
-rollback. Check your changes and any hidden files containing `.blood-tmp-`
-beside the affected sources before deleting recovery copies.
+rollback. Follow the [recovery instructions](../README.md#recovering-interrupted-writes)
+before resuming corrections or staging files.
 To measure a normal cached run, repeat `fuz check .` in the same
 directory without `--no-cache`.
 

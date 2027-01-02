@@ -253,7 +253,9 @@ That lets the same recovery code handle partial writes and restore earlier
 files. Both supported targets use signal number 25. Check the target ABI
 before adding a new platform.
 
-A power loss or forced kill can bypass rollback. Check your working tree
+SIGINT, SIGTERM, SIGHUP and SIGQUIT request rollback during writes.
+A power loss or forced kill can bypass rollback. See the
+[recovery instructions](../README.md#recovering-interrupted-writes). Check your working tree
 and look for hidden sibling files containing `.blood-tmp-` in their names.
 Compare those with the working copies and your VCS before restoring
 anything. Avoid running another formatter on the same files concurrently.
