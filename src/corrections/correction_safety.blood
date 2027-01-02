@@ -1,0 +1,90 @@
+namespace fuz
+
+// An editor applies the whole replacement. The batch scheduler may apply
+// its parts. Neither representation may be safer than the other.
+priv fn guard_correction(ctx: RuleContext, mut d: Diagnostic) {
+    let .Some(edit) = d.edit else { d.parts = []; return }
+    let limit = if ctx.syntax.data_section is .Some(data) { data.start } else { ctx.source.len() }
+    let safe = edit.safe
+    let reject = edit.end > limit
+    for part in d.parts {
+        if !valid_offsets(ctx.source, part.start, part.end) || part.end > limit { reject = true; break }
+        if !part.safe { safe = false }
+    }
+    if reject {
+        d.edit = .None
+        d.parts = []
+    } else if !safe && !d.parts.is_empty() {
+        withhold_safe_edit(mut d)
+    }
+}
+
+// Build from disjoint source ranges. Never invent an order for overlapping
+// replacements or slice a partial UTF-8 character. Keep the finding on failure.
+priv fn compose_correction(source: str, move d: Diagnostic, move parts: Vec<Edit>,
+                           start: u64, end: u64, split: bool) -> Diagnostic {
+    if !valid_offsets(source, start, end) { return d }
+    let cursor = start
+    let replacement = ""
+    let safe = true
+    for part in parts {
+        if part.start < cursor || part.end > end || !valid_offsets(source, part.start, part.end) { return d }
+        replacement.push(source[cursor..part.start])
+        replacement.push(part.replacement)
+        cursor = part.end
+        if !part.safe { safe = false }
+    }
+    replacement.push(source[cursor..end])
+    d.edit = .Some(Edit { start, end, replacement, safe })
+    if split && parts.len() > 1 { d.parts = move parts }
+    d
+}
+
+priv fn combine_correction(source: str, move d: Diagnostic, move parts: Vec<Edit>, split: bool) -> Diagnostic {
+    if parts.is_empty() { return d }
+    parts.sort_by { (a: Edit, b: Edit) -> Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) }
+    }
+    let start = parts[0].start
+    let end = parts[parts.len() - 1].end
+    compose_correction(source, move d, move parts, start, end, split)
+}
+
+// Rules can report a whole expression while changing indentation inside it.
+// Inspect the actual edits in source order, including parts of a move.
+priv fn collect_blank_edit(source: str, edit: Edit, index: u64, mut pending: Vec<Candidate>) {
+    if !edit.safe || !edit.replacement.trim_view().is_empty() { return }
+    if !source[edit.start..edit.end].trim_view().is_empty() { return }
+    pending.push(Candidate { index, start: edit.start, end: edit.end })
+}
+
+priv fn guard_literal_whitespace(ctx: RuleContext, mut findings: Vec<Diagnostic>) {
+    let pending: Vec<Candidate> = []
+    for i in 0..findings.len() {
+        let d = findings[i]
+        let .Some(edit) = d.edit else { continue }
+        if !edit.safe { continue }
+        collect_blank_edit(ctx.source, edit, i, mut pending)
+        for part in d.parts { collect_blank_edit(ctx.source, part, i, mut pending) }
+    }
+    if pending.is_empty() { return }
+    let lines = spacing_lines(ctx, ctx.source.len())
+    let literals = spacing_literals(ctx, lines, .BlankEdit)
+    if literals.is_empty() { return }
+    pending.sort_by(candidate_order)
+    let walk = SpacingLiteralWalk {}
+    for item in pending {
+        let .Some(at) = spacing_literal_at(literals, mut walk, item.start) else { continue }
+        let literal = literals[at]
+        // The opening quote belongs to the literal, whitespace before it does not.
+        if literal.kind is .Text && item.start > literal.start {
+            withhold_safe_edit(mut findings[item.index])
+        }
+        // A squiggly heredoc can discard indentation. Its rule measures
+        // the margin. In other bodies whitespace before the terminator is data.
+        if literal.kind is .Heredoc && !literal.squiggly && literal.end > literal.start &&
+            item.start < lines.starts[spacing_line_index(lines, literal.end - 1)] {
+            withhold_safe_edit(mut findings[item.index])
+        }
+    }
+}
