@@ -25,6 +25,13 @@ module RuleCases
   def rubocop(entry)
     vendor = File.join(ROOT, "benchmarks/vendor")
     env = { "GEM_HOME" => "#{vendor}/gems", "GEM_PATH" => ([vendor + "/gems"] + Gem.path).join(":") }
+    if entry.fetch("config", "").include?("plugins:")
+      env["GEM_PATH"] = "#{vendor}/plugins:#{env.fetch('GEM_PATH')}"
+      env["BUNDLE_GEMFILE"] = File.join(ROOT, "benchmarks/compatibility/plugins/Gemfile")
+      env["BUNDLE_FROZEN"] = "true"
+      env["BUNDLE_IGNORE_CONFIG"] = "true"
+      env["RUBYOPT"] = "-rbundler/setup"
+    end
     run([env, RbConfig.ruby, "-rrubocop", "-e", "exit RuboCop::CLI.new.run(ARGV)", "--", "--no-server"], entry)
   end
 
@@ -32,10 +39,12 @@ module RuleCases
   def run(command, entry)
     Dir.mktmpdir("fuz-rule-case-") do |dir|
       dir = File.realpath(dir)
-      path = File.join(dir, "sample.rb")
+      filename = entry.fetch("filename", "sample.rb")
+      raise "Invalid case filename" unless filename.match?(/\A[a-zA-Z0-9_]+\.rb\z/)
+      path = File.join(dir, filename)
       File.write(File.join(dir, ".rubocop.yml"), CONFIG + entry.fetch("config", ""))
       File.write(path, entry.fetch("source"))
-      check = ["--only", entry.fetch("rule"), "--cache", "false", "--format", "json", "sample.rb"]
+      check = ["--only", entry.fetch("rule"), "--cache", "false", "--format", "json", filename]
       out, err, = Open3.capture3(*command, *check, chdir: dir)
       offenses = JSON.parse(out).fetch("files").fetch(0).fetch("offenses")
       raise "Could not inspect #{entry}\n#{err}" if offenses.any? { |offense| offense["cop_name"] == "Lint/Syntax" }
@@ -66,7 +75,7 @@ module RuleCases
 
   def update
     entries = each_result(JSON.parse(File.read(LIST))) do |entry, expected|
-      kept = entry.slice("rule", "source", "config", "why")
+      kept = entry.slice("rule", "source", "filename", "config", "why")
       actual = fuz(entry)
       kept["rubocop"] = expected
       if actual != expected
